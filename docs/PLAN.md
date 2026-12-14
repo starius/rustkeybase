@@ -6,7 +6,7 @@ A standalone Keybase chat client in Rust. It is one binary with no Go daemon and
 - Chat GUI that looks and behaves as close as practical to the official desktop client: left inbox (conversation list with unread badges), right thread view, composer at the bottom, Keybase palette and typography.
 - Works great in QubesOS: CPU rendering only by default (iced with the `tiny-skia` renderer through softbuffer, wgpu not compiled in). No GPU is needed, and it is cross-platform (X11, Wayland, Windows, macOS).
 - Nothing slow blocks the UI. Every network operation is async with a timeout, and failures are shown per item. Identity-proof checks (twitter, github, …) are never on the critical path. v1 does not fetch remote proofs at all; a later profile panel will check them lazily and in the background.
-- Similar security guarantees to the official client for what v1 does (see "Verification"), except no Merkle anchoring in v1: the server could substitute a coherent fake identity (eldest key + chain) for a user/team the client has not pinned yet. Mitigation in v1: TOFU-pin eldest KID per uid/team id in the vault; disclosed in the UI.
+- Similar security guarantees to the official client for what v1 does (see "Verification"), except no Merkle anchoring in v1: the server could substitute a coherent fake identity (eldest key + chain) for a user/team the client has not pinned yet. Mitigation in v1: TOFU pins in the vault — per uid the eldest KID, per team id the genesis (seqno 1) link hash — plus the highest verified (seqno, link hash) tail per user/team chain (visible and hidden) to detect rollback; disclosed in the UI.
 - A mandatory local password: the app has nothing usable on disk without it.
 - `nix build .` produces the binary; a dev shell is also provided.
 
@@ -36,7 +36,7 @@ Concurrency: tokio. Each conversation's keys and users are resolved independentl
 
 ## Local storage and password
 - First run: the user chooses a password, which is mandatory with a minimum length of 8 and a confirmation. Every later start asks for it; without it the app shows nothing and does nothing.
-- Key derivation is Argon2id (64 MiB, t=3, p=1, random 16-byte salt) giving a 32-byte vault key. The file `vault.bin` holds a header (magic, version, KDF params, salt) followed by a fresh random 24-byte nonce (new on every save) and XChaCha20-Poly1305 of the msgpack state, with header+nonce used as associated data. TOFU pins (eldest KIDs) also live in the vault.
+- Key derivation is Argon2id (64 MiB, t=3, p=1, random 16-byte salt) giving a 32-byte vault key. The file `vault.bin` holds a header (magic, version, KDF params, salt) followed by a fresh random 24-byte nonce (new on every save) and XChaCha20-Poly1305 of the msgpack state, with header+nonce used as associated data. TOFU pins (user eldest KIDs, team genesis-link hashes, highest verified chain tails) also live in the vault.
 - The state holds username, uid, device id (the paper key's), the paper-key phrase and the last-seen hints. Everything goes through `zeroize` and is written atomically (write to a temp file, fsync, rename), with 0600 permissions under the XDG data dir.
 - **Chat messages are never written to disk in v1**, not even encrypted. They live in memory only. A follow-up may add an opt-in encrypted message cache under the same vault key.
 - Changing the password re-encrypts. "Log out" deletes the vault.
