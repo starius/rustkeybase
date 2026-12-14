@@ -42,7 +42,7 @@ Known gaps, also shown in the app under *About security*:
 ## Layout
 
 - `crates/kbcore`: protocol core (crypto, msgpack, api, user, puk, team, rpc, chat, vault, client) and `kbcli`.
-- `crates/kbgui`: the iced GUI (`rustkeybase` binary). `backend.rs` is the UI-facing interface; `real.rs` implements it on top of `kbcore::client::Client`.
+- `crates/kbgui`: the iced GUI (`rustkeybase` binary). `backend.rs` is the UI-facing interface; `real.rs` implements it on top of `kbcore::client::Client`. Embedded fonts: Figtree (SIL OFL, `crates/kbgui/assets/fonts/Figtree-OFL.txt`) and the Keybase icon font (`kb-LICENSE.txt`); `nix build` installs both license files under `share/licenses/rustkeybase/`.
 - `docs/PLAN.md` holds the plan; `docs/protocol/*.md` are the protocol notes extracted from the upstream Go source.
 
 ## Follow-ups
