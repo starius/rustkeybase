@@ -1,0 +1,373 @@
+//! The encrypted local store (PLAN.md "Local storage and password").
+//!
+//! File layout: `header || nonce(24) || XChaCha20-Poly1305(msgpack(state))`, where
+//! `header = "RKBVAULT" || version(1) || m_cost_kib(u32 LE) || t_cost(u32 LE) || p(u32 LE) || salt(16)`
+//! and `header || nonce` is the associated data. The key is Argon2id(password, salt) with the header's
+//! parameters. Every save uses a fresh random nonce and is written atomically with mode 0600.
+//! Key derivation is CPU-heavy: call `create`/`open`/`change_password` off the async runtime.
+
+use crate::crypto::random_bytes;
+use crate::error::{Error, Result};
+use chacha20poly1305::XChaCha20Poly1305;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+const MAGIC: &[u8; 8] = b"RKBVAULT";
+const VERSION: u8 = 1;
+const HEADER_LEN: usize = 8 + 1 + 12 + 16;
+const NONCE_LEN: usize = 24;
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// Argon2id cost parameters, stored in the header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KdfParams {
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+impl Default for KdfParams {
+    /// 64 MiB, t=3, p=1.
+    fn default() -> Self {
+        KdfParams {
+            m_cost_kib: 64 * 1024,
+            t_cost: 3,
+            p_cost: 1,
+        }
+    }
+}
+
+/// Highest verified point of a sigchain (rollback detection).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainTail {
+    pub seqno: u64,
+    /// Hex link id.
+    pub hash: String,
+}
+
+/// Everything rustkeybase keeps on disk. Chat messages are never stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultState {
+    pub username: String,
+    pub uid: String,
+    /// The paper key's device id.
+    pub device_id: String,
+    pub paper_phrase: SecretString,
+    /// TOFU pins: uid -> eldest KID (hex).
+    pub user_pins: BTreeMap<String, String>,
+    /// TOFU pins: team id -> hash of the team's seqno-1 link (hex).
+    pub team_pins: BTreeMap<String, String>,
+    /// Chain id (`user:<uid>`, `team:<id>`, `hidden:<id>`) -> highest verified tail.
+    pub tails: BTreeMap<String, ChainTail>,
+    /// Free-form last-seen hints (e.g. selected conversation).
+    pub hints: BTreeMap<String, String>,
+}
+
+/// A string wiped from memory on drop and redacted in `Debug`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(s: String) -> Self {
+        SecretString(s)
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString(..)")
+    }
+}
+
+/// An unlocked vault: the derived key plus the header it belongs to.
+pub struct Vault {
+    path: PathBuf,
+    header: [u8; HEADER_LEN],
+    key: Zeroizing<[u8; 32]>,
+}
+
+/// `$XDG_DATA_HOME/rustkeybase/vault.bin` (or the platform equivalent).
+pub fn default_path() -> Option<PathBuf> {
+    Some(dirs::data_dir()?.join("rustkeybase").join("vault.bin"))
+}
+
+fn header(params: KdfParams, salt: &[u8; 16]) -> [u8; HEADER_LEN] {
+    let mut h = [0u8; HEADER_LEN];
+    h[..8].copy_from_slice(MAGIC);
+    h[8] = VERSION;
+    h[9..13].copy_from_slice(&params.m_cost_kib.to_le_bytes());
+    h[13..17].copy_from_slice(&params.t_cost.to_le_bytes());
+    h[17..21].copy_from_slice(&params.p_cost.to_le_bytes());
+    h[21..].copy_from_slice(salt);
+    h
+}
+
+fn parse_header(h: &[u8; HEADER_LEN]) -> Result<KdfParams> {
+    if &h[..8] != MAGIC || h[8] != VERSION {
+        return Err(Error::Vault(
+            "not a rustkeybase vault (bad magic or version)".into(),
+        ));
+    }
+    let u = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
+    let p = KdfParams {
+        m_cost_kib: u(9),
+        t_cost: u(13),
+        p_cost: u(17),
+    };
+    // Refuse absurd costs from a tampered header rather than allocating them.
+    if p.m_cost_kib > 4 * 1024 * 1024 || p.t_cost > 64 || p.p_cost > 64 {
+        return Err(Error::Vault("unreasonable KDF parameters in header".into()));
+    }
+    Ok(p)
+}
+
+fn derive_key(password: &str, params: KdfParams, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    let p = argon2::Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
+        .map_err(|e| Error::Vault(format!("KDF params: {e}")))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, p)
+        .hash_password_into(password.as_bytes(), salt, key.as_mut())
+        .map_err(|e| Error::Vault(format!("KDF: {e}")))?;
+    Ok(key)
+}
+
+fn check_password(password: &str) -> Result<()> {
+    if password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(Error::Vault(format!(
+            "password must be at least {MIN_PASSWORD_LEN} characters"
+        )));
+    }
+    Ok(())
+}
+
+impl Vault {
+    pub fn exists(path: &Path) -> bool {
+        path.exists()
+    }
+
+    /// Create a new vault at `path` (overwriting any existing one) and save `state` into it.
+    pub fn create(path: &Path, password: &str, state: &VaultState) -> Result<Vault> {
+        Self::create_with(path, password, state, KdfParams::default())
+    }
+
+    pub fn create_with(
+        path: &Path,
+        password: &str,
+        state: &VaultState,
+        params: KdfParams,
+    ) -> Result<Vault> {
+        check_password(password)?;
+        let salt = random_bytes::<16>();
+        let v = Vault {
+            path: path.to_owned(),
+            header: header(params, &salt),
+            key: derive_key(password, params, &salt)?,
+        };
+        v.save(state)?;
+        Ok(v)
+    }
+
+    /// Unlock the vault. A wrong password gives [`Error::VaultAuth`].
+    pub fn open(path: &Path, password: &str) -> Result<(Vault, VaultState)> {
+        let data = Zeroizing::new(std::fs::read(path)?);
+        if data.len() < HEADER_LEN + NONCE_LEN + 16 {
+            return Err(Error::Vault("vault file truncated".into()));
+        }
+        let header: [u8; HEADER_LEN] = data[..HEADER_LEN].try_into().unwrap();
+        let params = parse_header(&header)?;
+        let v = Vault {
+            path: path.to_owned(),
+            header,
+            key: derive_key(password, params, &header[21..])?,
+        };
+        let state = v.decrypt(&data)?;
+        Ok((v, state))
+    }
+
+    fn decrypt(&self, data: &[u8]) -> Result<VaultState> {
+        let (aad, ct) = data.split_at(HEADER_LEN + NONCE_LEN);
+        let nonce = &aad[HEADER_LEN..];
+        let plain = Zeroizing::new(
+            XChaCha20Poly1305::new(self.key.as_ref().into())
+                .decrypt(nonce.into(), Payload { msg: ct, aad })
+                .map_err(|_| Error::VaultAuth)?,
+        );
+        rmp_serde::from_slice(&plain).map_err(|e| Error::Vault(format!("state decode: {e}")))
+    }
+
+    /// Encrypt `state` with a fresh nonce and atomically replace the file.
+    pub fn save(&self, state: &VaultState) -> Result<()> {
+        let plain = Zeroizing::new(
+            rmp_serde::to_vec_named(state).map_err(|e| Error::Vault(e.to_string()))?,
+        );
+        let nonce = random_bytes::<NONCE_LEN>();
+        let mut out = Vec::with_capacity(HEADER_LEN + NONCE_LEN + plain.len() + 16);
+        out.extend_from_slice(&self.header);
+        out.extend_from_slice(&nonce);
+        let ct = XChaCha20Poly1305::new(self.key.as_ref().into())
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: &plain,
+                    aad: &out,
+                },
+            )
+            .map_err(|_| Error::Vault("encryption failed".into()))?;
+        out.extend_from_slice(&ct);
+        write_atomic(&self.path, &out)
+    }
+
+    /// Re-encrypt under a new password (and a new salt).
+    pub fn change_password(&mut self, new_password: &str, state: &VaultState) -> Result<()> {
+        check_password(new_password)?;
+        let params = parse_header(&self.header)?;
+        let salt = random_bytes::<16>();
+        self.key = derive_key(new_password, params, &salt)?;
+        self.header = header(params, &salt);
+        self.save(state)
+    }
+
+    /// "Log out": remove the vault file.
+    pub fn delete(path: &Path) -> Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Write to a temp file in the same directory (mode 0600), fsync, rename over `path`, fsync the dir.
+fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let new_dir = !dir.exists();
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        if new_dir {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHEAP: KdfParams = KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
+
+    fn tmpdir() -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("kbcore-vault-{}", hex::encode(random_bytes::<8>())));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn sample() -> VaultState {
+        let mut s = VaultState {
+            username: "alice".into(),
+            uid: "00112233445566778899aabbccddee19".into(),
+            device_id: "aa".repeat(15) + "18",
+            paper_phrase: SecretString::new("one two three".into()),
+            ..Default::default()
+        };
+        s.user_pins.insert("u".into(), "0120ff".into());
+        s.tails.insert(
+            "user:u".into(),
+            ChainTail {
+                seqno: 7,
+                hash: "ab".into(),
+            },
+        );
+        s
+    }
+
+    #[test]
+    fn roundtrip_fresh_nonce_and_auth() {
+        let dir = tmpdir();
+        let path = dir.join("vault.bin");
+        assert!(Vault::create_with(&path, "short", &sample(), CHEAP).is_err());
+        let v = Vault::create_with(&path, "correct horse", &sample(), CHEAP).unwrap();
+        let first = std::fs::read(&path).unwrap();
+        v.save(&sample()).unwrap();
+        let second = std::fs::read(&path).unwrap();
+        assert_eq!(first[..HEADER_LEN], second[..HEADER_LEN]);
+        assert_ne!(
+            first[HEADER_LEN..HEADER_LEN + NONCE_LEN],
+            second[HEADER_LEN..HEADER_LEN + NONCE_LEN]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let (_, st) = Vault::open(&path, "correct horse").unwrap();
+        assert_eq!(st, sample());
+        assert!(matches!(
+            Vault::open(&path, "wrong horse!"),
+            Err(Error::VaultAuth)
+        ));
+
+        // Tampering with the header (AAD) or ciphertext fails authentication.
+        for idx in [12, HEADER_LEN + 3, second.len() - 1] {
+            let mut bad = second.clone();
+            bad[idx] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            assert!(
+                Vault::open(&path, "correct horse").is_err(),
+                "tamper at {idx}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn change_password_and_delete() {
+        let dir = tmpdir();
+        let path = dir.join("v.bin");
+        let mut v = Vault::create_with(&path, "password1", &sample(), CHEAP).unwrap();
+        v.change_password("password2", &sample()).unwrap();
+        assert!(Vault::open(&path, "password1").is_err());
+        assert_eq!(Vault::open(&path, "password2").unwrap().1, sample());
+        Vault::delete(&path).unwrap();
+        assert!(!Vault::exists(&path));
+        Vault::delete(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -5,3 +5,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+argon2 = { version = "0.5", features = ["zeroize"] }
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+crypto_box = { version = "0.9", features = ["salsa20"] }
+crypto_secretbox = "0.1"
+dirs = "6"
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+getrandom = "0.3"
+hex = "0.4"
+hmac = "0.12"
+rmp-serde = "1"
+rmpv = { version = "1", features = ["with-serde"] }
+scrypt = { version = "0.11", default-features = false }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+
