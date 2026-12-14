@@ -1,0 +1,191 @@
+{
+ "tests": {
+  "test_simple_chain": {
+   "_comment": "Test a simple chain, just one link.",
+   "input": "simple_chain.json",
+   "len": 1,
+   "sibkeys": 1,
+   "subkeys": 0
+  },
+  "test_error_bad_reverse_signature": {
+   "_comment": "Change some bytes from the valid reverse signature, and confirm it gets rejected.",
+   "input": "bad_reverse_signature_chain.json",
+   "err_type": "REVERSE_SIG_VERIFY_FAILED"
+  },
+  "test_revokes": {
+   "_comment": "The chain is unrevoked-length 17, but 4 sigs are revoked, so the apparent length should be 13. 5 sibkeys get delegated (plus the eldest), but 4 get revoked, for a final total of 2. Likewise 3 subkeys get delegated, but 2 get revoked, for a final total of 1.",
+   "input": "example_revokes_chain.json",
+   "len": 13,
+   "sibkeys": 2,
+   "subkeys": 1
+  },
+  "test_error_revoked_key": {
+   "_comment": "Try signing a link with a key that was previously revoked.",
+   "input": "signed_with_revoked_key_chain.json",
+   "err_type": "INVALID_SIBKEY"
+  },
+  "test_error_expired_key": {
+   "_comment": "Try signing a link with a key that has expired. It should work since we're ignoring expirations.",
+   "input": "expired_key_chain.json",
+   "len": 2,
+   "sibkeys": 2,
+   "subkeys": 0
+  },
+  "test_error_bad_uid": {
+   "input": "bad_uid_chain.json",
+   "err_type": "WRONG_UID"
+  },
+  "test_error_bad_username": {
+   "input": "bad_username_chain.json",
+   "err_type": "WRONG_USERNAME"
+  },
+  "test_error_bad_prev": {
+   "input": "bad_prev_chain.json",
+   "err_type": "WRONG_PREV"
+  },
+  "test_error_bad_seqno": {
+   "input": "bad_seqno_chain.json",
+   "err_type": "WRONG_SEQNO"
+  },
+  "test_error_ralph_with_missing_subkey": {
+   "input": "nonexistent_subkey_chain.json",
+   "err_type": "NONEXISTENT_KID"
+  },
+  "test_v1_v2_stubbed_mix": {
+   "_comment": "A chain some V1, some V2 links, and some are stubbed",
+   "input": "v1_v2_stubbed_mix.json",
+   "len": 4,
+   "sibkeys": 2,
+   "subkeys": 2
+  },
+  "test_v2_stubbed": {
+   "_comment": "A chain with all V2 links, and some are stubbed",
+   "input": "v2_stubbed.json",
+   "len": 4,
+   "sibkeys": 2,
+   "subkeys": 2
+  },
+  "test_v2_simple": {
+   "_comment": "A chain with all V2 links, but none are stubbed",
+   "input": "v2_simple.json",
+   "len": 4,
+   "sibkeys": 2,
+   "subkeys": 2
+  },
+  "test_bad_v2_delegate_stubbed": {
+   "_comment": "A chain that has a key delegate stubbed (a no-no)",
+   "input": "bad_v2_delegate_stubbed.json",
+   "err_type": "SIGCHAIN_V2_STUBBED_SIGNATURE_NEEDED"
+  },
+  "test_bad_v2_first_stubbed": {
+   "_comment": "A chain that has an eldest link stubbed (a no-no)",
+   "input": "bad_v2_first_stubbed.json",
+   "err_type": "SIGCHAIN_V2_STUBBED_FIRST_LINK"
+  },
+  "test_bad_v2_hash_mismatch": {
+   "_comment": "A chain that has a link=2 wrong hash to body",
+   "input": "bad_v2_hash_mismatch.json",
+   "err_type": "VERIFY_FAILED"
+  },
+  "test_bad_v2_prev_mismatch": {
+   "_comment": "A chain that has a link=2 wrong prev",
+   "input": "bad_v2_prev_mismatch.json",
+   "err_type": "VERIFY_FAILED"
+  },
+  "test_bad_v2_seqno_mismatch": {
+   "_comment": "A chain that has a link=2 wrong seqno",
+   "input": "bad_v2_seqno_mismatch.json",
+   "err_type": "VERIFY_FAILED"
+  },
+  "test_bad_v2_type_mismatch": {
+   "_comment": "A chain that has a link=2 type subkey v sibkey mismatch",
+   "input": "bad_v2_type_mismatch.json",
+   "err_type": "SIGCHAIN_V2_MISMATCHED_FIELD"
+  },
+  "test_v2_with_revokes": {
+   "_comment": "A chain with all V2 links, and some revokes, 1 stubbed link",
+   "input": "v2_with_revokes.json",
+   "len": 5,
+   "sibkeys": 2
+  },
+  "test_bad_v2_stubbed_revoke_sig": {
+   "_comment": "A chain with all V2 links, with an errant stubbed revoke sig",
+   "input": "bad_v2_stubbed_revoke_sig.json",
+   "err_type": "SIGCHAIN_V2_STUBBED_SIGNATURE_NEEDED"
+  },
+  "test_bad_v2_stubbed_revoke_sigs": {
+   "_comment": "A chain with all V2 links, with an errant stubbed revoke sig",
+   "input": "bad_v2_stubbed_revoke_sigs.json",
+   "err_type": "SIGCHAIN_V2_STUBBED_SIGNATURE_NEEDED"
+  },
+  "test_bad_v2_revoke_type_mismatch": {
+   "_comment": "A chain with all V2 links, with an errant stubbed revoke sig",
+   "input": "bad_v2_revoke_type_mismatch.json",
+   "err_type": "SIGCHAIN_V2_MISMATCHED_FIELD"
+  },
+  "test_bad_v2_wrong_payload_hash": {
+   "_comment": "A chain with a payload_hash that doesn't match the hash of the outer; fine since reconstructed",
+   "input": "bad_v2_wrong_payload_hash.json",
+   "len": 2,
+   "sibkeys": 2,
+   "subkeys": 0
+  },
+  "reset_2x": {
+   "_comment": "a sigchain that was reset 2x and has 3 eldest links therefore",
+   "input": "reset_2x.json",
+   "len": 4,
+   "sibkeys": 2,
+   "subkeys": 2,
+   "eldest": "g",
+   "eldest_seqno": 11,
+   "previous_subchains": [
+    {
+     "eldest_seqno": 1,
+     "sibkeys": 1,
+     "subkeys": 1
+    },
+    {
+     "eldest_seqno": 5,
+     "sibkeys": 3,
+     "subkeys": 3
+    }
+   ]
+  },
+  "test_per_user_key": {
+   "_comment": "Test a simple per user key link.",
+   "input": "per_user_key.json",
+   "len": 2,
+   "sibkeys": 1,
+   "subkeys": 0
+  },
+  "test_bad_per_user_key_reverse_sig": {
+   "_comment": "a sigchain per user key addition with an corrupted reverse sig",
+   "input": "bad_per_user_key_reverse_sig.json",
+   "err_type": "WRONG_PER_USER_KEY_REVERSE_SIG"
+  },
+  "test_v2_unsupported_with_ignore": {
+   "_comment": "a V2 signature with an unsupported link that it's OK to ignore",
+   "input": "v2_unsupported_ignore.json",
+   "len": 3,
+   "sibkeys": 2,
+   "subkeys": 0
+  },
+  "test_v2_unsupported_with_ignore_stubbed": {
+   "_comment": "a V2 signature with an unsupported, stubbed link that it's OK to ignore",
+   "input": "v2_unsupported_ignore_stubbed.json",
+   "len": 2,
+   "sibkeys": 2,
+   "subkeys": 0
+  },
+  "test_v2_unsupported_no_ignore": {
+   "_comment": "a V2 signature with an unsupported link that it's not OK to ignore",
+   "input": "v2_unsupported_no_ignore.json",
+   "err_type": "BAD_CHAIN_LINK"
+  },
+  "test_v2_unsupported_no_ignore_stubbed": {
+   "_comment": "a V2 signature with an unsupported, stubbed link that it's not OK to ignore",
+   "input": "v2_unsupported_no_ignore_stubbed.json",
+   "err_type": "CHAIN_LINK_STUBBED_UNSUPPORTED"
+  }
+ }
+}

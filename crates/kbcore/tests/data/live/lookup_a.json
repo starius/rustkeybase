@@ -1,0 +1,48 @@
+{
+    "status": {
+        "code": 0,
+        "name": "OK"
+    },
+    "them": {
+        "id": "87616a9b7d025881c505a97a8558f819",
+        "basics": {
+            "username": "rkba249306",
+            "ctime": 1797285747,
+            "mtime": 1797285747,
+            "id_version": 2,
+            "track_version": 0,
+            "last_id_change": 1797285768,
+            "username_cased": "rkba249306",
+            "status": 0,
+            "salt": "b55d4d91a400f5552345c9ede60e661a",
+            "eldest_seqno": 1
+        },
+        "public_keys": {
+            "all_bundles": [
+                "01213068bd6e169b3257b4779384477f1076e6eff5d7a07a285d9f84377383f10f470a",
+                "01203de97b694008b8a6149bb31f543e7825a6fccdb3554fb525a1ffe6dceb6ab4960a",
+                "012000d8c7f02769caba56cad54d0fb76826288cb0c8ac8e3e904e85a334089246e90a",
+                "012150a319e3d6f8966c6daa5266f3f4b3411975da7081eb343a20ab0f1e76b2d6210a"
+            ],
+            "subkeys": [
+                "01213068bd6e169b3257b4779384477f1076e6eff5d7a07a285d9f84377383f10f470a",
+                "012150a319e3d6f8966c6daa5266f3f4b3411975da7081eb343a20ab0f1e76b2d6210a"
+            ],
+            "sibkeys": [
+                "01203de97b694008b8a6149bb31f543e7825a6fccdb3554fb525a1ffe6dceb6ab4960a",
+                "012000d8c7f02769caba56cad54d0fb76826288cb0c8ac8e3e904e85a334089246e90a"
+            ],
+            "families": {
+                "01203de97b694008b8a6149bb31f543e7825a6fccdb3554fb525a1ffe6dceb6ab4960a": [
+                    "01213068bd6e169b3257b4779384477f1076e6eff5d7a07a285d9f84377383f10f470a",
+                    "01203de97b694008b8a6149bb31f543e7825a6fccdb3554fb525a1ffe6dceb6ab4960a",
+                    "012000d8c7f02769caba56cad54d0fb76826288cb0c8ac8e3e904e85a334089246e90a",
+                    "012150a319e3d6f8966c6daa5266f3f4b3411975da7081eb343a20ab0f1e76b2d6210a"
+                ]
+            },
+            "eldest_kid": "01203de97b694008b8a6149bb31f543e7825a6fccdb3554fb525a1ffe6dceb6ab4960a",
+            "eldest_key_fingerprint": "",
+            "pgp_public_keys": []
+        }
+    }
+}

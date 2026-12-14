@@ -1,0 +1,22 @@
+{
+    "chain": [
+        {
+            "seqno": 1,
+            "payload_json": "{\"body\":{\"key\":{\"host\":\"keybase.io\",\"kid\":\"0120b0388608d728a9742ee7060b95c229089bf55658fb389de6987375a42f087fb70a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"type\":\"eldest\",\"version\":1},\"ctime\":1432144343,\"expire_in\":10000000,\"prev\":null,\"seq_type\":1,\"seqno\":1,\"tag\":\"signature\"}",
+            "sig_version": 1,
+            "si1": "zscTjEcAa9aF8Ze5MOUpDaR2BRSFObI7CtWlFLSAySxG0kKv99hqh53WjTyUL9G4CZcg14o1WSJcS9P05XI2DQ=="
+        },
+        {
+            "seqno": 3,
+            "payload_json": "{\"body\":{\"key\":{\"eldest_kid\":\"0120b0388608d728a9742ee7060b95c229089bf55658fb389de6987375a42f087fb70a\",\"host\":\"keybase.io\",\"kid\":\"0120b0388608d728a9742ee7060b95c229089bf55658fb389de6987375a42f087fb70a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"sibkey\":{\"kid\":\"012015d09e9f3d13242c0b531228825b2762163fc4a72eca3439f91867734da305e20a\",\"reverse_sig\":\"g6Rib2R5hqhkZXRhY2hlZMOpaGFzaF90eXBlCqNrZXnEIwEgFdCenz0TJCwLUxIoglsnYhY/xKcuyjQ5+Rhnc02jBeIKp3BheWxvYWTFAit7ImJvZHkiOnsia2V5Ijp7ImVsZGVzdF9raWQiOiIwMTIwYjAzODg2MDhkNzI4YTk3NDJlZTcwNjBiOTVjMjI5MDg5YmY1NTY1OGZiMzg5ZGU2OTg3Mzc1YTQyZjA4N2ZiNzBhIiwiaG9zdCI6ImtleWJhc2UuaW8iLCJraWQiOiIwMTIwYjAzODg2MDhkNzI4YTk3NDJlZTcwNjBiOTVjMjI5MDg5YmY1NTY1OGZiMzg5ZGU2OTg3Mzc1YTQyZjA4N2ZiNzBhIiwidWlkIjoiNzRjMzhjZjdjZWI5NDdmNTYzMjA0NWQ4Y2E1ZDQ4MTkiLCJ1c2VybmFtZSI6Im1heDMyIn0sInNpYmtleSI6eyJraWQiOiIwMTIwMTVkMDllOWYzZDEzMjQyYzBiNTMxMjI4ODI1YjI3NjIxNjNmYzRhNzJlY2EzNDM5ZjkxODY3NzM0ZGEzMDVlMjBhIiwicmV2ZXJzZV9zaWciOm51bGx9LCJ0eXBlIjoic2lia2V5IiwidmVyc2lvbiI6MX0sImN0aW1lIjoxNDMyMTQ0NDQzLCJleHBpcmVfaW4iOjEwMDAwMDAwLCJwcmV2IjoiZmFmZDliYmQwYjdlOTA1Yjk2Y2I0YjZjODAyMmY3ZWU3MTIwOThlZjc4YWUwNDhhY2IyZmEyOTYyMjBkNzYwZiIsInNlcV90eXBlIjoxLCJzZXFubyI6MywidGFnIjoic2lnbmF0dXJlIn2jc2lnxEBZPnISDDH3rPasRuEiblt2HHP587d05UMxqNZwloGuVmIR2+SZMGfRGWCuNz5ZXoa47+GSErv6QD7sVwB4h9wPqHNpZ190eXBlIKN0YWfNAgKndmVyc2lvbgE=\"},\"type\":\"sibkey\",\"version\":1},\"ctime\":1432144443,\"expire_in\":10000000,\"prev\":\"fafd9bbd0b7e905b96cb4b6c8022f7ee712098ef78ae048acb2fa296220d760f\",\"seq_type\":1,\"seqno\":3,\"tag\":\"signature\"}",
+            "sig_version": 1,
+            "si1": "C1PCOlXAUYGLcPbMaB8vNpiKzilDHTEF65J3pdQD9r8wrj6BZVEYbf2WLL44RWuHwXumWn3uY2fiPU4Bne37CQ=="
+        }
+    ],
+    "keys": [
+        "0120b0388608d728a9742ee7060b95c229089bf55658fb389de6987375a42f087fb70a",
+        "012015d09e9f3d13242c0b531228825b2762163fc4a72eca3439f91867734da305e20a"
+    ],
+    "uid": "74c38cf7ceb947f5632045d8ca5d4819",
+    "username": "max32"
+}

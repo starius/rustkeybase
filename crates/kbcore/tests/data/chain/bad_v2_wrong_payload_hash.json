@@ -1,0 +1,30 @@
+{
+    "chain": [
+        {
+            "seqno": 1,
+            "payload_json": "{\"body\":{\"key\":{\"host\":\"keybase.io\",\"kid\":\"0120199e29f2d1d4d0c1638066048d7e339c73936330423b56a26f08019cc46296730a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"type\":\"eldest\",\"version\":2},\"ctime\":1493691200,\"expire_in\":314496000,\"prev\":null,\"seq_type\":1,\"seqno\":1,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RAnUN5hdu+jJ24lyZn5IUj6G+qJc7ENfDIIsQi5S3jxMDUCXbZeV20oA6JaR/sPUSzCbokkJ3T6uQi3X0F8dcZAZUCAMDAAQU="
+        },
+        {
+            "seqno": 2,
+            "payload_json": "{\"body\":{\"key\":{\"eldest_kid\":\"0120199e29f2d1d4d0c1638066048d7e339c73936330423b56a26f08019cc46296730a\",\"host\":\"keybase.io\",\"kid\":\"0120199e29f2d1d4d0c1638066048d7e339c73936330423b56a26f08019cc46296730a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"sibkey\":{\"kid\":\"012065e9413101be385fb27e5a6a74d4168fe0b54f90ba5ba3811be734279dad45920a\",\"reverse_sig\":\"g6Rib2R5hqhkZXRhY2hlZMOpaGFzaF90eXBlCqNrZXnEIwEgZelBMQG+OF+yflpqdNQWj+C1T5C6W6OBG+c0J52tRZIKp3BheWxvYWTFAix7ImJvZHkiOnsia2V5Ijp7ImVsZGVzdF9raWQiOiIwMTIwMTk5ZTI5ZjJkMWQ0ZDBjMTYzODA2NjA0OGQ3ZTMzOWM3MzkzNjMzMDQyM2I1NmEyNmYwODAxOWNjNDYyOTY3MzBhIiwiaG9zdCI6ImtleWJhc2UuaW8iLCJraWQiOiIwMTIwMTk5ZTI5ZjJkMWQ0ZDBjMTYzODA2NjA0OGQ3ZTMzOWM3MzkzNjMzMDQyM2I1NmEyNmYwODAxOWNjNDYyOTY3MzBhIiwidWlkIjoiNzRjMzhjZjdjZWI5NDdmNTYzMjA0NWQ4Y2E1ZDQ4MTkiLCJ1c2VybmFtZSI6Im1heDMyIn0sInNpYmtleSI6eyJraWQiOiIwMTIwNjVlOTQxMzEwMWJlMzg1ZmIyN2U1YTZhNzRkNDE2OGZlMGI1NGY5MGJhNWJhMzgxMWJlNzM0Mjc5ZGFkNDU5MjBhIiwicmV2ZXJzZV9zaWciOm51bGx9LCJ0eXBlIjoic2lia2V5IiwidmVyc2lvbiI6Mn0sImN0aW1lIjoxNDkzNjkxMzAwLCJleHBpcmVfaW4iOjMxNDQ5NjAwMCwicHJldiI6IjM2MmIzMmI4MjExMzRiMzA2ZjhkZjY3NTI2NTczY2ZkMzM4OGU1NWUyY2QxMjg1ZmNkNzlmMDZiNzcwODAxZjMiLCJzZXFfdHlwZSI6MSwic2Vxbm8iOjIsInRhZyI6InNpZ25hdHVyZSJ9o3NpZ8RAE/I1fyQ14A9p+BE1iH8/l5pGkn+GqJaipWjIvhDvATOvSIKIbH1vLaFxF0exf98M59DzRlqTvQgxk/mh7Kp8AKhzaWdfdHlwZSCjdGFnzQICp3ZlcnNpb24B\"},\"type\":\"sibkey\",\"version\":2},\"ctime\":1493691300,\"expire_in\":314496000,\"prev\":\"362b32b821134b306f8df67526573cfd3388e55e2cd1285fcd79f06b770801f3\",\"seq_type\":1,\"seqno\":2,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RA60eS1Eg2Is/Ta3e8u0LiaaOfLz1m3XNP4FwzqD64SsMyZ1L6Kgu8EiRJsftdOpXAijJoYofpVLWdpi8iV+GBC5UCAMDACwU="
+        }
+    ],
+    "keys": [
+        "0120199e29f2d1d4d0c1638066048d7e339c73936330423b56a26f08019cc46296730a",
+        "012065e9413101be385fb27e5a6a74d4168fe0b54f90ba5ba3811be734279dad45920a"
+    ],
+    "uid": "74c38cf7ceb947f5632045d8ca5d4819",
+    "username": "max32",
+    "label_kids": {
+        "e": "0120199e29f2d1d4d0c1638066048d7e339c73936330423b56a26f08019cc46296730a",
+        "sib1": "012065e9413101be385fb27e5a6a74d4168fe0b54f90ba5ba3811be734279dad45920a"
+    },
+    "label_sigs": {
+        "e": "f91210ba18f32f22805c14ee08f1893179638430af61cd668122730670df00a40f",
+        "sib1": "37715e053fd362577ec3a5baf2b067fc43911f73de7be41bc0550205cf1c967e0f"
+    }
+}

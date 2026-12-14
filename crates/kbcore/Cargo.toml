@@ -15,11 +15,19 @@ ed25519-dalek = { version = "2", features = ["zeroize"] }
 getrandom = "0.3"
 hex = "0.4"
 hmac = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "json", "query", "form"] }
 rmp-serde = "1"
 rmpv = { version = "1", features = ["with-serde"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 scrypt = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "io-util", "io-std", "sync"] }
 zeroize = { version = "1", features = ["derive"] }
 
+
+[[bin]]
+name = "kbcli"
+path = "src/bin/kbcli.rs"

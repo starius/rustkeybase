@@ -1,8 +1,12 @@
 //! Core library of rustkeybase: crypto, Keybase API client, sigchain verification and local vault.
 
+pub mod api;
+pub mod client;
 pub mod crypto;
 pub mod error;
 pub mod msgpack;
+pub mod puk;
+pub mod user;
 pub mod vault;
 
 pub use error::{Error, Result};

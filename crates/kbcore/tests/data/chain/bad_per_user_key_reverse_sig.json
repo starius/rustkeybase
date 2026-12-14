@@ -1,0 +1,31 @@
+{
+    "chain": [
+        {
+            "seqno": 1,
+            "payload_json": "{\"body\":{\"key\":{\"host\":\"keybase.io\",\"kid\":\"012078890f133767e09a0b15b7fc90f8d5abf2a8a146ff27e84854a052ad81d3f17d0a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"type\":\"eldest\",\"version\":1},\"ctime\":1500387191,\"expire_in\":314496000,\"prev\":null,\"seq_type\":1,\"seqno\":1,\"tag\":\"signature\"}",
+            "sig_version": 1,
+            "si1": "BntiWhhC0I788UDlj+dYNH81GWMi8QcP2Cniz9a/6bq9Ko5iUA0P95gnVWHq6IB7U3KhO2FCB87zrbxhukhcDA=="
+        },
+        {
+            "seqno": 2,
+            "payload_json": "{\"body\":{\"key\":{\"host\":\"keybase.io\",\"kid\":\"012078890f133767e09a0b15b7fc90f8d5abf2a8a146ff27e84854a052ad81d3f17d0a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"per_user_key\":{\"encryption_kid\":\"01214f4fef89b8b06efc20c30500eb24fa3882246117150b9644ec0e581d9198a45d0a\",\"generation\":1,\"reverse_sig\":\"g6Rib2R5hqhkZXRhY2hlZMOpaGFzaF90eXBlCqNrZXnEIwEgMo1li6TbwvLlkOP6WhBQotgKydB1MHMwd4u9eWzxVfwKp3BheWxvYWTFBmV7ImJvZHkiOnsia2V5Ijp7Imhvc3QiOiJrZXliYXNlLmlvIiwia2lkIjoiMDEyMDc4ODkwZjEzMzc2N2UwOWEwYjE1YjdmYzkwZjhkNWFiZjJhOGExNDZmZjI3ZTg0ODU0YTA1MmFkODFkM2YxN2QwYSIsInVpZCI6Ijc0YzM4Y2Y3Y2ViOTQ3ZjU2MzIwNDVkOGNhNWQ0ODE5IiwidXNlcm5hbWUiOiJtYXgzMiJ9LCJwZXJfdXNlcl9rZXkiOnsiZW5jcnlwdGlvbl9raWQiOiIwMTIxNGY0ZmVmODliOGIwNmVmYzIwYzMwNTAwZWIyNGZhMzg4MjI0NjExNzE1MGI5NjQ0ZWMwZTU4MWQ5MTk4YTQ1ZDBhIiwiZ2VuZXJhdGlvbiI6MSwicmV2ZXJzZV9zaWciOiJnNlJpYjJSNWhxaGtaWFJoWTJobFpNT3BhR0Z6YUY5MGVYQmxDcU5yWlhuRUl3RWdNbzFsaTZUYnd2TGxrT1A2V2hCUW90Z0t5ZEIxTUhNd2Q0dTllV3p4VmZ3S3AzQmhlV3h2WVdURkFsTjdJbUp2WkhraU9uc2lhMlY1SWpwN0ltaHZjM1FpT2lKclpYbGlZWE5sTG1sdklpd2lhMmxrSWpvaU1ERXlNRGM0T0Rrd1pqRXpNemMyTjJVd09XRXdZakUxWWpkbVl6a3daamhrTldGaVpqSmhPR0V4TkRabVpqSTNaVGcwT0RVMFlUQTFNbUZrT0RGa00yWXhOMlF3WVNJc0luVnBaQ0k2SWpjMFl6TTRZMlkzWTJWaU9UUTNaalUyTXpJd05EVmtPR05oTldRME9ERTVJaXdpZFhObGNtNWhiV1VpT2lKdFlYZ3pNaUo5TENKd1pYSmZkWE5sY2w5clpYa2lPbnNpWlc1amNubHdkR2x2Ymw5cmFXUWlPaUl3TVRJeE5HWTBabVZtT0RsaU9HSXdObVZtWXpJd1l6TXdOVEF3WldJeU5HWmhNemc0TWpJME5qRXhOekUxTUdJNU5qUTBaV013WlRVNE1XUTVNVGs0WVRRMVpEQmhJaXdpWjJWdVpYSmhkR2x2YmlJNk1Td2ljbVYyWlhKelpWOXphV2NpT201MWJHd3NJbk5wWjI1cGJtZGZhMmxrSWpvaU1ERXlNRE15T0dRMk5UaGlZVFJrWW1NeVpqSmxOVGt3WlRObVlUVmhNVEExTUdFeVpEZ3dZV001WkRBM05UTXdOek16TURjM09HSmlaRGM1Tm1ObU1UVTFabU13WVNKOUxDSjBlWEJsSWpvaWNHVnlYM1Z6WlhKZmEyVjVJaXdpZG1WeWMybHZiaUk2TVgwc0ltTjBhVzFsSWpveE5UQXdNemczTWpreExDSmxlSEJwY21WZmFXNGlPak14TkRRNU5qQXdNQ3dpY0hKbGRpSTZJak01WkRGa04yTTFNamRoTkRFd05XVXlZVFV6TnpReU5tVTNNR0kxT1dRNVl6Rmxaamd3Wm1Oak5qQXhOMkkyTUdGa1pXWXhOMlk0TTJVeVpEQm1OMlVpTENKelpYRmZkSGx3WlNJNk1Td2ljMlZ4Ym04aU9qSXNJblJoWnlJNkluTnBaMjVoZEhWeVpTSjlvM05wWjhSQSs0N1NuYVNDYmZCZ2pCMCt6aWdvNXZOSUhRWjNSekdzcDYvYjRVUEFhS1RIbnF3ZzRPSWRXQkNGR3pRWFdpMTdhRnVqeXhxV0xNUGdqcGs5dy9qeENxaHphV2RmZEhsd1pTQ2pkR0ZuelFJQ3AzWmxjbk5wYjI0QiIsInNpZ25pbmdfa2lkIjoiMDEyMDMyOGQ2NThiYTRkYmMyZjJlNTkwZTNmYTVhMTA1MGEyZDgwYWM5ZDA3NTMwNzMzMDc3OGJiZDc5NmNmMTU1ZmMwYSJ9LCJ0eXBlIjoicGVyX3VzZXJfa2V5IiwidmVyc2lvbiI6MX0sImN0aW1lIjoxNTAwMzg3MjkxLCJleHBpcmVfaW4iOjMxNDQ5NjAwMCwiaGVsbG8iOiJ3b3JsZCIsInByZXYiOiIzOWQxZDdjNTI3YTQxMDVlMmE1Mzc0MjZlNzBiNTlkOWMxZWY4MGZjYzYwMTdiNjBhZGVmMTdmODNlMmQwZjdlIiwic2VxX3R5cGUiOjEsInNlcW5vIjoyLCJ0YWciOiJzaWduYXR1cmUifaNzaWfEQDg0si8I3S5QrVYedNM+ESzmTk7V6yrJRA9xGeTdxqR7C2dP2NJHYZdX75ATKXAgkDqFCRkKQ7ux2Kxd7J3KrQaoc2lnX3R5cGUgo3RhZ80CAqd2ZXJzaW9uAQ==\",\"signing_kid\":\"0120328d658ba4dbc2f2e590e3fa5a1050a2d80ac9d075307330778bbd796cf155fc0a\"},\"type\":\"per_user_key\",\"version\":1},\"ctime\":1500387291,\"expire_in\":314496000,\"prev\":\"39d1d7c527a4105e2a537426e70b59d9c1ef80fcc6017b60adef17f83e2d0f7e\",\"seq_type\":1,\"seqno\":2,\"tag\":\"signature\"}",
+            "sig_version": 1,
+            "si1": "NfmK5Q39SuZV+bBrGmHGeYTBlbtYM9iypWMErhiGpXVuYDWWYl5XDhzWVrYmGyQHwgp/g4GmXz/4qF05hFcoCA=="
+        }
+    ],
+    "label_kids": {
+        "e": "012078890f133767e09a0b15b7fc90f8d5abf2a8a146ff27e84854a052ad81d3f17d0a",
+        "puk1": "01214f4fef89b8b06efc20c30500eb24fa3882246117150b9644ec0e581d9198a45d0a"
+    },
+    "username": "max32",
+    "keys": [
+        "012078890f133767e09a0b15b7fc90f8d5abf2a8a146ff27e84854a052ad81d3f17d0a",
+        "0120328d658ba4dbc2f2e590e3fa5a1050a2d80ac9d075307330778bbd796cf155fc0a",
+        "01214f4fef89b8b06efc20c30500eb24fa3882246117150b9644ec0e581d9198a45d0a"
+    ],
+    "label_sigs": {
+        "e": "d8d3fe88c65c5e2eb1c307dd49ce6f56914eb4358e2c98c1ca5bb2f0eaeced9c0f",
+        "puk1": "ff0d4fbd8689894ffbe89bed2805ed2f203fe3327850a020ef676453bbb2fbfe0f"
+    },
+    "uid": "74c38cf7ceb947f5632045d8ca5d4819"
+}

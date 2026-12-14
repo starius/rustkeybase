@@ -1,0 +1,29 @@
+{
+    "status": {
+        "code": 0,
+        "name": "OK"
+    },
+    "sigs": [
+        {
+            "seqno": 1,
+            "sig_version": 1,
+            "merkle_seqno": 27934302,
+            "payload_json": "{\"body\":{\"device\":{\"id\":\"ffbadde3fbcc5513cfdd47e97fcea018\",\"kid\":\"0120c81de705e396f858ba3191bb9d7c1f891264a6e750bf9f943cf461edd9da207b0a\",\"name\":\"cli-b\",\"status\":1,\"type\":\"desktop\"},\"key\":{\"host\":\"keybase.io\",\"kid\":\"0120c81de705e396f858ba3191bb9d7c1f891264a6e750bf9f943cf461edd9da207b0a\",\"uid\":\"5620b02c0f303030303f7ffc7cfc0619\",\"username\":\"rkbb249306\"},\"merkle_root\":{\"ctime\":1797285768,\"hash\":\"c70b5203f8b3500f3700f999be3d9c7afc179dc0c7d2a3faefc5385cca856427d54069b489e6737589289b04e78a1974bb7f28a14719d457bb6f78f089a6378f\",\"hash_meta\":\"cb1ffc10672e23ec01ec9cfba77802da2f84b5990719afed0ef5ede54d162c53\",\"seqno\":27934301},\"type\":\"eldest\",\"version\":1},\"client\":{\"name\":\"keybase.io go client\",\"version\":\"6.6.3\"},\"ctime\":1797285785,\"expire_in\":504576000,\"prev\":null,\"seqno\":1,\"tag\":\"signature\"}",
+            "si1": "2OgYS7CI0zyY4HP1DiQxwavpaluPkqiUPTkAm0dvg4FvUMlchEJEwqaCqJ/H/PwfGAr6nig69pe2X33gpHC5CQ=="
+        },
+        {
+            "seqno": 2,
+            "sig_version": 1,
+            "merkle_seqno": 27934302,
+            "payload_json": "{\"body\":{\"device\":{\"id\":\"ffbadde3fbcc5513cfdd47e97fcea018\",\"kid\":\"012160a23d6b550b44342998e60027f4aad4c3092310b04bebce3c0169a8421602140a\",\"status\":1},\"key\":{\"eldest_kid\":\"0120c81de705e396f858ba3191bb9d7c1f891264a6e750bf9f943cf461edd9da207b0a\",\"host\":\"keybase.io\",\"kid\":\"0120c81de705e396f858ba3191bb9d7c1f891264a6e750bf9f943cf461edd9da207b0a\",\"uid\":\"5620b02c0f303030303f7ffc7cfc0619\",\"username\":\"rkbb249306\"},\"merkle_root\":{\"ctime\":1797285768,\"hash\":\"c70b5203f8b3500f3700f999be3d9c7afc179dc0c7d2a3faefc5385cca856427d54069b489e6737589289b04e78a1974bb7f28a14719d457bb6f78f089a6378f\",\"hash_meta\":\"cb1ffc10672e23ec01ec9cfba77802da2f84b5990719afed0ef5ede54d162c53\",\"seqno\":27934301},\"subkey\":{\"kid\":\"012160a23d6b550b44342998e60027f4aad4c3092310b04bebce3c0169a8421602140a\",\"parent_kid\":\"0120c81de705e396f858ba3191bb9d7c1f891264a6e750bf9f943cf461edd9da207b0a\"},\"type\":\"subkey\",\"version\":1},\"client\":{\"name\":\"keybase.io go client\",\"version\":\"6.6.3\"},\"ctime\":1797285785,\"expire_in\":504576000,\"prev\":\"76de9fee916896ee1745c7168d0208f7866bb2ca4ed1aab85867db443f759179\",\"seqno\":2,\"tag\":\"signature\"}",
+            "si1": "Sa3BVteMppD8HsfV1poMuFlY4tgTK+TJvd+yO0RLqsHs6+PfNoxzZkCI15Gz401PegrcAkBEygd3NX3i7ForCQ=="
+        },
+        {
+            "seqno": 3,
+            "sig_version": 1,
+            "merkle_seqno": 27934302,
+            "payload_json": "{\"body\":{\"key\":{\"eldest_kid\":\"0120c81de705e396f858ba3191bb9d7c1f891264a6e750bf9f943cf461edd9da207b0a\",\"host\":\"keybase.io\",\"kid\":\"0120c81de705e396f858ba3191bb9d7c1f891264a6e750bf9f943cf461edd9da207b0a\",\"uid\":\"5620b02c0f303030303f7ffc7cfc0619\",\"username\":\"rkbb249306\"},\"merkle_root\":{\"ctime\":1797285768,\"hash\":\"c70b5203f8b3500f3700f999be3d9c7afc179dc0c7d2a3faefc5385cca856427d54069b489e6737589289b04e78a1974bb7f28a14719d457bb6f78f089a6378f\",\"hash_meta\":\"cb1ffc10672e23ec01ec9cfba77802da2f84b5990719afed0ef5ede54d162c53\",\"seqno\":27934301},\"per_user_key\":{\"encryption_kid\":\"01212c6f3fb098979033a15a9805d267ffcb0ecd8b616a435e737b8759a02b95d5640a\",\"generation\":1,\"reverse_sig\":\"hKRib2R5hqhkZXRhY2hlZMOpaGFzaF90eXBlCqNrZXnEIwEgPsVR8n6xLGPwWzTO1ujcGfA7FqjQTDvAcU5KY1CuBoUKp3BheWxvYWTFA+l7ImJvZHkiOnsia2V5Ijp7ImVsZGVzdF9raWQiOiIwMTIwYzgxZGU3MDVlMzk2Zjg1OGJhMzE5MWJiOWQ3YzFmODkxMjY0YTZlNzUwYmY5Zjk0M2NmNDYxZWRkOWRhMjA3YjBhIiwiaG9zdCI6ImtleWJhc2UuaW8iLCJraWQiOiIwMTIwYzgxZGU3MDVlMzk2Zjg1OGJhMzE5MWJiOWQ3YzFmODkxMjY0YTZlNzUwYmY5Zjk0M2NmNDYxZWRkOWRhMjA3YjBhIiwidWlkIjoiNTYyMGIwMmMwZjMwMzAzMDMwM2Y3ZmZjN2NmYzA2MTkiLCJ1c2VybmFtZSI6InJrYmIyNDkzMDYifSwibWVya2xlX3Jvb3QiOnsiY3RpbWUiOjE3OTcyODU3NjgsImhhc2giOiJjNzBiNTIwM2Y4YjM1MDBmMzcwMGY5OTliZTNkOWM3YWZjMTc5ZGMwYzdkMmEzZmFlZmM1Mzg1Y2NhODU2NDI3ZDU0MDY5YjQ4OWU2NzM3NTg5Mjg5YjA0ZTc4YTE5NzRiYjdmMjhhMTQ3MTlkNDU3YmI2Zjc4ZjA4OWE2Mzc4ZiIsImhhc2hfbWV0YSI6ImNiMWZmYzEwNjcyZTIzZWMwMWVjOWNmYmE3NzgwMmRhMmY4NGI1OTkwNzE5YWZlZDBlZjVlZGU1NGQxNjJjNTMiLCJzZXFubyI6Mjc5MzQzMDF9LCJwZXJfdXNlcl9rZXkiOnsiZW5jcnlwdGlvbl9raWQiOiIwMTIxMmM2ZjNmYjA5ODk3OTAzM2ExNWE5ODA1ZDI2N2ZmY2IwZWNkOGI2MTZhNDM1ZTczN2I4NzU5YTAyYjk1ZDU2NDBhIiwiZ2VuZXJhdGlvbiI6MSwicmV2ZXJzZV9zaWciOm51bGwsInNpZ25pbmdfa2lkIjoiMDEyMDNlYzU1MWYyN2ViMTJjNjNmMDViMzRjZWQ2ZThkYzE5ZjAzYjE2YThkMDRjM2JjMDcxNGU0YTYzNTBhZTA2ODUwYSJ9LCJ0eXBlIjoicGVyX3VzZXJfa2V5IiwidmVyc2lvbiI6MX0sImNsaWVudCI6eyJuYW1lIjoia2V5YmFzZS5pbyBnbyBjbGllbnQiLCJ2ZXJzaW9uIjoiNi42LjMifSwiY3RpbWUiOjE3OTcyODU3ODUsImV4cGlyZV9pbiI6NTA0NTc2MDAwLCJwcmV2IjoiZjU1YzllNzBiNmZmMzc4YTIzODU3MDljMTAxYmZjN2JiNTc5NTY1NTFkNzljNjBkNjAwMTBkYjhkYWRjMGMyOCIsInNlcW5vIjozLCJ0YWciOiJzaWduYXR1cmUifaNzaWfEQFyHe6AWSlXOMNVW0wnim2WHxC+gMYQSdNshfzhtJSNpxN4va9rFp+eRARtuHJfua7kWLyQlGwu9Pj7b8fH/SQuoc2lnX3R5cGUgpGhhc2iCpHR5cGUIpXZhbHVlxCDhkxU8sts+ADP9i1UVPr0lIvH0Or0cB5kPTg+0Rq19zqN0YWfNAgKndmVyc2lvbgE=\",\"signing_kid\":\"01203ec551f27eb12c63f05b34ced6e8dc19f03b16a8d04c3bc0714e4a6350ae06850a\"},\"type\":\"per_user_key\",\"version\":1},\"client\":{\"name\":\"keybase.io go client\",\"version\":\"6.6.3\"},\"ctime\":1797285785,\"expire_in\":504576000,\"prev\":\"f55c9e70b6ff378a2385709c101bfc7bb57956551d79c60d60010db8dadc0c28\",\"seqno\":3,\"tag\":\"signature\"}",
+            "si1": "Z+nM5HyW1rSly0PIGFtbR4DZTvEaJA5RQ49rUJ7TynJqTrK2HF+XkKD/A/VHVhpacKyb2C+YXWmNSZKUvpqrBA=="
+        }
+    ]
+}

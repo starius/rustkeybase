@@ -2,7 +2,9 @@
 
 Extracted from the official Go client at `/home/user/src/keybase-client/go` (version string `6.6.3`, `libkb/version.go:7`).
 All citations are `path:line` relative to that `go/` directory. "Unclear" means the Go source does not settle it and
-it needs a live check. Nothing here was verified against the network.
+it needs a live check. Live-verified by rustkeybase M2 (Dec 2026): TLS with only the pinned CA (rustls/webpki),
+`user/lookup`, `sig/get?c3=1`, long-form NIST (`sesscheck` answers `X-Keybase-Auth-NIST: verified`) and
+`key/fetch_per_user_key_secrets`; everything else is still unverified.
 
 Goal of this document: a Rust client that operates AS an existing paper-key device (no new device provisioned,
 no passphrase, no Go daemon), with a later-phase option to provision a new device from a paper key.
@@ -382,6 +384,10 @@ v2 links (request `c3=1` to avoid them), `high_skip`, hard-coded legacy fixups, 
 
 ### 4.2 user/lookup reply (fields used)
 
+Live reply for `username=<name>&fields=basics,public_keys` (no `multi`): `them` is an OBJECT. Besides `all_bundles` the server
+also sends `public_keys.{sibkeys,subkeys,families,eldest_kid,eldest_key_fingerprint,pgp_public_keys}`, which are unauthenticated hints.
+Modern uids are derived from the name: `uid = hex(sha256(lowercase(username))[0:15]) || "19"` (`libkb.UsernameToUID`,
+`libkb/uid.go:83`); Go checks this for name lookups (`CheckUIDAgainstUsername`), so a client should too (legacy uids end in `00`).
 `them.id` (uid hex), `them.basics.username`, `them.basics.status`, `them.basics.id_version`, `them.basics.salt`,
 `them.public_keys.all_bundles: [string]` (`libkb/user.go:55-93`, `libkb/keyfamily.go:135-138`).
 Each bundle string is either a PGP armored block (starts `-----BEGIN PGP`) or, for NaCl keys, the hex KID
@@ -406,6 +412,7 @@ Each element (`ImportLinkFromServer`, `libkb/chain_link_parse_2.go:154-213`) is 
    - `sig_version==2` -> **v2 link**: fields `si2` (base64 msgpack `sig2Imploded`) and `payload_json`. Importer:
      `:495-603`.
 3. Optional extra fields: `merkle_seqno` (int, server hint, unverified), `proof_text_full`, `kid` (PGP only).
+   Live: a NaCl v1 link is exactly `{"seqno", "sig_version": 1, "merkle_seqno", "payload_json", "si1"}`.
 
 **v1 link**: `payload_json` bytes `P` are the signed message. `linkID = sha256(P)`. Signature verified as
 `Ed25519.verify(pubkey(kid), msg = P, sig = base64dec(si1))` with NO prefix (`NaclSigInfo.Version` 0,
@@ -646,11 +653,11 @@ decompressed form (4.3) so you can skip the packet for reading them.
 
 ## 7. Open questions / risks
 
-1. NIST byte-exactness: the server's verification of `Generated`/ints encoding and any clock tolerance is not in this repo. Our first live test
-   should be `GET sesscheck` with a long-form NIST; check `X-Keybase-Auth-NIST: verified`.
-2. TLS: only the root CA is in the source; the leaf cert/chain and whether the leaf has a SAN for `api-1.core.keybaseapi.com` are not visible. A strict
-   verifier (webpki) may reject something Go accepts (e.g. unusual constraints/key-usage on the self-signed root; the root is `CA:TRUE` per its extensions). Keep
-   `keybase.io` (system roots) as a documented fallback (`ProductionSiteURI`), as Go does when pinning is off.
+1. NIST byte-exactness: RESOLVED live. A long-form NIST built as in 1.5 (minimal msgpack ints, `bin` byte strings, `nil`
+   OldNISTHash) is accepted: `sesscheck` returns status 0 and `X-Keybase-Auth-NIST: verified`. A NIST signed by a key that is not
+   on the user's chain gets status 202 `BAD_SESSION`. Clock tolerance is still unknown (the Go client tracks `Date` skew).
+2. TLS: RESOLVED live. rustls (webpki) with a root store holding only `APICA` verifies `api-1.core.keybaseapi.com` (HTTP/2 offered by
+   the server). No fallback to system roots is needed.
 3. Without Merkle verification the eldest KID and chain tail are server-asserted (rollback/hiding of revocations possible). v1 should label this; plan the
    Merkle client (`merkle/root`, signature by Keybase's pinned Merkle root key; not analysed here).
 4. PGP-signed links (accounts whose eldest key is PGP, or PGP proofs/`pgp_update` links) require OpenPGP signature parsing to extract the payload and verify

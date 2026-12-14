@@ -1,0 +1,59 @@
+{
+    "label_sigs": {
+        "btc1": "c70e00593f0488fd4983ad4378bfb79cc23649c4f5ba101f4abb740e8250f1d10f",
+        "sib1": "bdad32ef24a35e3f7e65cc89f9da022ac928ba0a445c9e8725315985cb6ab8df0f",
+        "btc5": "826547df542535820092e02bfc6a7924ea45eac1e27a17294593448c6e56a2060f",
+        "e": "e96c7698228d0b6702d31aae38d5f1b7fa9f1db376aff3f584f02a80df7f1e000f",
+        "btc2": "5827b640b2544228a76d32393f90ac680519e701d539bbb36874c9fa24a08cb00f",
+        "btc3": "4db0f71a853efd9698c7fdef42dce9a843fbd62ad906054ca17439a6675888830f",
+        "btc4": "2df5cf79fa57e42267898586690c722279448fe037323b3faacd577d021945980f"
+    },
+    "label_kids": {
+        "e": "0120022ccb844a3a27b83d15bf2e427a0e02a25c14940d149fd9456a2ab17a1f34230a",
+        "sib1": "012015d178a110013d665bdfcbed7603d9cf376f350f69072b0961ed0765506efe8c0a"
+    },
+    "username": "max32",
+    "uid": "74c38cf7ceb947f5632045d8ca5d4819",
+    "keys": [
+        "0120022ccb844a3a27b83d15bf2e427a0e02a25c14940d149fd9456a2ab17a1f34230a",
+        "012015d178a110013d665bdfcbed7603d9cf376f350f69072b0961ed0765506efe8c0a"
+    ],
+    "chain": [
+        {
+            "seqno": 1,
+            "payload_json": "{\"body\":{\"key\":{\"host\":\"keybase.io\",\"kid\":\"0120022ccb844a3a27b83d15bf2e427a0e02a25c14940d149fd9456a2ab17a1f34230a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"type\":\"eldest\",\"version\":2},\"client\":{\"name\":\"keybase.io go client\",\"version\":\"5.2.30\"},\"ctime\":1582324245,\"expire_in\":314496000,\"prev\":null,\"seq_type\":1,\"seqno\":1,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RA/jnUrCSDN/cfaMkjt5YSSfbPQ8v10BoHEG0wq/e4cT3PW6FnLmku4e9tMnk3ss8jay2zftKDKc6/7BoUlyy5BpcCAMDAAQHCBw=="
+        },
+        {
+            "seqno": 2,
+            "payload_json": "{\"body\":{\"key\":{\"eldest_kid\":\"0120022ccb844a3a27b83d15bf2e427a0e02a25c14940d149fd9456a2ab17a1f34230a\",\"host\":\"keybase.io\",\"kid\":\"0120022ccb844a3a27b83d15bf2e427a0e02a25c14940d149fd9456a2ab17a1f34230a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"sibkey\":{\"kid\":\"012015d178a110013d665bdfcbed7603d9cf376f350f69072b0961ed0765506efe8c0a\",\"reverse_sig\":\"g6Rib2R5hqhkZXRhY2hlZMOpaGFzaF90eXBlCqNrZXnEIwEgFdF4oRABPWZb38vtdgPZzzdvNQ9pBysJYe0HZVBu/owKp3BheWxvYWTFAmh7ImJvZHkiOnsia2V5Ijp7ImVsZGVzdF9raWQiOiIwMTIwMDIyY2NiODQ0YTNhMjdiODNkMTViZjJlNDI3YTBlMDJhMjVjMTQ5NDBkMTQ5ZmQ5NDU2YTJhYjE3YTFmMzQyMzBhIiwiaG9zdCI6ImtleWJhc2UuaW8iLCJraWQiOiIwMTIwMDIyY2NiODQ0YTNhMjdiODNkMTViZjJlNDI3YTBlMDJhMjVjMTQ5NDBkMTQ5ZmQ5NDU2YTJhYjE3YTFmMzQyMzBhIiwidWlkIjoiNzRjMzhjZjdjZWI5NDdmNTYzMjA0NWQ4Y2E1ZDQ4MTkiLCJ1c2VybmFtZSI6Im1heDMyIn0sInNpYmtleSI6eyJraWQiOiIwMTIwMTVkMTc4YTExMDAxM2Q2NjViZGZjYmVkNzYwM2Q5Y2YzNzZmMzUwZjY5MDcyYjA5NjFlZDA3NjU1MDZlZmU4YzBhIiwicmV2ZXJzZV9zaWciOm51bGx9LCJ0eXBlIjoic2lia2V5IiwidmVyc2lvbiI6Mn0sImNsaWVudCI6eyJuYW1lIjoia2V5YmFzZS5pbyBnbyBjbGllbnQiLCJ2ZXJzaW9uIjoiNS4yLjMwIn0sImN0aW1lIjoxNTgyMzI0MzQ1LCJleHBpcmVfaW4iOjMxNDQ5NjAwMCwicHJldiI6IjJhMDVjOWVjNjc5Zjk2MWRhNDhmM2ZjZjk3MGYwMWE4YWYxNjY2ZmJhYjUzY2Q0MzVjODgzNmRkZWIwNmJjMGQiLCJzZXFfdHlwZSI6MSwic2Vxbm8iOjIsInRhZyI6InNpZ25hdHVyZSJ9o3NpZ8RA5yPLrvNTo1tgcyeiBN/zsg28EePxAP3YixO5F6MjaRCPi96EameViebngvyu8/cI2NRE/MMoZl4fHDcGCbtUCqhzaWdfdHlwZSCjdGFnzQICp3ZlcnNpb24B\"},\"type\":\"sibkey\",\"version\":2},\"client\":{\"name\":\"keybase.io go client\",\"version\":\"5.2.30\"},\"ctime\":1582324345,\"expire_in\":314496000,\"prev\":\"2a05c9ec679f961da48f3fcf970f01a8af1666fbab53cd435c8836ddeb06bc0d\",\"seq_type\":1,\"seqno\":2,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RAcyrpKW9qOq2achbDKvhd3niWOmAMUcEkv+NPBUDz+He5kUAZNZYE4STxF3WQO+5bOz/l67sSwjVrbqE4BWBmDZcCAMDACwHCBw=="
+        },
+        {
+            "seqno": 3,
+            "payload_json": "{\"body\":{\"cryptocurrency\":{\"address\":\"1tH4KHyosFgvzvfG4ubhSLHda5v3kFcjL\",\"type\":\"bitcoin\"},\"key\":{\"eldest_kid\":\"0120022ccb844a3a27b83d15bf2e427a0e02a25c14940d149fd9456a2ab17a1f34230a\",\"host\":\"keybase.io\",\"kid\":\"012015d178a110013d665bdfcbed7603d9cf376f350f69072b0961ed0765506efe8c0a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"type\":\"cryptocurrency\",\"version\":2},\"client\":{\"name\":\"keybase.io go client\",\"version\":\"5.2.30\"},\"ctime\":1582324445,\"expire_in\":314496000,\"prev\":\"0200c6eafed1c088912c20f1812a8e8541acdd5498c34f0559cc00d8f7f00fd7\",\"seq_type\":1,\"seqno\":3,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RAOr6ZkWp+/bpz/RWNRV7OvOGHu3KyJj7Rff0zfwyZpH6Voeni35a8ZLL9OhRLnJzNUBb/boIIhgTxMYm1jOldApcCAMDABgHCBw=="
+        },
+        {
+            "seqno": 4,
+            "payload_json": "{\"body\":{\"cryptocurrency\":{\"address\":\"16NviNKCBPWCzyB5ehewyUPKDS3eMSQhbv\",\"type\":\"bitcoin\"},\"key\":{\"eldest_kid\":\"0120022ccb844a3a27b83d15bf2e427a0e02a25c14940d149fd9456a2ab17a1f34230a\",\"host\":\"keybase.io\",\"kid\":\"012015d178a110013d665bdfcbed7603d9cf376f350f69072b0961ed0765506efe8c0a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"revoke\":{\"sig_ids\":[\"c70e00593f0488fd4983ad4378bfb79cc23649c4f5ba101f4abb740e8250f1d10f\"]},\"type\":\"cryptocurrency\",\"version\":2},\"client\":{\"name\":\"keybase.io go client\",\"version\":\"5.2.30\"},\"ctime\":1582324545,\"expire_in\":314496000,\"prev\":\"29a87a180b6aa8a23e64f553c5de34287ef71843a04793a79c5c91f184d7b8e4\",\"seq_type\":1,\"seqno\":4,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RAPln4YWSpDi+knzj/Zlin+ekpxibadsLwuzWG2iyJyRNT8w2AMj1A2ZRQ0l3+4rj7gwZbiuLyy9FoFT7cNf1iCJcCAMDACgHCBw=="
+        },
+        {
+            "s2": "lwIFxCCb1kIzSjNrT8VzJkRlJqgy91HJzivUkQgp3n2Df2+X18Qgnok4vi90+COikwI5OF/+2gU+IFRkOuiZLhq2uM2Q1SkKAcI="
+        },
+        {
+            "s2": "lwIGxCAEpCKDIQk9YZZGjYfwnXYaIx9Ija+kEHjQcP/5qOYDzcQgMCzWy46lD5VFdANMcm1acKr/HjLrgQo4Mhy62qVv6bgGAcI="
+        },
+        {
+            "seqno": 7,
+            "payload_json": "{\"body\":{\"cryptocurrency\":{\"address\":\"19bLtNfJ5hqVp2gDjfnythP2TD16UV6hAh\",\"type\":\"bitcoin\"},\"key\":{\"eldest_kid\":\"0120022ccb844a3a27b83d15bf2e427a0e02a25c14940d149fd9456a2ab17a1f34230a\",\"host\":\"keybase.io\",\"kid\":\"012015d178a110013d665bdfcbed7603d9cf376f350f69072b0961ed0765506efe8c0a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"type\":\"cryptocurrency\",\"version\":2},\"client\":{\"name\":\"keybase.io go client\",\"version\":\"5.2.30\"},\"ctime\":1582324845,\"expire_in\":314496000,\"prev\":\"6145ef542a3eabf9fda802cef08b048d44893305e753bcd69a438b4ace7162ea\",\"seq_type\":1,\"seqno\":7,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RAnRCGcvMK+CeMnYDjYw8oMwooIxUYFlMuGOTQYSxrhjEem84rMKsI8gUFkuyZ+L81EyqST5nlhdDV9PC9FTbsC5cCAMDABgHCBw=="
+        }
+    ]
+}

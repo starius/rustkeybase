@@ -20,6 +20,11 @@ pub enum Error {
     Login(String),
     #[error("api {endpoint}: {status}")]
     Api { endpoint: String, status: ApiStatus },
+    #[error("http {endpoint}: {source}")]
+    Http {
+        endpoint: String,
+        source: reqwest::Error,
+    },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -50,4 +55,13 @@ pub(crate) fn crypto_err(m: impl fmt::Display) -> Error {
 }
 pub(crate) fn decode_err(m: impl fmt::Display) -> Error {
     Error::Decode(m.to_string())
+}
+pub(crate) fn chain_err(m: impl fmt::Display) -> Error {
+    Error::Chain(m.to_string())
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        decode_err(e)
+    }
 }

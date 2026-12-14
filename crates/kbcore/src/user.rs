@@ -1,0 +1,892 @@
+//! Users: `user/lookup`, `sig/get` and sigchain replay/verification (auth-keys.md §4).
+//!
+//! Policy (stricter than Go where cheap): every unstubbed NaCl link's signature is verified, and its signer
+//! must be an active sibkey at that point of the replay. PGP-signed links are accepted only when Go would
+//! not verify them either (no key changes, no revocations, not the last link); otherwise we fail closed.
+//! Without Merkle checks the eldest KID and chain tail are server-asserted (callers pin them, TOFU).
+
+use crate::api::{Api, Auth, SC_DELETED, SC_NOT_FOUND, SC_OK};
+use crate::crypto::{Kid, NaclSigInfo, b64_decode, sha256};
+use crate::error::{Error, Result, chain_err, decode_err};
+use crate::msgpack;
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub type LinkId = [u8; 32];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyStatus {
+    Active,
+    Revoked,
+}
+
+/// A sibkey or subkey of the user's current subchain.
+#[derive(Clone, Debug)]
+pub struct KeyInfo {
+    pub kid: Kid,
+    pub sibkey: bool,
+    pub status: KeyStatus,
+    pub parent: Option<Kid>,
+    pub delegated_ctime: i64,
+    /// (seqno, ctime) of the revoking link.
+    pub revoked_at: Option<(u64, i64)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    /// `desktop`, `mobile`, `backup` (paper key).
+    pub typ: String,
+    pub status: i64,
+}
+
+/// A per-user-key generation as published by a `per_user_key` link.
+#[derive(Clone, Debug)]
+pub struct PukPublic {
+    pub generation: u32,
+    pub sig_kid: Kid,
+    pub enc_kid: Kid,
+    pub seqno: u64,
+    pub signed_by: Kid,
+}
+
+/// A user whose sigchain has been replayed and verified.
+#[derive(Clone, Debug, Default)]
+pub struct User {
+    pub uid: String,
+    pub username: String,
+    /// Eldest KID of the current subchain; `None` if the account was reset and has no links since.
+    pub eldest: Option<Kid>,
+    pub keys: BTreeMap<Kid, KeyInfo>,
+    pub devices: BTreeMap<String, Device>,
+    pub kid_to_device: HashMap<Kid, String>,
+    pub puks: BTreeMap<u32, PukPublic>,
+    /// (seqno, link id) of the last link of the whole chain.
+    pub tail: Option<(u64, LinkId)>,
+    /// Seqno of the first link of the current subchain.
+    pub subchain_start: u64,
+}
+
+impl User {
+    pub fn is_active_sibkey(&self, kid: &Kid) -> bool {
+        self.keys
+            .get(kid)
+            .is_some_and(|k| k.sibkey && k.status == KeyStatus::Active)
+    }
+    pub fn is_active_subkey(&self, kid: &Kid) -> bool {
+        self.keys
+            .get(kid)
+            .is_some_and(|k| !k.sibkey && k.status == KeyStatus::Active)
+    }
+    pub fn device_of(&self, kid: &Kid) -> Option<&Device> {
+        self.devices.get(self.kid_to_device.get(kid)?)
+    }
+    /// The encryption subkey of a device, if any (active or revoked).
+    pub fn device_enc_kid(&self, device_id: &str) -> Option<&Kid> {
+        self.kid_to_device
+            .iter()
+            .filter(|(k, d)| {
+                d.as_str() == device_id && self.keys.get(*k).is_some_and(|i| !i.sibkey)
+            })
+            .map(|(k, _)| k)
+            .next()
+    }
+    /// All NaCl encryption subkeys ever delegated in the current subchain (allowed PUK box senders).
+    pub fn all_enc_subkeys(&self) -> impl Iterator<Item = &Kid> {
+        self.keys
+            .values()
+            .filter(|k| !k.sibkey && k.kid.is_nacl())
+            .map(|k| &k.kid)
+    }
+    pub fn latest_puk(&self) -> Option<&PukPublic> {
+        self.puks.values().next_back()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fetching
+
+/// Basics and key bundles from `user/lookup`.
+#[derive(Clone, Debug)]
+pub struct Lookup {
+    pub uid: String,
+    pub username: String,
+    /// NaCl KIDs from `public_keys.all_bundles` (PGP bundles are skipped).
+    pub bundles: HashSet<Kid>,
+}
+
+pub enum UserRef<'a> {
+    Name(&'a str),
+    Uid(&'a str),
+}
+
+pub async fn lookup(api: &Api, who: UserRef<'_>) -> Result<Lookup> {
+    let (k, v) = match who {
+        UserRef::Name(n) => ("username", n),
+        UserRef::Uid(u) => ("uid", u),
+    };
+    let args = [(k, v), ("fields", "basics,public_keys")];
+    let r = api
+        .get_json(
+            "user/lookup",
+            &args,
+            Auth::None,
+            &[SC_OK, SC_NOT_FOUND, SC_DELETED],
+        )
+        .await?;
+    let code = r["status"]["code"].as_i64().unwrap_or(-1);
+    if code != SC_OK {
+        return Err(Error::Login(format!(
+            "user {v} not found or deleted (status {code})"
+        )));
+    }
+    let them = &r["them"];
+    let them = if them.is_array() { &them[0] } else { them };
+    let uid = them["id"]
+        .as_str()
+        .ok_or_else(|| decode_err("user/lookup: no id"))?
+        .to_string();
+    let username = them["basics"]["username"]
+        .as_str()
+        .ok_or_else(|| decode_err("user/lookup: no username"))?;
+    if let UserRef::Uid(u) = who
+        && u != uid
+    {
+        return Err(chain_err(format!(
+            "user/lookup returned uid {uid}, asked for {u}"
+        )));
+    }
+    if let UserRef::Name(n) = who
+        && !n.eq_ignore_ascii_case(username)
+    {
+        return Err(chain_err(format!(
+            "user/lookup returned {username}, asked for {n}"
+        )));
+    }
+    // Server-chosen uid for a name is only trustworthy because uids are derived from names for
+    // modern accounts; check that when it applies (uid = sha256(lowercase name)[:15] || 0x19).
+    if uid.ends_with("19") && uid_from_username(username) != uid {
+        return Err(chain_err(format!(
+            "uid {uid} does not match username {username}"
+        )));
+    }
+    let bundles = them["public_keys"]["all_bundles"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|b| b.as_str().and_then(|s| Kid::from_hex(s).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Lookup {
+        uid,
+        username: username.to_string(),
+        bundles,
+    })
+}
+
+/// `UsernameToUID`: modern uids are `sha256(lowercase(name))[0..15] || 0x19`.
+pub fn uid_from_username(name: &str) -> String {
+    let h = sha256(name.to_lowercase().as_bytes());
+    format!("{}19", hex::encode(&h[..15]))
+}
+
+/// All links from seqno 1 (`sig/get`, unstubbed).
+pub async fn fetch_sigs(api: &Api, uid: &str) -> Result<Vec<Json>> {
+    let args = [
+        ("uid", uid),
+        ("low", "0"),
+        ("read_deleted", "0"),
+        ("c3", "1"),
+    ];
+    let r = api
+        .get_json("sig/get", &args, Auth::Optional, &[SC_OK])
+        .await?;
+    Ok(r["sigs"].as_array().cloned().unwrap_or_default())
+}
+
+/// Look up and verify a user. `pinned_eldest` is the TOFU-pinned eldest KID, if any.
+pub async fn load_user(api: &Api, who: UserRef<'_>, pinned_eldest: Option<&Kid>) -> Result<User> {
+    let lk = lookup(api, who).await?;
+    let sigs = fetch_sigs(api, &lk.uid).await?;
+    let user = verify_chain(&lk.uid, &lk.username, &sigs, &lk.bundles, pinned_eldest)?;
+    if let (Some(pin), Some(e)) = (pinned_eldest, &user.eldest)
+        && pin != e
+    {
+        return Err(chain_err(format!(
+            "eldest key of {} changed from pinned {pin} to {e}",
+            lk.username
+        )));
+    }
+    Ok(user)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Link parsing
+
+#[derive(Debug)]
+struct Link {
+    seqno: u64,
+    prev: Option<LinkId>,
+    id: LinkId,
+    sig_version: i64,
+    /// `None` for stubbed links.
+    body: Option<Body>,
+    /// v2 outer link type (for stubbed links, the only type information).
+    outer_type: Option<i64>,
+    ignore_if_unsupported: bool,
+}
+
+#[derive(Debug)]
+struct Body {
+    json: Json,
+    typ: String,
+    kid: Kid,
+    eldest: Kid,
+    ctime: i64,
+    /// `None` for PGP-signed links (we cannot verify those).
+    sig: Option<([u8; 64], Vec<u8>)>,
+    /// SigID bases this link may be referenced by in `revoke.sig_ids`.
+    sig_ids: Vec<[u8; 32]>,
+}
+
+fn jstr<'a>(j: &'a Json, path: &[&str]) -> Option<&'a str> {
+    path.iter().try_fold(j, |j, k| j.get(k))?.as_str()
+}
+
+fn hex32(s: &str) -> Result<LinkId> {
+    hex::decode(s)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| chain_err(format!("bad link id {s:?}")))
+}
+
+/// Outer v2 link types (`libkb/chain_link_v2.go`).
+fn v2_type(typ: &str, has_revoke: bool) -> Option<i64> {
+    Some(match typ {
+        "eldest" => 1,
+        "web_service_binding" if has_revoke => 9,
+        "web_service_binding" => 2,
+        "track" => 3,
+        "untrack" => 4,
+        "revoke" => 5,
+        "cryptocurrency" if has_revoke => 10,
+        "cryptocurrency" => 6,
+        "announcement" => 7,
+        "device" => 8,
+        "sibkey" => 11,
+        "subkey" => 12,
+        "pgp_update" => 13,
+        "per_user_key" => 14,
+        "wallet.stellar" => 15,
+        "wot.vouch" if has_revoke => 17,
+        "wot.vouch" => 16,
+        "wot.react" => 18,
+        _ => return None,
+    })
+}
+
+/// User link types this client understands (`IsSupportedUserType`).
+fn supported_v2_type(t: i64) -> bool {
+    matches!(t, 0..=15 | 17)
+}
+
+/// Stubbing is allowed for track/untrack/announcement and for unsupported types (`AllowStubbing`).
+fn stub_allowed(t: i64) -> bool {
+    !supported_v2_type(t) || matches!(t, 3 | 4 | 7)
+}
+
+fn has_revocations(j: &Json) -> bool {
+    let r = &j["body"]["revoke"];
+    !r["sig_id"].is_null()
+        || !r["sig_ids"][0].is_null()
+        || !r["kid"].is_null()
+        || !r["kids"][0].is_null()
+}
+
+fn sig_infos_ids(
+    kid: &Kid,
+    payload: &[u8],
+    sig: [u8; 64],
+    legacy: bool,
+    modern: bool,
+) -> Vec<[u8; 32]> {
+    let si = NaclSigInfo::new(kid.clone(), payload.to_vec(), sig, 0, None);
+    let mut v = Vec::new();
+    if modern {
+        v.push(si.sig_id_base(true));
+    }
+    if legacy {
+        v.push(si.sig_id_base(false));
+    }
+    v
+}
+
+/// Go clients <= 1.0.16 computed sig ids over the packet without its hash (`sigid/sigid.go`). For exactly
+/// 1.0.16 Go consults a prefix table; we register both ids, which can only cause extra revocations.
+fn legacy_sig_id(j: &Json) -> (bool, bool) {
+    if jstr(j, &["client", "name"]) != Some("keybase.io go client") {
+        return (false, true);
+    }
+    let v: Vec<u64> = jstr(j, &["client", "version"])
+        .unwrap_or("")
+        .split(['.', '-', '+'])
+        .take(3)
+        .map(|p| p.parse().unwrap_or(0))
+        .collect();
+    match v.as_slice().cmp(&[1, 0, 16][..]) {
+        std::cmp::Ordering::Greater => (false, true),
+        std::cmp::Ordering::Equal => (true, true),
+        std::cmp::Ordering::Less => (true, false),
+    }
+}
+
+fn parse_link(raw: &Json, uid: &str, username: &str) -> Result<Link> {
+    if let Some(s2) = raw
+        .get("s2")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let bytes = b64_decode(s2)?;
+        let v = msgpack::decode(&bytes)?;
+        let a = v
+            .as_array()
+            .ok_or_else(|| chain_err("stubbed link is not an array"))?;
+        let field = |i: usize| a.get(i).filter(|x| !x.is_nil());
+        let prev = field(2).map(msgpack::as_array::<32>).transpose()?;
+        return Ok(Link {
+            seqno: field(1)
+                .and_then(|x| x.as_u64())
+                .ok_or_else(|| chain_err("stub without seqno"))?,
+            prev,
+            id: sha256(&bytes),
+            sig_version: 2,
+            body: None,
+            outer_type: field(4).and_then(|x| x.as_i64()),
+            ignore_if_unsupported: field(6).and_then(|x| x.as_bool()).unwrap_or(false),
+        });
+    }
+    let sig_version = raw["sig_version"]
+        .as_i64()
+        .filter(|v| *v != 0)
+        .ok_or_else(|| chain_err("no sig_version"))?;
+    let payload = raw["payload_json"]
+        .as_str()
+        .ok_or_else(|| chain_err("no payload_json"))?
+        .as_bytes()
+        .to_vec();
+    if payload.first() != Some(&b'{') {
+        return Err(chain_err("payload is not a JSON object"));
+    }
+    let j: Json = serde_json::from_slice(&payload)?;
+    let seqno = j["seqno"]
+        .as_u64()
+        .ok_or_else(|| chain_err("payload without seqno"))?;
+    let prev = match &j["prev"] {
+        Json::Null => None,
+        Json::String(s) => Some(hex32(s)?),
+        _ => return Err(chain_err("bad prev")),
+    };
+    let typ = jstr(&j, &["body", "type"])
+        .ok_or_else(|| chain_err("no body.type"))?
+        .to_string();
+    let kid = Kid::from_hex(
+        jstr(&j, &["body", "key", "kid"]).ok_or_else(|| chain_err("no body.key.kid"))?,
+    )?;
+    let eldest = match jstr(&j, &["body", "key", "eldest_kid"]) {
+        Some(e) => Kid::from_hex(e)?,
+        None => kid.clone(),
+    };
+    let ctime = j["ctime"].as_i64().ok_or_else(|| chain_err("no ctime"))?;
+    if j["expire_in"].as_i64().is_none() {
+        return Err(chain_err("no expire_in"));
+    }
+    if j["body"]["version"].as_i64() != Some(sig_version) {
+        return Err(chain_err(format!(
+            "seqno {seqno}: body.version does not match sig_version {sig_version}"
+        )));
+    }
+    // CheckNameAndID
+    if jstr(&j, &["body", "key", "uid"]) != Some(uid) {
+        return Err(chain_err(format!("seqno {seqno}: wrong uid")));
+    }
+    if !jstr(&j, &["body", "key", "username"]).is_some_and(|u| u.eq_ignore_ascii_case(username)) {
+        return Err(chain_err(format!("seqno {seqno}: wrong username")));
+    }
+    let pgp = raw["sig"].as_str().is_some_and(|s| s.contains("BEGIN PGP"));
+    let ignore = j["ignore_if_unsupported"].as_bool().unwrap_or(false);
+
+    let (id, sig, sig_ids, outer_type) = match (sig_version, pgp) {
+        (1, true) => (sha256(&payload), None, Vec::new(), None),
+        (1, false) => {
+            let sig = b64_decode(raw["si1"].as_str().ok_or_else(|| chain_err("no si1"))?)?;
+            let sig: [u8; 64] = sig
+                .try_into()
+                .map_err(|_| chain_err("si1 is not 64 bytes"))?;
+            let (legacy, modern) = legacy_sig_id(&j);
+            let ids = sig_infos_ids(&kid, &payload, sig, legacy, modern);
+            (sha256(&payload), Some((sig, payload.clone())), ids, None)
+        }
+        (2, false) => {
+            let (sig, outer, t) =
+                reconstruct_outer_v2(raw, &j, seqno, prev, &payload, &typ, ignore)?;
+            let ids = sig_infos_ids(&kid, &outer, sig, false, true);
+            (sha256(&outer), Some((sig, outer)), ids, Some(t))
+        }
+        _ => {
+            return Err(chain_err(format!(
+                "seqno {seqno}: unsupported link (version {sig_version}, pgp {pgp})"
+            )));
+        }
+    };
+    Ok(Link {
+        seqno,
+        prev,
+        id,
+        sig_version,
+        body: Some(Body {
+            json: j,
+            typ,
+            kid,
+            eldest,
+            ctime,
+            sig,
+            sig_ids,
+        }),
+        outer_type,
+        ignore_if_unsupported: ignore,
+    })
+}
+
+/// Rebuild the signed outer link of a v2 link from `si2` and the inner payload, and check its fields.
+/// Returns (signature, outer bytes, outer type).
+fn reconstruct_outer_v2(
+    raw: &Json,
+    j: &Json,
+    seqno: u64,
+    prev: Option<LinkId>,
+    payload: &[u8],
+    typ: &str,
+    ignore: bool,
+) -> Result<([u8; 64], Vec<u8>, i64)> {
+    use msgpack::Value as V;
+    let si2 = b64_decode(raw["si2"].as_str().ok_or_else(|| chain_err("no si2"))?)?;
+    let v = msgpack::decode(&si2)?;
+    let a = v
+        .as_array()
+        .filter(|a| a.len() >= 3)
+        .ok_or_else(|| chain_err("si2 is not [sig, outer, n]"))?;
+    let sig: [u8; 64] = msgpack::as_array(&a[0])?;
+    let ol = a[1]
+        .as_array()
+        .ok_or_else(|| chain_err("si2 outer is not an array"))?;
+    let num_fields = a[2].as_u64().unwrap_or(0) as usize;
+    let field = |i: usize| ol.get(i).filter(|x| !x.is_nil());
+    if field(0).and_then(V::as_i64) != Some(2) {
+        return Err(chain_err(format!("seqno {seqno}: outer version is not 2")));
+    }
+    let outer_type = field(4).and_then(V::as_i64).unwrap_or(0);
+    let mut seqtype = field(5).and_then(V::as_i64).unwrap_or(0);
+    if seqtype == 0 {
+        seqtype = 1; // fixupSeqType: PUBLIC
+    }
+    let outer_ignore = field(6).and_then(V::as_bool).unwrap_or(false);
+    let hs_seqno = field(7).cloned();
+    let hs_hash = field(8).cloned();
+
+    let mut fields = vec![
+        V::from(2),
+        V::from(seqno),
+        prev.map_or(V::Nil, |p| msgpack::bin(p.to_vec())),
+        msgpack::bin(sha256(payload).to_vec()),
+        V::from(outer_type),
+        V::from(seqtype),
+        V::from(outer_ignore),
+        hs_seqno.clone().unwrap_or(V::Nil),
+        hs_hash.clone().unwrap_or(V::Nil),
+    ];
+    if !matches!(num_fields, 5 | 6 | 7 | 9) {
+        return Err(chain_err(format!(
+            "seqno {seqno}: bad outer field count {num_fields}"
+        )));
+    }
+    fields.truncate(num_fields);
+    let outer = msgpack::encode(&V::Array(fields));
+
+    // AssertFields: type (unless unsupported+ignorable), ignore flag, high skip.
+    let expected = v2_type(typ, has_revocations(j));
+    if expected.is_none() && !ignore {
+        return Err(chain_err(format!(
+            "seqno {seqno}: unknown link type {typ:?}"
+        )));
+    }
+    if expected.is_some_and(|e| stub_allowed(e) && has_revocations(j)) {
+        return Err(chain_err(format!(
+            "seqno {seqno}: {typ} link cannot carry revocations"
+        )));
+    }
+    if (expected.is_some() || !ignore) && Some(outer_type) != expected {
+        return Err(chain_err(format!(
+            "seqno {seqno}: outer type {outer_type} does not match {typ}"
+        )));
+    }
+    if outer_ignore != ignore {
+        return Err(chain_err(format!(
+            "seqno {seqno}: ignore_if_unsupported mismatch"
+        )));
+    }
+    let inner_hs = &j["high_skip"];
+    match (inner_hs.is_null(), &hs_seqno) {
+        (true, None) if hs_hash.is_none() => {}
+        (false, Some(s)) => {
+            let hash_ok = match (&inner_hs["hash"], &hs_hash) {
+                (Json::Null, None) => true,
+                (Json::String(h), Some(o)) => msgpack::as_bytes(o).ok() == hex::decode(h).ok(),
+                _ => false,
+            };
+            if inner_hs["seqno"].as_u64() != s.as_u64() || !hash_ok {
+                return Err(chain_err(format!("seqno {seqno}: high_skip mismatch")));
+            }
+        }
+        _ => return Err(chain_err(format!("seqno {seqno}: high_skip mismatch"))),
+    }
+    Ok((sig, outer, outer_type))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replay
+
+/// Verify a full chain (as returned by `sig/get` from seqno 1) and compute the current key state.
+/// `bundles` are the user's NaCl KIDs from `user/lookup`; every delegated key must be among them.
+pub fn verify_chain(
+    uid: &str,
+    username: &str,
+    raw_links: &[Json],
+    bundles: &HashSet<Kid>,
+    pinned_eldest: Option<&Kid>,
+) -> Result<User> {
+    let mut user = User {
+        uid: uid.into(),
+        username: username.into(),
+        ..Default::default()
+    };
+    let links = raw_links
+        .iter()
+        .map(|l| parse_link(l, uid, username))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(last) = links.last() else {
+        return Ok(user);
+    };
+
+    // Chain-level checks (VerifyChain).
+    if links[0].seqno != 1 {
+        return Err(chain_err("chain does not start at seqno 1"));
+    }
+    for w in links.windows(2) {
+        if w[1].seqno != w[0].seqno + 1 {
+            return Err(chain_err(format!("seqno gap at {}", w[1].seqno)));
+        }
+        if w[1].prev != Some(w[0].id) {
+            return Err(chain_err(format!(
+                "prev hash mismatch at seqno {}",
+                w[1].seqno
+            )));
+        }
+    }
+    if links[0].prev.is_some() {
+        return Err(chain_err("first link has a prev"));
+    }
+    user.tail = Some((last.seqno, last.id));
+
+    // Current subchain (cropToRightmostSubchain).
+    let last_body = last
+        .body
+        .as_ref()
+        .ok_or_else(|| chain_err("last link is stubbed"))?;
+    let eldest = pinned_eldest.unwrap_or(&last_body.eldest);
+    if &last_body.eldest != eldest {
+        return Ok(user); // reset since the pin, no links yet in the new incarnation
+    }
+    let start = (1..links.len())
+        .rev()
+        .find(|&i| {
+            let (cur, prev) = (&links[i], &links[i - 1]);
+            let is_eldest = cur.body.as_ref().map_or(cur.outer_type == Some(1), |b| b.typ == "eldest");
+            let both_v1 = cur.sig_version == 1 && prev.sig_version == 1;
+            is_eldest
+                || (both_v1
+                    && matches!((&cur.body, &prev.body), (Some(c), Some(p)) if c.eldest != p.eldest))
+        })
+        .unwrap_or(0);
+    let sub = &links[start..];
+    user.subchain_start = sub[0].seqno;
+
+    let first = sub[0]
+        .body
+        .as_ref()
+        .ok_or_else(|| chain_err("first link of the subchain is stubbed"))?;
+    if &first.kid != eldest {
+        return Err(chain_err(format!(
+            "subchain starts with {} not the eldest key {eldest}",
+            first.kid
+        )));
+    }
+    if !bundles.contains(&first.kid) {
+        return Err(chain_err(format!(
+            "eldest key {} not in the user's key bundles",
+            first.kid
+        )));
+    }
+    user.eldest = Some(eldest.clone());
+    // InsertEldestLink: active sibkey, not in the delegation map (revoking the link's sig doesn't revoke it).
+    user.keys.insert(
+        first.kid.clone(),
+        KeyInfo {
+            kid: first.kid.clone(),
+            sibkey: true,
+            status: KeyStatus::Active,
+            parent: None,
+            delegated_ctime: first.ctime,
+            revoked_at: None,
+        },
+    );
+    let mut delegations: HashMap<[u8; 32], Kid> = HashMap::new();
+
+    for (i, link) in sub.iter().enumerate() {
+        let Some(b) = &link.body else {
+            let t = link.outer_type.unwrap_or(0);
+            if !stub_allowed(t) {
+                return Err(chain_err(format!(
+                    "seqno {}: link type {t} must not be stubbed",
+                    link.seqno
+                )));
+            }
+            if !supported_v2_type(t) && !link.ignore_if_unsupported {
+                return Err(chain_err(format!(
+                    "seqno {}: stubbed unsupported link",
+                    link.seqno
+                )));
+            }
+            continue;
+        };
+        let j = &b.json;
+        let is_last = i == sub.len() - 1;
+        let revokes = has_revocations(j);
+        let key_link = matches!(
+            b.typ.as_str(),
+            "eldest" | "sibkey" | "subkey" | "pgp_update" | "per_user_key"
+        );
+        if v2_type(&b.typ, revokes).is_none()
+            && !link.ignore_if_unsupported
+            && link.sig_version >= 2
+        {
+            return Err(chain_err(format!(
+                "seqno {}: unsupported link type {}",
+                link.seqno, b.typ
+            )));
+        }
+
+        // Signature by an active sibkey.
+        match &b.sig {
+            Some((sig, msg)) => {
+                if !user.is_active_sibkey(&b.kid) {
+                    return Err(chain_err(format!(
+                        "seqno {}: signer {} is not an active sibkey",
+                        link.seqno, b.kid
+                    )));
+                }
+                b.kid
+                    .verify(msg, sig)
+                    .map_err(|e| chain_err(format!("seqno {}: {e}", link.seqno)))?;
+            }
+            None if key_link || revokes || is_last => {
+                return Err(chain_err(format!(
+                    "seqno {}: PGP-signed {} link is not supported",
+                    link.seqno, b.typ
+                )));
+            }
+            None => {}
+        }
+
+        // Delegations.
+        let delegated = match b.typ.as_str() {
+            "eldest" => Some((b.kid.clone(), true, None)),
+            "sibkey" => Some((kid_at(j, "sibkey", "kid")?, true, None)),
+            "subkey" => Some((
+                kid_at(j, "subkey", "kid")?,
+                false,
+                Some(kid_at(j, "subkey", "parent_kid")?),
+            )),
+            _ => None,
+        };
+        if let Some((kid, sibkey, parent)) = delegated {
+            if !bundles.contains(&kid) {
+                return Err(chain_err(format!(
+                    "seqno {}: delegated key {kid} not in key bundles",
+                    link.seqno
+                )));
+            }
+            if b.typ == "sibkey" {
+                let rs = jstr(j, &["body", "sibkey", "reverse_sig"])
+                    .ok_or_else(|| chain_err("sibkey without reverse_sig"))?;
+                verify_reverse_sig(j, "sibkey", rs, &kid)
+                    .map_err(|e| chain_err(format!("seqno {}: {e}", link.seqno)))?;
+            }
+            for id in &b.sig_ids {
+                delegations.insert(*id, kid.clone());
+            }
+            let info = user.keys.entry(kid.clone()).or_insert_with(|| KeyInfo {
+                kid: kid.clone(),
+                sibkey,
+                status: KeyStatus::Active,
+                parent: None,
+                delegated_ctime: b.ctime,
+                revoked_at: None,
+            });
+            info.sibkey = sibkey;
+            info.status = KeyStatus::Active;
+            info.revoked_at = None;
+            info.delegated_ctime = b.ctime;
+            if parent.is_some() {
+                info.parent = parent;
+            }
+        }
+
+        if b.typ == "per_user_key" {
+            let p = &j["body"]["per_user_key"];
+            let generation = p["generation"]
+                .as_u64()
+                .filter(|g| *g > 0)
+                .ok_or_else(|| chain_err("bad PUK generation"))?;
+            let sig_kid = kid_at(j, "per_user_key", "signing_kid")?;
+            let enc_kid = kid_at(j, "per_user_key", "encryption_kid")?;
+            let rs = p["reverse_sig"]
+                .as_str()
+                .ok_or_else(|| chain_err("per_user_key without reverse_sig"))?;
+            verify_reverse_sig(j, "per_user_key", rs, &sig_kid)
+                .map_err(|e| chain_err(format!("seqno {}: PUK {e}", link.seqno)))?;
+            let generation =
+                u32::try_from(generation).map_err(|_| chain_err("PUK generation too large"))?;
+            user.puks.insert(
+                generation,
+                PukPublic {
+                    generation,
+                    sig_kid,
+                    enc_kid,
+                    seqno: link.seqno,
+                    signed_by: b.kid.clone(),
+                },
+            );
+        }
+
+        // Revocations: by sig id (only ones that delegated a key count) and by kid.
+        if revokes {
+            let r = &j["body"]["revoke"];
+            let list = |one: &str, many: &str| -> Vec<String> {
+                let mut v: Vec<String> = r[one].as_str().map(str::to_string).into_iter().collect();
+                v.extend(
+                    r[many]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(str::to_string)),
+                );
+                v
+            };
+            let mut revoked: Vec<Kid> = Vec::new();
+            for sid in list("sig_id", "sig_ids") {
+                let base = sid
+                    .get(..64)
+                    .and_then(|h| hex32(h).ok())
+                    .ok_or_else(|| chain_err(format!("bad sig id {sid}")))?;
+                revoked.extend(delegations.get(&base).cloned());
+            }
+            for k in list("kid", "kids") {
+                revoked.push(Kid::from_hex(&k)?);
+            }
+            for k in revoked {
+                if let Some(info) = user.keys.get_mut(&k) {
+                    info.status = KeyStatus::Revoked;
+                    info.revoked_at = Some((link.seqno, b.ctime));
+                }
+            }
+        }
+
+        // Devices (UpdateDevices).
+        if let Some(d) = j["body"]["device"].as_object() {
+            let id = d
+                .get("id")
+                .and_then(Json::as_str)
+                .ok_or_else(|| chain_err("device without id"))?;
+            let dev = user
+                .devices
+                .entry(id.to_string())
+                .or_insert_with(|| Device {
+                    id: id.into(),
+                    ..Default::default()
+                });
+            if let Some(n) = d.get("name").and_then(Json::as_str) {
+                dev.name = n.into();
+            }
+            if let Some(t) = d.get("type").and_then(Json::as_str) {
+                dev.typ = t.into();
+            }
+            if let Some(s) = d.get("status").and_then(Json::as_i64) {
+                dev.status = s;
+            }
+            if let Some(k) = d.get("kid").and_then(Json::as_str) {
+                user.kid_to_device.insert(Kid::from_hex(k)?, id.to_string());
+            }
+        }
+    }
+    Ok(user)
+}
+
+fn kid_at(j: &Json, section: &str, field: &str) -> Result<Kid> {
+    Kid::from_hex(
+        jstr(j, &["body", section, field])
+            .ok_or_else(|| chain_err(format!("missing body.{section}.{field}")))?,
+    )
+}
+
+/// Check a reverse signature: `sig` (armored v0 NaclSigInfo by `kid`) must sign the link JSON with
+/// `body.<section>.reverse_sig` set to null (`VerifyReverseSig`; compared as parsed JSON).
+fn verify_reverse_sig(link: &Json, section: &str, sig: &str, kid: &Kid) -> Result<(), String> {
+    let si = NaclSigInfo::from_armored(sig).map_err(|e| format!("reverse sig: {e}"))?;
+    if &si.kid != kid {
+        return Err("reverse sig made by the wrong key".into());
+    }
+    let signed: Json =
+        serde_json::from_slice(si.verify().map_err(|_| "reverse sig does not verify")?)
+            .map_err(|_| "reverse sig payload is not JSON")?;
+    let mut expect = link.clone();
+    expect["body"][section]["reverse_sig"] = Json::Null;
+    if signed != expect {
+        return Err("reverse sig payload does not match the link".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uid_derivation() {
+        assert_eq!(
+            uid_from_username("RKBA249306"),
+            "87616a9b7d025881c505a97a8558f819"
+        );
+    }
+
+    #[test]
+    fn legacy_sig_id_cutoff() {
+        let j =
+            |v: &str| serde_json::json!({"client": {"name": "keybase.io go client", "version": v}});
+        assert_eq!(legacy_sig_id(&j("1.0.15")), (true, false));
+        assert_eq!(legacy_sig_id(&j("1.0.16")), (true, true));
+        assert_eq!(legacy_sig_id(&j("6.6.3")), (false, true));
+        assert_eq!(legacy_sig_id(&serde_json::json!({})), (false, true));
+    }
+}

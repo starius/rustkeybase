@@ -1,0 +1,30 @@
+{
+    "username": "max32",
+    "chain": [
+        {
+            "seqno": 1,
+            "payload_json": "{\"body\":{\"key\":{\"host\":\"keybase.io\",\"kid\":\"0120775ee61abbc325add5aef96b181d5e7801d6e26dcc2537271901752c5af344f50a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"type\":\"eldest\",\"version\":2},\"ctime\":1493675114,\"expire_in\":314496000,\"prev\":null,\"seq_type\":1,\"seqno\":1,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RAfrF34nFvKt+hVYu/vjKyXoncR1cNBAEp8QxJwjhhlLQYLbIWTPbB61tS2LqGri869F53jbSFB+DsykDb+Y/8AZUCAMDAAQU="
+        },
+        {
+            "seqno": 2,
+            "payload_json": "{\"body\":{\"key\":{\"eldest_kid\":\"0120775ee61abbc325add5aef96b181d5e7801d6e26dcc2537271901752c5af344f50a\",\"host\":\"keybase.io\",\"kid\":\"0120775ee61abbc325add5aef96b181d5e7801d6e26dcc2537271901752c5af344f50a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"sibkey\":{\"kid\":\"0120fb6a112a220f8464ac5f26887db09bae94c5b805379485f2facb43fba02ae1b50a\",\"reverse_sig\":\"g6Rib2R5hqhkZXRhY2hlZMOpaGFzaF90eXBlCqNrZXnEIwEg+2oRKiIPhGSsXyaIfbCbrpTFuAU3lIXy+stD+6Aq4bUKp3BheWxvYWTFAix7ImJvZHkiOnsia2V5Ijp7ImVsZGVzdF9raWQiOiIwMTIwNzc1ZWU2MWFiYmMzMjVhZGQ1YWVmOTZiMTgxZDVlNzgwMWQ2ZTI2ZGNjMjUzNzI3MTkwMTc1MmM1YWYzNDRmNTBhIiwiaG9zdCI6ImtleWJhc2UuaW8iLCJraWQiOiIwMTIwNzc1ZWU2MWFiYmMzMjVhZGQ1YWVmOTZiMTgxZDVlNzgwMWQ2ZTI2ZGNjMjUzNzI3MTkwMTc1MmM1YWYzNDRmNTBhIiwidWlkIjoiNzRjMzhjZjdjZWI5NDdmNTYzMjA0NWQ4Y2E1ZDQ4MTkiLCJ1c2VybmFtZSI6Im1heDMyIn0sInNpYmtleSI6eyJraWQiOiIwMTIwZmI2YTExMmEyMjBmODQ2NGFjNWYyNjg4N2RiMDliYWU5NGM1YjgwNTM3OTQ4NWYyZmFjYjQzZmJhMDJhZTFiNTBhIiwicmV2ZXJzZV9zaWciOm51bGx9LCJ0eXBlIjoic2lia2V5IiwidmVyc2lvbiI6MX0sImN0aW1lIjoxNDkzNjc1MjE0LCJleHBpcmVfaW4iOjMxNDQ5NjAwMCwicHJldiI6IjI4ZmE5NzlmYmVhN2IxNzVhMDUxNzhjNzBmNzViNTc1OWRmNjIxNmVkMmFkOWIyMTI2NmQ1NTI5NGYzODk2MGYiLCJzZXFfdHlwZSI6MSwic2Vxbm8iOjIsInRhZyI6InNpZ25hdHVyZSJ9o3NpZ8RAPbg5CplANz1xtuxguccFp1lt4PwBRanCKAZ+k86A1e9WkGOr/aEGweA9SndOCOvrr0O6V9eHtBXqppa2JsMnA6hzaWdfdHlwZSCjdGFnzQICp3ZlcnNpb24B\"},\"type\":\"sibkey\",\"version\":2},\"ctime\":1493675214,\"expire_in\":314496000,\"prev\":\"28fa979fbea7b175a05178c70f75b5759df6216ed2ad9b21266d55294f38960f\",\"seq_type\":1,\"seqno\":2,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RAwLYv3+g3pJnritDMUUOdXIxY522WUUZEHXsNLVA7ryqydiBltDsbZpeglexFE7OqzpsPfYBHJB79/MN/368FCpUCAMDACwU="
+        }
+    ],
+    "uid": "74c38cf7ceb947f5632045d8ca5d4819",
+    "label_sigs": {
+        "sib1": "07c934e9da43992c8239358576d99eed8234be95c1aca50caa24e3c8263f89910f",
+        "e": "d6ba9584c8d37ae8f14acf419d5a612db8696b3d94f434b007b36a0355d0efd90f"
+    },
+    "keys": [
+        "0120775ee61abbc325add5aef96b181d5e7801d6e26dcc2537271901752c5af344f50a",
+        "0120fb6a112a220f8464ac5f26887db09bae94c5b805379485f2facb43fba02ae1b50a"
+    ],
+    "label_kids": {
+        "e": "0120775ee61abbc325add5aef96b181d5e7801d6e26dcc2537271901752c5af344f50a",
+        "sib1": "0120fb6a112a220f8464ac5f26887db09bae94c5b805379485f2facb43fba02ae1b50a"
+    }
+}

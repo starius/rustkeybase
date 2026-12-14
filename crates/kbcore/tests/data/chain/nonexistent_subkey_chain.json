@@ -1,0 +1,30 @@
+{
+    "chain": [
+        {
+            "seqno": 1,
+            "payload_json": "{\"body\":{\"key\":{\"host\":\"keybase.io\",\"kid\":\"0120c9a90619a15d0d0a4ca56d06b980c8c65b37b605511f0b4e82aef57f07cf04250a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"type\":\"eldest\",\"version\":1},\"ctime\":1435095741,\"expire_in\":314496000,\"prev\":null,\"seq_type\":1,\"seqno\":1,\"tag\":\"signature\"}",
+            "sig_version": 1,
+            "si1": "KP0pr4+472OLL1IAHmKcmMoeQHiirTRATE0MgbW7VNbjYI8LVVST6/8DrMCdRWif5Wn4RhKbAL4jOvz7GDj1AA=="
+        },
+        {
+            "seqno": 2,
+            "payload_json": "{\"body\":{\"key\":{\"eldest_kid\":\"0120c9a90619a15d0d0a4ca56d06b980c8c65b37b605511f0b4e82aef57f07cf04250a\",\"host\":\"keybase.io\",\"kid\":\"0120c9a90619a15d0d0a4ca56d06b980c8c65b37b605511f0b4e82aef57f07cf04250a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"subkey\":{\"kid\":\"01211b23fefc7c8951e34358012eecda3f789b92500a749c3184725aa0a562e49f660a\",\"parent_kid\":\"0120c9a90619a15d0d0a4ca56d06b980c8c65b37b605511f0b4e82aef57f07cf04250a\",\"reverse_sig\":null},\"type\":\"subkey\",\"version\":1},\"ctime\":1435095741,\"expire_in\":314496000,\"prev\":\"57e3d3757262e4b0692c6c1ccc0a57443aa314af8ec7f7d21760a024148951cf\",\"seq_type\":1,\"seqno\":2,\"tag\":\"signature\"}",
+            "sig_version": 1,
+            "si1": "6KR40NfqVMckOuSvWeHO+7oVVoRdtflJh6ialftRP5zF/Ntsk7rOUKgD4H2TwuJXO7wbJnXFe61rK16zeqgvCQ=="
+        }
+    ],
+    "_comment": "DELETED A SUBKEY KID HERE",
+    "keys": [
+        "0120c9a90619a15d0d0a4ca56d06b980c8c65b37b605511f0b4e82aef57f07cf04250a"
+    ],
+    "uid": "74c38cf7ceb947f5632045d8ca5d4819",
+    "username": "max32",
+    "label_kids": {
+        "e": "0120c9a90619a15d0d0a4ca56d06b980c8c65b37b605511f0b4e82aef57f07cf04250a",
+        "s": "01211b23fefc7c8951e34358012eecda3f789b92500a749c3184725aa0a562e49f660a"
+    },
+    "label_sigs": {
+        "e": "29cba60382bc5c81244acf8cc40cbe2ff14cf35f7b471fb16a5ccf42d15694ef0f",
+        "s": "fc147293e3f476c1e37038bf90dc49233d3b51ff31479abbab3c286fdea954900f"
+    }
+}

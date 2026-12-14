@@ -1,0 +1,44 @@
+{
+    "chain": [
+        {
+            "seqno": 1,
+            "payload_json": "{\"body\":{\"key\":{\"host\":\"keybase.io\",\"kid\":\"01202e3de30fc3e70e8f2a3d0f00a05bf43f64eebe24f1c6213268f5fbf4f49701fe0a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"type\":\"eldest\",\"version\":2},\"ctime\":1493675071,\"expire_in\":314496000,\"prev\":null,\"seq_type\":1,\"seqno\":1,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RA9AxaO0nie9oNfmSHRZkO+XWsFqR/HHxtYfYTpnq57j9v4zh89fQvmJcZ3PZWVx4bmSgQtjB3/rmKtTNpNqudCJUCAMDAAQU="
+        },
+        {
+            "seqno": 2,
+            "payload_json": "{\"body\":{\"key\":{\"eldest_kid\":\"01202e3de30fc3e70e8f2a3d0f00a05bf43f64eebe24f1c6213268f5fbf4f49701fe0a\",\"host\":\"keybase.io\",\"kid\":\"01202e3de30fc3e70e8f2a3d0f00a05bf43f64eebe24f1c6213268f5fbf4f49701fe0a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"sibkey\":{\"kid\":\"012060a6eca6632bf87dc35bb6a3150e6c4dfc7872f450e4b3ced46a51d7559c00730a\",\"reverse_sig\":\"g6Rib2R5hqhkZXRhY2hlZMOpaGFzaF90eXBlCqNrZXnEIwEgYKbspmMr+H3DW7ajFQ5sTfx4cvRQ5LPO1GpR11WcAHMKp3BheWxvYWTFAix7ImJvZHkiOnsia2V5Ijp7ImVsZGVzdF9raWQiOiIwMTIwMmUzZGUzMGZjM2U3MGU4ZjJhM2QwZjAwYTA1YmY0M2Y2NGVlYmUyNGYxYzYyMTMyNjhmNWZiZjRmNDk3MDFmZTBhIiwiaG9zdCI6ImtleWJhc2UuaW8iLCJraWQiOiIwMTIwMmUzZGUzMGZjM2U3MGU4ZjJhM2QwZjAwYTA1YmY0M2Y2NGVlYmUyNGYxYzYyMTMyNjhmNWZiZjRmNDk3MDFmZTBhIiwidWlkIjoiNzRjMzhjZjdjZWI5NDdmNTYzMjA0NWQ4Y2E1ZDQ4MTkiLCJ1c2VybmFtZSI6Im1heDMyIn0sInNpYmtleSI6eyJraWQiOiIwMTIwNjBhNmVjYTY2MzJiZjg3ZGMzNWJiNmEzMTUwZTZjNGRmYzc4NzJmNDUwZTRiM2NlZDQ2YTUxZDc1NTljMDA3MzBhIiwicmV2ZXJzZV9zaWciOm51bGx9LCJ0eXBlIjoic2lia2V5IiwidmVyc2lvbiI6Mn0sImN0aW1lIjoxNDkzNjc1MTcxLCJleHBpcmVfaW4iOjMxNDQ5NjAwMCwicHJldiI6IjYyNTdjNWEwOTA3NWZjYTM2ZWE0Mjg3NWM5ZGJiYTQwMDNmOTJlY2I5Nzk5ZWIzM2JhMjE2ZWUzODc0ODBmODIiLCJzZXFfdHlwZSI6MSwic2Vxbm8iOjIsInRhZyI6InNpZ25hdHVyZSJ9o3NpZ8RAfbj1+BDaTxom89qmpO4xDC6v0bF+IbgMoQysGKgJgJsCr2EmY6CnzXAg0evt8B2U6eb0HKqSvhl8Xs+IbhlTCahzaWdfdHlwZSCjdGFnzQICp3ZlcnNpb24B\"},\"type\":\"sibkey\",\"version\":2},\"ctime\":1493675171,\"expire_in\":314496000,\"prev\":\"6257c5a09075fca36ea42875c9dbba4003f92ecb9799eb33ba216ee387480f82\",\"seq_type\":1,\"seqno\":2,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RAglAypDfPJmCkJ8XK0RTwBI1/6rgxkTFm2F2Sm6zrPz5XrrdUwGyAwGdQ6Hw3cn6brgPG8Dh33B06vIOV7YUFAZUCAMDACwU="
+        },
+        {
+            "seqno": 3,
+            "payload_json": "{\"body\":{\"cryptocurrency\":{\"address\":\"1F9oF2u7mQXuSBqXp7SqmMHMuMZ5ZJWWsu\",\"type\":\"bitcoin\"},\"key\":{\"eldest_kid\":\"01202e3de30fc3e70e8f2a3d0f00a05bf43f64eebe24f1c6213268f5fbf4f49701fe0a\",\"host\":\"keybase.io\",\"kid\":\"012060a6eca6632bf87dc35bb6a3150e6c4dfc7872f450e4b3ced46a51d7559c00730a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"type\":\"cryptocurrency\",\"version\":2},\"ctime\":1493675271,\"expire_in\":314496000,\"prev\":\"41915cf032bef0aac37d20f261d1e3884eae607a1d99f70678937d39dbed4e87\",\"seq_type\":1,\"seqno\":3,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RADduqZlEDq1FYMqWBg2iEBwFQK91/hssJhCx58ukbO5ctQDCj4OI4RLB3NUN0IRszDve4/kHoP+rTsynKuYwTB5UCAMDABgU="
+        },
+        {
+            "seqno": 4,
+            "payload_json": "{\"body\":{\"cryptocurrency\":{\"address\":\"1ABNbAJW5C9ovspCgetx34zvm7uKziB8AF\",\"type\":\"bitcoin\"},\"key\":{\"eldest_kid\":\"01202e3de30fc3e70e8f2a3d0f00a05bf43f64eebe24f1c6213268f5fbf4f49701fe0a\",\"host\":\"keybase.io\",\"kid\":\"012060a6eca6632bf87dc35bb6a3150e6c4dfc7872f450e4b3ced46a51d7559c00730a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"max32\"},\"revoke\":{\"sig_ids\":[\"056a55603ec1d809d755e63e36c74569de130bdd9694537e327ed3e1bf3788810f\"]},\"type\":\"cryptocurrency\",\"version\":2},\"ctime\":1493675371,\"expire_in\":314496000,\"prev\":\"501fdb904f9f5869f903b19bd7037f888f03d56f38e92cf2b51330d417c5eec4\",\"seq_type\":1,\"seqno\":4,\"tag\":\"signature\"}",
+            "sig_version": 2,
+            "si2": "k8RAvDOKkc6KWIiCgOte0K33m8TaBYp52LYUw4ZgPwlG2gZQqGdDsCME0THlrFOeEWST98x48ssMyLdU8K5bdEIaBJUCAMDABgU="
+        }
+    ],
+    "label_kids": {
+        "e": "01202e3de30fc3e70e8f2a3d0f00a05bf43f64eebe24f1c6213268f5fbf4f49701fe0a",
+        "sib1": "012060a6eca6632bf87dc35bb6a3150e6c4dfc7872f450e4b3ced46a51d7559c00730a"
+    },
+    "label_sigs": {
+        "btc1": "056a55603ec1d809d755e63e36c74569de130bdd9694537e327ed3e1bf3788810f",
+        "btc2": "d399755408ecdf0c95274ba7db970c9d23e66ef494d1ac44b938a9e1a5534de20f",
+        "e": "5bcd53117eff56b200476ec1f00189096116d45829acc82bdaab7c26416724e10f",
+        "sib1": "24e165f92ca1f0e40e77c8fa8e7522b5a7dc27802ea8c661cab8410dfbb3aa2d0f"
+    },
+    "username": "max32",
+    "keys": [
+        "01202e3de30fc3e70e8f2a3d0f00a05bf43f64eebe24f1c6213268f5fbf4f49701fe0a",
+        "012060a6eca6632bf87dc35bb6a3150e6c4dfc7872f450e4b3ced46a51d7559c00730a"
+    ],
+    "uid": "74c38cf7ceb947f5632045d8ca5d4819"
+}

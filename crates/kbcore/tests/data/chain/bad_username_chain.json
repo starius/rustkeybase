@@ -1,0 +1,15 @@
+{
+    "chain": [
+        {
+            "seqno": 1,
+            "payload_json": "{\"body\":{\"key\":{\"host\":\"keybase.io\",\"kid\":\"0120b88d204d8bf98c98b43af15b4e002c87bc57a27667d945c63886650a558937fa0a\",\"uid\":\"74c38cf7ceb947f5632045d8ca5d4819\",\"username\":\"garbage_user\"},\"type\":\"eldest\",\"version\":1},\"ctime\":1432144641,\"expire_in\":10000000,\"prev\":null,\"seq_type\":1,\"seqno\":1,\"tag\":\"signature\"}",
+            "sig_version": 1,
+            "si1": "bQgCPWtPMIFbYfrgeHrqh6vy/M4CaIvvSSE7X/j2jyEv9CNdFSbz/xppsaseYRK7sUL5NTqjK87Wwf75srYuBA=="
+        }
+    ],
+    "keys": [
+        "0120b88d204d8bf98c98b43af15b4e002c87bc57a27667d945c63886650a558937fa0a"
+    ],
+    "uid": "74c38cf7ceb947f5632045d8ca5d4819",
+    "username": "max32"
+}
