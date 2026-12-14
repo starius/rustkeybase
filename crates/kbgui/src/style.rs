@@ -5,14 +5,14 @@ use iced::widget::{button, container, text, text_editor, text_input};
 use iced::{Background, Border, Color, Element, Font, color, font};
 
 pub const FONTS: [&[u8]; 4] = [
-    include_bytes!("../assets/fonts/keybase-medium.ttf"),
-    include_bytes!("../assets/fonts/keybase-semibold.ttf"),
-    include_bytes!("../assets/fonts/keybase-bold.ttf"),
+    include_bytes!("../assets/fonts/Figtree-Medium.ttf"),
+    include_bytes!("../assets/fonts/Figtree-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Figtree-Bold.ttf"),
     include_bytes!("../assets/fonts/kb.ttf"),
 ];
 
 const fn kb(weight: font::Weight) -> Font {
-    Font { family: font::Family::Name("Keybase"), weight, stretch: font::Stretch::Normal, style: font::Style::Normal }
+    Font { family: font::Family::Name("Figtree"), weight, stretch: font::Stretch::Normal, style: font::Style::Normal }
 }
 pub const REGULAR: Font = kb(font::Weight::Medium);
 pub const SEMIBOLD: Font = kb(font::Weight::Semibold);

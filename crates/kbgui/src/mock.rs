@@ -3,7 +3,7 @@
 //! `RUSTKEYBASE_MOCK=locked` starts with an existing vault (password
 //! `password123`, user `you`) instead of the first-run flow.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +24,9 @@ struct State {
     password: Option<String>,
     account: Option<Account>,
     convs: BTreeMap<String, Conv>,
+    /// Outbox ids already sent, so retries are idempotent.
+    sent: HashMap<OutboxId, ChatMessage>,
+    failed_once: HashSet<OutboxId>,
     next_id: MsgId,
 }
 
@@ -126,8 +129,15 @@ impl Backend for MockBackend {
         })
     }
 
-    fn send(&self, conv: ConvId, text: String) -> BoxFuture<ChatMessage> {
+    fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String) -> BoxFuture<ChatMessage> {
         self.call(move |st| {
+            if let Some(m) = st.sent.get(&outbox_id) {
+                return Ok(m.clone());
+            }
+            // Lets the "Failed to send / Retry" path be exercised by hand.
+            if text.starts_with("/fail") && st.failed_once.insert(outbox_id) {
+                return fail("simulated network error");
+            }
             let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
             st.next_id += 1;
             let msg = ChatMessage {
@@ -143,6 +153,7 @@ impl Backend for MockBackend {
             c.msgs.push(msg.clone());
             c.summary.snippet = text;
             c.summary.last_ts = msg.ts;
+            st.sent.insert(outbox_id, msg.clone());
             Ok(msg)
         })
     }

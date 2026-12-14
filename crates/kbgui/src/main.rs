@@ -6,6 +6,9 @@ mod view;
 
 use std::sync::Arc;
 
+// The real backend (kbcore::client) will replace the mock.
+use kbcore as _;
+
 use app::App;
 use backend::Handle;
 

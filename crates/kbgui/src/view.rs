@@ -110,6 +110,22 @@ impl App {
         let p = self.pal();
         let body = match &self.screen {
             Screen::Loading => container(t("Loading…", 14.0, style::REGULAR, p.black_50)).center(Fill).into(),
+            Screen::VaultError(e) => container(
+                column![
+                    icon(Icon::Exclamation, 32.0, p.red),
+                    t("Couldn't read the local vault.", 15.0, style::SEMIBOLD, p.black),
+                    t(e, 13.0, style::REGULAR, p.black_50).align_x(Alignment::Center),
+                    button(t("Retry", 14.0, style::SEMIBOLD, Color::WHITE))
+                        .padding([8, 24])
+                        .on_press(Msg::RetryVault)
+                        .style(style::btn(p, Btn::Primary)),
+                ]
+                .spacing(12)
+                .max_width(420)
+                .align_x(Alignment::Center),
+            )
+            .center(Fill)
+            .into(),
             Screen::Setup(f) => self.setup_view(f),
             Screen::Unlock(f) => self.unlock_view(f),
             Screen::Login(f) => self.login_view(f),
@@ -191,7 +207,15 @@ impl App {
     fn login_view<'a>(&'a self, f: &'a Form) -> El<'a> {
         let fields = vec![
             self.field("Username", &f.a, false, true),
-            self.field("Paper key", &f.b, false, false),
+            row![
+                container(self.field("Paper key", &f.b, !f.reveal, false)).width(Fill),
+                button(t(if f.reveal { "Hide" } else { "Show" }, 13.0, style::SEMIBOLD, self.pal().blue_dark))
+                    .on_press(Msg::ToggleReveal)
+                    .style(style::plain(None)),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into(),
         ];
         self.card(
             "Log in",
@@ -276,16 +300,18 @@ impl App {
         .width(Fill);
 
         let list: El<'_> = match &self.inbox {
-            None => container(t("Loading conversations…", 13.0, style::REGULAR, p.black_50)).center_x(Fill).padding(24).into(),
-            Some(Err(e)) => column![
+            Inbox::Loading(_) => {
+                container(t("Loading conversations…", 13.0, style::REGULAR, p.black_50)).center_x(Fill).padding(24).into()
+            }
+            Inbox::Failed(e) => column![
                 t("Couldn't load your inbox.", 13.0, style::SEMIBOLD, p.red_dark),
-                t(&e.0, 12.0, style::REGULAR, p.black_50),
+                t(e, 12.0, style::REGULAR, p.black_50),
                 button(t("Retry", 13.0, style::SEMIBOLD, p.blue_dark)).on_press(Msg::RetryInbox).style(style::btn(p, Btn::Secondary)),
             ]
             .spacing(8)
             .padding(16)
             .into(),
-            Some(Ok(convs)) => self.inbox_rows(convs),
+            Inbox::Loaded(convs) => self.inbox_rows(convs),
         };
         container(column![filter, list])
             .width(INBOX_WIDTH)
@@ -464,7 +490,7 @@ impl App {
         .width(Fill);
 
         let body: El<'_> = match self.threads.get(id) {
-            None | Some(Thread::Loading) => {
+            None | Some(Thread::Loading(_)) => {
                 container(t("Loading messages…", 13.0, style::REGULAR, p.black_50)).center(Fill).into()
             }
             Some(Thread::Failed(e)) => container(
@@ -496,7 +522,7 @@ impl App {
         &'a self,
         id: &'a ConvId,
         msgs: &'a [ChatMessage],
-        outbox: &'a [(u64, String, Option<String>)],
+        outbox: &'a [Outgoing],
         new_after: Option<MsgId>,
     ) -> El<'a> {
         let p = self.pal();
@@ -526,15 +552,15 @@ impl App {
             prev = Some(m);
         }
         let mut first = prev.is_none_or(|q| q.sender != self.me);
-        for (local_id, txt, err) in outbox {
-            let mut c = column![t(txt, 14.0, style::REGULAR, p.black_35)];
-            if let Some(e) = err {
+        for o in outbox {
+            let mut c = column![t(&o.text, 14.0, style::REGULAR, p.black_35)];
+            if let Some(e) = &o.error {
                 c = c.push(
                     row![
                         t(format!("Failed to send: {e}"), 12.0, style::SEMIBOLD, p.red_dark),
                         button(t("Retry", 12.0, style::BOLD, p.blue_dark))
                             .padding(0)
-                            .on_press(Msg::Resend(id.clone(), *local_id))
+                            .on_press(Msg::Resend(id.clone(), o.id))
                             .style(style::plain(None)),
                     ]
                     .spacing(8),

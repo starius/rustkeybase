@@ -9,6 +9,8 @@ name = "rustkeybase"
 path = "src/main.rs"
 
 [dependencies]
+kbcore = { path = "../kbcore" }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "thread-pool"] }
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 tokio = { version = "1.54.2", default-features = false, features = ["time"] }
+getrandom = "0.3"

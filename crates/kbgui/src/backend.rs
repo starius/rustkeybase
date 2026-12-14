@@ -22,6 +22,19 @@ pub struct ConvId(pub String);
 /// Message id within a conversation (server-assigned, increasing).
 pub type MsgId = u64;
 
+/// Client-generated id of an outgoing message, stable across retries so the
+/// backend can dedupe (the real backend uses it as the chat outbox ID).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OutboxId(pub [u8; 16]);
+
+impl OutboxId {
+    pub fn random() -> Self {
+        let mut b = [0; 16];
+        getrandom::fill(&mut b).expect("OS random number generator failed");
+        Self(b)
+    }
+}
+
 /// Unix time in milliseconds.
 pub type Timestamp = i64;
 
@@ -122,12 +135,15 @@ pub trait Backend: Send + Sync + 'static {
     fn unlock(&self, password: String) -> BoxFuture<Option<Account>>;
     /// Log in as the user's paper-key device and store it in the vault.
     fn login(&self, username: String, paper_key: String) -> BoxFuture<Account>;
-    /// Drop all secrets from memory; `unlock` is needed again.
+    /// Drop all secrets from memory and stop pushing events; `unlock` is needed
+    /// again. The GUI waits for this before allowing a new unlock.
     fn lock(&self) -> BoxFuture<()>;
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>>;
     /// The most recent messages, oldest first.
     fn thread(&self, conv: ConvId) -> BoxFuture<Vec<ChatMessage>>;
-    fn send(&self, conv: ConvId, text: String) -> BoxFuture<ChatMessage>;
+    /// Send `text`; calling again with the same `outbox_id` is a retry and
+    /// must not produce a second message.
+    fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String) -> BoxFuture<ChatMessage>;
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()>;
     /// Push events. Called once after login; the stream should live forever.
     fn events(&self) -> EventStream;
