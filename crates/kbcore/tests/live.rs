@@ -113,6 +113,17 @@ async fn client_facade() {
             .iter()
             .any(|m| m.id == sent.id)
     );
+    // Lock while the lazy session start-up is in flight: it is cancelled.
+    c.lock().await;
+    c.unlock("correct horse").await.unwrap();
+    let pending = tokio::spawn({
+        let (c, id) = (c.clone(), conv.id.clone());
+        async move { c.thread(&id).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    c.lock().await;
+    assert!(pending.await.unwrap().is_err());
+    c.unlock("correct horse").await.unwrap();
     c.change_password("battery staple").await.unwrap();
     c.lock().await;
     assert!(c.unlock("correct horse").await.is_err());

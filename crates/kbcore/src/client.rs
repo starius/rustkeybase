@@ -78,11 +78,11 @@ use crate::rpc::Rpc;
 use crate::team::Team;
 use crate::user::UserSource;
 use crate::vault::{ChainTail, SecretString, Vault, VaultState};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use tokio::sync::{OnceCell, broadcast, mpsc, watch};
 use zeroize::Zeroizing;
@@ -98,6 +98,8 @@ const CACHE_TTL: Duration = Duration::from_secs(600);
 /// Minimum spacing of refreshes of our own sigchain and per-user keys.
 const SELF_REFRESH: Duration = Duration::from_secs(30);
 const THREAD_PAGE: u32 = 50;
+/// Pages of 100 searched back for the history of a changed message.
+const HISTORY_PAGES: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VaultPresence {
@@ -230,68 +232,66 @@ impl<T: Clone> Cache<T> {
     }
 }
 
-/// The unlocked vault and its decrypted state. The in-memory state is updated first; writes
-/// happen on blocking threads, one at a time, newest state wins.
+/// The unlocked vault and its decrypted state. Updates are serialized and committed in memory
+/// only after they are on disk. `cancel` belongs to this unlocked state: closing it cancels
+/// everything started under it (including session start-up) and fences all writes.
 struct Store {
-    /// The vault and the version of the state last written. Holding this lock is the write
-    /// fence: `alive` is cleared under it, so nothing is written after [`Store::close`].
-    vault: Mutex<(Vault, u64)>,
+    vault: Arc<Mutex<Vault>>,
     data: Mutex<VaultState>,
-    version: AtomicU64,
-    alive: AtomicBool,
+    /// Serializes updates and password changes; held across the blocking write.
+    writer: tokio::sync::Mutex<()>,
+    cancel: watch::Sender<bool>,
 }
 
 impl Store {
     fn new(vault: Vault, data: VaultState) -> Arc<Store> {
         Arc::new(Store {
-            vault: Mutex::new((vault, 0)),
+            vault: Arc::new(Mutex::new(vault)),
             data: Mutex::new(data),
-            version: AtomicU64::new(0),
-            alive: AtomicBool::new(true),
+            writer: Default::default(),
+            cancel: watch::channel(false).0,
         })
     }
 
-    /// Apply `f` to a copy of the state; if it reports a change, commit and persist it.
-    async fn update(
-        self: &Arc<Self>,
-        f: impl FnOnce(&mut VaultState) -> Result<bool>,
-    ) -> Result<()> {
-        let (version, snapshot) = {
-            let mut data = self.data.lock().unwrap();
-            let mut next = data.clone();
-            if !f(&mut next)? {
-                return Ok(());
-            }
-            *data = next.clone();
-            (self.version.fetch_add(1, SeqCst) + 1, next)
-        };
-        let s = self.clone();
-        blocking(move || {
-            let mut v = s.vault.lock().unwrap();
-            if !s.alive.load(SeqCst) {
-                return Err(locked());
-            }
-            if version > v.1 {
-                v.0.save(&snapshot)?;
-                v.1 = version;
-            }
-            Ok(())
-        })
-        .await
+    fn closed(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
+    /// Apply `f` to a copy of the state; if it reports a change, write it, then commit it.
+    async fn update(&self, f: impl FnOnce(&mut VaultState) -> Result<bool>) -> Result<()> {
+        let _w = self.writer.lock().await;
+        if self.closed() {
+            return Err(locked());
+        }
+        let mut next = self.read(Clone::clone);
+        if !f(&mut next)? {
+            return Ok(());
+        }
+        let (vault, snapshot) = (self.vault.clone(), next.clone());
+        blocking(move || vault.lock().unwrap().save(&snapshot)).await?;
+        *self.data.lock().unwrap() = next;
+        Ok(())
     }
 
     fn read<T>(&self, f: impl FnOnce(&VaultState) -> T) -> T {
         f(&self.data.lock().unwrap())
     }
 
-    /// Stop all writes (waits for one in progress).
-    async fn close(self: Arc<Self>) {
-        let _ = blocking(move || {
-            let _fence = self.vault.lock().unwrap();
-            self.alive.store(false, SeqCst);
-            Ok(())
-        })
-        .await;
+    /// Run `f` unless/until this unlocked state is closed.
+    async fn guard<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut cancel = self.cancel.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|c| *c) => Err(locked()),
+            r = f => r,
+        }
+    }
+
+    /// Cancel everything started under this state; returns once no write is in progress, and
+    /// none can follow.
+    async fn close(&self) {
+        self.cancel.send_replace(true);
+        let _w = self.writer.lock().await;
     }
 }
 
@@ -412,7 +412,7 @@ impl Online {
     }
 
     fn emit(&self, ev: Event) {
-        if !*self.closed.borrow() {
+        if !*self.closed.borrow() && !self.store.closed() {
             let _ = self.events.send(ev);
         }
     }
@@ -423,7 +423,7 @@ impl Online {
         tokio::select! {
             biased;
             _ = closed.wait_for(|c| *c) => Err(locked()),
-            r = f => r,
+            r = self.store.guard(f) => r,
         }
     }
 
@@ -713,7 +713,7 @@ impl Online {
                 }
             };
             if !targets.is_empty() {
-                for m in self.changed(&conv, u, &targets).await? {
+                for m in self.changed(&conv, &boxed, &targets).await? {
                     self.emit(Event::NewMessage(id.clone(), m));
                 }
             }
@@ -729,27 +729,34 @@ impl Online {
     async fn changed(
         &self,
         conv: &Conversation,
-        pushed: Unboxed,
+        pushed: &Value,
         targets: &[u64],
     ) -> Result<Vec<ChatMessage>> {
+        // Page back until the oldest target is included, so every supersede since then (edits,
+        // reactions, deletes) is applied, and the whole batch goes through one check_thread.
         let rpc = self.rpc().await?;
-        let (boxed, _) = chat::get_thread(&rpc, &conv.id, THREAD_PAGE, None).await?;
+        let oldest = targets.iter().copied().min().unwrap_or(0);
+        let msg_id = |b: &Value| {
+            crate::msgpack::get(b, "serverHeader")
+                .and_then(|h| crate::msgpack::get(h, "messageID"))
+                .and_then(Value::as_u64)
+        };
+        let (mut boxed, mut next) = (Vec::new(), None);
+        for _ in 0..HISTORY_PAGES {
+            let (page, n) = chat::get_thread(&rpc, &conv.id, 100, next.as_deref()).await?;
+            let done = page.is_empty() || page.iter().filter_map(msg_id).any(|id| id <= oldest);
+            boxed.extend(page);
+            match n {
+                Some(n) if !done => next = Some(n),
+                _ => break,
+            }
+        }
+        if let Some(p) = msg_id(pushed)
+            && !boxed.iter().any(|b| msg_id(b) == Some(p))
+        {
+            boxed.push(pushed.clone());
+        }
         let mut all = self.unbox(conv, &boxed).await?;
-        let have: BTreeSet<u64> = all.items.iter().map(|i| i.id).collect();
-        let missing: Vec<u64> = targets
-            .iter()
-            .copied()
-            .filter(|t| !have.contains(t))
-            .collect();
-        if !missing.is_empty() {
-            let older = chat::get_messages(&rpc, &conv.id, &missing)
-                .await
-                .unwrap_or_default();
-            all.extend(self.unbox(conv, &older).await?);
-        }
-        if !pushed.items.iter().all(|i| have.contains(&i.id)) {
-            all.extend(pushed);
-        }
         all.items.sort_by_key(|i| i.id);
         let shown = all.render(&all.items);
         Ok(targets
@@ -852,14 +859,6 @@ impl Unboxed {
             .map(to_chat_message)
             .collect()
     }
-
-    fn extend(&mut self, other: Unboxed) {
-        self.items.extend(other.items);
-        self.users.extend(other.users);
-        if other.team.latest_generation() > self.team.latest_generation() {
-            self.team = other.team;
-        }
-    }
 }
 
 fn to_chat_message(s: chat::Shown) -> ChatMessage {
@@ -951,10 +950,10 @@ enum Lock {
 /// Stop a replaced state: close its session and fence its vault writes.
 async fn retire(old: Lock) {
     if let Lock::Unlocked { store, session } = old {
+        store.close().await;
         if let Some(o) = session.get() {
             o.close();
         }
-        store.close().await;
     }
 }
 
@@ -1061,11 +1060,12 @@ impl Client {
     /// Log in with a paper key and remember the device in the vault.
     pub async fn login(&self, username: &str, paper_key: &str) -> Result<Account> {
         let (store, _, epoch) = self.current().await?;
-        let o = timed(
-            "login",
-            start(self.events.clone(), store.clone(), username, paper_key),
-        )
-        .await?;
+        let o = store
+            .guard(timed(
+                "login",
+                start(self.events.clone(), store.clone(), username, paper_key),
+            ))
+            .await?;
         let commit = async {
             let mut st = self.shared.state.lock().await;
             if self.epoch() != epoch {
@@ -1115,14 +1115,14 @@ impl Client {
         }
         let o = cell
             .get_or_try_init(|| {
-                timed(
+                store.guard(timed(
                     "login",
-                    start(self.events.clone(), store, &username, &phrase),
-                )
+                    start(self.events.clone(), store.clone(), &username, &phrase),
+                ))
             })
             .await?
             .clone();
-        if self.epoch() != epoch {
+        if self.epoch() != epoch || store.closed() {
             o.close();
             return Err(locked());
         }
@@ -1136,23 +1136,21 @@ impl Client {
         let _ = self.events.send(Event::Connection(ConnState::Offline));
     }
 
+    /// Re-encrypt the vault under a new password. Advances the lifecycle epoch, so a pending
+    /// `unlock` (with the old key) cannot be installed afterwards.
     pub async fn change_password(&self, new_password: &str) -> Result<()> {
-        let (store, _, _) = self.current().await?;
+        let st = self.shared.state.lock().await;
+        let Lock::Unlocked { store, .. } = &*st else {
+            return Err(locked());
+        };
+        let _w = store.writer.lock().await;
+        if store.closed() {
+            return Err(locked());
+        }
+        self.shared.epoch.fetch_add(1, SeqCst);
+        let (vault, data) = (store.vault.clone(), store.read(Clone::clone));
         let pw = Zeroizing::new(new_password.to_string());
-        blocking(move || {
-            let mut v = store.vault.lock().unwrap();
-            if !store.alive.load(SeqCst) {
-                return Err(locked());
-            }
-            let (data, version) = {
-                let d = store.data.lock().unwrap();
-                (d.clone(), store.version.load(SeqCst))
-            };
-            v.0.change_password(&pw, &data)?;
-            v.1 = v.1.max(version);
-            Ok(())
-        })
-        .await
+        blocking(move || vault.lock().unwrap().change_password(&pw, &data)).await
     }
 
     /// Log out: lock, then delete the vault once no write can follow.
@@ -1274,7 +1272,20 @@ mod tests {
             })
             .await
             .unwrap();
-        store.clone().close().await;
+        // A failed write commits nothing: the same change is attempted (and written) again.
+        let set_c = |d: &mut VaultState| {
+            let changed = d.username != "c";
+            d.username = "c".into();
+            Ok(changed)
+        };
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        assert!(store.update(set_c).await.is_err());
+        assert_eq!(store.read(|d| d.username.clone()), "a");
+        std::fs::remove_file(&dir).unwrap();
+        store.update(set_c).await.unwrap();
+        assert_eq!(Vault::open(&path, "password1").unwrap().1.username, "c");
+        store.close().await;
         assert!(
             store
                 .update(|d| {
@@ -1285,7 +1296,7 @@ mod tests {
                 .is_err()
         );
         let (_, data) = Vault::open(&path, "password1").unwrap();
-        assert_eq!(data.username, "a");
+        assert_eq!(data.username, "c");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
