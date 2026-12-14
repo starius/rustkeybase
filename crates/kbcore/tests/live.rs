@@ -43,3 +43,87 @@ async fn login_paper_key() {
         "fiction stomach horror rather gown satisfy liberty tackle obvious couch absurd bike agree";
     assert!(kbcore::client::login_paper_key(&user, wrong).await.is_err());
 }
+
+/// The GUI façade end to end: vault, login, inbox, thread, send (+ retry), push, lock/unlock.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn client_facade() {
+    use kbcore::client::{Client, Event, MsgBody, VaultPresence, Verification};
+    let (Ok(user), Ok(phrase)) = (std::env::var("KB_USER"), std::env::var("KB_PAPERKEY")) else {
+        eprintln!("KB_USER/KB_PAPERKEY not set, skipping");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("kbcore-live-{}", std::process::id()));
+    let c = Client::new(dir.join("vault.bin"));
+    assert_eq!(c.vault_state(), VaultPresence::Missing);
+    c.create_vault("correct horse").await.unwrap();
+    c.login(&user, &phrase).await.unwrap();
+    let mut events = c.subscribe();
+
+    let inbox = c.inbox().await.unwrap();
+    for s in &inbox {
+        eprintln!("{s:?}");
+        assert_eq!(s.error, None);
+    }
+    let conv = inbox
+        .iter()
+        .find(|s| !s.is_team)
+        .expect("a 1:1 conversation");
+    let thread = c.thread(&conv.id).await.unwrap();
+    assert!(
+        thread
+            .iter()
+            .any(|m| m.verification == Verification::Verified)
+    );
+
+    let outbox: [u8; 16] = rand_bytes();
+    let text = format!("façade live test {}", hex::encode(&outbox[..4]));
+    let sent = c.send(&conv.id, outbox, &text).await.unwrap();
+    assert_eq!(sent.body, MsgBody::Text(text.clone()));
+    assert_eq!(c.send(&conv.id, outbox, &text).await.unwrap().id, sent.id);
+    c.mark_read(&conv.id, sent.id).await.unwrap();
+
+    // Our own message comes back as a push.
+    let pushed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Event::NewMessage(id, m) = events.recv().await.unwrap()
+                && id == conv.id
+                && m.id == sent.id
+            {
+                return m;
+            }
+        }
+    })
+    .await
+    .expect("push of the sent message");
+    assert_eq!(pushed.body, MsgBody::Text(text));
+
+    // Lock, unlock (session restarts lazily from the vault), change password.
+    c.lock().await;
+    assert!(c.thread(&conv.id).await.is_err());
+    assert!(c.unlock("wrong").await.is_err());
+    assert_eq!(
+        c.unlock("correct horse").await.unwrap().unwrap().username,
+        user
+    );
+    assert!(
+        c.thread(&conv.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.id == sent.id)
+    );
+    c.change_password("battery staple").await.unwrap();
+    c.lock().await;
+    assert!(c.unlock("correct horse").await.is_err());
+    c.unlock("battery staple").await.unwrap();
+    c.logout().await.unwrap();
+    assert_eq!(c.vault_state(), VaultPresence::Missing);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn rand_bytes() -> [u8; 16] {
+    let mut b = [0; 16];
+    getrandom::fill(&mut b).unwrap();
+    b
+}

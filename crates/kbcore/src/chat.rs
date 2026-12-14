@@ -1123,6 +1123,8 @@ pub struct Shown {
     pub device: String,
     /// Text to show, or the unboxing error.
     pub text: std::result::Result<String, String>,
+    /// `text` is a bracketed description (join, attachment, ...), not a user's text.
+    pub placeholder: bool,
     pub edited: bool,
     /// emoji -> usernames.
     pub reactions: BTreeMap<String, Vec<String>>,
@@ -1211,6 +1213,7 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
             ctime: it.ctime,
             sender: m.map_or(String::new(), |m| m.sender_name.clone()),
             device: m.map_or(String::new(), |m| m.device_name.clone()),
+            placeholder: m.is_some_and(|m| !matches!(m.body, Body::Text { .. })),
             text,
             edited: false,
             reactions: BTreeMap::new(),

@@ -443,11 +443,12 @@ pub async fn load(
     if let Some((u, _)) = me {
         loaded.insert(u.uid.clone(), u.clone());
     }
-    for uid in needed_uids(&raw)? {
-        if !loaded.contains_key(&uid) {
-            loaded.insert(uid.clone(), users.user(&uid).await?);
-        }
-    }
+    let need: Vec<String> = needed_uids(&raw)?
+        .into_iter()
+        .filter(|u| !loaded.contains_key(u))
+        .collect();
+    let got = futures_util::future::try_join_all(need.iter().map(|uid| users.user(uid))).await?;
+    loaded.extend(got.into_iter().map(|u| (u.uid.clone(), u)));
     let mut team = verify_team(&raw, id, public, &loaded)?;
     if let Some((u, puks)) = me
         && team
