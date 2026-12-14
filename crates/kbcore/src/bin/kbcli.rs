@@ -5,6 +5,9 @@
 //!   kbcli team <name | a,b>     load and verify a team (implicit if it has a comma), derive its chat key
 //!   kbcli inbox                 list chat conversations (verified names)
 //!   kbcli read <conv> [n]       decrypt and verify the newest n messages (conv: id prefix or name)
+//!   kbcli send <conv> <text> [outbox hex]  send a text message (same outbox id = retry)
+//!   kbcli mark-read <conv>      mark everything read
+//!   kbcli watch                 print pushed messages (reconnects on its own)
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
 
 use kbcore::api::Api;
@@ -212,6 +215,20 @@ impl Chat {
     }
 }
 
+impl Chat {
+    async fn find(&mut self, want: &str) -> Result<chat::Conversation, String> {
+        let convs = chat::get_inbox(&self.rpc)
+            .await
+            .map_err(|e| e.to_string())?;
+        for conv in convs {
+            if conv.id_hex().starts_with(want) || self.name(&conv).await == want {
+                return Ok(conv);
+            }
+        }
+        Err("no such conversation".into())
+    }
+}
+
 fn fmt_time(ms: i64) -> String {
     let s = ms / 1000;
     let (days, rem) = (s.div_euclid(86400), s.rem_euclid(86400));
@@ -323,15 +340,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             let want = args.get(1).ok_or("usage: kbcli read <conv id prefix | name>")?;
             let num: u32 = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(50);
             let mut c = Chat::connect().await?;
-            let convs = chat::get_inbox(&c.rpc).await.map_err(|e| e.to_string())?;
-            let mut found = None;
-            for conv in convs {
-                if conv.id_hex().starts_with(want.as_str()) || c.name(&conv).await == *want {
-                    found = Some(conv);
-                    break;
-                }
-            }
-            let conv = found.ok_or("no such conversation")?;
+            let conv = c.find(want).await?;
             println!("conversation {} {}", conv.id_hex(), c.name(&conv).await);
             let (boxed, _) = chat::get_thread(&c.rpc, &conv.id, num, None).await.map_err(|e| e.to_string())?;
             let items = c.unbox_all(&conv, &boxed).await?;
@@ -349,6 +358,75 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("send") => {
+            // kbcli send <conv> <text> [outbox-id-hex]: reusing an outbox id is a retry.
+            let (Some(want), Some(text)) = (args.get(1), args.get(2)) else {
+                return Err("usage: kbcli send <conv> <text> [outbox id hex]".into());
+            };
+            let outbox = match args.get(3) {
+                Some(h) => hex::decode(h).map_err(|e| e.to_string())?,
+                None => kbcore::crypto::random_bytes::<16>().to_vec(),
+            };
+            let mut c = Chat::connect().await?;
+            let conv = c.find(want).await?;
+            let (page, _) = chat::get_thread(&c.rpc, &conv.id, 50, None).await.map_err(|e| e.to_string())?;
+            let recent = c.unbox_all(&conv, &page).await?;
+            let cx = chat::SendCtx {
+                conv: &conv,
+                team: c.teams.get(&hex::encode(&conv.tlfid)),
+                me: &c.li.user,
+                device_id: &c.li.device_id,
+                signer: &c.li.paper.sig,
+                users: &c.users,
+            };
+            let item = chat::send(&c.rpc, &c.li.api, &cx, &recent, &outbox, chat::MT_TEXT, chat::text_body(text))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("sent message #{} (outbox id {})", item.id, hex::encode(&outbox));
+            Ok(())
+        }
+        Some("mark-read") => {
+            let want = args.get(1).ok_or("usage: kbcli mark-read <conv>")?;
+            let mut c = Chat::connect().await?;
+            let conv = c.find(want).await?;
+            chat::mark_as_read(&c.rpc, &conv.id, conv.max_msgid).await.map_err(|e| e.to_string())?;
+            println!("marked read up to #{}", conv.max_msgid);
+            Ok(())
+        }
+        Some("watch") => {
+            // Print pushed new messages until interrupted; reconnects on its own.
+            let mut c = Chat::connect().await?;
+            let session = c.li.api.session().ok_or("no session")?.clone();
+            let (conn, mut events) = kbcore::conn::ChatConn::spawn(session);
+            let mut convs: HashMap<Vec<u8>, chat::Conversation> = HashMap::new();
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    kbcore::conn::ConnEvent::State(s) => eprintln!("[connection: {s:?}]"),
+                    kbcore::conn::ConnEvent::Activity(chat::Activity::ConvChanged { conv_id, action }) => {
+                        println!("[{action} in {}]", &hex::encode(&conv_id)[..16]);
+                    }
+                    kbcore::conn::ConnEvent::Activity(chat::Activity::NewMessage { conv_id, boxed }) => {
+                        if !convs.contains_key(&conv_id) {
+                            let rpc = conn.rpc(std::time::Duration::from_secs(30)).await.map_err(|e| e.to_string())?;
+                            for conv in chat::get_inbox(&rpc).await.map_err(|e| e.to_string())? {
+                                convs.insert(conv.id.clone(), conv);
+                            }
+                        }
+                        let Some(conv) = convs.get(&conv_id).cloned() else { continue };
+                        let name = c.name(&conv).await;
+                        let items = c.unbox_all(&conv, std::slice::from_ref(&boxed)).await?;
+                        for it in items {
+                            let text = match &it.msg {
+                                Ok(m) => format!("{} [{}]: {:?}", m.sender_name, m.device_name, m.body),
+                                Err(e) => format!("<unable to decrypt: {e}>"),
+                            };
+                            println!("{name} #{} {} {text}", it.id, fmt_time(it.ctime));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         Some("user") => {
             let name = args.get(1).ok_or("usage: kbcli user <name>")?;
             let api = Api::new().map_err(|e| e.to_string())?;
@@ -360,7 +438,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send <conv> <text> | watch | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }

@@ -443,6 +443,8 @@ pub struct Message {
     pub header_hash: [u8; 32],
     pub body_hash: Option<[u8; 32]>,
     pub prev: Vec<(u64, [u8; 32])>,
+    /// Client-chosen outbox id (signed), used to recognise our own retried sends.
+    pub outbox_id: Vec<u8>,
 }
 
 /// A thread entry: a verified message or the reason it could not be unboxed.
@@ -657,6 +659,7 @@ fn unbox_inner(
         body,
         header_hash,
         body_hash,
+        outbox_id: bytes(hv, "outboxID"),
         prev: list(hv, "prev")
             .iter()
             .map(|p| {
@@ -749,6 +752,335 @@ pub fn check_thread(items: &mut [Item]) {
             it.msg =
                 Err("inconsistent with the rest of the thread (replay or forked history)".into());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sending (BoxMessage / boxV2orV3orV4, chat/sender.go Prepare)
+
+pub const SC_CHAT_DUPLICATE_MESSAGE: i64 = 2515;
+
+/// `{seqno, hash}` of the current Merkle root (`merkle/root`; receivers only require it present).
+pub async fn merkle_root(api: &crate::api::Api) -> Result<Value> {
+    let r = api
+        .get_json(
+            "merkle/root",
+            &[],
+            crate::api::Auth::Optional,
+            &[crate::api::SC_OK],
+        )
+        .await?;
+    let seqno = r["seqno"]
+        .as_i64()
+        .ok_or_else(|| chat_err("merkle root without seqno"))?;
+    let hash = hex::decode(r["hash"].as_str().unwrap_or("")).map_err(chat_err)?;
+    if hash.len() != 64 {
+        return Err(chat_err("bad merkle root hash"));
+    }
+    Ok(msgpack::map([
+        ("seqno", Value::from(seqno)),
+        ("hash", msgpack::bin(hash)),
+    ]))
+}
+
+/// Prev pointers for a new message (`CheckPrevPointersAndGetUnpreved`): every valid message in the
+/// window that no other message in the window points to, with our locally computed header hash.
+pub fn unpreved(items: &[Item]) -> Vec<(u64, [u8; 32])> {
+    let valid: Vec<&Message> = items.iter().filter_map(|i| i.msg.as_ref().ok()).collect();
+    let pointed: BTreeSet<u64> = valid
+        .iter()
+        .flat_map(|m| m.prev.iter().map(|p| p.0))
+        .collect();
+    let mut out: Vec<_> = valid
+        .iter()
+        .filter(|m| !pointed.contains(&m.id))
+        .map(|m| (m.id, m.header_hash))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Everything about us and the conversation that goes into an outgoing header.
+pub struct Outgoing<'a> {
+    pub conv: &'a Conversation,
+    /// Canonical TLF name: the team name, or the implicit team's display name.
+    pub tlf_name: &'a str,
+    pub sender_uid: &'a str,
+    pub sender_device: &'a str,
+    pub signer: &'a SigningKey,
+    /// Base key (team CHAT key at `generation`, or zero for public).
+    pub key: &'a [u8; 32],
+    pub generation: u32,
+    pub prev: &'a [(u64, [u8; 32])],
+    pub merkle_root: &'a Value,
+    pub outbox_id: &'a [u8],
+    /// Highest message id we know of (outboxInfo.prev).
+    pub max_msgid: u64,
+}
+
+pub fn text_body(text: &str) -> Value {
+    msgpack::map([
+        ("messageType", Value::from(MT_TEXT)),
+        ("text", msgpack::map([("body", Value::from(text))])),
+    ])
+}
+
+/// Box a non-exploding message as MBv2 (serverHeader omitted, ready for `postRemote`).
+pub fn box_message(o: &Outgoing, typ: i64, body: Value) -> Result<Value> {
+    if int(&body, "messageType") != typ {
+        return Err(chat_err("body type does not match the message type"));
+    }
+    let key = derive_symmetric_key(o.key, HEADER_KEY_REASON);
+    let bp = msgpack::encode(&msgpack::map([
+        ("version", Value::from(1)),
+        ("v1", msgpack::map([("messageBody", body)])),
+    ]));
+    let bn: [u8; 24] = crate::crypto::random_bytes();
+    let bc = msgpack::map([
+        ("v", Value::from(1)),
+        (
+            "e",
+            msgpack::bin(crate::crypto::secretbox_seal(&key, &bn, &bp)),
+        ),
+        ("n", msgpack::bin(bn.to_vec())),
+    ]);
+    let body_hash = sealed_hash(&bc, 24)?;
+    let prev = if o.prev.is_empty() {
+        Value::Nil
+    } else {
+        Value::Array(
+            o.prev
+                .iter()
+                .map(|(id, h)| {
+                    msgpack::map([("id", Value::from(*id)), ("hash", msgpack::bin(h.to_vec()))])
+                })
+                .collect(),
+        )
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let common = vec![
+        (
+            "conv",
+            msgpack::map([
+                ("tlfid", msgpack::bin(o.conv.tlfid.clone())),
+                ("topicType", Value::from(o.conv.topic_type)),
+                ("topicID", msgpack::bin(o.conv.topic_id.clone())),
+            ]),
+        ),
+        ("tlfName", Value::from(o.tlf_name)),
+        ("tlfPublic", Value::from(o.conv.public())),
+        ("messageType", Value::from(typ)),
+        ("prev", prev),
+        (
+            "sender",
+            msgpack::bin(hex::decode(o.sender_uid).map_err(chat_err)?),
+        ),
+        (
+            "senderDevice",
+            msgpack::bin(hex::decode(o.sender_device).map_err(chat_err)?),
+        ),
+        ("kbfsCryptKeysUsed", Value::from(false)),
+        ("merkleRoot", o.merkle_root.clone()),
+        ("outboxID", msgpack::bin(o.outbox_id.to_vec())),
+        (
+            "outboxInfo",
+            msgpack::map([
+                ("prev", Value::from(o.max_msgid.max(1))),
+                ("composeTime", Value::from(now)),
+            ]),
+        ),
+    ];
+    let mut hv = common.clone();
+    hv.push(("bodyHash", msgpack::bin(body_hash.to_vec())));
+    let hp = msgpack::encode(&msgpack::map([
+        ("version", Value::from(1)),
+        ("v1", msgpack::map(hv)),
+    ]));
+    let hn: [u8; 16] = crate::crypto::random_bytes();
+    let he = signencrypt_seal(&hp, &key, o.signer, SIGNENCRYPT_PREFIX, &hn);
+    let mut ch = common;
+    ch.extend([
+        ("supersedes", Value::from(0)),
+        ("deletes", Value::Nil),
+        ("pm", Value::Nil),
+    ]);
+    Ok(msgpack::map([
+        ("version", Value::from(2)),
+        ("clientHeader", msgpack::map(ch)),
+        (
+            "headerCiphertext",
+            msgpack::map([
+                ("v", Value::from(1)),
+                ("e", msgpack::bin(he)),
+                ("n", msgpack::bin(hn.to_vec())),
+            ]),
+        ),
+        ("bodyCiphertext", bc),
+        (
+            "verifyKey",
+            msgpack::bin(o.signer.kid().as_bytes().to_vec()),
+        ),
+        ("keyGeneration", Value::from(o.generation)),
+    ]))
+}
+
+/// `postRemote`; returns the boxed message with the server header filled in (ready to unbox).
+pub async fn post(rpc: &Rpc, conv_id: &[u8], mut boxed: Value) -> Result<Value> {
+    let arg = msgpack::map([
+        ("conversationID", msgpack::bin(conv_id.to_vec())),
+        ("messageBoxed", boxed.clone()),
+        ("atMentions", Value::Nil),
+        ("channelMention", Value::from(0)),
+    ]);
+    let res = rpc
+        .call("chat.1.remote.postRemote", arg, CALL_TIMEOUT)
+        .await?;
+    let sh = field(&res, "msgHeader").ok_or_else(|| chat_err("postRemote without msgHeader"))?;
+    if let Value::Map(m) = &mut boxed {
+        m.push(("serverHeader".into(), sh.clone()));
+    }
+    Ok(boxed)
+}
+
+/// `markAsRead` up to `msg_id`.
+pub async fn mark_as_read(rpc: &Rpc, conv_id: &[u8], msg_id: u64) -> Result<()> {
+    let arg = msgpack::map([
+        ("conversationID", msgpack::bin(conv_id.to_vec())),
+        ("msgID", Value::from(msg_id)),
+        ("forceUnread", Value::from(false)),
+    ]);
+    rpc.call("chat.1.remote.markAsRead", arg, CALL_TIMEOUT)
+        .await
+        .map(drop)
+}
+
+/// Who sends, into what.
+pub struct SendCtx<'a> {
+    pub conv: &'a Conversation,
+    /// The conversation's verified team (`None` for public conversations).
+    pub team: Option<&'a Team>,
+    pub me: &'a User,
+    pub device_id: &'a str,
+    pub signer: &'a SigningKey,
+    /// Verified users for unboxing (must include `me`).
+    pub users: &'a HashMap<String, User>,
+}
+
+/// Prepare, box and post a message. `recent` is the unboxed newest page of the thread (prev
+/// pointers). Posting again with the same `outbox_id` is a retry: on the server's duplicate
+/// error the already posted message is looked up and returned instead.
+pub async fn send(
+    rpc: &Rpc,
+    api: &crate::api::Api,
+    cx: &SendCtx<'_>,
+    recent: &[Item],
+    outbox_id: &[u8],
+    typ: i64,
+    body: Value,
+) -> Result<Item> {
+    let (keys, key, generation, tlf_name) = match cx.team {
+        Some(t) => {
+            let g = t.latest_generation();
+            let name = if t.implicit {
+                t.implicit_display_name()?
+            } else {
+                t.name.clone()
+            };
+            (Keys::Team(t), *t.chat_key(g)?, g, name)
+        }
+        None if cx.conv.public() => {
+            return Err(chat_err("sending to public conversations is not supported"));
+        }
+        None => return Err(chat_err("no team for a private conversation")),
+    };
+    // Our own earlier attempt with this outbox id may already be in the thread.
+    let ours = |items: &[Item]| {
+        items
+            .iter()
+            .find(|i| {
+                i.msg
+                    .as_ref()
+                    .is_ok_and(|m| m.outbox_id == outbox_id && m.sender_uid == cx.me.uid)
+            })
+            .cloned()
+    };
+    if let Some(done) = ours(recent) {
+        return Ok(done);
+    }
+    let root = merkle_root(api).await?;
+    let prev = unpreved(recent);
+    let max_msgid = recent
+        .iter()
+        .map(|i| i.id)
+        .max()
+        .unwrap_or(cx.conv.max_msgid);
+    let o = Outgoing {
+        conv: cx.conv,
+        tlf_name: &tlf_name,
+        sender_uid: &cx.me.uid,
+        sender_device: cx.device_id,
+        signer: cx.signer,
+        key: &key,
+        generation,
+        prev: &prev,
+        merkle_root: &root,
+        outbox_id,
+        max_msgid,
+    };
+    let boxed = box_message(&o, typ, body)?;
+    match post(rpc, &cx.conv.id, boxed).await {
+        Ok(posted) => {
+            let item = unbox(&posted, cx.conv, &keys, cx.users);
+            item.msg.as_ref().map_err(chat_err)?;
+            Ok(item)
+        }
+        Err(Error::Api { status, .. }) if status.code == SC_CHAT_DUPLICATE_MESSAGE => {
+            let (page, _) = get_thread(rpc, &cx.conv.id, 50, None).await?;
+            let items: Vec<Item> = page
+                .iter()
+                .map(|b| unbox(b, cx.conv, &keys, cx.users))
+                .collect();
+            ours(&items).ok_or_else(|| {
+                chat_err("duplicate outbox id, but the earlier message was not found")
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pushes (chat/push.go)
+
+/// A `chat.activity` update we act on.
+#[derive(Clone, Debug)]
+pub enum Activity {
+    /// A new message (boxed, with server header) in a conversation.
+    NewMessage { conv_id: Vec<u8>, boxed: Value },
+    /// Read marker, status, new conversation, ...: refetch the conversation.
+    ConvChanged { conv_id: Vec<u8>, action: String },
+}
+
+/// Decode a pushed `gregor.1.outgoing.broadcastMessage` into chat activity, if it is any.
+pub fn parse_push(p: &crate::rpc::Push) -> Option<Activity> {
+    if p.method != "gregor.1.outgoing.broadcastMessage" {
+        return None;
+    }
+    let oobm = field(&p.arg, "m").and_then(|m| field(m, "oobm"))?;
+    if string(oobm, "system") != "chat.activity" {
+        return None;
+    }
+    let body = msgpack::decode(&bytes(oobm, "body")).ok()?;
+    let action = string(&body, "Action");
+    let conv_id = bytes(&body, "convID");
+    match action.as_str() {
+        "newMessage" => Some(Activity::NewMessage {
+            conv_id,
+            boxed: field(&body, "message")?.clone(),
+        }),
+        _ if !conv_id.is_empty() => Some(Activity::ConvChanged { conv_id, action }),
+        _ => None,
     }
 }
 
@@ -1343,6 +1675,59 @@ mod tests {
         items.push(unbox(&replay, &f.conv, &Keys::Public, &users));
         check_thread(&mut items);
         assert!(items.last().unwrap().msg.is_err());
+    }
+
+    #[test]
+    fn box_then_unbox_and_prev_pointers() {
+        let f = fixture();
+        let u = f.users.values().next().unwrap();
+        let first = unbox(
+            &boxed(&f, 1, text("one"), MT_TEXT),
+            &f.conv,
+            &Keys::Public,
+            &f.users,
+        );
+        let prev = unpreved(std::slice::from_ref(&first));
+        assert_eq!(prev, vec![(1, first.msg.as_ref().unwrap().header_hash)]);
+        let root = msgpack::map([
+            ("seqno", Value::from(9)),
+            ("hash", msgpack::bin(vec![3; 64])),
+        ]);
+        let o = Outgoing {
+            conv: &f.conv,
+            tlf_name: "alice",
+            sender_uid: &u.uid,
+            sender_device: u.devices.keys().next().unwrap(),
+            signer: &f.signer,
+            key: &[0; 32],
+            generation: 1,
+            prev: &prev,
+            merkle_root: &root,
+            outbox_id: &[7; 16],
+            max_msgid: 1,
+        };
+        let mut b = box_message(&o, MT_TEXT, text_body("two")).unwrap();
+        assert!(box_message(&o, MT_EDIT, text_body("x")).is_err());
+        if let Value::Map(m) = &mut b {
+            m.push((
+                "serverHeader".into(),
+                msgpack::map([("messageID", Value::from(2)), ("ctime", Value::from(1))]),
+            ));
+        }
+        let second = unbox(&b, &f.conv, &Keys::Public, &f.users);
+        let m = second.msg.clone().unwrap();
+        assert_eq!(
+            m.body,
+            Body::Text {
+                body: "two".into(),
+                reply_to: None
+            }
+        );
+        assert_eq!((m.prev.clone(), m.outbox_id.clone()), (prev, vec![7; 16]));
+        let mut items = vec![first, second];
+        check_thread(&mut items);
+        assert!(items.iter().all(|i| i.msg.is_ok()));
+        assert_eq!(unpreved(&items), vec![(2, m.header_hash)]);
     }
 
     #[test]
