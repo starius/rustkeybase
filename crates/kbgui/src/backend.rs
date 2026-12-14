@@ -83,6 +83,8 @@ pub struct ConvSummary {
     pub channel: Option<String>,
     /// Participants (including self) for 1:1 / group chats.
     pub participants: Vec<String>,
+    /// Set when the conversation could not be verified/loaded; it is still listed.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +111,8 @@ pub struct ChatMessage {
     pub body: Body,
     pub edited: bool,
     pub verification: Verification,
+    /// Emoji -> usernames who reacted (read-only in v1).
+    pub reactions: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +129,8 @@ pub enum Event {
     /// Inbox metadata changed (new conversation, snippet, unread state).
     ConvUpdated(ConvSummary),
     Connection(Connection),
+    /// Events were lost (the receiver lagged): refetch the inbox and threads.
+    Resync,
 }
 
 pub trait Backend: Send + Sync + 'static {

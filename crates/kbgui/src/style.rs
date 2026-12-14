@@ -27,6 +27,7 @@ pub enum Icon {
     Search = 0xe958,
     Exclamation = 0xe91c,
     Lock = 0xe93a,
+    Info = 0xe936,
     Close = 0xe912,
 }
 
@@ -48,6 +49,7 @@ pub struct Pal {
     pub blue: Color,
     pub blue_dark: Color,
     pub blue_lighter: Color,
+    pub blue_lighter_20: Color,
     pub blue_grey: Color,
     pub blue_grey_dark: Color,
     pub red: Color,
@@ -78,6 +80,7 @@ impl Pal {
             blue: color!(0x4C8EFF),
             blue_dark: color!(0x3663EA),
             blue_lighter: if dark { color!(0x4C8EFF) } else { color!(0xA8CCFF) },
+            blue_lighter_20: Color::from_rgba8(168, 204, 255, 0.2),
             blue_grey: if dark { color!(0x202020) } else { color!(0xF2F4F7) },
             blue_grey_dark: if dark { Color::from_rgba8(24, 45, 110, 0.5) } else { color!(0xE0E8F6) },
             red: color!(0xFF4D61),
@@ -100,7 +103,7 @@ impl Pal {
             color!(0x8852FF),
             color!(0xFF6F21),
             color!(0xFF4D61),
-            color!(0x3663EA),
+            color!(0x6D3FD1),
             color!(0x189E7A),
             color!(0xFFB800),
         ];

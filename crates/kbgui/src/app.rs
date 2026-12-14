@@ -26,6 +26,9 @@ pub struct Form {
     pub busy: bool,
     /// Show the secret field (b) in clear text.
     pub reveal: bool,
+    /// Unlock screen only: the backend failed to lock; unlocking stays
+    /// disabled and the button retries locking.
+    pub lock_failed: bool,
 }
 
 #[derive(Debug)]
@@ -90,6 +93,7 @@ pub struct App {
     pub drafts: HashMap<ConvId, text_editor::Content>,
     pub connection: Connection,
     pub banner: Option<String>,
+    pub about: bool,
     session: Option<Session>,
     generation: u64,
 }
@@ -126,6 +130,7 @@ pub enum Msg {
     Send,
     Resend(ConvId, OutboxId),
     ToggleTheme,
+    ToggleAbout,
     Lock,
     DismissBanner,
     /// Tab pressed (true with Shift).
@@ -149,6 +154,7 @@ impl App {
             drafts: HashMap::new(),
             connection: Connection::Connecting,
             banner: None,
+            about: false,
             session: None,
             generation: 0,
         };
@@ -310,6 +316,7 @@ impl App {
             Msg::LockDone(r) => {
                 if let Screen::Unlock(f) = &mut self.screen {
                     f.busy = false;
+                    f.lock_failed = r.is_err();
                     f.error = r.err().map(|e| format!("Locking failed: {e}"));
                 }
                 return operation::focus(FIRST_FIELD);
@@ -319,7 +326,14 @@ impl App {
                     return self.on_data(d);
                 }
             }
-            Msg::RetryInbox => return self.load_inbox(),
+            Msg::RetryInbox => {
+                self.threads.clear();
+                let mut tasks = vec![self.load_inbox()];
+                if let Some(id) = self.selected.clone() {
+                    tasks.push(self.load_thread(id));
+                }
+                return Task::batch(tasks);
+            }
             Msg::Filter(s) => self.filter = s,
             Msg::Select(id) => {
                 if self.selected.as_ref() == Some(&id) {
@@ -328,6 +342,9 @@ impl App {
                 self.selected = Some(id.clone());
                 self.drafts.entry(id.clone()).or_default();
                 let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom()]);
+                if self.conv(&id).is_some_and(|c| c.error.is_some()) {
+                    return Task::none(); // shown as an error; Retry reloads the inbox
+                }
                 return match self.threads.get(&id) {
                     Some(Thread::Loaded { .. }) => Task::batch([focus, self.mark_read()]),
                     Some(Thread::Loading(_)) => focus,
@@ -361,6 +378,7 @@ impl App {
                 return self.send(id, out, text);
             }
             Msg::ToggleTheme => self.dark = !self.dark,
+            Msg::ToggleAbout => self.about = !self.about,
             Msg::Lock => {
                 // End the session (cancels in-flight work, stale results are
                 // dropped by generation) and forget everything in memory.
@@ -390,6 +408,11 @@ impl App {
                     }
                 }
                 self.inbox = Inbox::Loaded(list);
+                // The fetch succeeded, so we are online (the Connected push may
+                // have been sent before we subscribed).
+                if self.connection == Connection::Connecting {
+                    self.connection = Connection::Connected;
+                }
             }
             Data::Inbox(Err(e)) => self.inbox = Inbox::Failed(e.0),
             Data::Thread(id, r) => {
@@ -460,6 +483,7 @@ impl App {
                     return Task::perform(b.create_vault(f.a.clone()), Msg::SetupDone);
                 }
             }
+            Screen::Unlock(f) if f.lock_failed && !f.busy => return Task::done(Msg::Lock),
             Screen::Unlock(f) if !f.busy && !f.a.is_empty() => {
                 f.busy = true;
                 return Task::perform(b.unlock(std::mem::take(&mut f.a)), Msg::Unlocked);
@@ -486,6 +510,15 @@ impl App {
                 Inbox::Loaded(list) | Inbox::Loading(list) => upsert_conv(list, s),
                 Inbox::Failed(_) => {}
             },
+            Event::Resync => {
+                // Events were lost: refetch the inbox and the open thread.
+                self.threads.clear();
+                let mut tasks = vec![self.load_inbox()];
+                if let Some(id) = self.selected.clone() {
+                    tasks.push(self.load_thread(id));
+                }
+                return Task::batch(tasks);
+            }
         }
         self.mark_read()
     }

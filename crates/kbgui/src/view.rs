@@ -79,6 +79,56 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+const ABOUT: [&str; 6] = [
+    "This app operates as your paper-key device: it never provisions a new device or posts to your sigchain.",
+    "No Merkle-tree anchoring. Users and teams are pinned on first use (eldest key, team genesis, chain tails), so the server could substitute the identity of a user or team this app has never seen before.",
+    "Chat messages are kept in memory only and never written to disk. The vault holds only your account, paper key and pins, encrypted with your password.",
+    "Signatures of every message are verified; messages from later-revoked keys are flagged.",
+    "Not supported yet: downloading attachments, exploding messages, public chats, creating new conversations.",
+    "Identity proofs (Twitter, GitHub, …) are not checked.",
+];
+
+/// Reactions arrive as shortcodes; show the common ones as emoji.
+fn emoji_glyph(code: &str) -> &str {
+    match code {
+        ":+1:" | ":thumbsup:" => "👍",
+        ":-1:" | ":thumbsdown:" => "👎",
+        ":joy:" => "😂",
+        ":smile:" => "😄",
+        ":slightly_smiling_face:" => "🙂",
+        ":heart:" => "❤️",
+        ":tada:" => "🎉",
+        ":fire:" => "🔥",
+        ":eyes:" => "👀",
+        ":pray:" => "🙏",
+        ":ok_hand:" => "👌",
+        ":100:" => "💯",
+        ":white_check_mark:" => "✅",
+        ":wave:" => "👋",
+        ":rocket:" => "🚀",
+        _ => code,
+    }
+}
+
+fn error_panel<'a>(p: Pal, title: &'a str, detail: &'a str, retry: Msg) -> El<'a> {
+    container(
+        column![
+            icon(Icon::Exclamation, 32.0, p.red),
+            t(title, 15.0, style::SEMIBOLD, p.black),
+            t(detail, 13.0, style::REGULAR, p.black_50).align_x(Alignment::Center),
+            button(t("Retry", 14.0, style::SEMIBOLD, Color::WHITE))
+                .padding([8, 24])
+                .on_press(retry)
+                .style(style::btn(p, Btn::Primary)),
+        ]
+        .spacing(12)
+        .max_width(420)
+        .align_x(Alignment::Center),
+    )
+    .center(Fill)
+    .into()
+}
+
 /// Thin, unobtrusive scrollbar like the Electron app's.
 fn thin_scroll<'a>(s: scrollable::Scrollable<'a, Msg>, p: Pal) -> El<'a> {
     let bar = scrollable::Scrollbar::new().width(6).scroller_width(6).margin(2);
@@ -152,7 +202,13 @@ impl App {
         if let Some(e) = &f.error {
             col = col.push(t(e, 13.0, style::SEMIBOLD, p.red_dark));
         }
-        let label = if f.busy { "…" } else { action };
+        let label = if f.busy {
+            "…"
+        } else if f.lock_failed {
+            "Retry lock"
+        } else {
+            action
+        };
         col = col.push(
             button(t(label, 14.0, style::SEMIBOLD, Color::WHITE).align_x(Alignment::Center).width(Fill))
                 .padding([10, 24])
@@ -230,7 +286,36 @@ impl App {
 
     fn main_view(&self) -> El<'_> {
         let p = self.pal();
-        row![self.tab_bar(), self.inbox_view(), vline(p.black_10), self.conversation_view()].into()
+        let main: El<'_> = row![self.tab_bar(), self.inbox_view(), vline(p.black_10), self.conversation_view()].into();
+        if !self.about {
+            return main;
+        }
+        let mut col = column![t("About security", 20.0, style::BOLD, p.black)].spacing(10);
+        for line in ABOUT {
+            col = col.push(
+                row![t("•", 14.0, style::BOLD, p.blue), t(line, 14.0, style::REGULAR, p.black).width(Fill)].spacing(8),
+            );
+        }
+        col = col.push(
+            row![
+                space::horizontal(),
+                button(t("Close", 14.0, style::SEMIBOLD, Color::WHITE))
+                    .padding([8, 24])
+                    .on_press(Msg::ToggleAbout)
+                    .style(style::btn(p, Btn::Primary)),
+            ],
+        );
+        let dialog = container(col).max_width(560)
+            .padding(24)
+            .style(style::rounded(p.white, 8.0, Some(p.black_10)));
+        let shade = Color { a: 0.5, ..Color::BLACK };
+        iced::widget::stack![
+            main,
+            iced::widget::opaque(
+                iced::widget::mouse_area(container(dialog).center(Fill).style(style::bg(shade))).on_press(Msg::ToggleAbout)
+            ),
+        ]
+        .into()
     }
 
     fn tab_bar(&self) -> El<'_> {
@@ -269,6 +354,7 @@ impl App {
             header,
             selected_tab,
             space::vertical(),
+            tab(Icon::Info, "About security", false, Msg::ToggleAbout),
             tab(Icon::Settings, theme, false, Msg::ToggleTheme),
             tab(Icon::Lock, "Lock", false, Msg::Lock),
             space().height(8),
@@ -382,8 +468,17 @@ impl App {
         if c.unread && !selected {
             top = top.push(container(space()).width(8).height(8).style(style::rounded(p.orange, 4.0, None)));
         }
-        let snippet =
-            container(t(truncate(&c.snippet, 60), 13.0, style::REGULAR, sub_c).wrapping(Wrapping::None)).width(Fill).clip(true);
+        let snippet: El<'a> = match &c.error {
+            Some(e) => {
+                let fg = if selected { Color::WHITE } else { p.red_dark };
+                row![icon(Icon::Exclamation, 12.0, fg), t(truncate(e, 60), 13.0, style::REGULAR, fg).wrapping(Wrapping::None)]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into()
+            }
+            None => t(truncate(&c.snippet, 60), 13.0, style::REGULAR, sub_c).wrapping(Wrapping::None).into(),
+        };
+        let snippet = container(snippet).width(Fill).clip(true);
         let ava = if c.is_team {
             avatar(p, &c.name, 48.0, true)
         } else {
@@ -489,27 +584,15 @@ impl App {
         .align_y(Alignment::Center)
         .width(Fill);
 
-        let body: El<'_> = match self.threads.get(id) {
-            None | Some(Thread::Loading(_)) => {
+        let body: El<'_> = match (conv.and_then(|c| c.error.as_ref()), self.threads.get(id)) {
+            (Some(e), _) => error_panel(p, "This conversation couldn't be verified.", e, Msg::RetryInbox),
+            (None, None | Some(Thread::Loading(_))) => {
                 container(t("Loading messages…", 13.0, style::REGULAR, p.black_50)).center(Fill).into()
             }
-            Some(Thread::Failed(e)) => container(
-                column![
-                    icon(Icon::Exclamation, 32.0, p.red),
-                    t("This conversation couldn't be loaded.", 15.0, style::SEMIBOLD, p.black),
-                    t(e, 13.0, style::REGULAR, p.black_50).align_x(Alignment::Center),
-                    button(t("Retry", 14.0, style::SEMIBOLD, Color::WHITE))
-                        .padding([8, 24])
-                        .on_press(Msg::RetryThread(id.clone()))
-                        .style(style::btn(p, Btn::Primary)),
-                ]
-                .spacing(12)
-                .max_width(420)
-                .align_x(Alignment::Center),
-            )
-            .center(Fill)
-            .into(),
-            Some(Thread::Loaded { msgs, outbox, new_after }) => column![
+            (None, Some(Thread::Failed(e))) => {
+                error_panel(p, "This conversation couldn't be loaded.", e, Msg::RetryThread(id.clone()))
+            }
+            (None, Some(Thread::Loaded { msgs, outbox, new_after })) => column![
                 self.thread_view(id, msgs, outbox, *new_after),
                 self.composer(id, conv),
             ]
@@ -612,12 +695,33 @@ impl App {
                 .style(style::rounded(p.yellow, 3.0, None)),
             );
         }
+        if !m.reactions.is_empty() {
+            body = body.push(self.reactions(&m.reactions));
+        }
         let body = body.spacing(3);
         if show_author {
             self.with_author(&m.sender, m.ts, body.into())
         } else {
             container(body).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).width(Fill).into()
         }
+    }
+
+    /// Read-only reaction pills; ours are highlighted.
+    fn reactions<'a>(&self, rs: &'a [(String, Vec<String>)]) -> El<'a> {
+        let p = self.pal();
+        let pills = rs.iter().map(|(emoji, users)| {
+            let mine = users.contains(&self.me);
+            let (bgc, border) = if mine { (p.blue_lighter_20, p.blue) } else { (p.white, p.black_10) };
+            container(
+                row![t(emoji_glyph(emoji), 13.0, style::REGULAR, p.black), t(users.len().to_string(), 12.0, style::BOLD, p.black_50)]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+            )
+            .padding([1, 8])
+            .style(style::rounded(bgc, 12.0, Some(border)))
+            .into()
+        });
+        row(pills).spacing(4).wrap().into()
     }
 
     fn composer<'a>(&'a self, id: &'a ConvId, conv: Option<&'a ConvSummary>) -> El<'a> {

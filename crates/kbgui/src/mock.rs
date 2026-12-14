@@ -148,6 +148,7 @@ impl Backend for MockBackend {
                 body: Body::Text(text.clone()),
                 edited: false,
                 verification: Verification::Verified,
+                reactions: Vec::new(),
             };
             let c = st.convs.get_mut(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
             c.msgs.push(msg.clone());
@@ -219,6 +220,7 @@ fn text_msg(id: MsgId, sender: &str, ts: Timestamp, text: &str) -> ChatMessage {
         body: Body::Text(text.into()),
         edited: false,
         verification: Verification::Verified,
+        reactions: Vec::new(),
     }
 }
 
@@ -247,6 +249,7 @@ fn seed(st: &mut State) {
     alice[4].body = Body::Placeholder("Attachment: spec.pdf (attachments are not supported yet)".into());
     alice[5].edited = true;
     alice[6].body = Body::Deleted;
+    alice[8].reactions = vec![("👍".into(), vec![me.clone()]), (":tada:".into(), vec!["bob".into(), "carol".into()])];
     alice[9].verification = Verification::Warning("signed by device alice-phone, revoked after this message was sent".into());
 
     let group = vec![
@@ -283,6 +286,7 @@ fn seed(st: &mut State) {
             is_team: team,
             channel: channel.map(Into::into),
             participants: parts.iter().map(|s| s.to_string()).collect(),
+            error: None,
         };
         st.convs.insert(id.into(), Conv { summary, msgs });
     };
@@ -293,5 +297,10 @@ fn seed(st: &mut State) {
     let broken = vec![m("eve", t - 7 * hour, "(this conversation fails to load in the mock)")];
     add(BROKEN_CONV, "secretproject", true, None, &[], 1, broken);
     add("c6", "dave", false, None, &[&me, "dave"], 0, dave);
+    let mallory = vec![m("mallory", t - 3 * day, "hi")];
+    add("c7", "mallory", false, None, &[&me, "mallory"], 0, mallory);
+    if let Some(c) = st.convs.get_mut("c7") {
+        c.summary.error = Some("user mallory: sigchain verification failed (bad signature at seqno 12)".into());
+    }
     st.next_id = 1000;
 }

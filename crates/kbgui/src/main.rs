@@ -1,19 +1,22 @@
 mod app;
 mod backend;
 mod mock;
+mod real;
 mod style;
 mod view;
 
 use std::sync::Arc;
 
-// The real backend (kbcore::client) will replace the mock.
-use kbcore as _;
-
 use app::App;
 use backend::Handle;
 
 fn main() -> iced::Result {
-    let backend = Handle(Arc::new(mock::MockBackend::new()));
+    // The in-memory fake is for UI work: RUSTKEYBASE_MOCK=1 (or =locked).
+    let backend = if std::env::var_os("RUSTKEYBASE_MOCK").is_some() {
+        Handle(Arc::new(mock::MockBackend::new()))
+    } else {
+        Handle(Arc::new(real::RealBackend::new()))
+    };
     let mut a = iced::application(move || App::new(backend.clone()), App::update, App::view)
         .title(|_: &App| "Keybase".to_string())
         .subscription(App::subscription)
