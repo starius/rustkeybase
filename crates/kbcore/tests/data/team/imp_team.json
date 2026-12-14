@@ -1,0 +1,29 @@
+{
+ "chain": [
+  {
+   "eldest_seqno": 1,
+   "payload_json": "{\"body\":{\"key\":{\"eldest_kid\":\"0120c81de705e396f858ba3191bb9d7c1f891264a6e750bf9f943cf461edd9da207b0a\",\"host\":\"keybase.io\",\"kid\":\"0120c81de705e396f858ba3191bb9d7c1f891264a6e750bf9f943cf461edd9da207b0a\",\"uid\":\"5620b02c0f303030303f7ffc7cfc0619\",\"username\":\"rkbb249306\"},\"merkle_root\":{\"ctime\":1797285786,\"hash\":\"f745cc5472b1096e0b9ab98dc917743482b6dfc53d678cf8afe5bd34634ce7ffab9511a3cc1988a084af5bfb68f51392099fe5b94fe83c928f1d558c88e2a951\",\"hash_meta\":\"a39b0532462f6f675f8e6821090a3e5ecdb066555e3d13ead6b4bfe85ccf965c\",\"seqno\":27934302},\"team\":{\"box_summary_hash\":\"30739435100583ae566896bf81ae059583a440c9a7399612fdf03f812299cda2\",\"id\":\"c572860f931a187ca3d7fe555b606e24\",\"invites\":{},\"is_implicit\":true,\"members\":{\"admin\":[],\"bot\":[],\"owner\":[\"87616a9b7d025881c505a97a8558f819%1\",\"5620b02c0f303030303f7ffc7cfc0619%1\"],\"reader\":[],\"restricted_bot\":[],\"writer\":[]},\"name\":\"__keybase_implicit_team__87dd6e1a697a5a2dafce5e94b6b73f1f\",\"per_team_key\":{\"encryption_kid\":\"01213d35993c93ce43454b6cd6e6207fbc86378df84b38b3dc2d76b9f485def818440a\",\"generation\":1,\"reverse_sig\":\"hKRib2R5hqhkZXRhY2hlZMOpaGFzaF90eXBlCqNrZXnEIwEgLCmFZibaLvdkwQ4ZBw5OMnYIXNvobVfWY3bIGtj9ZDkKp3BheWxvYWTFBT97ImJvZHkiOnsia2V5Ijp7ImVsZGVzdF9raWQiOiIwMTIwYzgxZGU3MDVlMzk2Zjg1OGJhMzE5MWJiOWQ3YzFmODkxMjY0YTZlNzUwYmY5Zjk0M2NmNDYxZWRkOWRhMjA3YjBhIiwiaG9zdCI6ImtleWJhc2UuaW8iLCJraWQiOiIwMTIwYzgxZGU3MDVlMzk2Zjg1OGJhMzE5MWJiOWQ3YzFmODkxMjY0YTZlNzUwYmY5Zjk0M2NmNDYxZWRkOWRhMjA3YjBhIiwidWlkIjoiNTYyMGIwMmMwZjMwMzAzMDMwM2Y3ZmZjN2NmYzA2MTkiLCJ1c2VybmFtZSI6InJrYmIyNDkzMDYifSwibWVya2xlX3Jvb3QiOnsiY3RpbWUiOjE3OTcyODU3ODYsImhhc2giOiJmNzQ1Y2M1NDcyYjEwOTZlMGI5YWI5OGRjOTE3NzQzNDgyYjZkZmM1M2Q2NzhjZjhhZmU1YmQzNDYzNGNlN2ZmYWI5NTExYTNjYzE5ODhhMDg0YWY1YmZiNjhmNTEzOTIwOTlmZTViOTRmZTgzYzkyOGYxZDU1OGM4OGUyYTk1MSIsImhhc2hfbWV0YSI6ImEzOWIwNTMyNDYyZjZmNjc1ZjhlNjgyMTA5MGEzZTVlY2RiMDY2NTU1ZTNkMTNlYWQ2YjRiZmU4NWNjZjk2NWMiLCJzZXFubyI6Mjc5MzQzMDJ9LCJ0ZWFtIjp7ImJveF9zdW1tYXJ5X2hhc2giOiIzMDczOTQzNTEwMDU4M2FlNTY2ODk2YmY4MWFlMDU5NTgzYTQ0MGM5YTczOTk2MTJmZGYwM2Y4MTIyOTljZGEyIiwiaWQiOiJjNTcyODYwZjkzMWExODdjYTNkN2ZlNTU1YjYwNmUyNCIsImludml0ZXMiOnt9LCJpc19pbXBsaWNpdCI6dHJ1ZSwibWVtYmVycyI6eyJhZG1pbiI6W10sImJvdCI6W10sIm93bmVyIjpbIjg3NjE2YTliN2QwMjU4ODFjNTA1YTk3YTg1NThmODE5JTEiLCI1NjIwYjAyYzBmMzAzMDMwMzAzZjdmZmM3Y2ZjMDYxOSUxIl0sInJlYWRlciI6W10sInJlc3RyaWN0ZWRfYm90IjpbXSwid3JpdGVyIjpbXX0sIm5hbWUiOiJfX2tleWJhc2VfaW1wbGljaXRfdGVhbV9fODdkZDZlMWE2OTdhNWEyZGFmY2U1ZTk0YjZiNzNmMWYiLCJwZXJfdGVhbV9rZXkiOnsiZW5jcnlwdGlvbl9raWQiOiIwMTIxM2QzNTk5M2M5M2NlNDM0NTRiNmNkNmU2MjA3ZmJjODYzNzhkZjg0YjM4YjNkYzJkNzZiOWY0ODVkZWY4MTg0NDBhIiwiZ2VuZXJhdGlvbiI6MSwicmV2ZXJzZV9zaWciOm51bGwsInNpZ25pbmdfa2lkIjoiMDEyMDJjMjk4NTY2MjZkYTJlZjc2NGMxMGUxOTA3MGU0ZTMyNzYwODVjZGJlODZkNTdkNjYzNzZjODFhZDhmZDY0MzkwYSJ9fSwidHlwZSI6InRlYW0ucm9vdCIsInZlcnNpb24iOjJ9LCJjbGllbnQiOnsibmFtZSI6ImtleWJhc2UuaW8gZ28gY2xpZW50IiwidmVyc2lvbiI6IjYuNi4zIn0sImN0aW1lIjoxNzk3Mjg1ODAxLCJleHBpcmVfaW4iOjUwNDU3NjAwMCwicHJldiI6bnVsbCwic2VxX3R5cGUiOjMsInNlcW5vIjoxLCJ0YWciOiJzaWduYXR1cmUifaNzaWfEQM+cXjeyGHy/VWHNVTTGyjVNqhGIg9/saNADi/U2xDzFlYaqCZyJd+OYIqEZZFaS8HNAY7oX5cr38kBkk5LzsgKoc2lnX3R5cGUgpGhhc2iCpHR5cGUIpXZhbHVlxCC0ZPpCwXLAqBFtM+wGc/daEpCW2Hadr6ra5GUpgcJyT6N0YWfNAgKndmVyc2lvbgE=\",\"signing_kid\":\"01202c29856626da2ef764c10e19070e4e3276085cdbe86d57d66376c81ad8fd64390a\"}},\"type\":\"team.root\",\"version\":2},\"client\":{\"name\":\"keybase.io go client\",\"version\":\"6.6.3\"},\"ctime\":1797285801,\"expire_in\":504576000,\"prev\":null,\"seq_type\":3,\"seqno\":1,\"tag\":\"signature\"}",
+   "seqno": 1,
+   "sig": "hKRib2R5hqhkZXRhY2hlZMOpaGFzaF90eXBlCqNrZXnEIwEgyB3nBeOW+Fi6MZG7nXwfiRJkpudQv5+UPPRh7dnaIHsKp3BheWxvYWTEKZcCAcDEIC5QmSn2Bbpq93sgVY0UNjLsXQDHVf0UZK5oiHrEEUCVIQPCo3NpZ8RAHFTKQ4VumEuOjeRS9xY9czC4P0N196vHAmHDpludXtD2QYjIRfdX3ePahQCe8+oxyTsJLcsstn5itJcUKUooBahzaWdfdHlwZSCkaGFzaIKkdHlwZQildmFsdWXEILeAj03cJCfnrl+6AkzoxqETaa78yndv54XXCHOxmz5Wo3RhZ80CAqd2ZXJzaW9uAQ==",
+   "uid": "5620b02c0f303030303f7ffc7cfc0619",
+   "version": 2
+  }
+ ],
+ "hidden": [],
+ "id": "c572860f931a187ca3d7fe555b606e24",
+ "legacy_tlf_upgrade": [],
+ "name": {
+  "parts": [
+   "__keybase_implicit_team__87dd6e1a697a5a2dafce5e94b6b73f1f"
+  ]
+ },
+ "showcase": {
+  "any_member_showcase": true,
+  "is_showcased": false
+ },
+ "status": {
+  "code": 0,
+  "name": "OK"
+ },
+ "subteam_reader": false
+}

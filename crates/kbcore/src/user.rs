@@ -242,7 +242,7 @@ struct Body {
     sig_ids: Vec<[u8; 32]>,
 }
 
-fn jstr<'a>(j: &'a Json, path: &[&str]) -> Option<&'a str> {
+pub(crate) fn jstr<'a>(j: &'a Json, path: &[&str]) -> Option<&'a str> {
     path.iter().try_fold(j, |j, k| j.get(k))?.as_str()
 }
 
@@ -710,7 +710,7 @@ pub fn verify_chain(
             if b.typ == "sibkey" {
                 let rs = jstr(j, &["body", "sibkey", "reverse_sig"])
                     .ok_or_else(|| chain_err("sibkey without reverse_sig"))?;
-                verify_reverse_sig(j, "sibkey", rs, &kid)
+                verify_reverse_sig(j, &["sibkey"], rs, &kid)
                     .map_err(|e| chain_err(format!("seqno {}: {e}", link.seqno)))?;
             }
             for id in &b.sig_ids {
@@ -744,7 +744,7 @@ pub fn verify_chain(
             let rs = p["reverse_sig"]
                 .as_str()
                 .ok_or_else(|| chain_err("per_user_key without reverse_sig"))?;
-            verify_reverse_sig(j, "per_user_key", rs, &sig_kid)
+            verify_reverse_sig(j, &["per_user_key"], rs, &sig_kid)
                 .map_err(|e| chain_err(format!("seqno {}: PUK {e}", link.seqno)))?;
             let generation =
                 u32::try_from(generation).map_err(|_| chain_err("PUK generation too large"))?;
@@ -831,8 +831,13 @@ fn kid_at(j: &Json, section: &str, field: &str) -> Result<Kid> {
 }
 
 /// Check a reverse signature: `sig` (armored v0 NaclSigInfo by `kid`) must sign the link JSON with
-/// `body.<section>.reverse_sig` set to null (`VerifyReverseSig`; compared as parsed JSON).
-fn verify_reverse_sig(link: &Json, section: &str, sig: &str, kid: &Kid) -> Result<(), String> {
+/// `body.<section...>.reverse_sig` set to null (`VerifyReverseSig`; compared as parsed JSON).
+pub(crate) fn verify_reverse_sig(
+    link: &Json,
+    section: &[&str],
+    sig: &str,
+    kid: &Kid,
+) -> Result<(), String> {
     let si = NaclSigInfo::from_armored(sig).map_err(|e| format!("reverse sig: {e}"))?;
     if &si.kid != kid {
         return Err("reverse sig made by the wrong key".into());
@@ -841,7 +846,11 @@ fn verify_reverse_sig(link: &Json, section: &str, sig: &str, kid: &Kid) -> Resul
         serde_json::from_slice(si.verify().map_err(|_| "reverse sig does not verify")?)
             .map_err(|_| "reverse sig payload is not JSON")?;
     let mut expect = link.clone();
-    expect["body"][section]["reverse_sig"] = Json::Null;
+    let mut at = &mut expect["body"];
+    for k in section {
+        at = &mut at[*k];
+    }
+    at["reverse_sig"] = Json::Null;
     if signed != expect {
         return Err("reverse sig payload does not match the link".into());
     }

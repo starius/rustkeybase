@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod error;
 pub mod msgpack;
 pub mod puk;
+pub mod team;
 pub mod user;
 pub mod vault;
 

@@ -2,6 +2,7 @@
 //!
 //!   kbcli login [--ephemeral]   username/paper key from KB_USER / KB_PAPERKEY, else stdin (two lines)
 //!   kbcli user <name>           load and verify another user's sigchain
+//!   kbcli team <name | a,b>     load and verify a team (implicit if it has a comma), derive its chat key
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
 
 use kbcore::api::Api;
@@ -117,6 +118,51 @@ async fn run(args: &[String]) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&r).unwrap());
             Ok(())
         }
+        Some("team") => {
+            // `a,b` (implicit team of those users) or a root team name.
+            let name = args
+                .get(1)
+                .ok_or("usage: kbcli team <name | user1,user2>")?;
+            let li = login().await?;
+            let me = Some((&li.user, &li.puks));
+            let pins = Default::default();
+            let t = if name.contains(',') {
+                kbcore::team::load_implicit(&li.api, name, me, &pins).await
+            } else {
+                kbcore::team::load_by_name(&li.api, name, me, &pins).await
+            }
+            .map_err(|e| e.to_string())?;
+            println!("team verified: {} ({})", t.id, t.name);
+            if t.implicit {
+                println!(
+                    "display name: {}",
+                    t.implicit_display_name().map_err(|e| e.to_string())?
+                );
+            }
+            for (uv, role) in &t.members {
+                let uid = uv.split('%').next().unwrap_or(uv);
+                let name = t.usernames.get(uid).map_or("?", String::as_str);
+                println!("member: {name:<14} {uv} {role:?}");
+            }
+            for g in t.ptks.values() {
+                let src = if g.hidden { "hidden" } else { "visible" };
+                println!(
+                    "PTK gen {} ({src} seqno {}) sig {}",
+                    g.generation, g.seqno, g.sig_kid
+                );
+            }
+            if let Some(tail) = t.tail() {
+                println!("chain tail: seqno {} {}", tail.seqno, tail.hash);
+            }
+            match t.chat_key(t.latest_generation()) {
+                Ok(_) => println!(
+                    "CHAT key: generation {} derived (seed + RKM)",
+                    t.latest_generation()
+                ),
+                Err(e) => println!("CHAT key: {e}"),
+            }
+            Ok(())
+        }
         Some("user") => {
             let name = args.get(1).ok_or("usage: kbcli user <name>")?;
             let api = Api::new().map_err(|e| e.to_string())?;
@@ -127,7 +173,10 @@ async fn run(args: &[String]) -> Result<(), String> {
             print_user(&u);
             Ok(())
         }
-        _ => Err("usage: kbcli login [--ephemeral] | kbcli user <name>".into()),
+        _ => Err(
+            "usage: kbcli login | user <name> | team <name | a,b> | raw <endpoint> [k=v ...]"
+                .into(),
+        ),
     }
 }
 

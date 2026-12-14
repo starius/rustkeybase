@@ -88,12 +88,13 @@ it trades verification for speed. Use the slow form above.
 {
   "status": {"code":0,"name":"OK"},
   "id": "<teamid>",
-  "name": "<team name>",                         // untrusted; recomputed from chain
+  "name": {"parts": ["<team name>"]},            // an object, not a string (live); untrusted
   "chain": [ <link>, ... ],                       // visible sigchain links, ascending seqno
   "box": { "nonce":"<b64 24B>", "sender_kid":"<hex KID>", "generation":3,
            "ctext":"<b64>", "per_user_key_seqno":5 },   // may be absent/null (public team, not member)
   "prevs": { "3":"<b64 sealed>", "2":"<b64 sealed>" },   // map gen -> sealed prev, see 3.3
-  "reader_key_masks": [ {"application":2,"generation":3,"mask":"<b64 32B>"}, ... ],
+  "reader_key_masks": [ {"application":2,"generation":3,"mask":"<b64 32B>",
+                          "appkey_derivation_version":0}, ... ],
   "subteam_reader": false,                        // true => we are only reading chain via a descendant
   "legacy_tlf_upgrade": [ {"encrypted_keyset":"<b64 str>","team_generation":1,
                            "legacy_generation":4,"app_type":2} ],
@@ -109,6 +110,10 @@ it trades verification for speed. Use the slow form above.
   * Stubbed link: `payload_json` empty and `sig` empty; only `s2` = base64 of the **unsigned** msgpack
     outer link (`loader_types.go:53-70`). Stubs carry no signature, so their *type* is unauthenticated;
     see 2.2 for which stubs are acceptable.
+* Live (2026-12): `seqno`, `eldest_seqno` and `version` arrive as JSON ints; `hidden` is `[]` and
+  `prevs` `{}` for single-generation teams; top-level `showcase` and `legacy_tlf_upgrade: []` also
+  appear. A member removal (`team.change_membership` with `none`) carried a visible `per_team_key`
+  (gen 2) and `prevs: {"2": ...}`; no hidden rotation was observed for these test teams.
 * `box` (`teams/box.go:12`): `Nonce` (b64, already the full 24 bytes), `sender_kid` (KID of the
   sender's NaCl DH key), `generation`, `ctext` (b64), `per_user_key_seqno` (seqno, in the recipient's
   user sigchain, of the `per_user_key` link whose key the box is sealed to).
@@ -228,7 +233,10 @@ D. **Signature**: verify `sig` (2.1 item 3) -> signer KID. It must equal `inner.
 E. **Authorisation** (`loader2.go:285-347`, `chain.go:addInnerLink`): the signer must hold at least
    the role in the table at the time just before this link (`UserLog` state at `seqno-1`). If the
    link has `body.team.admin = {team_id, seqno, seq_type}`, the signer is claiming implicit/explicit
-   admin from another chain (usually an ancestor): load that team's chain and check the signer
+   admin from a chain location. **Live: the official client sets `admin` even for an owner's own
+   `change_membership` links, pointing at the same team** (`{"seq_type":3,"seqno":1,"team_id":<self>}`);
+   then Go only checks `assertBecameAdminAt` (rustkeybase additionally requires the signer's current
+   role). For another team (usually an ancestor): load that team's chain and check the signer
    became admin at/before that location and was not demoted in between (`loader2.go:440-480`). This
    is how parent-team admins act on subteams ("implicit admins"). For `team.root` the signer must be
    in `members.owner` of that same link (`chain.go:1126`). **If v1 only supports root/implicit teams
@@ -358,8 +366,10 @@ cheap and offline:
    one iteration.) **Implementation hint**: instead of re-encoding the inner from a model, take the
    received inner bytes and surgically replace the msgpack value at key `r` of each ptk (bin[64] or
    whatever form it has) with `0xc0` (nil); then hash those bytes. This avoids needing byte-exact
-   struct re-encoding. **[UNCLEAR]** whether go-codec writes `*[64]byte` as bin8 or as an array of
-   64 ints; the byte-patch approach is agnostic as long as you replace the entire value.
+   struct re-encoding. **Resolved** (vectors from Go's `sig3.RotateKey.Sign`): go-codec writes the
+   `[64]byte` sig and all `[]byte`/`[N]byte` fields as bin, and the inner map keys are already in
+   sorted order, so decoding into a generic msgpack value, requiring that it re-encodes to the exact
+   received bytes, setting `r` to nil and re-encoding works.
 4. Sequence: `seqno` strictly +1, `prev` of link n = hash(outer of link n-1); first link of the chain
    (seqno 1) has `prev == nil`; at the start of an incremental update the first link's `prev` must
    equal the stored hash of the preceding link (`loader.go:checkPrev`, `sig3.go:CheckLinkSequence`).
@@ -755,9 +765,8 @@ chat_key(team, gen): derive(seed_gen,"Keybase-Derived-Team-NaCl-Chat-1") XOR rkm
    seeds. Risk: a malicious server could forge a hidden rotation to a PTK it controls if the client
    has no older seed to seed-check against (only the reverse sig, which the forger can produce).
    Mitigate with 5.7 and by requiring the seed check against a seed opened from a `box`/prevs chain.
-2. **Byte-exactness of sig3 re-encoding** (reverse-sig verification): use the byte-patching approach
-   (2.6 step 3); confirm go-codec's encoding for `*[64]byte` and `nil` pointers against a real hidden
-   link before relying on a model-based encoder. The outer sig3 link hash is `sha256(msgpack(outer))`;
+2. **Byte-exactness of sig3 re-encoding** (reverse-sig verification): resolved against Go-generated
+   vectors (2.6 step 3). The outer sig3 link hash is `sha256(msgpack(outer))`;
    I assumed raw received outer bytes equal Go's re-encode.
 3. **Stubbed `settings` links with key rotation** (2.2 B caveat): unclear how a reader is expected to
    learn the new PTK public keys when such a link is stubbed. Conservative fallback: request those
