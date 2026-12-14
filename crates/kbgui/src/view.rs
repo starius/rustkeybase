@@ -1,0 +1,631 @@
+//! Views, laid out after the official desktop client (shared/chat/*,
+//! shared/router-v2/tab-bar.*).
+
+use chrono::{DateTime, Datelike, Local, TimeZone};
+use iced::widget::text::Wrapping;
+use iced::widget::{
+    Column, button, column, container, row, scrollable, space, text, text_editor, text_input,
+};
+use iced::{Alignment, Color, Element, Fill, Length, Padding};
+
+use crate::app::*;
+use crate::backend::*;
+use crate::style::{self, Btn, Icon, Pal, icon};
+
+type El<'a> = Element<'a, Msg>;
+
+const TAB_WIDTH: f32 = 160.0;
+const INBOX_WIDTH: f32 = 260.0;
+
+fn t<'a>(s: impl text::IntoFragment<'a>, size: f32, font: iced::Font, c: Color) -> text::Text<'a> {
+    text(s).size(size).font(font).color(c)
+}
+
+fn hline<'a>(c: Color) -> El<'a> {
+    container(space()).width(Fill).height(1).style(style::bg(c)).into()
+}
+
+fn vline<'a>(c: Color) -> El<'a> {
+    container(space()).width(1).height(Fill).style(style::bg(c)).into()
+}
+
+/// Colored circle (or rounded square for teams) with the initial.
+fn avatar<'a>(p: Pal, name: &str, size: f32, square: bool) -> El<'a> {
+    let initial = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().to_string();
+    let radius = if square { size / 4.0 } else { size / 2.0 };
+    container(t(initial, size * 0.45, style::BOLD, Color::WHITE))
+        .center(size)
+        .style(style::rounded(p.avatar(name), radius, None))
+        .into()
+}
+
+fn local(ts: Timestamp) -> DateTime<Local> {
+    Local.timestamp_millis_opt(ts).single().unwrap_or_default()
+}
+
+fn clock(ts: Timestamp) -> String {
+    local(ts).format("%-I:%M %p").to_string()
+}
+
+/// Inbox timestamp, like formatTimeForConversationList.
+fn inbox_time(ts: Timestamp) -> String {
+    let (d, now) = (local(ts), Local::now());
+    let days = (now.date_naive() - d.date_naive()).num_days();
+    match days {
+        0 => clock(ts),
+        1..=6 => d.format("%a").to_string(),
+        _ if d.year() == now.year() => d.format("%b %-d").to_string(),
+        _ => d.format("%b %-d, %Y").to_string(),
+    }
+}
+
+fn day_label(ts: Timestamp) -> String {
+    let (d, now) = (local(ts), Local::now());
+    match (now.date_naive() - d.date_naive()).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        2..=6 => d.format("%A").to_string(),
+        _ if d.year() == now.year() => d.format("%A, %B %-d").to_string(),
+        _ => d.format("%B %-d, %Y").to_string(),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let line = s.lines().next().unwrap_or("");
+    match line.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None if s.lines().nth(1).is_some() => format!("{line}…"),
+        None => line.to_string(),
+    }
+}
+
+/// Thin, unobtrusive scrollbar like the Electron app's.
+fn thin_scroll<'a>(s: scrollable::Scrollable<'a, Msg>, p: Pal) -> El<'a> {
+    let bar = scrollable::Scrollbar::new().width(6).scroller_width(6).margin(2);
+    s.direction(scrollable::Direction::Vertical(bar))
+        .style(move |th, st| {
+            let mut s = scrollable::default(th, st);
+            s.vertical_rail.background = None;
+            s.vertical_rail.border = Default::default();
+            s.vertical_rail.scroller.background = p.black_20.into();
+            s.vertical_rail.scroller.border = iced::Border { radius: 3.0.into(), ..Default::default() };
+            s
+        })
+        .into()
+}
+
+fn display_name(c: &ConvSummary) -> String {
+    match &c.channel {
+        Some(ch) => format!("{}#{ch}", c.name),
+        None => c.name.clone(),
+    }
+}
+
+impl App {
+    pub fn pal(&self) -> Pal {
+        Pal::new(self.dark)
+    }
+
+    pub fn view(&self) -> El<'_> {
+        let p = self.pal();
+        let body = match &self.screen {
+            Screen::Loading => container(t("Loading…", 14.0, style::REGULAR, p.black_50)).center(Fill).into(),
+            Screen::Setup(f) => self.setup_view(f),
+            Screen::Unlock(f) => self.unlock_view(f),
+            Screen::Login(f) => self.login_view(f),
+            Screen::Main => self.main_view(),
+        };
+        container(body).width(Fill).height(Fill).style(style::bg(p.white)).into()
+    }
+
+    // ---------- vault / login screens ----------
+
+    fn card<'a>(&self, title: &'a str, subtitle: String, fields: Vec<El<'a>>, f: &'a Form, action: &'a str) -> El<'a> {
+        let p = self.pal();
+        let mut col = Column::new()
+            .spacing(16)
+            .align_x(Alignment::Center)
+            .max_width(360)
+            .push(container(icon(Icon::Lock, 48.0, p.blue)).padding(8))
+            .push(t(title, 24.0, style::BOLD, p.black))
+            .push(t(subtitle, 14.0, style::REGULAR, p.black_50).align_x(Alignment::Center))
+            .push(space().height(8));
+        for fld in fields {
+            col = col.push(fld);
+        }
+        if let Some(e) = &f.error {
+            col = col.push(t(e, 13.0, style::SEMIBOLD, p.red_dark));
+        }
+        let label = if f.busy { "…" } else { action };
+        col = col.push(
+            button(t(label, 14.0, style::SEMIBOLD, Color::WHITE).align_x(Alignment::Center).width(Fill))
+                .padding([10, 24])
+                .width(Fill)
+                .on_press_maybe((!f.busy).then_some(Msg::Submit))
+                .style(style::btn(p, Btn::Primary)),
+        );
+        let footer = row![
+            space::horizontal(),
+            button(t(if self.dark { "Light mode" } else { "Dark mode" }, 13.0, style::SEMIBOLD, p.blue_dark))
+                .on_press(Msg::ToggleTheme)
+                .style(style::plain(None)),
+        ]
+        .padding(8);
+        column![
+            container(col).center(Fill).padding(24),
+            container(footer).style(style::bg(p.blue_grey)),
+        ]
+        .into()
+    }
+
+    fn field<'a>(&self, placeholder: &str, value: &str, secure: bool, first: bool) -> El<'a> {
+        let input = text_input(placeholder, value);
+        let input = if first { input.id(FIRST_FIELD) } else { input };
+        input
+            .secure(secure)
+            .on_input(if first { Msg::FieldA } else { Msg::FieldB })
+            .on_submit(Msg::Submit)
+            .padding([10, 12])
+            .size(15)
+            .font(style::REGULAR)
+            .style(style::input(self.pal()))
+            .into()
+    }
+
+    fn setup_view<'a>(&'a self, f: &'a Form) -> El<'a> {
+        let hint = format!(
+            "This password protects your Keybase keys on this computer. It is required every time the app starts. At least {MIN_PASSWORD} characters."
+        );
+        let fields = vec![
+            self.field("Password", &f.a, true, true),
+            self.field("Confirm password", &f.b, true, false),
+        ];
+        self.card("Set a password", hint, fields, f, "Continue")
+    }
+
+    fn unlock_view<'a>(&'a self, f: &'a Form) -> El<'a> {
+        let fields = vec![self.field("Password", &f.a, true, true)];
+        self.card("Unlock Keybase", "Enter your local password.".into(), fields, f, "Unlock")
+    }
+
+    fn login_view<'a>(&'a self, f: &'a Form) -> El<'a> {
+        let fields = vec![
+            self.field("Username", &f.a, false, true),
+            self.field("Paper key", &f.b, false, false),
+        ];
+        self.card(
+            "Log in",
+            "Use your username and a paper key. This app acts as that paper key device.".into(),
+            fields,
+            f,
+            "Log in",
+        )
+    }
+
+    // ---------- main ----------
+
+    fn main_view(&self) -> El<'_> {
+        let p = self.pal();
+        row![self.tab_bar(), self.inbox_view(), vline(p.black_10), self.conversation_view()].into()
+    }
+
+    fn tab_bar(&self) -> El<'_> {
+        let p = self.pal();
+        let tab = |ic: Icon, label: &'static str, selected: bool, msg: Msg| -> El<'_> {
+            let fg = if selected { Color::WHITE } else { p.tab_label };
+            let content = row![
+                container(if selected { space().width(3).height(24) } else { space().width(3) })
+                    .style(style::rounded(if selected { Color::WHITE } else { Color::TRANSPARENT }, 2.0, None)),
+                space().width(21),
+                icon(ic, 24.0, fg),
+                space().width(12),
+                t(label, 13.0, style::SEMIBOLD, fg),
+            ]
+            .align_y(Alignment::Center)
+            .height(40);
+            button(content)
+                .padding(0)
+                .width(Fill)
+                .on_press(msg)
+                .style(style::plain(Some(Color { a: 0.2, ..p.blue })))
+                .into()
+        };
+        let selected_tab = container(tab(Icon::Chat, "Chat", true, Msg::Ignore))
+            .style(style::bg(p.tab_selected))
+            .width(Fill);
+        let header = row![
+            avatar(p, &self.me, 32.0, false),
+            t(&self.me, 14.0, style::BOLD, if self.dark { p.black } else { Color::WHITE }),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding(Padding { top: 24.0, bottom: 20.0, left: 14.0, right: 8.0 });
+        let theme = if self.dark { "Light mode" } else { "Dark mode" };
+        container(column![
+            header,
+            selected_tab,
+            space::vertical(),
+            tab(Icon::Settings, theme, false, Msg::ToggleTheme),
+            tab(Icon::Lock, "Lock", false, Msg::Lock),
+            space().height(8),
+        ])
+        .width(TAB_WIDTH)
+        .height(Fill)
+        .style(style::bg(p.tab_bg))
+        .into()
+    }
+
+    fn inbox_view(&self) -> El<'_> {
+        let p = self.pal();
+        let filter = container(
+            text_input("Search", &self.filter)
+                .on_input(Msg::Filter)
+                .icon(text_input::Icon {
+                    font: iced::Font::with_name("kb"),
+                    code_point: char::from_u32(Icon::Search as u32).unwrap_or(' '),
+                    size: Some(14.into()),
+                    spacing: 6.0,
+                    side: text_input::Side::Left,
+                })
+                .size(14)
+                .font(style::REGULAR)
+                .padding([5, 8])
+                .style(style::filter_input(p)),
+        )
+        .padding([8, 8])
+        .width(Fill);
+
+        let list: El<'_> = match &self.inbox {
+            None => container(t("Loading conversations…", 13.0, style::REGULAR, p.black_50)).center_x(Fill).padding(24).into(),
+            Some(Err(e)) => column![
+                t("Couldn't load your inbox.", 13.0, style::SEMIBOLD, p.red_dark),
+                t(&e.0, 12.0, style::REGULAR, p.black_50),
+                button(t("Retry", 13.0, style::SEMIBOLD, p.blue_dark)).on_press(Msg::RetryInbox).style(style::btn(p, Btn::Secondary)),
+            ]
+            .spacing(8)
+            .padding(16)
+            .into(),
+            Some(Ok(convs)) => self.inbox_rows(convs),
+        };
+        container(column![filter, list])
+            .width(INBOX_WIDTH)
+            .height(Fill)
+            .style(style::bg(p.blue_grey))
+            .into()
+    }
+
+    fn inbox_rows<'a>(&'a self, convs: &'a [ConvSummary]) -> El<'a> {
+        let p = self.pal();
+        let needle = self.filter.to_lowercase();
+        let mut visible: Vec<&ConvSummary> =
+            convs.iter().filter(|c| display_name(c).to_lowercase().contains(&needle)).collect();
+        visible.sort_by_key(|c| std::cmp::Reverse(c.last_ts));
+        let (big, small): (Vec<&ConvSummary>, Vec<&ConvSummary>) = visible.into_iter().partition(|c| c.channel.is_some());
+
+        let mut col = Column::new();
+        for c in &small {
+            col = col.push(self.small_row(c));
+        }
+        if !big.is_empty() {
+            let mut teams: Vec<&str> = big.iter().map(|c| c.name.as_str()).collect();
+            teams.sort();
+            teams.dedup();
+            col = col.push(
+                container(row![t("Big teams", 12.0, style::SEMIBOLD, p.black_50), container(hline(p.black_10)).width(Fill)].spacing(8).align_y(Alignment::Center))
+                    .padding([12, 12]),
+            );
+            for team in teams {
+                col = col.push(
+                    row![avatar(p, team, 24.0, true), t(team, 14.0, style::SEMIBOLD, p.black)]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .height(32)
+                        .padding([0, 12]),
+                );
+                let mut chans: Vec<&&ConvSummary> = big.iter().filter(|c| c.name == team).collect();
+                chans.sort_by(|a, b| a.channel.cmp(&b.channel));
+                for c in chans {
+                    col = col.push(self.channel_row(c));
+                }
+            }
+        }
+        if small.is_empty() && big.is_empty() {
+            col = col.push(container(t("No conversations.", 13.0, style::REGULAR, p.black_50)).padding(16));
+        }
+        thin_scroll(scrollable(col).height(Fill), p)
+    }
+
+    fn small_row<'a>(&'a self, c: &'a ConvSummary) -> El<'a> {
+        let p = self.pal();
+        let selected = self.selected.as_ref() == Some(&c.id);
+        let bold = c.unread && !selected;
+        let (name_c, sub_c) = match (selected, c.unread) {
+            (true, _) => (Color::WHITE, Color::WHITE),
+            (false, true) => (p.black, p.black),
+            (false, false) => (p.black, p.black_50),
+        };
+        let ts_c = if selected { Color::WHITE } else if c.unread { p.blue_dark } else { p.black_50 };
+        let mut top = row![
+            container(t(display_name(c), 14.0, if bold { style::BOLD } else { style::SEMIBOLD }, name_c).wrapping(Wrapping::None))
+                .width(Fill)
+                .clip(true),
+            t(inbox_time(c.last_ts), 11.0, if bold { style::BOLD } else { style::REGULAR }, ts_c),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        if c.unread && !selected {
+            top = top.push(container(space()).width(8).height(8).style(style::rounded(p.orange, 4.0, None)));
+        }
+        let snippet =
+            container(t(truncate(&c.snippet, 60), 13.0, style::REGULAR, sub_c).wrapping(Wrapping::None)).width(Fill).clip(true);
+        let ava = if c.is_team {
+            avatar(p, &c.name, 48.0, true)
+        } else {
+            let first = c.participants.iter().find(|u| **u != self.me).map_or(c.name.as_str(), |s| s.as_str());
+            avatar(p, first, 48.0, false)
+        };
+        let content = row![ava, column![top, snippet].spacing(2).width(Fill)]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .height(56)
+            .padding([0, 12]);
+        let hover = if selected { None } else { Some(p.blue_grey_dark) };
+        button(content)
+            .padding(0)
+            .width(Fill)
+            .on_press(Msg::Select(c.id.clone()))
+            .style(move |th, st| {
+                let mut s = style::plain(hover)(th, st);
+                if selected {
+                    s.background = Some(p.blue.into());
+                }
+                s
+            })
+            .into()
+    }
+
+    fn channel_row<'a>(&'a self, c: &'a ConvSummary) -> El<'a> {
+        let p = self.pal();
+        let selected = self.selected.as_ref() == Some(&c.id);
+        let fg = if selected { Color::WHITE } else if c.unread { p.black } else { p.black_50 };
+        let font = if c.unread && !selected { style::BOLD } else { style::SEMIBOLD };
+        let mut r = row![t(format!("#{}", c.channel.as_deref().unwrap_or("")), 14.0, font, fg).width(Fill)]
+            .align_y(Alignment::Center)
+            .height(24)
+            .padding(Padding { left: 46.0, right: 12.0, ..Padding::ZERO });
+        if c.unread && !selected {
+            r = r.push(container(space()).width(8).height(8).style(style::rounded(p.orange, 4.0, None)));
+        }
+        let hover = if selected { None } else { Some(p.blue_grey_dark) };
+        button(r)
+            .padding(0)
+            .width(Fill)
+            .on_press(Msg::Select(c.id.clone()))
+            .style(move |th, st| {
+                let mut s = style::plain(hover)(th, st);
+                if selected {
+                    s.background = Some(p.blue.into());
+                }
+                s
+            })
+            .into()
+    }
+
+    // ---------- conversation ----------
+
+    fn banners(&self) -> El<'_> {
+        let p = self.pal();
+        let bar = |msg: String, bgc: Color, fg: Color, close: bool| -> El<'_> {
+            let mut r = row![t(msg, 13.0, style::SEMIBOLD, fg).width(Fill)].align_y(Alignment::Center);
+            if close {
+                r = r.push(button(icon(Icon::Close, 12.0, fg)).on_press(Msg::DismissBanner).style(style::plain(None)));
+            }
+            container(r).padding([6, 16]).width(Fill).style(style::bg(bgc)).into()
+        };
+        let mut col = Column::new();
+        if let Some(e) = &self.banner {
+            col = col.push(bar(e.clone(), p.red, Color::WHITE, true));
+        }
+        match self.connection {
+            Connection::Connected => {}
+            Connection::Connecting => col = col.push(bar("Connecting to Keybase…".into(), p.blue_grey_dark, p.black_50, false)),
+            Connection::Offline => {
+                col = col.push(bar("You are offline. Trying to reconnect…".into(), p.yellow, p.brown_75, false))
+            }
+        }
+        col.into()
+    }
+
+    fn conversation_view(&self) -> El<'_> {
+        let p = self.pal();
+        let banners = self.banners();
+        let Some(id) = &self.selected else {
+            let empty = container(
+                column![icon(Icon::Chat, 64.0, p.black_10), t("All caught up! Pick a conversation.", 14.0, style::SEMIBOLD, p.black_35)]
+                    .spacing(16)
+                    .align_x(Alignment::Center),
+            )
+            .center(Fill);
+            return column![].push(banners).push(empty).into();
+        };
+        let conv = self.conv(id);
+        let title = conv.map(display_name).unwrap_or_default();
+        let subtitle = match conv {
+            Some(c) if c.is_team => "Team conversation".to_string(),
+            Some(c) => c.participants.iter().filter(|u| **u != self.me).cloned().collect::<Vec<_>>().join(", "),
+            None => String::new(),
+        };
+        let header = container(
+            column![t(title, 15.0, style::BOLD, p.black), t(subtitle, 12.0, style::REGULAR, p.black_50)].spacing(0),
+        )
+        .padding([8, 16])
+        .height(52)
+        .align_y(Alignment::Center)
+        .width(Fill);
+
+        let body: El<'_> = match self.threads.get(id) {
+            None | Some(Thread::Loading) => {
+                container(t("Loading messages…", 13.0, style::REGULAR, p.black_50)).center(Fill).into()
+            }
+            Some(Thread::Failed(e)) => container(
+                column![
+                    icon(Icon::Exclamation, 32.0, p.red),
+                    t("This conversation couldn't be loaded.", 15.0, style::SEMIBOLD, p.black),
+                    t(e, 13.0, style::REGULAR, p.black_50).align_x(Alignment::Center),
+                    button(t("Retry", 14.0, style::SEMIBOLD, Color::WHITE))
+                        .padding([8, 24])
+                        .on_press(Msg::RetryThread(id.clone()))
+                        .style(style::btn(p, Btn::Primary)),
+                ]
+                .spacing(12)
+                .max_width(420)
+                .align_x(Alignment::Center),
+            )
+            .center(Fill)
+            .into(),
+            Some(Thread::Loaded { msgs, outbox, new_after }) => column![
+                self.thread_view(id, msgs, outbox, *new_after),
+                self.composer(id, conv),
+            ]
+            .into(),
+        };
+        column![header, hline(p.black_10)].push(banners).push(body).into()
+    }
+
+    fn thread_view<'a>(
+        &'a self,
+        id: &'a ConvId,
+        msgs: &'a [ChatMessage],
+        outbox: &'a [(u64, String, Option<String>)],
+        new_after: Option<MsgId>,
+    ) -> El<'a> {
+        let p = self.pal();
+        let mut col = Column::new().padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO });
+        let mut prev: Option<&ChatMessage> = None;
+        let mut orange_done = false;
+        for m in msgs {
+            let new_day = prev.is_none_or(|q| local(q.ts).date_naive() != local(m.ts).date_naive());
+            if new_day {
+                col = col.push(
+                    container(t(day_label(m.ts), 12.0, style::SEMIBOLD, p.black_50)).center_x(Fill).padding([8, 0]),
+                );
+            }
+            let orange = !orange_done && new_after.is_some_and(|n| m.id > n) && m.sender != self.me;
+            if orange {
+                orange_done = true;
+                col = col.push(
+                    row![container(hline(p.orange)).width(Fill), t("NEW", 10.0, style::BOLD, p.orange)]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .padding([2, 16]),
+                );
+            }
+            let show_author =
+                new_day || orange || prev.is_none_or(|q| q.sender != m.sender || m.ts - q.ts > 10 * 60_000);
+            col = col.push(self.message_row(m, show_author));
+            prev = Some(m);
+        }
+        let mut first = prev.is_none_or(|q| q.sender != self.me);
+        for (local_id, txt, err) in outbox {
+            let mut c = column![t(txt, 14.0, style::REGULAR, p.black_35)];
+            if let Some(e) = err {
+                c = c.push(
+                    row![
+                        t(format!("Failed to send: {e}"), 12.0, style::SEMIBOLD, p.red_dark),
+                        button(t("Retry", 12.0, style::BOLD, p.blue_dark))
+                            .padding(0)
+                            .on_press(Msg::Resend(id.clone(), *local_id))
+                            .style(style::plain(None)),
+                    ]
+                    .spacing(8),
+                );
+            }
+            col = col.push(if std::mem::take(&mut first) {
+                self.with_author(&self.me, Local::now().timestamp_millis(), c.into())
+            } else {
+                container(c).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).into()
+            });
+        }
+        thin_scroll(scrollable(col).id(THREAD_ID).anchor_bottom().height(Fill).width(Fill), p)
+    }
+
+    /// Avatar on the left; username + time on top of the first message body.
+    fn with_author<'a>(&self, sender: &str, ts: Timestamp, body: El<'a>) -> El<'a> {
+        let p = self.pal();
+        let name_c = if sender == self.me { p.black } else { p.blue_dark };
+        let name = row![t(sender.to_string(), 13.0, style::BOLD, name_c), t(clock(ts), 11.0, style::REGULAR, p.black_35)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        row![avatar(p, sender, 32.0, false), column![name, body].width(Fill)]
+            .spacing(8)
+            .padding(Padding { left: 16.0, right: 16.0, top: 8.0, bottom: 2.0 })
+            .into()
+    }
+
+    fn message_row<'a>(&'a self, m: &'a ChatMessage, show_author: bool) -> El<'a> {
+        let p = self.pal();
+        let mut body = Column::new();
+        let mut line = row![].spacing(6).align_y(Alignment::End);
+        line = match &m.body {
+            Body::Text(s) => line.push(t(s.as_str(), 14.0, style::REGULAR, p.black).width(Length::Shrink)),
+            Body::Placeholder(s) => line.push(t(s.as_str(), 14.0, style::REGULAR, p.black_50)),
+            Body::Deleted => line.push(t("This message was deleted.", 14.0, style::REGULAR, p.black_35)),
+        };
+        if m.edited {
+            line = line.push(t("EDITED", 10.0, style::SEMIBOLD, p.black_20));
+        }
+        body = body.push(line);
+        if let Verification::Warning(w) = &m.verification {
+            body = body.push(
+                container(
+                    row![icon(Icon::Exclamation, 11.0, p.brown_75), t(w.as_str(), 11.0, style::SEMIBOLD, p.brown_75)]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                )
+                .padding([2, 6])
+                .style(style::rounded(p.yellow, 3.0, None)),
+            );
+        }
+        let body = body.spacing(3);
+        if show_author {
+            self.with_author(&m.sender, m.ts, body.into())
+        } else {
+            container(body).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).width(Fill).into()
+        }
+    }
+
+    fn composer<'a>(&'a self, id: &'a ConvId, conv: Option<&'a ConvSummary>) -> El<'a> {
+        let p = self.pal();
+        let hint = match conv {
+            Some(c) if c.channel.is_some() => format!("Write in @{}#{}", c.name, c.channel.as_deref().unwrap_or("")),
+            Some(c) if c.is_team => format!("Write in @{}", c.name),
+            Some(c) => {
+                let others: Vec<&String> = c.participants.iter().filter(|u| **u != self.me).collect();
+                match others.as_slice() {
+                    [] => "Message yourself".into(),
+                    [o] => format!("Message @{o}"),
+                    _ => "Message group".into(),
+                }
+            }
+            None => "Write a message".into(),
+        };
+        let Some(content) = self.drafts.get(id) else { return space().into() };
+        let editor = text_editor(content)
+            .id(COMPOSER_ID)
+            .placeholder(hint)
+            .on_action(Msg::Edit)
+            .key_binding(composer_keys)
+            .font(style::REGULAR)
+            .size(14)
+            .padding(Padding { top: 6.0, bottom: 4.0, left: 6.0, right: 6.0 })
+            .max_height(160)
+            .style(style::editor(p));
+        let boxed = container(row![editor].align_y(Alignment::Center))
+            .padding(2)
+            .style(style::rounded(p.white, 4.0, Some(p.black_20)));
+        let hints = t("*bold*  _italics_  `code`  >quote    Shift+Enter for a new line", 11.0, style::REGULAR, p.black_35);
+        column![boxed, container(hints).padding([2, 4])]
+            .padding(Padding { left: 16.0, right: 16.0, top: 4.0, bottom: 6.0 })
+            .into()
+    }
+}

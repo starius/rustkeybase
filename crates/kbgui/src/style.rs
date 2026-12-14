@@ -1,0 +1,197 @@
+//! Keybase look: palette (from shared/styles/colors.tsx), fonts, icons, and
+//! widget style helpers.
+
+use iced::widget::{button, container, text, text_editor, text_input};
+use iced::{Background, Border, Color, Element, Font, color, font};
+
+pub const FONTS: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/keybase-medium.ttf"),
+    include_bytes!("../assets/fonts/keybase-semibold.ttf"),
+    include_bytes!("../assets/fonts/keybase-bold.ttf"),
+    include_bytes!("../assets/fonts/kb.ttf"),
+];
+
+const fn kb(weight: font::Weight) -> Font {
+    Font { family: font::Family::Name("Keybase"), weight, stretch: font::Stretch::Normal, style: font::Style::Normal }
+}
+pub const REGULAR: Font = kb(font::Weight::Medium);
+pub const SEMIBOLD: Font = kb(font::Weight::Semibold);
+pub const BOLD: Font = kb(font::Weight::Bold);
+const ICON_FONT: Font = Font::with_name("kb");
+
+/// Glyphs from Keybase's icon font (icon.constants-gen.shared.tsx).
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Chat = 0xe97d,
+    Settings = 0xe983,
+    Search = 0xe958,
+    Exclamation = 0xe91c,
+    Lock = 0xe93a,
+    Close = 0xe912,
+}
+
+pub fn icon<'a, M>(i: Icon, size: f32, c: Color) -> Element<'a, M> {
+    let ch = char::from_u32(i as u32).unwrap_or('?');
+    text(ch.to_string()).font(ICON_FONT).size(size).color(c).into()
+}
+
+/// Colors resolved for the current mode (names as in colors.tsx).
+#[derive(Debug, Clone, Copy)]
+pub struct Pal {
+    pub white: Color,
+    pub black: Color,
+    pub black_50: Color,
+    pub black_35: Color,
+    pub black_20: Color,
+    pub black_10: Color,
+    pub black_05: Color,
+    pub blue: Color,
+    pub blue_dark: Color,
+    pub blue_lighter: Color,
+    pub blue_grey: Color,
+    pub blue_grey_dark: Color,
+    pub red: Color,
+    pub red_dark: Color,
+    pub orange: Color,
+    pub yellow: Color,
+    pub brown_75: Color,
+    pub tab_bg: Color,
+    pub tab_selected: Color,
+    pub tab_label: Color,
+}
+
+const fn a(c: Color, alpha: f32) -> Color {
+    Color { a: alpha, ..c }
+}
+
+impl Pal {
+    pub fn new(dark: bool) -> Self {
+        let (white, ink) = if dark { (color!(0x191919), Color::WHITE) } else { (Color::WHITE, Color::BLACK) };
+        Self {
+            white,
+            black: a(ink, 0.85),
+            black_50: a(ink, 0.5),
+            black_35: a(ink, 0.35),
+            black_20: a(ink, 0.2),
+            black_10: a(ink, 0.1),
+            black_05: a(ink, 0.05),
+            blue: color!(0x4C8EFF),
+            blue_dark: color!(0x3663EA),
+            blue_lighter: if dark { color!(0x4C8EFF) } else { color!(0xA8CCFF) },
+            blue_grey: if dark { color!(0x202020) } else { color!(0xF2F4F7) },
+            blue_grey_dark: if dark { Color::from_rgba8(24, 45, 110, 0.5) } else { color!(0xE0E8F6) },
+            red: color!(0xFF4D61),
+            red_dark: color!(0xEB253B),
+            orange: color!(0xFF6F21),
+            yellow: color!(0xFFF75A),
+            brown_75: Color::from_rgba8(71, 31, 17, 0.75),
+            // tab-bar.css
+            tab_bg: if dark { color!(0x2D2D2D) } else { color!(0x3663EA) },
+            tab_selected: if dark { color!(0x1f1f1f) } else { Color::from_rgba8(76, 142, 255, 0.4) },
+            tab_label: if dark { a(Color::WHITE, 0.5) } else { color!(0xA8CCFF) },
+        }
+    }
+
+    /// Stable per-user avatar color.
+    pub fn avatar(&self, name: &str) -> Color {
+        const C: [Color; 8] = [
+            color!(0x4C8EFF),
+            color!(0x37BD99),
+            color!(0x8852FF),
+            color!(0xFF6F21),
+            color!(0xFF4D61),
+            color!(0x3663EA),
+            color!(0x189E7A),
+            color!(0xFFB800),
+        ];
+        let h = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
+        C[h as usize % C.len()]
+    }
+}
+
+pub fn bg(c: Color) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style { background: Some(c.into()), ..Default::default() }
+}
+
+pub fn rounded(c: Color, radius: f32, border: Option<Color>) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(c.into()),
+        border: Border { radius: radius.into(), width: border.map_or(0.0, |_| 1.0), color: border.unwrap_or_default() },
+        ..Default::default()
+    }
+}
+
+/// Primary (blue) / danger / secondary buttons as in common-adapters/button.
+#[derive(Clone, Copy)]
+pub enum Btn {
+    Primary,
+    Secondary,
+}
+
+pub fn btn(p: Pal, kind: Btn) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (bgc, fg) = match kind {
+            Btn::Primary => (p.blue, Color::WHITE),
+            Btn::Secondary => (p.black_05, p.blue_dark),
+        };
+        let bgc = match status {
+            button::Status::Hovered | button::Status::Pressed => Color { a: (bgc.a * 0.8).max(0.1), ..bgc },
+            button::Status::Disabled => Color { a: bgc.a * 0.5, ..bgc },
+            button::Status::Active => bgc,
+        };
+        button::Style {
+            background: Some(bgc.into()),
+            text_color: fg,
+            border: Border { radius: 100.0.into(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+}
+
+/// A transparent clickable area with an optional hover background.
+pub fn plain(hover: Option<Color>) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: match status {
+            button::Status::Hovered | button::Status::Pressed => hover.map(Background::Color),
+            _ => None,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn input(p: Pal) -> impl Fn(&iced::Theme, text_input::Status) -> text_input::Style {
+    move |_, status| text_input::Style {
+        background: p.white.into(),
+        border: Border {
+            radius: 4.0.into(),
+            width: 1.0,
+            color: if matches!(status, text_input::Status::Focused { .. }) { p.blue } else { p.black_20 },
+        },
+        icon: p.black_50,
+        placeholder: p.black_35,
+        value: p.black,
+        selection: p.blue_lighter,
+    }
+}
+
+/// Inbox filter box: borderless, rounded, black_10 fill.
+pub fn filter_input(p: Pal) -> impl Fn(&iced::Theme, text_input::Status) -> text_input::Style {
+    move |_, _| text_input::Style {
+        background: p.black_10.into(),
+        border: Border { radius: 4.0.into(), ..Default::default() },
+        icon: p.black_50,
+        placeholder: p.black_50,
+        value: p.black,
+        selection: p.blue_lighter,
+    }
+}
+
+pub fn editor(p: Pal) -> impl Fn(&iced::Theme, text_editor::Status) -> text_editor::Style {
+    move |_, _| text_editor::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border::default(),
+        placeholder: p.black_35,
+        value: p.black,
+        selection: p.blue_lighter,
+    }
+}

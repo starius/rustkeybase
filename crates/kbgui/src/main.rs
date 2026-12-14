@@ -1,19 +1,24 @@
-use iced::widget::{column, text};
-use iced::{Element, Theme};
+mod app;
+mod backend;
+mod mock;
+mod style;
+mod view;
 
-#[derive(Default)]
-struct App;
+use std::sync::Arc;
 
-impl App {
-    fn update(&mut self, _msg: ()) {}
-    fn view(&self) -> Element<'_, ()> {
-        column![text("rustkeybase"), text(kbcore::version())].into()
-    }
-}
+use app::App;
+use backend::Handle;
 
 fn main() -> iced::Result {
-    iced::application(App::default, App::update, App::view)
-        .title("Keybase")
-        .theme(|_: &App| Theme::Light)
-        .run()
+    let backend = Handle(Arc::new(mock::MockBackend::new()));
+    let mut a = iced::application(move || App::new(backend.clone()), App::update, App::view)
+        .title(|_: &App| "Keybase".to_string())
+        .subscription(App::subscription)
+        .theme(|app: &App| if app.dark { iced::Theme::Dark } else { iced::Theme::Light })
+        .default_font(style::REGULAR)
+        .window_size((1100.0, 720.0));
+    for f in style::FONTS {
+        a = a.font(f);
+    }
+    a.run()
 }
