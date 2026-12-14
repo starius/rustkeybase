@@ -970,7 +970,7 @@ async fn retire(old: Lock) {
 }
 
 struct Shared {
-    state: tokio::sync::Mutex<Lock>,
+    state: Arc<tokio::sync::Mutex<Lock>>,
     /// Bumped by every lifecycle change; results of operations started under an older epoch
     /// are discarded.
     epoch: AtomicU64,
@@ -990,7 +990,7 @@ impl Client {
         Client {
             path: vault_path,
             shared: Arc::new(Shared {
-                state: tokio::sync::Mutex::new(Lock::Locked),
+                state: Arc::new(tokio::sync::Mutex::new(Lock::Locked)),
                 epoch: AtomicU64::new(0),
             }),
             events: broadcast::channel(1024).0,
@@ -1151,7 +1151,8 @@ impl Client {
     /// Re-encrypt the vault under a new password. Advances the lifecycle epoch, so a pending
     /// `unlock` (with the old key) cannot be installed afterwards.
     pub async fn change_password(&self, new_password: &str) -> Result<()> {
-        let st = self.shared.state.lock().await;
+        // The state lock is moved into the worker below: no unlock can run until it is done.
+        let st = self.shared.state.clone().lock_owned().await;
         let Lock::Unlocked { store, .. } = &*st else {
             return Err(locked());
         };
@@ -1166,7 +1167,7 @@ impl Client {
         // Runs to completion even if the caller is cancelled. The epoch advances again after
         // the rewrite, so an unlock that read the old file is discarded.
         tokio::spawn(async move {
-            let _w = w;
+            let (_st, _w) = (st, w);
             let r = blocking(move || vault.lock().unwrap().change_password(&pw, &data)).await;
             shared.epoch.fetch_add(1, SeqCst);
             r
