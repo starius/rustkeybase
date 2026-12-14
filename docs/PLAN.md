@@ -6,7 +6,7 @@ A standalone Keybase chat client in Rust. It is one binary with no Go daemon and
 - Chat GUI that looks and behaves as close as practical to the official desktop client: left inbox (conversation list with unread badges), right thread view, composer at the bottom, Keybase palette and typography.
 - Works great in QubesOS: CPU rendering only by default (iced with the `tiny-skia` renderer through softbuffer, wgpu not compiled in). No GPU is needed, and it is cross-platform (X11, Wayland, Windows, macOS).
 - Nothing slow blocks the UI. Every network operation is async with a timeout, and failures are shown per item. Identity-proof checks (twitter, github, …) are never on the critical path. v1 does not fetch remote proofs at all; a later profile panel will check them lazily and in the background.
-- Similar security guarantees to the official client for what v1 does (see "Verification").
+- Similar security guarantees to the official client for what v1 does (see "Verification"), except no Merkle anchoring in v1: the server could substitute a coherent fake identity (eldest key + chain) for a user/team the client has not pinned yet. Mitigation in v1: TOFU-pin eldest KID per uid/team id in the vault; disclosed in the UI.
 - A mandatory local password: the app has nothing usable on disk without it.
 - `nix build .` produces the binary; a dev shell is also provided.
 
@@ -36,7 +36,7 @@ Concurrency: tokio. Each conversation's keys and users are resolved independentl
 
 ## Local storage and password
 - First run: the user chooses a password, which is mandatory with a minimum length of 8 and a confirmation. Every later start asks for it; without it the app shows nothing and does nothing.
-- Key derivation is Argon2id (64 MiB, t=3, p=1, random 16-byte salt) giving a 32-byte vault key. The file `vault.bin` holds a header (magic, version, KDF params, salt) followed by XChaCha20-Poly1305 of the msgpack state, with the header used as associated data.
+- Key derivation is Argon2id (64 MiB, t=3, p=1, random 16-byte salt) giving a 32-byte vault key. The file `vault.bin` holds a header (magic, version, KDF params, salt) followed by a fresh random 24-byte nonce (new on every save) and XChaCha20-Poly1305 of the msgpack state, with header+nonce used as associated data. TOFU pins (eldest KIDs) also live in the vault.
 - The state holds username, uid, device id (the paper key's), the paper-key phrase and the last-seen hints. Everything goes through `zeroize` and is written atomically (write to a temp file, fsync, rename), with 0600 permissions under the XDG data dir.
 - **Chat messages are never written to disk in v1**, not even encrypted. They live in memory only. A follow-up may add an opt-in encrypted message cache under the same vault key.
 - Changing the password re-encrypts. "Log out" deletes the vault.
@@ -46,8 +46,8 @@ Concurrency: tokio. Each conversation's keys and users are resolved independentl
 - User: replay the full sigchain from `sig/get` (c3=1). Verify every link signature and the prev hash chain, track sibkey, subkey and revocation state, and require that the signer is an active sibkey. Fail closed on unsupported link kinds that affect keys (PGP-signed, `revoke.sig_ids` until implemented). The eldest key and chain tail are server-asserted because Merkle checks are deferred.
 - Our own device: the paper key's signing KID must be a live sibkey of our user.
 - PUK: open the boxes with the paper-key DH key, check that the derived public keys equal those in the user's sigchain `per_user_key` links, and walk the prev chain.
-- Team: replay the visible chain and the hidden chain (signatures, prev hashes, signer role rules, generation continuity 1..N across visible and hidden). Check that the PTK seed-derived public keys match the chain, and apply the RKM for the CHAT app key. In addition to Go, require that hidden-link signers are current admins.
-- Chat unbox (V2): open with the right generation key, verify the signencrypt signature by the sender's device signing key, and require that key to be a sibkey or subkey of the sender at least currently or historically, flagging revoked keys. Verify header and body hashes and the header's conv triple and tlfid against the conversation. Additionally, edits and deletes must come from the original author, or the GUI shows them as unverified and does not apply them.
+- Team: replay the visible chain and the hidden chain (signatures, prev hashes, signer role rules, generation continuity 1..N across visible and hidden). Check that the PTK seed-derived public keys match the chain, and apply the RKM for the CHAT app key. In addition to Go, require hidden-link signers to have writer+ role at the authenticated parent (visible-chain) position, and require `inner.p` seqno/hash/type to match the loaded visible chain (as `CheckParentPointersOnFullLoad`).
+- Chat unbox (V2): open with the right generation key, verify the signencrypt signature by the sender's device signing key, and require that key to belong to the sender's device and to have been valid at `serverHeader.ctime`: reject when `revokedAt <= ctime` (Go's cutoff); show a warning on otherwise valid messages from keys revoked later. Verify header and body hashes and the header's conv triple and tlfid against the conversation. Additionally, edits and deletes must come from the original author, or the GUI shows them as unverified and does not apply them.
 - Public chats (an all-zero key) are shown as public.
 
 ## Milestones (each is a commit or small series, reviewed by Codex before moving on)

@@ -604,7 +604,7 @@ Out of scope for v1.
 ### 6.1 msgpack (go-codec, `kbcrypto/kbpackets.go:161-165`, `msgpack/msgpack.go`)
 
 `MsgpackHandle{WriteExt:true}`: `[]byte` -> `bin8/16/32`, string -> `str`, ints minimal width, nil slice -> `nil`. Structs are encoded as
-msgpack MAPS keyed by the `codec:"..."` tag in field DECLARATION order (not sorted) unless tagged `toarray` (then ARRAYS, no keys). `omitempty`
+msgpack MAPS keyed by the `codec:"..."` tag, keys SORTED lexicographically by codec name (go-codec sorts struct fields even without Canonical; declaration order only applies to `toarray`) unless tagged `toarray` (then ARRAYS, no keys). `omitempty`
 drops zero fields. Fixed-size `[N]byte` arrays (e.g. `NaclSignature`) are written as `bin`; when DECODING accept both bin and array forms.
 The Go decoder tolerates shorter arrays for `toarray` structs (missing trailing fields = zero).
 `DecodePacketFromBytes` re-encodes and compares with the input ("fishy msgpack" error) (`kbcrypto/kbpackets.go:121-136`). A Rust decoder does not have to

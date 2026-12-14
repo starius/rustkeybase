@@ -680,7 +680,7 @@ leaf seqno is a "green link" -> retry). It also records `body.merkle_root` of li
 used by audits/ordering proofs).
 Deferring: the server can (a) **rollback / freeze** the team chain (show an older tail, hide a removal
 or a key rotation, so you encrypt to an ex-member or an old key), (b) **fork** (show different chains
-to different clients), (c) equivocate on team name/ID mappings. It cannot forge links or keys.
+to different clients), (c) equivocate on team name/ID mappings. Without an independently anchored eldest KID (Merkle), the server can also substitute a *different, coherent* identity (fake eldest key + chain) for a remote user or team it has never been seen by this client; it cannot forge links under keys the client already pinned.
 Mitigation if deferring: treat every load as "server-trusted for freshness", display no stronger
 security claim, and cache the highest seen tail and refuse to go backwards.
 
