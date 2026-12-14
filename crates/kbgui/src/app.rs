@@ -506,8 +506,10 @@ impl App {
             Data::Inbox(req, r) => {
                 if self.inbox.finish(req, r) && self.inbox.error.is_none() {
                     // The fetch succeeded, so we are online (the Connected
-                    // push may have been sent before we subscribed).
-                    return self.set_connection(Connection::Connected);
+                    // push may have been sent before we subscribed). Re-mark
+                    // the open thread read: the snapshot may predate it.
+                    let online = self.set_connection(Connection::Connected);
+                    return Task::batch([online, self.mark_read()]);
                 }
             }
             Data::Thread(id, req, r) => {
