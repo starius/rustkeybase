@@ -1,0 +1,43 @@
+{
+  description = "rustkeybase - standalone Keybase chat client in Rust";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs = { self, nixpkgs }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" ];
+      forAll = f: nixpkgs.lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
+      # Loaded at runtime via dlopen by winit/softbuffer/cosmic-text.
+      runtimeLibs = pkgs: with pkgs; [
+        libxkbcommon wayland xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr xorg.libxcb
+        fontconfig freetype
+      ];
+    in {
+      packages = forAll (pkgs: rec {
+        rustkeybase = pkgs.rustPlatform.buildRustPackage {
+          pname = "rustkeybase";
+          version = "0.1.0";
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = p: t: !(pkgs.lib.hasInfix "/target" p) && !(pkgs.lib.hasInfix "/docs" p);
+          };
+          cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
+          buildInputs = runtimeLibs pkgs;
+          postFixup = ''
+            wrapProgram $out/bin/rustkeybase \
+              --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath (runtimeLibs pkgs)}
+          '';
+          meta.mainProgram = "rustkeybase";
+        };
+        default = rustkeybase;
+      });
+
+      devShells = forAll (pkgs: {
+        default = pkgs.mkShell {
+          packages = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer pkg-config ];
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (runtimeLibs pkgs);
+        };
+      });
+    };
+}

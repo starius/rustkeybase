@@ -1,0 +1,13 @@
+[package]
+name = "kbgui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustkeybase"
+path = "src/main.rs"
+
+[dependencies]
+kbcore = { path = "../kbcore" }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "thread-pool"] }
