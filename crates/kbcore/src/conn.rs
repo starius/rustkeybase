@@ -29,7 +29,7 @@ pub enum ConnEvent {
 
 pub struct ChatConn {
     rpc: watch::Receiver<Option<Rpc>>,
-    _stop: oneshot::Sender<()>,
+    stop: std::sync::Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl ChatConn {
@@ -47,10 +47,15 @@ impl ChatConn {
         (
             ChatConn {
                 rpc: rpc_rx,
-                _stop: stop_tx,
+                stop: std::sync::Mutex::new(Some(stop_tx)),
             },
             ev_rx,
         )
+    }
+
+    /// Stop the connection now (also done on drop).
+    pub fn stop(&self) {
+        self.stop.lock().unwrap().take();
     }
 
     /// The current connection, waiting up to `wait` for one.

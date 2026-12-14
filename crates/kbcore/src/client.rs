@@ -70,7 +70,7 @@ pub async fn login_paper_key(username: &str, phrase: &str) -> Result<LoggedIn> {
 // =============================================================================================
 // `Client`: the GUI-facing façade
 
-use crate::chat::{self, Body, Conversation, Item};
+use crate::chat::{self, Activity, Body, Conversation, Item};
 use crate::conn::{ChatConn, ConnEvent, ConnState};
 use crate::crypto::Kid;
 use crate::msgpack::Value;
@@ -78,20 +78,25 @@ use crate::rpc::Rpc;
 use crate::team::Team;
 use crate::user::UserSource;
 use crate::vault::{ChainTail, SecretString, Vault, VaultState};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
-use tokio::sync::{OnceCell, broadcast};
+use tokio::sync::{OnceCell, broadcast, mpsc, watch};
 use zeroize::Zeroizing;
 
 /// Upper bound for every public operation.
 const OP_TIMEOUT: Duration = Duration::from_secs(90);
+/// Bound for one conversation's inbox summary or push.
+const CONV_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an operation waits for the chat connection.
 const CONNECT_WAIT: Duration = Duration::from_secs(30);
 /// Verified users and teams are reloaded after this long.
 const CACHE_TTL: Duration = Duration::from_secs(600);
+/// Minimum spacing of refreshes of our own sigchain and per-user keys.
+const SELF_REFRESH: Duration = Duration::from_secs(30);
 const THREAD_PAGE: u32 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +161,7 @@ pub struct ChatMessage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A new message, or the new state of an existing one (same id) after an edit, reaction or
-    /// deletion (then `body` is [`MsgBody::Deleted`]).
+    /// verified deletion (then `body` is [`MsgBody::Deleted`]).
     NewMessage(String, ChatMessage),
     ConvUpdated(ConvSummary),
     Connection(ConnState),
@@ -166,10 +171,19 @@ fn client_err(m: impl std::fmt::Display) -> Error {
     Error::Login(m.to_string())
 }
 
+fn locked() -> Error {
+    client_err("the vault is locked")
+}
+
 async fn timed<T>(what: &str, f: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(OP_TIMEOUT, f)
         .await
         .map_err(|_| client_err(format!("{what} timed out")))?
+}
+
+/// Run slow synchronous work (Argon2, encryption, fsync) off the async threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(client_err)?
 }
 
 /// In-memory cache with in-flight de-duplication: concurrent gets of a key share one load.
@@ -210,56 +224,110 @@ impl<T: Clone> Cache<T> {
     fn invalidate(&self, key: &str) {
         self.map.lock().unwrap().remove(key);
     }
+
+    fn clear(&self) {
+        self.map.lock().unwrap().clear();
+    }
 }
 
-/// The unlocked vault and its decrypted state.
+/// The unlocked vault and its decrypted state. The in-memory state is updated first; writes
+/// happen on blocking threads, one at a time, newest state wins.
 struct Store {
-    vault: Mutex<Vault>,
+    /// The vault and the version of the state last written. Holding this lock is the write
+    /// fence: `alive` is cleared under it, so nothing is written after [`Store::close`].
+    vault: Mutex<(Vault, u64)>,
     data: Mutex<VaultState>,
+    version: AtomicU64,
+    alive: AtomicBool,
 }
 
 impl Store {
-    /// Apply `f` to a copy of the state; if it reports a change, save it, then commit.
-    fn update(&self, f: impl FnOnce(&mut VaultState) -> Result<bool>) -> Result<()> {
-        let mut data = self.data.lock().unwrap();
-        let mut next = data.clone();
-        if f(&mut next)? {
-            self.vault.lock().unwrap().save(&next)?;
-            *data = next;
-        }
-        Ok(())
+    fn new(vault: Vault, data: VaultState) -> Arc<Store> {
+        Arc::new(Store {
+            vault: Mutex::new((vault, 0)),
+            data: Mutex::new(data),
+            version: AtomicU64::new(0),
+            alive: AtomicBool::new(true),
+        })
+    }
+
+    /// Apply `f` to a copy of the state; if it reports a change, commit and persist it.
+    async fn update(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut VaultState) -> Result<bool>,
+    ) -> Result<()> {
+        let (version, snapshot) = {
+            let mut data = self.data.lock().unwrap();
+            let mut next = data.clone();
+            if !f(&mut next)? {
+                return Ok(());
+            }
+            *data = next.clone();
+            (self.version.fetch_add(1, SeqCst) + 1, next)
+        };
+        let s = self.clone();
+        blocking(move || {
+            let mut v = s.vault.lock().unwrap();
+            if !s.alive.load(SeqCst) {
+                return Err(locked());
+            }
+            if version > v.1 {
+                v.0.save(&snapshot)?;
+                v.1 = version;
+            }
+            Ok(())
+        })
+        .await
     }
 
     fn read<T>(&self, f: impl FnOnce(&VaultState) -> T) -> T {
         f(&self.data.lock().unwrap())
     }
-}
 
-/// Refuse a chain tail older than (or forked from) the pinned one; advance the pin otherwise.
-fn advance_tail(
-    tails: &mut BTreeMap<String, ChainTail>,
-    key: String,
-    now: ChainTail,
-) -> Result<bool> {
-    match tails.get(&key) {
-        Some(p) if p.seqno > now.seqno => Err(Error::PinMismatch(format!(
-            "{key}: chain rolled back from seqno {} to {}",
-            p.seqno, now.seqno
-        ))),
-        Some(p) if p.seqno == now.seqno && p.hash != now.hash => Err(Error::PinMismatch(format!(
-            "{key}: chain forked at seqno {}",
-            p.seqno
-        ))),
-        Some(p) if *p == now => Ok(false),
-        _ => {
-            tails.insert(key, now);
-            Ok(true)
-        }
+    /// Stop all writes (waits for one in progress).
+    async fn close(self: Arc<Self>) {
+        let _ = blocking(move || {
+            let _fence = self.vault.lock().unwrap();
+            self.alive.store(false, SeqCst);
+            Ok(())
+        })
+        .await;
     }
 }
 
-/// TOFU for a verified user: pin the eldest KID on first sight (`load_user` enforces it later),
-/// and never accept an older chain than seen before.
+/// Advance a pinned chain tail to the end of `links` (the verified, signature-authenticated
+/// prefix of a chain), but only if `links` still contains the pinned link: a rollback, or a fork
+/// of any length, is refused.
+fn advance_tail(
+    tails: &mut BTreeMap<String, ChainTail>,
+    key: String,
+    links: &[LinkId],
+) -> Result<bool> {
+    if let Some(p) = tails.get(&key) {
+        let have = (p.seqno as usize).checked_sub(1).and_then(|i| links.get(i));
+        if have.map(hex::encode).as_deref() != Some(p.hash.as_str()) {
+            return Err(Error::PinMismatch(format!(
+                "{key}: chain does not contain the pinned link at seqno {} (rolled back or forked)",
+                p.seqno
+            )));
+        }
+        if links.len() as u64 == p.seqno {
+            return Ok(false);
+        }
+    }
+    let Some(last) = links.last() else {
+        return Ok(false);
+    };
+    let now = ChainTail {
+        seqno: links.len() as u64,
+        hash: hex::encode(last),
+    };
+    tails.insert(key, now);
+    Ok(true)
+}
+
+/// TOFU for a verified user: pin the eldest KID on first sight (`load_user` enforces it later)
+/// and the chain tail.
 fn pin_user(d: &mut VaultState, u: &User) -> Result<bool> {
     let mut changed = false;
     if let Some(e) = &u.eldest
@@ -268,24 +336,13 @@ fn pin_user(d: &mut VaultState, u: &User) -> Result<bool> {
         d.user_pins.insert(u.uid.clone(), e.to_hex());
         changed = true;
     }
-    if let Some((seqno, id)) = &u.tail {
-        let now = ChainTail {
-            seqno: *seqno,
-            hash: hex::encode(id),
-        };
-        changed |= advance_tail(&mut d.tails, format!("user:{}", u.uid), now)?;
-    }
+    changed |= advance_tail(&mut d.tails, format!("user:{}", u.uid), &u.link_ids)?;
     Ok(changed)
 }
 
-/// TOFU for a verified team: genesis pin, and visible/hidden tails only move forward. (Tails
-/// that are behind the pin were already refused by `check_pins`.)
+/// TOFU for a verified team: genesis pin, and visible/hidden tails (signed prefixes only).
 fn pin_team(d: &mut VaultState, t: &Team) -> Result<bool> {
-    t.check_pins(
-        d.team_pins.get(&t.id).map(String::as_str),
-        d.tails.get(&format!("team:{}", t.id)),
-        d.tails.get(&format!("hidden:{}", t.id)),
-    )?;
+    t.check_pins(d.team_pins.get(&t.id).map(String::as_str), None, None)?;
     let mut changed = false;
     if let Some(g) = t.genesis()
         && !d.team_pins.contains_key(&t.id)
@@ -293,36 +350,51 @@ fn pin_team(d: &mut VaultState, t: &Team) -> Result<bool> {
         d.team_pins.insert(t.id.clone(), hex::encode(g));
         changed = true;
     }
-    for (k, now) in [("team", t.tail()), ("hidden", t.hidden_tail())] {
-        if let Some(now) = now {
-            changed |= advance_tail(&mut d.tails, format!("{k}:{}", t.id), now)?;
-        }
-    }
+    let signed = |tail: Option<ChainTail>| tail.map_or(0, |c| c.seqno as usize);
+    let visible = &t.links[..signed(t.tail())];
+    let hidden = &t.hidden_links[..signed(t.hidden_tail())];
+    changed |= advance_tail(&mut d.tails, format!("team:{}", t.id), visible)?;
+    changed |= advance_tail(&mut d.tails, format!("hidden:{}", t.id), hidden)?;
     Ok(changed)
 }
 
-/// A logged-in session: keys, chat connection, caches. Dropped on lock.
+use crate::user::LinkId;
+
+/// Our own verified user and per-user key secrets (refreshed when a team needs newer ones).
+struct Me {
+    user: User,
+    puks: PukRing,
+}
+
+/// A logged-in session. Closed on lock: its operations are cancelled, its connection stopped,
+/// its events and vault writes fenced.
 struct Online {
-    li: LoggedIn,
+    api: Api,
+    device_id: String,
+    paper: PaperKeys,
+    me: Mutex<Arc<Me>>,
+    me_refreshed: tokio::sync::Mutex<Option<Instant>>,
     store: Arc<Store>,
     conn: ChatConn,
     users: Cache<User>,
     teams: Cache<Arc<Team>>,
     convs: Mutex<HashMap<Vec<u8>, Conversation>>,
     events: broadcast::Sender<Event>,
+    closed: watch::Sender<bool>,
 }
 
 impl UserSource for Online {
     async fn user(&self, uid: &str) -> Result<User> {
-        if uid == self.li.user.uid {
-            return Ok(self.li.user.clone());
+        let me = self.me();
+        if uid == me.user.uid {
+            return Ok(me.user.clone());
         }
         self.users
             .get(uid, || async {
                 let pin = self.store.read(|d| d.user_pins.get(uid).cloned());
                 let pin = pin.map(|k| Kid::from_hex(&k)).transpose()?;
-                let u = user::load_user(&self.li.api, UserRef::Uid(uid), pin.as_ref()).await?;
-                self.store.update(|d| pin_user(d, &u))?;
+                let u = user::load_user(&self.api, UserRef::Uid(uid), pin.as_ref()).await?;
+                self.store.update(|d| pin_user(d, &u)).await?;
                 Ok(u)
             })
             .await
@@ -330,15 +402,80 @@ impl UserSource for Online {
 }
 
 impl Online {
+    fn me(&self) -> Arc<Me> {
+        self.me.lock().unwrap().clone()
+    }
+
+    fn close(&self) {
+        self.closed.send_replace(true);
+        self.conn.stop();
+    }
+
+    fn emit(&self, ev: Event) {
+        if !*self.closed.borrow() {
+            let _ = self.events.send(ev);
+        }
+    }
+
+    /// Run `f` unless/until the session is closed.
+    async fn guard<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut closed = self.closed.subscribe();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|c| *c) => Err(locked()),
+            r = f => r,
+        }
+    }
+
+    /// Reload our own sigchain and per-user keys (at most every [`SELF_REFRESH`]). Returns
+    /// whether it did.
+    async fn refresh_me(&self) -> Result<bool> {
+        let mut last = self.me_refreshed.lock().await;
+        if last.is_some_and(|t| t.elapsed() < SELF_REFRESH) {
+            return Ok(false);
+        }
+        *last = Some(Instant::now());
+        let uid = self.me().user.uid.clone();
+        let pin = self.store.read(|d| d.user_pins.get(&uid).cloned());
+        let pin = pin.map(|k| Kid::from_hex(&k)).transpose()?;
+        let user = user::load_user(&self.api, UserRef::Uid(&uid), pin.as_ref()).await?;
+        self.store.update(|d| pin_user(d, &user)).await?;
+        let puks = puk::fetch(&self.api, &user, &self.device_id, &self.paper.dh).await?;
+        *self.me.lock().unwrap() = Arc::new(Me { user, puks });
+        Ok(true)
+    }
+
+    async fn load_team(&self, id: &str) -> Result<Team> {
+        let me = self.me();
+        crate::team::load(&self.api, id, Some((&me.user, &me.puks)), self).await
+    }
+
     async fn team(&self, id: &str) -> Result<Arc<Team>> {
         self.teams
             .get(id, || async {
-                let me = Some((&self.li.user, &self.li.puks));
-                let t = crate::team::load(&self.li.api, id, me, self).await?;
-                self.store.update(|d| pin_team(d, &t))?;
+                let t = match self.load_team(id).await {
+                    Ok(t) => t,
+                    // The team may be boxed for a per-user key newer than our snapshot.
+                    Err(e) => {
+                        if !self.refresh_me().await.unwrap_or(false) {
+                            return Err(e);
+                        }
+                        self.load_team(id).await?
+                    }
+                };
+                self.store.update(|d| pin_team(d, &t)).await?;
                 Ok(Arc::new(t))
             })
             .await
+    }
+
+    fn team_changed(&self, ids: &[String]) {
+        if ids.is_empty() {
+            self.teams.clear();
+        }
+        for id in ids {
+            self.teams.invalidate(id);
+        }
     }
 
     async fn rpc(&self) -> Result<Rpc> {
@@ -395,7 +532,8 @@ impl Online {
             .max()
             .unwrap_or(0);
         let team = self.conv_team(conv, need as u32).await?;
-        let mut users = HashMap::from([(self.li.user.uid.clone(), self.li.user.clone())]);
+        let me = self.me();
+        let mut users = HashMap::from([(me.user.uid.clone(), me.user.clone())]);
         for uid in chat::sender_uids(boxed) {
             if let Ok(u) = self.user(&uid).await {
                 users.insert(uid, u);
@@ -422,6 +560,7 @@ impl Online {
         Ok(u.render(&u.items))
     }
 
+    /// One conversation's summary; failures and timeouts only set its `error`.
     async fn summary(&self, conv: &Conversation) -> ConvSummary {
         let mut s = ConvSummary {
             id: conv.id_hex(),
@@ -435,8 +574,10 @@ impl Online {
             participants: vec![],
             error: None,
         };
-        if let Err(e) = self.fill_summary(conv, &mut s).await {
-            s.error = Some(e.to_string());
+        match tokio::time::timeout(CONV_TIMEOUT, self.fill_summary(conv, &mut s)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => s.error = Some(e.to_string()),
+            Err(_) => s.error = Some("timed out".into()),
         }
         s
     }
@@ -447,11 +588,11 @@ impl Online {
         if team.implicit {
             let name = team.implicit_display_name()?;
             s.participants = name.split([',', '#']).map(String::from).collect();
-            let me = &self.li.user.username;
+            let me = self.me().user.username.clone();
             let others: Vec<&str> = s
                 .participants
                 .iter()
-                .filter(|p| *p != me)
+                .filter(|p| **p != me)
                 .map(String::as_str)
                 .collect();
             s.name = if others.is_empty() {
@@ -505,21 +646,40 @@ impl Online {
         Ok(())
     }
 
+    /// Send; on a server rejection (e.g. a stale key generation after a membership change)
+    /// reload the team and retry once. The same outbox id makes the retry safe.
     async fn send(&self, conv_id: &[u8], outbox_id: &[u8; 16], text: &str) -> Result<ChatMessage> {
+        match self.send_once(conv_id, outbox_id, text).await {
+            Err(Error::Api { .. }) => {
+                let conv = self.refresh_conversation(conv_id).await?;
+                self.teams.invalidate(&hex::encode(&conv.tlfid));
+                self.send_once(conv_id, outbox_id, text).await
+            }
+            r => r,
+        }
+    }
+
+    async fn send_once(
+        &self,
+        conv_id: &[u8],
+        outbox_id: &[u8; 16],
+        text: &str,
+    ) -> Result<ChatMessage> {
         let (conv, u) = self.recent(conv_id).await?;
+        let me = self.me();
         let cx = chat::SendCtx {
             conv: &conv,
             team: Some(&u.team),
-            me: &self.li.user,
-            device_id: &self.li.device_id,
-            signer: &self.li.paper.sig,
+            me: &me.user,
+            device_id: &self.device_id,
+            signer: &self.paper.sig,
             users: &u.users,
         };
         let body = chat::text_body(text);
         let rpc = self.rpc().await?;
         let item = chat::send(
             &rpc,
-            &self.li.api,
+            &self.api,
             &cx,
             &u.items,
             outbox_id,
@@ -532,13 +692,9 @@ impl Online {
             .ok_or_else(|| client_err("the sent message cannot be shown"))
     }
 
-    /// A pushed activity: emit the new message (or the messages it changes) and the
-    /// conversation's new summary.
-    async fn on_activity(&self, a: chat::Activity) -> Result<()> {
-        let (conv_id, boxed) = match a {
-            chat::Activity::NewMessage { conv_id, boxed } => (conv_id, Some(boxed)),
-            chat::Activity::ConvChanged { conv_id, .. } => (conv_id, None),
-        };
+    /// A pushed activity of one conversation: emit the new message (or the messages it
+    /// changes) and the conversation's new summary.
+    async fn on_activity(&self, conv_id: Vec<u8>, boxed: Option<Value>) -> Result<()> {
         let conv = self.refresh_conversation(&conv_id).await?;
         let id = conv.id_hex();
         if let Some(boxed) = boxed {
@@ -548,37 +704,138 @@ impl Online {
                     vec![*target]
                 }
                 Some(Ok(Body::Delete { targets })) => targets.clone(),
-                Some(Ok(Body::DeleteHistory { .. })) => vec![], // the GUI refetches on ConvUpdated
+                Some(Ok(Body::DeleteHistory { .. })) => vec![], // refetched on ConvUpdated
                 _ => {
                     for m in u.render(&u.items) {
-                        let _ = self.events.send(Event::NewMessage(id.clone(), m));
+                        self.emit(Event::NewMessage(id.clone(), m));
                     }
                     vec![]
                 }
             };
             if !targets.is_empty() {
-                let shown = self.thread(&conv_id).await?;
-                for t in targets {
-                    let m = shown.iter().find(|m| m.id == t).cloned();
-                    let m = m.unwrap_or_else(|| ChatMessage {
-                        id: t,
-                        sender: String::new(),
-                        sender_device: String::new(),
-                        ts: 0,
-                        body: MsgBody::Deleted,
-                        edited: false,
-                        verification: Verification::Verified,
-                        reactions: vec![],
-                    });
-                    let _ = self.events.send(Event::NewMessage(id.clone(), m));
+                for m in self.changed(&conv, u, &targets).await? {
+                    self.emit(Event::NewMessage(id.clone(), m));
                 }
             }
         }
-        let _ = self
-            .events
-            .send(Event::ConvUpdated(self.summary(&conv).await));
+        self.emit(Event::ConvUpdated(self.summary(&conv).await));
         Ok(())
     }
+
+    /// The new state of messages changed by the pushed edit/reaction/delete in `pushed`:
+    /// rendered from the recent thread plus the actual targets (fetched and verified if older).
+    /// A target shows as deleted only if it was verified and a verified delete removed it;
+    /// targets that cannot be fetched or verified are not reported.
+    async fn changed(
+        &self,
+        conv: &Conversation,
+        pushed: Unboxed,
+        targets: &[u64],
+    ) -> Result<Vec<ChatMessage>> {
+        let rpc = self.rpc().await?;
+        let (boxed, _) = chat::get_thread(&rpc, &conv.id, THREAD_PAGE, None).await?;
+        let mut all = self.unbox(conv, &boxed).await?;
+        let have: BTreeSet<u64> = all.items.iter().map(|i| i.id).collect();
+        let missing: Vec<u64> = targets
+            .iter()
+            .copied()
+            .filter(|t| !have.contains(t))
+            .collect();
+        if !missing.is_empty() {
+            let older = chat::get_messages(&rpc, &conv.id, &missing)
+                .await
+                .unwrap_or_default();
+            all.extend(self.unbox(conv, &older).await?);
+        }
+        if !pushed.items.iter().all(|i| have.contains(&i.id)) {
+            all.extend(pushed);
+        }
+        all.items.sort_by_key(|i| i.id);
+        let shown = all.render(&all.items);
+        Ok(targets
+            .iter()
+            .filter_map(|t| {
+                if let Some(m) = shown.iter().find(|m| m.id == *t) {
+                    return Some(m.clone());
+                }
+                let m = all.items.iter().find(|i| i.id == *t)?.msg.as_ref().ok()?;
+                // Deleted edits/reactions were never shown on their own.
+                let shown_types = [
+                    chat::MT_TEXT,
+                    chat::MT_ATTACHMENT,
+                    chat::MT_HEADLINE,
+                    chat::MT_JOIN,
+                    chat::MT_LEAVE,
+                    chat::MT_SYSTEM,
+                ];
+                if !shown_types.contains(&m.typ) {
+                    return None;
+                }
+                Some(ChatMessage {
+                    id: *t,
+                    sender: m.sender_name.clone(),
+                    sender_device: m.device_name.clone(),
+                    ts: m.ctime,
+                    body: MsgBody::Deleted,
+                    edited: false,
+                    verification: Verification::Verified,
+                    reactions: vec![],
+                })
+            })
+            .collect())
+    }
+}
+
+/// Forward connection events; pushes are handled by one worker per conversation (in order
+/// within a conversation, each with its own timeout), so a slow conversation stalls no other.
+fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>) {
+    let weak = Arc::downgrade(o);
+    let mut closed = o.closed.subscribe();
+    tokio::spawn(async move {
+        let mut workers: HashMap<Vec<u8>, mpsc::UnboundedSender<Option<Value>>> = HashMap::new();
+        let mut tasks = tokio::task::JoinSet::new(); // aborted when the dispatcher ends
+        loop {
+            let ev = tokio::select! {
+                _ = closed.wait_for(|c| *c) => return,
+                ev = rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => return,
+                },
+            };
+            let Some(o) = weak.upgrade() else { return };
+            let (conv_id, boxed) = match ev {
+                ConnEvent::State(s) => {
+                    o.emit(Event::Connection(s));
+                    continue;
+                }
+                ConnEvent::Activity(Activity::TeamChanged { team_ids }) => {
+                    o.team_changed(&team_ids);
+                    continue;
+                }
+                ConnEvent::Activity(Activity::NewMessage { conv_id, boxed }) => {
+                    (conv_id, Some(boxed))
+                }
+                ConnEvent::Activity(Activity::ConvChanged { conv_id, .. }) => (conv_id, None),
+            };
+            let tx = workers.entry(conv_id.clone()).or_insert_with(|| {
+                let (tx, mut wrx) = mpsc::unbounded_channel();
+                let weak = weak.clone();
+                tasks.spawn(async move {
+                    while let Some(boxed) = wrx.recv().await {
+                        let Some(o) = weak.upgrade() else { return };
+                        // A failure only loses this push; the GUI refetches on demand.
+                        let _ = tokio::time::timeout(
+                            CONV_TIMEOUT,
+                            o.on_activity(conv_id.clone(), boxed),
+                        )
+                        .await;
+                    }
+                });
+                tx
+            });
+            let _ = tx.send(boxed);
+        }
+    });
 }
 
 /// Unboxed messages with what is needed to render them.
@@ -594,6 +851,14 @@ impl Unboxed {
             .into_iter()
             .map(to_chat_message)
             .collect()
+    }
+
+    fn extend(&mut self, other: Unboxed) {
+        self.items.extend(other.items);
+        self.users.extend(other.users);
+        if other.team.latest_generation() > self.team.latest_generation() {
+            self.team = other.team;
+        }
     }
 }
 
@@ -623,12 +888,81 @@ fn to_chat_message(s: chat::Shown) -> ChatMessage {
     }
 }
 
+async fn start(
+    events: broadcast::Sender<Event>,
+    store: Arc<Store>,
+    username: &str,
+    phrase: &str,
+) -> Result<Arc<Online>> {
+    let li = login_paper_key(username, phrase).await?;
+    let stored = store.read(|d| d.uid.clone());
+    if !stored.is_empty() && stored != li.user.uid {
+        return Err(client_err(
+            "the vault belongs to another account; log out first",
+        ));
+    }
+    // Our own account is pinned like everyone else.
+    if let Some(pin) = store.read(|d| d.user_pins.get(&li.user.uid).cloned())
+        && li.user.eldest.as_ref().map(Kid::to_hex) != Some(pin)
+    {
+        return Err(Error::PinMismatch(format!(
+            "eldest key of {} changed",
+            li.user.username
+        )));
+    }
+    store.update(|d| pin_user(d, &li.user)).await?;
+    let session = li
+        .api
+        .session()
+        .ok_or_else(|| client_err("no session"))?
+        .clone();
+    let (conn, rx) = ChatConn::spawn(session);
+    let o = Arc::new(Online {
+        api: li.api,
+        device_id: li.device_id,
+        paper: li.paper,
+        me: Mutex::new(Arc::new(Me {
+            user: li.user,
+            puks: li.puks,
+        })),
+        me_refreshed: Default::default(),
+        store,
+        conn,
+        users: Cache::new(),
+        teams: Cache::new(),
+        convs: Default::default(),
+        events,
+        closed: watch::channel(false).0,
+    });
+    spawn_dispatcher(&o, rx);
+    Ok(o)
+}
+
+type SessionCell = Arc<OnceCell<Arc<Online>>>;
+
 enum Lock {
     Locked,
     Unlocked {
         store: Arc<Store>,
-        online: Option<Arc<Online>>,
+        session: SessionCell,
     },
+}
+
+/// Stop a replaced state: close its session and fence its vault writes.
+async fn retire(old: Lock) {
+    if let Lock::Unlocked { store, session } = old {
+        if let Some(o) = session.get() {
+            o.close();
+        }
+        store.close().await;
+    }
+}
+
+struct Shared {
+    state: tokio::sync::Mutex<Lock>,
+    /// Bumped by every lifecycle change; results of operations started under an older epoch
+    /// are discarded.
+    epoch: AtomicU64,
 }
 
 /// The GUI-facing client: a password vault holding one paper-key device, a self-reconnecting
@@ -636,7 +970,7 @@ enum Lock {
 #[derive(Clone)]
 pub struct Client {
     path: PathBuf,
-    state: Arc<tokio::sync::Mutex<Lock>>,
+    shared: Arc<Shared>,
     events: broadcast::Sender<Event>,
 }
 
@@ -644,7 +978,10 @@ impl Client {
     pub fn new(vault_path: PathBuf) -> Client {
         Client {
             path: vault_path,
-            state: Arc::new(tokio::sync::Mutex::new(Lock::Locked)),
+            shared: Arc::new(Shared {
+                state: tokio::sync::Mutex::new(Lock::Locked),
+                epoch: AtomicU64::new(0),
+            }),
             events: broadcast::channel(1024).0,
         }
     }
@@ -669,118 +1006,104 @@ impl Client {
         }
     }
 
-    /// First run: create an empty vault (it is unlocked afterwards).
+    fn epoch(&self) -> u64 {
+        self.shared.epoch.load(SeqCst)
+    }
+
+    /// Replace the state (caller holds the state lock), retiring the old one.
+    async fn replace(&self, st: &mut Lock, new: Lock) {
+        self.shared.epoch.fetch_add(1, SeqCst);
+        retire(std::mem::replace(st, new)).await;
+    }
+
+    /// First run: create an empty vault (it is unlocked afterwards). Holds the state lock, so a
+    /// concurrent lock/logout happens strictly before or after.
     pub async fn create_vault(&self, password: &str) -> Result<()> {
+        let mut st = self.shared.state.lock().await;
         let (path, pw) = (self.path.clone(), Zeroizing::new(password.to_string()));
         let vault = blocking(move || Vault::create(&path, &pw, &VaultState::default())).await?;
-        self.set_unlocked(vault, VaultState::default()).await;
+        let new = Lock::Unlocked {
+            store: Store::new(vault, VaultState::default()),
+            session: Default::default(),
+        };
+        self.replace(&mut st, new).await;
         Ok(())
     }
 
     /// Unlock the vault; returns the stored account, if any. The session starts on first use.
     pub async fn unlock(&self, password: &str) -> Result<Option<Account>> {
+        let epoch = self.epoch();
         let (path, pw) = (self.path.clone(), Zeroizing::new(password.to_string()));
         let (vault, data) = blocking(move || Vault::open(&path, &pw)).await?;
+        let mut st = self.shared.state.lock().await;
+        if self.epoch() != epoch {
+            return Err(client_err("unlock superseded by a later lock or unlock"));
+        }
         let account = (!data.username.is_empty()).then(|| Account {
             username: data.username.clone(),
         });
-        self.set_unlocked(vault, data).await;
+        let new = Lock::Unlocked {
+            store: Store::new(vault, data),
+            session: Default::default(),
+        };
+        self.replace(&mut st, new).await;
         Ok(account)
     }
 
-    async fn set_unlocked(&self, vault: Vault, data: VaultState) {
-        let store = Arc::new(Store {
-            vault: Mutex::new(vault),
-            data: Mutex::new(data),
-        });
-        *self.state.lock().await = Lock::Unlocked {
-            store,
-            online: None,
-        };
+    /// The current store and session cell, and the epoch they belong to.
+    async fn current(&self) -> Result<(Arc<Store>, SessionCell, u64)> {
+        match &*self.shared.state.lock().await {
+            Lock::Unlocked { store, session } => Ok((store.clone(), session.clone(), self.epoch())),
+            Lock::Locked => Err(locked()),
+        }
     }
 
     /// Log in with a paper key and remember the device in the vault.
     pub async fn login(&self, username: &str, paper_key: &str) -> Result<Account> {
-        let mut st = self.state.lock().await;
-        let Lock::Unlocked { store, online } = &mut *st else {
-            return Err(client_err("the vault is locked"));
-        };
-        *online = None;
-        let o = timed("login", self.start(store.clone(), username, paper_key)).await?;
-        let phrase = SecretString::new(paper_key.trim().to_string());
-        store.update(|d| {
-            d.username = o.li.user.username.clone();
-            d.uid = o.li.user.uid.clone();
-            d.device_id = o.li.device_id.clone();
-            d.paper_phrase = phrase;
-            Ok(true)
-        })?;
-        let account = Account {
-            username: o.li.user.username.clone(),
-        };
-        *online = Some(o);
-        Ok(account)
-    }
-
-    async fn start(&self, store: Arc<Store>, username: &str, phrase: &str) -> Result<Arc<Online>> {
-        let li = login_paper_key(username, phrase).await?;
-        let stored = store.read(|d| d.uid.clone());
-        if !stored.is_empty() && stored != li.user.uid {
-            return Err(client_err(
-                "the vault belongs to another account; log out first",
-            ));
-        }
-        // Our own account is pinned like everyone else.
-        if let Some(pin) = store.read(|d| d.user_pins.get(&li.user.uid).cloned())
-            && li.user.eldest.as_ref().map(Kid::to_hex) != Some(pin)
-        {
-            return Err(Error::PinMismatch(format!(
-                "eldest key of {} changed",
-                li.user.username
-            )));
-        }
-        store.update(|d| pin_user(d, &li.user))?;
-        let session = li
-            .api
-            .session()
-            .ok_or_else(|| client_err("no session"))?
-            .clone();
-        let (conn, mut rx) = ChatConn::spawn(session);
-        let o = Arc::new(Online {
-            li,
-            store,
-            conn,
-            users: Cache::new(),
-            teams: Cache::new(),
-            convs: Default::default(),
-            events: self.events.clone(),
-        });
-        // Ends when the connection (owned by `Online`) is dropped.
-        let weak = Arc::downgrade(&o);
-        tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                let Some(o) = weak.upgrade() else { return };
-                match ev {
-                    ConnEvent::State(s) => {
-                        let _ = o.events.send(Event::Connection(s));
-                    }
-                    // A failure only loses this push; the GUI refetches on demand.
-                    ConnEvent::Activity(a) => {
-                        let _ = timed("push", o.on_activity(a)).await;
-                    }
-                }
+        let (store, _, epoch) = self.current().await?;
+        let o = timed(
+            "login",
+            start(self.events.clone(), store.clone(), username, paper_key),
+        )
+        .await?;
+        let commit = async {
+            let mut st = self.shared.state.lock().await;
+            if self.epoch() != epoch {
+                return Err(client_err("login superseded by a lock or another login"));
             }
-        });
-        Ok(o)
+            let phrase = SecretString::new(paper_key.trim().to_string());
+            store
+                .update(|d| {
+                    d.username = o.me().user.username.clone();
+                    d.uid = o.me().user.uid.clone();
+                    d.device_id = o.device_id.clone();
+                    d.paper_phrase = phrase;
+                    Ok(true)
+                })
+                .await?;
+            let Lock::Unlocked { session, .. } = &mut *st else {
+                return Err(locked());
+            };
+            self.shared.epoch.fetch_add(1, SeqCst);
+            let old = std::mem::replace(session, Arc::new(OnceCell::new_with(Some(o.clone()))));
+            if let Some(old) = old.get() {
+                old.close();
+            }
+            Ok(Account {
+                username: o.me().user.username.clone(),
+            })
+        };
+        let r = commit.await;
+        if r.is_err() {
+            o.close();
+        }
+        r
     }
 
     /// The session, started from the vault's account if needed.
     async fn online(&self) -> Result<Arc<Online>> {
-        let mut st = self.state.lock().await;
-        let Lock::Unlocked { store, online } = &mut *st else {
-            return Err(client_err("the vault is locked"));
-        };
-        if let Some(o) = online {
+        let (store, cell, epoch) = self.current().await?;
+        if let Some(o) = cell.get() {
             return Ok(o.clone());
         }
         let (username, phrase) = store.read(|d| {
@@ -790,45 +1113,68 @@ impl Client {
         if username.is_empty() {
             return Err(client_err("not logged in"));
         }
-        let o = timed("login", self.start(store.clone(), &username, &phrase)).await?;
-        *online = Some(o.clone());
+        let o = cell
+            .get_or_try_init(|| {
+                timed(
+                    "login",
+                    start(self.events.clone(), store, &username, &phrase),
+                )
+            })
+            .await?
+            .clone();
+        if self.epoch() != epoch {
+            o.close();
+            return Err(locked());
+        }
         Ok(o)
     }
 
-    /// Drop all secrets and the connection; `unlock` is needed again.
+    /// Drop all secrets, cancel all session work and stop the connection.
     pub async fn lock(&self) {
-        *self.state.lock().await = Lock::Locked;
+        let mut st = self.shared.state.lock().await;
+        self.replace(&mut st, Lock::Locked).await;
         let _ = self.events.send(Event::Connection(ConnState::Offline));
     }
 
     pub async fn change_password(&self, new_password: &str) -> Result<()> {
-        let st = self.state.lock().await;
-        let Lock::Unlocked { store, .. } = &*st else {
-            return Err(client_err("the vault is locked"));
-        };
-        let (store, pw) = (store.clone(), Zeroizing::new(new_password.to_string()));
+        let (store, _, _) = self.current().await?;
+        let pw = Zeroizing::new(new_password.to_string());
         blocking(move || {
-            let data = store.data.lock().unwrap();
-            store.vault.lock().unwrap().change_password(&pw, &data)
+            let mut v = store.vault.lock().unwrap();
+            if !store.alive.load(SeqCst) {
+                return Err(locked());
+            }
+            let (data, version) = {
+                let d = store.data.lock().unwrap();
+                (d.clone(), store.version.load(SeqCst))
+            };
+            v.0.change_password(&pw, &data)?;
+            v.1 = v.1.max(version);
+            Ok(())
         })
         .await
     }
 
-    /// Log out: lock and delete the vault (the paper key stays a device of the account).
+    /// Log out: lock, then delete the vault once no write can follow.
     pub async fn logout(&self) -> Result<()> {
-        self.lock().await;
+        let mut st = self.shared.state.lock().await;
+        self.replace(&mut st, Lock::Locked).await;
+        let _ = self.events.send(Event::Connection(ConnState::Offline));
         if Vault::exists(&self.path) {
             Vault::delete(&self.path)?;
         }
         Ok(())
     }
 
-    /// All conversations, most recent first. Each is verified independently: a failure only
-    /// sets that summary's `error`.
+    /// All conversations, most recent first. Each is verified independently with its own
+    /// timeout: a failure only sets that summary's `error`.
     pub async fn inbox(&self) -> Result<Vec<ConvSummary>> {
         let o = self.online().await?;
-        timed("inbox", async {
-            let convs = chat::get_inbox(&o.rpc().await?, &[]).await?;
+        o.guard(async {
+            let convs = timed("inbox", async {
+                chat::get_inbox(&o.rpc().await?, &[]).await
+            })
+            .await?;
             *o.convs.lock().unwrap() = convs.iter().map(|c| (c.id.clone(), c.clone())).collect();
             let mut tasks = tokio::task::JoinSet::new();
             for c in convs {
@@ -846,35 +1192,30 @@ impl Client {
     pub async fn thread(&self, conv: &str) -> Result<Vec<ChatMessage>> {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
-        timed("thread", o.thread(&id)).await
+        o.guard(timed("thread", o.thread(&id))).await
     }
 
     /// Send a text. Calling again with the same `outbox_id` is a retry: it never posts twice.
     pub async fn send(&self, conv: &str, outbox_id: [u8; 16], text: &str) -> Result<ChatMessage> {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
-        timed("send", o.send(&id, &outbox_id, text)).await
+        o.guard(timed("send", o.send(&id, &outbox_id, text))).await
     }
 
     pub async fn mark_read(&self, conv: &str, upto: u64) -> Result<()> {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
-        timed("mark read", async {
+        o.guard(timed("mark read", async {
             chat::mark_as_read(&o.rpc().await?, &id, upto).await
-        })
+        }))
         .await
     }
-}
-
-/// Run slow synchronous work (Argon2, file I/O) off the async threads.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f).await.map_err(client_err)?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     #[tokio::test]
     async fn cache_dedups_in_flight_loads_and_retries_failures() {
@@ -885,7 +1226,7 @@ mod tests {
             async move {
                 cache
                     .get("k", || async move {
-                        loads.fetch_add(1, Ordering::SeqCst);
+                        loads.fetch_add(1, SeqCst);
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         if fail { Err(client_err("boom")) } else { Ok(7) }
                     })
@@ -895,21 +1236,56 @@ mod tests {
         assert!(get(true).await.is_err());
         let (a, b) = tokio::join!(get(false), get(false));
         assert_eq!((a.unwrap(), b.unwrap()), (7, 7));
-        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert_eq!(loads.load(SeqCst), 2);
     }
 
     #[test]
-    fn tails_only_move_forward() {
-        let tail = |seqno, h: &str| ChainTail {
-            seqno,
-            hash: h.into(),
-        };
+    fn tails_need_the_pinned_link() {
+        let chain: Vec<LinkId> = (1..=5u8).map(|i| [i; 32]).collect();
+        let mut forked = chain.clone();
+        forked[2] = [9; 32];
         let mut t = BTreeMap::new();
-        assert!(advance_tail(&mut t, "user:x".into(), tail(3, "c")).unwrap());
-        assert!(!advance_tail(&mut t, "user:x".into(), tail(3, "c")).unwrap());
-        assert!(advance_tail(&mut t, "user:x".into(), tail(2, "b")).is_err());
-        assert!(advance_tail(&mut t, "user:x".into(), tail(3, "x")).is_err());
-        assert!(advance_tail(&mut t, "user:x".into(), tail(4, "d")).unwrap());
-        assert_eq!(t["user:x"], tail(4, "d"));
+        let k = || "user:x".to_string();
+        assert!(advance_tail(&mut t, k(), &chain[..3]).unwrap());
+        assert!(!advance_tail(&mut t, k(), &chain[..3]).unwrap());
+        assert!(advance_tail(&mut t, k(), &chain[..2]).is_err()); // rollback
+        assert!(advance_tail(&mut t, k(), &forked[..3]).is_err()); // fork, same length
+        assert!(advance_tail(&mut t, k(), &forked).is_err()); // longer fork
+        assert!(advance_tail(&mut t, k(), &chain).unwrap());
+        assert_eq!(t[&k()].seqno, 5);
+        assert_eq!(t[&k()].hash, hex::encode([5u8; 32]));
+    }
+
+    #[tokio::test]
+    async fn closed_store_refuses_writes() {
+        let dir = std::env::temp_dir().join(format!("kbcore-store-{}", std::process::id()));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let vault = Vault::create_with(&path, "password1", &VaultState::default(), fast).unwrap();
+        let store = Store::new(vault, VaultState::default());
+        store
+            .update(|d| {
+                d.username = "a".into();
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        store.clone().close().await;
+        assert!(
+            store
+                .update(|d| {
+                    d.username = "b".into();
+                    Ok(true)
+                })
+                .await
+                .is_err()
+        );
+        let (_, data) = Vault::open(&path, "password1").unwrap();
+        assert_eq!(data.username, "a");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

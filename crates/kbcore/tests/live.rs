@@ -127,3 +127,28 @@ fn rand_bytes() -> [u8; 16] {
     getrandom::fill(&mut b).unwrap();
     b
 }
+
+/// Prints pushed message updates for 60 s (run while editing/reacting from another device).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn client_watch_updates() {
+    use kbcore::client::{Client, Event};
+    let (Ok(user), Ok(phrase)) = (std::env::var("KB_USER"), std::env::var("KB_PAPERKEY")) else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("kbcore-watch-{}", std::process::id()));
+    let c = Client::new(dir.join("vault.bin"));
+    c.create_vault("correct horse").await.unwrap();
+    c.login(&user, &phrase).await.unwrap();
+    let mut events = c.subscribe();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while let Ok(ev) = events.recv().await {
+            if let Event::NewMessage(..) = ev {
+                println!("{ev:?}");
+            }
+        }
+    })
+    .await;
+    c.logout().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -786,6 +786,8 @@ pub fn check_thread(items: &mut [Item]) {
 // Sending (BoxMessage / boxV2orV3orV4, chat/sender.go Prepare)
 
 pub const SC_CHAT_DUPLICATE_MESSAGE: i64 = 2515;
+/// Pages of 100 searched for the original of a duplicate send.
+const DUPLICATE_SEARCH_PAGES: usize = 20;
 
 /// `{seqno, hash}` of the current Merkle root (`merkle/root`; receivers only require it present).
 pub async fn merkle_root(api: &crate::api::Api) -> Result<Value> {
@@ -1063,15 +1065,26 @@ pub async fn send(
             item.msg.as_ref().map_err(chat_err)?;
             Ok(item)
         }
+        // The error names only the outbox id: page back (bounded) to find the earlier message.
         Err(Error::Api { status, .. }) if status.code == SC_CHAT_DUPLICATE_MESSAGE => {
-            let (page, _) = get_thread(rpc, &cx.conv.id, 50, None).await?;
-            let items: Vec<Item> = page
-                .iter()
-                .map(|b| unbox(b, cx.conv, &keys, cx.users))
-                .collect();
-            ours(&items).ok_or_else(|| {
-                chat_err("duplicate outbox id, but the earlier message was not found")
-            })
+            let mut next = None;
+            for _ in 0..DUPLICATE_SEARCH_PAGES {
+                let (page, n) = get_thread(rpc, &cx.conv.id, 100, next.as_deref()).await?;
+                let items: Vec<Item> = page
+                    .iter()
+                    .map(|b| unbox(b, cx.conv, &keys, cx.users))
+                    .collect();
+                if let Some(found) = ours(&items) {
+                    return Ok(found);
+                }
+                match n {
+                    Some(n) if !page.is_empty() => next = Some(n),
+                    _ => break,
+                }
+            }
+            Err(chat_err(
+                "duplicate outbox id, but the earlier message was not found",
+            ))
         }
         Err(e) => Err(e),
     }
@@ -1087,6 +1100,9 @@ pub enum Activity {
     NewMessage { conv_id: Vec<u8>, boxed: Value },
     /// Read marker, status, new conversation, ...: refetch the conversation.
     ConvChanged { conv_id: Vec<u8>, action: String },
+    /// A `team.*` gregor item (membership change, key rotation, rename, ...): reload these teams
+    /// (all teams if empty).
+    TeamChanged { team_ids: Vec<String> },
 }
 
 /// Decode a pushed `gregor.1.outgoing.broadcastMessage` into chat activity, if it is any.
@@ -1094,7 +1110,17 @@ pub fn parse_push(p: &crate::rpc::Push) -> Option<Activity> {
     if p.method != "gregor.1.outgoing.broadcastMessage" {
         return None;
     }
-    let oobm = field(&p.arg, "m").and_then(|m| field(m, "oobm"))?;
+    let m = field(&p.arg, "m")?;
+    if let Some(item) = field(m, "ibm")
+        .and_then(|i| field(i, "stateUpdate"))
+        .and_then(|u| field(u, "creation"))
+        && string(item, "category").starts_with("team.")
+    {
+        return Some(Activity::TeamChanged {
+            team_ids: team_ids_of(&bytes(item, "body")),
+        });
+    }
+    let oobm = field(m, "oobm")?;
     if string(oobm, "system") != "chat.activity" {
         return None;
     }
@@ -1109,6 +1135,19 @@ pub fn parse_push(p: &crate::rpc::Push) -> Option<Activity> {
         _ if !conv_id.is_empty() => Some(Activity::ConvChanged { conv_id, action }),
         _ => None,
     }
+}
+
+/// Team ids named in a `team.*` item body (JSON: one object or a list, `id` or `team_id`).
+fn team_ids_of(body: &[u8]) -> Vec<String> {
+    let j: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let rows = match &j {
+        serde_json::Value::Array(a) => a.iter().collect(),
+        v => vec![v],
+    };
+    rows.iter()
+        .filter_map(|r| r["id"].as_str().or(r["team_id"].as_str()))
+        .map(String::from)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1793,5 +1832,13 @@ mod tests {
         id[0] = 0xff;
         assert!(derivable(&tlf, 1, &topic, &id));
         assert!(!derivable(&tlf, 2, &topic, &id));
+    }
+
+    #[test]
+    fn team_change_push_ids() {
+        let rows = br#"[{"id":"aa","name":"t","key_rotated":true},{"id":"bb"}]"#;
+        assert_eq!(team_ids_of(rows), ["aa", "bb"]);
+        assert_eq!(team_ids_of(br#"{"team_id":"cc","generation":2}"#), ["cc"]);
+        assert!(team_ids_of(b"junk").is_empty());
     }
 }

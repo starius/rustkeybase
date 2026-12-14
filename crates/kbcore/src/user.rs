@@ -64,6 +64,8 @@ pub struct User {
     pub puks: BTreeMap<u32, PukPublic>,
     /// (seqno, link id) of the last link of the whole chain.
     pub tail: Option<(u64, LinkId)>,
+    /// Link ids of the whole chain, index = seqno - 1 (proves a pinned tail is included).
+    pub link_ids: Vec<LinkId>,
     /// Seqno of the first link of the current subchain.
     pub subchain_start: u64,
 }
@@ -590,6 +592,7 @@ pub fn verify_chain(
         return Err(chain_err("first link has a prev"));
     }
     user.tail = Some((last.seqno, last.id));
+    user.link_ids = links.iter().map(|l| l.id).collect();
 
     // Current subchain (cropToRightmostSubchain).
     let last_body = last

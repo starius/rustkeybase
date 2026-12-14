@@ -410,6 +410,9 @@ async fn run(args: &[String]) -> Result<(), String> {
                     kbcore::conn::ConnEvent::Activity(chat::Activity::ConvChanged { conv_id, action }) => {
                         println!("[{action} in {}]", &hex::encode(&conv_id)[..16]);
                     }
+                    kbcore::conn::ConnEvent::Activity(chat::Activity::TeamChanged { team_ids }) => {
+                        println!("[team change: {team_ids:?}]");
+                    }
                     kbcore::conn::ConnEvent::Activity(chat::Activity::NewMessage { conv_id, boxed }) => {
                         if !convs.contains_key(&conv_id) {
                             let rpc = conn.rpc(std::time::Duration::from_secs(30)).await.map_err(|e| e.to_string())?;
