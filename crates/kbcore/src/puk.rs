@@ -2,7 +2,7 @@
 //! every generation against the sigchain's `per_user_key` links (auth-keys.md §5).
 
 use crate::api::{Api, Auth};
-use crate::crypto::{DhKey, NaclEncryptionInfo, PukKeys, b64_decode, secretbox_open};
+use crate::crypto::{DhKey, NaclEncryptionInfo, PukKeys, b64_decode, secret32, secretbox_open};
 use crate::error::{Error, Result};
 use crate::msgpack;
 use crate::user::User;
@@ -87,11 +87,7 @@ pub fn import(reply: &Json, user: &User, ours: &DhKey) -> Result<PukRing> {
             nei.sender
         )));
     }
-    let seed: [u8; 32] = nei
-        .open(ours)?
-        .as_slice()
-        .try_into()
-        .map_err(|_| puk_err("PUK seed is not 32 bytes"))?;
+    let seed = secret32(&nei.open(ours)?).ok_or_else(|| puk_err("PUK seed is not 32 bytes"))?;
     let mut keys = PukKeys::from_seed(&seed);
     check_public(user, latest, &keys)?;
 
@@ -116,10 +112,7 @@ pub fn import(reply: &Json, user: &User, ours: &DhKey) -> Result<PukRing> {
         let nonce: [u8; 24] = msgpack::as_array(&a[1])?;
         let sealed = msgpack::as_bytes(&a[2])?;
         let opened = secretbox_open(&keys.prev_key, &nonce, &sealed)?;
-        let seed: [u8; 32] = opened
-            .as_slice()
-            .try_into()
-            .map_err(|_| puk_err("prev seed is not 32 bytes"))?;
+        let seed = secret32(&opened).ok_or_else(|| puk_err("prev seed is not 32 bytes"))?;
         let prev = PukKeys::from_seed(&seed);
         check_public(user, g, &prev)?;
         ring.keys.insert(g + 1, std::mem::replace(&mut keys, prev));

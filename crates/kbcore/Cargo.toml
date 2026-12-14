@@ -16,6 +16,7 @@ ed25519-dalek = { version = "2", features = ["zeroize"] }
 getrandom = "0.3"
 hex = "0.4"
 hmac = "0.12"
+rpassword = "7"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "json", "query", "form"] }
 rmp-serde = "1"
 rmpv = { version = "1", features = ["with-serde"] }

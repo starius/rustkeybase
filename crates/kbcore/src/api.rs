@@ -10,6 +10,7 @@ use base64::Engine;
 use serde::de::DeserializeOwned;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 pub const SERVER_URI: &str = "https://api-1.core.keybaseapi.com";
 const API_PATH: &str = "/_/api/1.0/";
@@ -86,7 +87,7 @@ pub struct Session {
     pub uid: String,
     pub device_id: String,
     key: SigningKey,
-    cached: Mutex<Option<(u64, String)>>,
+    cached: Mutex<Option<(u64, Zeroizing<String>)>>,
 }
 
 impl Session {
@@ -104,20 +105,21 @@ impl Session {
         })
     }
 
-    /// The long-form NIST token (base64), reused until it nears expiry.
-    pub fn nist(&self) -> String {
+    /// The long-form NIST token (base64), reused until it nears expiry. It is a bearer token, so it
+    /// is kept in zeroizing storage (wiped on refresh, reset and drop).
+    pub fn nist(&self) -> Zeroizing<String> {
         let now = unix_now();
         let mut c = self.cached.lock().unwrap();
         match &*c {
             Some((generated, tok)) if now < generated + NIST_LIFETIME - NIST_MARGIN => tok.clone(),
             _ => {
-                let tok = make_nist(
+                let tok = Zeroizing::new(make_nist(
                     &self.uid,
                     &self.device_id,
                     &self.key,
                     now,
                     &random_bytes::<16>(),
-                );
+                ));
                 *c = Some((now, tok.clone()));
                 tok
             }
@@ -214,7 +216,13 @@ impl Api {
     }
 
     pub fn with_server(server: &str) -> Result<Api> {
+        if !server.starts_with("https://") {
+            return Err(decode_err(format!("API server must be https: {server}")));
+        }
         let http = reqwest::Client::builder()
+            // Never follow redirects: they could carry X-Keybase-Session to another origin.
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
             .tls_backend_preconfigured(tls_config()?)
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
@@ -303,8 +311,11 @@ impl Api {
         match (&self.session, auth) {
             (_, Auth::None) => {}
             (Some(s), _) => {
+                let mut tok = reqwest::header::HeaderValue::from_str(&s.nist())
+                    .map_err(|e| decode_err(format!("NIST header: {e}")))?;
+                tok.set_sensitive(true);
                 req = req
-                    .header("X-Keybase-Session", s.nist())
+                    .header("X-Keybase-Session", tok)
                     .header("X-Keybase-Device-ID", &s.device_id);
             }
             (None, Auth::Optional) => {}

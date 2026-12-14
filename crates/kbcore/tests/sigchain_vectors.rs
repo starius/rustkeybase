@@ -102,6 +102,17 @@ fn live_account_chains() {
             them["public_keys"]["eldest_kid"].as_str().unwrap()
         );
 
+        // A different pinned eldest key is an explicit pin error, never a silent reset.
+        let other = Kid::from_hex(&format!("0120{}0a", "11".repeat(32))).unwrap();
+        let r = verify_chain(
+            them["id"].as_str().unwrap(),
+            them["basics"]["username"].as_str().unwrap(),
+            sigs["sigs"].as_array().unwrap(),
+            &keys,
+            Some(&other),
+        );
+        assert!(matches!(r, Err(kbcore::Error::PinMismatch(_))), "{who}");
+
         // Tampering with any link breaks verification.
         let mut bad = sigs["sigs"].as_array().unwrap().clone();
         let last = bad.len() - 1;

@@ -14,6 +14,9 @@ pub enum Error {
     VaultAuth,
     #[error("sigchain: {0}")]
     Chain(String),
+    /// A TOFU pin (eldest key, team genesis, chain tail) does not match what the server sent.
+    #[error("pinned identity changed: {0}")]
+    PinMismatch(String),
     #[error("per-user key: {0}")]
     Puk(String),
     #[error("login: {0}")]

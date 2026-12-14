@@ -37,6 +37,15 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     b
 }
 
+/// Copy a 32-byte secret into zeroizing storage.
+pub fn secret32(b: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    (b.len() == 32).then(|| {
+        out.copy_from_slice(b);
+        out
+    })
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }

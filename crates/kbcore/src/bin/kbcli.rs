@@ -2,23 +2,36 @@
 //!
 //!   kbcli login [--ephemeral]   username/paper key from KB_USER / KB_PAPERKEY, else stdin (two lines)
 //!   kbcli user <name>           load and verify another user's sigchain
+//!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
 
 use kbcore::api::Api;
 use kbcore::user::{self, UserRef};
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 use std::process::ExitCode;
+use zeroize::Zeroizing;
 
-fn read_input(var: &str, prompt: &str) -> Result<String, String> {
+/// Read a value from env var `var`, else from stdin. With `secret`, a terminal gets no echo; every
+/// copy of the value lives in zeroizing storage (piped input still works).
+fn read_input(var: &str, prompt: &str, secret: bool) -> Result<Zeroizing<String>, String> {
     if let Ok(v) = std::env::var(var) {
-        return Ok(v);
+        return Ok(Zeroizing::new(v));
     }
-    eprint!("{prompt}: ");
-    let mut s = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut s)
-        .map_err(|e| e.to_string())?;
-    Ok(s.trim().to_string())
+    let raw = if secret && std::io::stdin().is_terminal() {
+        Zeroizing::new(
+            rpassword::prompt_password(format!("{prompt}: ")).map_err(|e| e.to_string())?,
+        )
+    } else {
+        eprint!("{prompt}: ");
+        let mut s = Zeroizing::new(String::with_capacity(512));
+        std::io::stdin()
+            .lock()
+            .read_line(&mut s)
+            .map_err(|e| e.to_string())?;
+        s
+    };
+    let mut out = Zeroizing::new(String::with_capacity(raw.len()));
+    out.push_str(raw.trim());
+    Ok(out)
 }
 
 fn print_user(u: &user::User) {
@@ -65,15 +78,19 @@ fn print_user(u: &user::User) {
     }
 }
 
+async fn login() -> Result<kbcore::client::LoggedIn, String> {
+    let username = read_input("KB_USER", "username", false)?;
+    let phrase = read_input("KB_PAPERKEY", "paper key", true)?;
+    kbcore::client::login_paper_key(&username, &phrase)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 async fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("login") => {
             // Only the ephemeral path exists for now: nothing is written to disk.
-            let username = read_input("KB_USER", "username")?;
-            let phrase = zeroize::Zeroizing::new(read_input("KB_PAPERKEY", "paper key")?);
-            let li = kbcore::client::login_paper_key(&username, &phrase)
-                .await
-                .map_err(|e| e.to_string())?;
+            let li = login().await?;
             println!("logged in (sesscheck OK)");
             print_user(&li.user);
             println!("device id:  {} ({:?})", li.device_id, li.device_name);
@@ -84,6 +101,20 @@ async fn run(args: &[String]) -> Result<(), String> {
                 ),
                 None => println!("PUK secrets: none"),
             }
+            Ok(())
+        }
+        Some("raw") => {
+            // Dev aid: authenticated GET of an API endpoint, JSON to stdout.
+            let endpoint = args.get(1).ok_or("usage: kbcli raw <endpoint> [k=v ...]")?;
+            let kv: Vec<(&str, &str)> =
+                args[2..].iter().filter_map(|a| a.split_once('=')).collect();
+            let li = login().await?;
+            let r = li
+                .api
+                .get_json(endpoint, &kv, kbcore::api::Auth::Required, &[0])
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&r).unwrap());
             Ok(())
         }
         Some("user") => {

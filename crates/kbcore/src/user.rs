@@ -210,16 +210,7 @@ pub async fn fetch_sigs(api: &Api, uid: &str) -> Result<Vec<Json>> {
 pub async fn load_user(api: &Api, who: UserRef<'_>, pinned_eldest: Option<&Kid>) -> Result<User> {
     let lk = lookup(api, who).await?;
     let sigs = fetch_sigs(api, &lk.uid).await?;
-    let user = verify_chain(&lk.uid, &lk.username, &sigs, &lk.bundles, pinned_eldest)?;
-    if let (Some(pin), Some(e)) = (pinned_eldest, &user.eldest)
-        && pin != e
-    {
-        return Err(chain_err(format!(
-            "eldest key of {} changed from pinned {pin} to {e}",
-            lk.username
-        )));
-    }
-    Ok(user)
+    verify_chain(&lk.uid, &lk.username, &sigs, &lk.bundles, pinned_eldest)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -305,41 +296,13 @@ fn has_revocations(j: &Json) -> bool {
         || !r["kids"][0].is_null()
 }
 
-fn sig_infos_ids(
-    kid: &Kid,
-    payload: &[u8],
-    sig: [u8; 64],
-    legacy: bool,
-    modern: bool,
-) -> Vec<[u8; 32]> {
+/// SigID bases a link may be referenced by. Go clients <= 1.0.16 hashed the packet without its hash
+/// field (`sigid/sigid.go`, with a prefix table for exactly 1.0.16). Rather than reproduce Go's
+/// version parsing and table, register both forms for every link: an extra id can only make a
+/// revocation apply, never hide one.
+fn sig_id_bases(kid: &Kid, payload: &[u8], sig: [u8; 64]) -> Vec<[u8; 32]> {
     let si = NaclSigInfo::new(kid.clone(), payload.to_vec(), sig, 0, None);
-    let mut v = Vec::new();
-    if modern {
-        v.push(si.sig_id_base(true));
-    }
-    if legacy {
-        v.push(si.sig_id_base(false));
-    }
-    v
-}
-
-/// Go clients <= 1.0.16 computed sig ids over the packet without its hash (`sigid/sigid.go`). For exactly
-/// 1.0.16 Go consults a prefix table; we register both ids, which can only cause extra revocations.
-fn legacy_sig_id(j: &Json) -> (bool, bool) {
-    if jstr(j, &["client", "name"]) != Some("keybase.io go client") {
-        return (false, true);
-    }
-    let v: Vec<u64> = jstr(j, &["client", "version"])
-        .unwrap_or("")
-        .split(['.', '-', '+'])
-        .take(3)
-        .map(|p| p.parse().unwrap_or(0))
-        .collect();
-    match v.as_slice().cmp(&[1, 0, 16][..]) {
-        std::cmp::Ordering::Greater => (false, true),
-        std::cmp::Ordering::Equal => (true, true),
-        std::cmp::Ordering::Less => (true, false),
-    }
+    vec![si.sig_id_base(true), si.sig_id_base(false)]
 }
 
 fn parse_link(raw: &Json, uid: &str, username: &str) -> Result<Link> {
@@ -424,14 +387,13 @@ fn parse_link(raw: &Json, uid: &str, username: &str) -> Result<Link> {
             let sig: [u8; 64] = sig
                 .try_into()
                 .map_err(|_| chain_err("si1 is not 64 bytes"))?;
-            let (legacy, modern) = legacy_sig_id(&j);
-            let ids = sig_infos_ids(&kid, &payload, sig, legacy, modern);
+            let ids = sig_id_bases(&kid, &payload, sig);
             (sha256(&payload), Some((sig, payload.clone())), ids, None)
         }
         (2, false) => {
             let (sig, outer, t) =
                 reconstruct_outer_v2(raw, &j, seqno, prev, &payload, &typ, ignore)?;
-            let ids = sig_infos_ids(&kid, &outer, sig, false, true);
+            let ids = sig_id_bases(&kid, &outer, sig);
             (sha256(&outer), Some((sig, outer)), ids, Some(t))
         }
         _ => {
@@ -516,6 +478,18 @@ fn reconstruct_outer_v2(
 
     // AssertFields: type (unless unsupported+ignorable), ignore flag, high skip.
     let expected = v2_type(typ, has_revocations(j));
+    if expected.is_none() && has_revocations(j) {
+        // An ignorable unknown link could be delivered stubbed, so it must not change key state.
+        return Err(chain_err(format!(
+            "seqno {seqno}: unknown link type {typ:?} with revocations"
+        )));
+    }
+    let inner_seqtype = j["seq_type"].as_i64().unwrap_or(1);
+    if inner_seqtype != seqtype {
+        return Err(chain_err(format!(
+            "seqno {seqno}: seq_type {inner_seqtype} != outer {seqtype}"
+        )));
+    }
     if expected.is_none() && !ignore {
         return Err(chain_err(format!(
             "seqno {seqno}: unknown link type {typ:?}"
@@ -604,9 +578,15 @@ pub fn verify_chain(
         .body
         .as_ref()
         .ok_or_else(|| chain_err("last link is stubbed"))?;
-    let eldest = pinned_eldest.unwrap_or(&last_body.eldest);
-    if &last_body.eldest != eldest {
-        return Ok(user); // reset since the pin, no links yet in the new incarnation
+    let eldest = &last_body.eldest;
+    if let Some(pin) = pinned_eldest
+        && pin != eldest
+    {
+        // Account reset (or a substituted identity): never accept silently, the caller has to
+        // repin deliberately.
+        return Err(Error::PinMismatch(format!(
+            "eldest key of {username} changed from pinned {pin} to {eldest}"
+        )));
     }
     let start = (1..links.len())
         .rev()
@@ -878,15 +858,5 @@ mod tests {
             uid_from_username("RKBA249306"),
             "87616a9b7d025881c505a97a8558f819"
         );
-    }
-
-    #[test]
-    fn legacy_sig_id_cutoff() {
-        let j =
-            |v: &str| serde_json::json!({"client": {"name": "keybase.io go client", "version": v}});
-        assert_eq!(legacy_sig_id(&j("1.0.15")), (true, false));
-        assert_eq!(legacy_sig_id(&j("1.0.16")), (true, true));
-        assert_eq!(legacy_sig_id(&j("6.6.3")), (false, true));
-        assert_eq!(legacy_sig_id(&serde_json::json!({})), (false, true));
     }
 }
