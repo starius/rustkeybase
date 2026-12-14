@@ -134,8 +134,10 @@ fn derive_key(password: &str, params: KdfParams, salt: &[u8]) -> Result<Zeroizin
     let p = argon2::Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
         .map_err(|e| Error::Vault(format!("KDF params: {e}")))?;
     let mut key = Zeroizing::new([0u8; 32]);
+    // Caller-owned work area so the password-dependent memory is wiped afterwards.
+    let mut blocks = Zeroizing::new(vec![argon2::Block::default(); p.block_count()]);
     argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, p)
-        .hash_password_into(password.as_bytes(), salt, key.as_mut())
+        .hash_password_into_with_memory(password.as_bytes(), salt, key.as_mut(), &mut blocks[..])
         .map_err(|e| Error::Vault(format!("KDF: {e}")))?;
     Ok(key)
 }
@@ -206,34 +208,20 @@ impl Vault {
 
     /// Encrypt `state` with a fresh nonce and atomically replace the file.
     pub fn save(&self, state: &VaultState) -> Result<()> {
-        let plain = Zeroizing::new(
-            rmp_serde::to_vec_named(state).map_err(|e| Error::Vault(e.to_string()))?,
-        );
-        let nonce = random_bytes::<NONCE_LEN>();
-        let mut out = Vec::with_capacity(HEADER_LEN + NONCE_LEN + plain.len() + 16);
-        out.extend_from_slice(&self.header);
-        out.extend_from_slice(&nonce);
-        let ct = XChaCha20Poly1305::new(self.key.as_ref().into())
-            .encrypt(
-                (&nonce).into(),
-                Payload {
-                    msg: &plain,
-                    aad: &out,
-                },
-            )
-            .map_err(|_| Error::Vault("encryption failed".into()))?;
-        out.extend_from_slice(&ct);
-        write_atomic(&self.path, &out)
+        write_atomic(&self.path, &seal(&self.header, &self.key, state)?)
     }
 
-    /// Re-encrypt under a new password (and a new salt).
+    /// Re-encrypt under a new password (and a new salt). The unlocked key and header only change
+    /// once the new file is safely on disk.
     pub fn change_password(&mut self, new_password: &str, state: &VaultState) -> Result<()> {
         check_password(new_password)?;
         let params = parse_header(&self.header)?;
         let salt = random_bytes::<16>();
-        self.key = derive_key(new_password, params, &salt)?;
-        self.header = header(params, &salt);
-        self.save(state)
+        let key = derive_key(new_password, params, &salt)?;
+        let header = header(params, &salt);
+        write_atomic(&self.path, &seal(&header, &key, state)?)?;
+        (self.key, self.header) = (key, header);
+        Ok(())
     }
 
     /// "Log out": remove the vault file.
@@ -249,7 +237,30 @@ impl Vault {
     }
 }
 
-/// Write to a temp file in the same directory (mode 0600), fsync, rename over `path`, fsync the dir.
+/// `header || nonce || XChaCha20-Poly1305(msgpack(state))`, fresh nonce, `header || nonce` as AAD.
+fn seal(header: &[u8; HEADER_LEN], key: &[u8; 32], state: &VaultState) -> Result<Vec<u8>> {
+    let plain =
+        Zeroizing::new(rmp_serde::to_vec_named(state).map_err(|e| Error::Vault(e.to_string()))?);
+    let nonce = random_bytes::<NONCE_LEN>();
+    let mut out = Vec::with_capacity(HEADER_LEN + NONCE_LEN + plain.len() + 16);
+    out.extend_from_slice(header);
+    out.extend_from_slice(&nonce);
+    let ct = XChaCha20Poly1305::new(key.into())
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: &plain,
+                aad: &out,
+            },
+        )
+        .map_err(|_| Error::Vault("encryption failed".into()))?;
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Write to a fresh temp file in the same directory (O_EXCL, mode 0600), fsync, rename over `path`,
+/// fsync the dir. A unique temp name means concurrent saves never share a file, and a pre-existing
+/// file (possibly with other permissions) is never reused. The temp file is removed on failure.
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path
         .parent()
@@ -257,22 +268,30 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         .unwrap_or(Path::new("."));
     let new_dir = !dir.exists();
     std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("tmp");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        opts.mode(0o600);
-        if new_dir {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+    if new_dir {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", hex::encode(random_bytes::<8>())));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut f = opts.open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
+    let written = f
+        .write_all(data)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
     drop(f);
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
@@ -365,6 +384,28 @@ mod tests {
         v.change_password("password2", &sample()).unwrap();
         assert!(Vault::open(&path, "password1").is_err());
         assert_eq!(Vault::open(&path, "password2").unwrap().1, sample());
+        // A failed write leaves the old password (key and header) in effect.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m));
+            perm(0o500).unwrap();
+            let failed = v.change_password("password3", &sample());
+            perm(0o700).unwrap();
+            if failed.is_err() {
+                v.save(&sample()).unwrap();
+                assert_eq!(Vault::open(&path, "password2").unwrap().1, sample());
+            } // else: running as root, permissions are not enforced
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("v.bin")],
+            "no temp files left"
+        );
         Vault::delete(&path).unwrap();
         assert!(!Vault::exists(&path));
         Vault::delete(&path).unwrap();

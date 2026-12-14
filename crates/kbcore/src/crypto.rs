@@ -6,12 +6,12 @@ use crate::error::{Result, crypto_err, decode_err};
 use crate::msgpack::{self, Value, bin, map};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use crypto_box::aead::{Aead, KeyInit};
+use crypto_secretbox::aead::{Aead, KeyInit};
 use ed25519_dalek::{Signer, Verifier};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha512};
 use std::fmt;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const KID_TYPE_ED25519: u8 = 0x20;
 pub const KID_TYPE_DH: u8 = 0x21;
@@ -147,18 +147,32 @@ fn prefixed(prefix: &str, msg: &[u8]) -> Vec<u8> {
 }
 
 /// Curve25519 (NaCl box) key pair. The secret is used raw, as Go's `box.GenerateKey` does.
+/// x25519-dalek's `StaticSecret` wipes its bytes on drop.
 #[derive(Clone)]
-pub struct DhKey(crypto_box::SecretKey);
+pub struct DhKey(x25519_dalek::StaticSecret);
 
 impl DhKey {
     pub fn from_secret(secret: &[u8; 32]) -> Self {
-        DhKey(crypto_box::SecretKey::from_bytes(*secret))
+        DhKey(x25519_dalek::StaticSecret::from(*secret))
     }
     pub fn public(&self) -> [u8; 32] {
-        *self.0.public_key().as_bytes()
+        x25519_dalek::PublicKey::from(&self.0).to_bytes()
     }
     pub fn kid(&self) -> Kid {
         Kid::nacl(KID_TYPE_DH, &self.public())
+    }
+    /// `crypto_box_beforenm`: HSalsa20(key = X25519(secret, other), input = 0^16).
+    fn box_key(&self, other: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+        let shared = self
+            .0
+            .diffie_hellman(&x25519_dalek::PublicKey::from(*other));
+        let mut k = salsa20::hsalsa::<salsa20::cipher::consts::U10>(
+            shared.as_bytes().into(),
+            &Default::default(),
+        );
+        let out = Zeroizing::new(<[u8; 32]>::from(k));
+        k.as_mut_slice().zeroize();
+        out
     }
     /// NaCl `box.Open`: ciphertext is `tag(16) || data`.
     pub fn box_open(
@@ -167,14 +181,10 @@ impl DhKey {
         nonce: &[u8; 24],
         ct: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>> {
-        let b = crypto_box::SalsaBox::new(&crypto_box::PublicKey::from(*sender), &self.0);
-        b.decrypt(nonce.into(), ct)
-            .map(Zeroizing::new)
-            .map_err(|_| crypto_err("box open failed"))
+        secretbox_open(&self.box_key(sender), nonce, ct).map_err(|_| crypto_err("box open failed"))
     }
     pub fn box_seal(&self, recipient: &[u8; 32], nonce: &[u8; 24], msg: &[u8]) -> Vec<u8> {
-        let b = crypto_box::SalsaBox::new(&crypto_box::PublicKey::from(*recipient), &self.0);
-        b.encrypt(nonce.into(), msg).expect("box seal cannot fail")
+        secretbox_seal(&self.box_key(recipient), nonce, msg)
     }
 }
 
@@ -254,19 +264,23 @@ pub struct PaperKeys {
     pub dh: DhKey,
 }
 
-/// Trim, lowercase, collapse whitespace.
-pub fn normalize_paper_phrase(phrase: &str) -> String {
-    phrase
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Trim, lowercase, collapse whitespace. Built in place so no unwiped copies of the phrase remain.
+pub fn normalize_paper_phrase(phrase: &str) -> Zeroizing<String> {
+    // Lowercasing grows a string by at most 1.5x, so this never reallocates (which would leave a copy).
+    let mut out = Zeroizing::new(String::with_capacity(phrase.len() * 2));
+    for w in phrase.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(w.chars().flat_map(char::to_lowercase));
+    }
+    out
 }
 
 /// Derive the paper device keys: scrypt(N=2^15, r=8, p=1, 128 bytes, empty salt) of the normalized
 /// phrase; Ed25519 seed = bytes 32..64, DH secret = bytes 64..96. CPU-heavy: call off the async runtime.
 pub fn derive_paper_keys(phrase: &str) -> Result<PaperKeys> {
-    let norm = Zeroizing::new(normalize_paper_phrase(phrase));
+    let norm = normalize_paper_phrase(phrase);
     let words: Vec<&str> = norm.split(' ').collect();
     if words.len() < 13 {
         return Err(crypto_err(format!(
