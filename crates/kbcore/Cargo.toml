@@ -17,6 +17,8 @@ getrandom = "0.3"
 hex = "0.4"
 hmac = "0.12"
 rpassword = "7"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "json", "query", "form"] }
 rmp-serde = "1"
 rmpv = { version = "1", features = ["with-serde"] }
@@ -26,7 +28,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "io-util", "io-std", "sync"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time", "fs", "io-util", "io-std", "sync"] }
 zeroize = { version = "1", features = ["derive"] }
 
 

@@ -192,9 +192,17 @@ pub struct Api {
 }
 
 fn tls_config() -> Result<rustls::ClientConfig> {
+    tls_config_with(&[API_CA_PEM])
+}
+
+/// A rustls client config whose root store holds exactly the given PEM CAs.
+pub(crate) fn tls_config_with(pems: &[&str]) -> Result<rustls::ClientConfig> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(API_CA_PEM.as_bytes()) {
+    for cert in pems
+        .iter()
+        .flat_map(|p| CertificateDer::pem_slice_iter(p.as_bytes()))
+    {
         roots
             .add(cert.map_err(|e| decode_err(format!("CA: {e}")))?)
             .map_err(|e| decode_err(format!("CA: {e}")))?;

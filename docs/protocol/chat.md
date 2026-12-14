@@ -1,5 +1,16 @@
 # Keybase CHAT protocol spec (client side, v1 scope)
 
+> **Live findings (2026-12, M4):** plain type-0 calls to `chat.1.remote.*` (gzip-annotated) are
+> accepted and answered uncompressed; `gregor.1.auth.authenticateSessionToken` with a long NIST is
+> enough for `getInboxRemote`/`getThreadRemote`/`getMessagesRemote` (no `syncAll` needed); the chat
+> server certificate (`CN=Keybase Chat Server`) is issued directly by **KBFSProdCA**. From the library
+> source: the frame length is decoded into an int32 (> 0, <= 100 MiB); the body's first byte must be
+> a fixarray marker `0x91..0x9f`; every message may carry one extra trailing element (RPC tags map);
+> a compressed call's reply carries `bin(compress(msgpack(result)))`. The inbox lists only
+> conversations we are a member of (a team channel never joined, e.g. `#random`, is absent).
+> The first message of a conversation (TLFNAME) has a zero body `{messageType: 0}`; Go's
+> `MessageBody.IsNil` skips the header/body type check for it.
+>
 > **Update:** the go-framed-msgpack-rpc source IS now available (nix-vendored) at `/home/user/src/kb-gomod/go-framed-msgpack-rpc/rpc` (protocol.go, message.go, codec.go, packetizer.go). Treat it as authoritative over the [from-memory] parts below. Notable: there is no separate compressed-response type; a response to a compressed call carries a compressed result.
 
 
@@ -515,7 +526,7 @@ Deferrable items and security consequences of skipping:
 ## 7. Open questions / risks
 
 1. **Wire framing/compression are from-memory** (the `go-framed-msgpack-rpc` library is not in this tree): length-prefix encoding, array shapes for type 4 and compressed type-1 results, ctype numbering and whether a plain type-0 call to a `@compression_type("gzip")` method is accepted and answered uncompressed. Capture one real session (or use `KEYBASE_...` debug logging of the Go client) to confirm before building on it. Also confirm `DefaultMaxFrameLength`.
-2. Whether `authenticateSessionToken` alone (without `syncAll`) is sufficient for the server to accept `getInboxRemote`/`getThreadRemote`/`postRemote`/`markAsRead`. Go code does call it that way when `auth == nil` (`service/gregor.go:1401`) but we have no server source. Fall back to `syncAll` (needs msgpackzip) if the server demands it.
+2. Resolved (live): `authenticateSessionToken` alone is sufficient for the read RPCs. Original question: whether `authenticateSessionToken` alone (without `syncAll`) is sufficient for the server to accept `getInboxRemote`/`getThreadRemote`/`postRemote`/`markAsRead`. Go code does call it that way when `auth == nil` (`service/gregor.go:1401`) but we have no server source. Fall back to `syncAll` (needs msgpackzip) if the server demands it.
 3. NIST details to double check against a live 401: `Generated` must be within server tolerance; `Hostname` is `keybase.io` regardless of gregor host; whether staging uses a different `nistVersion`.
 4. **Teams dependency**: obtaining the CHAT app key needs the team sigchain + PTK seed (boxed to user per-user-key/device encryption key) + reader key mask from `team/get`. For implicit-team 1:1 chats this still applies. Not specified here; a stand-alone Rust client needs a Teams/FTL spec (keybase1 `FastTeamLoad`). Per-user key (PUK) handling is also required.
 5. **Sender verification dependency**: `CheckKIDForUID` needs user sigchain loading (`user/lookup`, sigchain replay with eldest/sibkey/revocation and device attributes) to answer "was KID a device signing key of UID, and when was it revoked". Without it you cannot do 4.5 step 4.
@@ -526,5 +537,5 @@ Deferrable items and security consequences of skipping:
 10. Exact error code => behavior mapping for `postRemote` (retry on 2518 needs fresh `prev`/topicNameState; 2515 means duplicate outboxID); full list of `libkb.Chat*Error` statuses is in `protocol/keybase1/constants.go:131-152` and the AVDL `StatusCode` enum, not all analysed.
 11. Method-name literals for `@lint("ignore")` RPCs (`SetConversationStatus`, `GetUnreadUpdateFull`) keep capitalised first letter in the generated Go string; re-check each generated string in `protocol/chat1/remote.go` when implementing.
 12. Clock source: NIST `Generated` and `OutboxInfo.composeTime` use local time; `serverHeader.ctime/n` are server time; ephemeral `etime` uses server-relative arithmetic (`extras.go:961`).
-13. Which of APICA/KBFSProdCA actually signs `chat-1.core.keybaseapi.com` was not determined (both are trusted by Go). Staging uses `KBFSDevCA` (not copied here; `libkb/ca.go:138+`).
+13. `chat-1.core.keybaseapi.com` is signed by KBFSProdCA (live); Go trusts both, so do we. Staging uses `KBFSDevCA` (not copied here; `libkb/ca.go:138+`).
 14. Ephemeral keys (teamEK/userEK/deviceEK) and `pm` pairwise MAC format were described only at the primitive level; implementing them needs the ephemeral key spec (`go/ephemeral`).

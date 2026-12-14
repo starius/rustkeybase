@@ -3,10 +3,14 @@
 //!   kbcli login [--ephemeral]   username/paper key from KB_USER / KB_PAPERKEY, else stdin (two lines)
 //!   kbcli user <name>           load and verify another user's sigchain
 //!   kbcli team <name | a,b>     load and verify a team (implicit if it has a comma), derive its chat key
+//!   kbcli inbox                 list chat conversations (verified names)
+//!   kbcli read <conv> [n]       decrypt and verify the newest n messages (conv: id prefix or name)
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
 
 use kbcore::api::Api;
+use kbcore::chat;
 use kbcore::user::{self, UserRef};
+use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal};
 use std::process::ExitCode;
 use zeroize::Zeroizing;
@@ -87,6 +91,147 @@ async fn login() -> Result<kbcore::client::LoggedIn, String> {
         .map_err(|e| e.to_string())
 }
 
+/// A logged-in chat session: authenticated RPC connection plus caches for verified users/teams.
+struct Chat {
+    li: kbcore::client::LoggedIn,
+    rpc: kbcore::rpc::Rpc,
+    users: HashMap<String, user::User>,
+    teams: HashMap<String, kbcore::team::Team>,
+}
+
+impl Chat {
+    async fn connect() -> Result<Chat, String> {
+        let li = login().await?;
+        let (rpc, _pushes) =
+            kbcore::rpc::Rpc::connect(kbcore::rpc::CHAT_HOST, kbcore::rpc::CHAT_PORT)
+                .await
+                .map_err(|e| e.to_string())?;
+        let session = li.api.session().ok_or("no session")?.clone();
+        kbcore::chat::authenticate(&rpc, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        rpc.ping().await.map_err(|e| e.to_string())?;
+        let users = HashMap::from([(li.user.uid.clone(), li.user.clone())]);
+        Ok(Chat {
+            li,
+            rpc,
+            users,
+            teams: HashMap::new(),
+        })
+    }
+
+    async fn team(&mut self, conv: &chat::Conversation) -> Result<&kbcore::team::Team, String> {
+        let id = hex::encode(&conv.tlfid);
+        if !self.teams.contains_key(&id) {
+            if !matches!(
+                conv.members_type,
+                chat::MEMBERS_TEAM | chat::MEMBERS_IMPTEAM
+            ) {
+                return Err(format!(
+                    "unsupported conversation members type {}",
+                    conv.members_type
+                ));
+            }
+            let t = kbcore::team::load(
+                &self.li.api,
+                &id,
+                Some((&self.li.user, &self.li.puks)),
+                &Default::default(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            self.teams.insert(id.clone(), t);
+        }
+        Ok(&self.teams[&id])
+    }
+
+    async fn load_users(&mut self, uids: impl IntoIterator<Item = String>) {
+        for uid in uids {
+            if !self.users.contains_key(&uid)
+                && let Ok(u) = user::load_user(&self.li.api, UserRef::Uid(&uid), None).await
+            {
+                self.users.insert(uid, u);
+            }
+        }
+    }
+
+    async fn unbox_all(
+        &mut self,
+        conv: &chat::Conversation,
+        boxed: &[kbcore::msgpack::Value],
+    ) -> Result<Vec<chat::Item>, String> {
+        self.load_users(chat::sender_uids(boxed)).await;
+        if !conv.public() {
+            self.team(conv).await?;
+        }
+        let team = self.teams.get(&hex::encode(&conv.tlfid));
+        let keys = match team {
+            Some(t) => chat::Keys::Team(t),
+            None => chat::Keys::Public,
+        };
+        let mut items: Vec<_> = boxed
+            .iter()
+            .map(|b| chat::unbox(b, conv, &keys, &self.users))
+            .collect();
+        chat::check_thread(&mut items);
+        Ok(items)
+    }
+
+    /// Verified conversation name: implicit team display name, or `team#channel`.
+    async fn name(&mut self, conv: &chat::Conversation) -> String {
+        let t = match self.team(conv).await {
+            Ok(t) => t,
+            Err(e) => return format!("{} (unverified: {e})", conv.tlf_name_hint()),
+        };
+        if t.implicit {
+            return t
+                .implicit_display_name()
+                .unwrap_or_else(|e| format!("? ({e})"));
+        }
+        let name = t.name.clone();
+        let meta: Vec<u64> = conv
+            .summaries
+            .iter()
+            .filter(|s| s.typ == chat::MT_METADATA)
+            .map(|s| s.msg_id)
+            .collect();
+        let boxed = chat::get_messages(&self.rpc, &conv.id, &meta)
+            .await
+            .unwrap_or_default();
+        let topic = self
+            .unbox_all(conv, &boxed)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|i| match i.msg.ok()?.body {
+                chat::Body::Metadata { title } => Some(title),
+                _ => None,
+            })
+            .next_back();
+        format!("{name}#{}", topic.unwrap_or_else(|| "?".into()))
+    }
+}
+
+fn fmt_time(ms: i64) -> String {
+    let s = ms / 1000;
+    let (days, rem) = (s.div_euclid(86400), s.rem_euclid(86400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem / 60 % 60
+    )
+}
+
 async fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("login") => {
@@ -163,6 +308,47 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("inbox") => {
+            let mut c = Chat::connect().await?;
+            let convs = chat::get_inbox(&c.rpc).await.map_err(|e| e.to_string())?;
+            for conv in &convs {
+                let name = c.name(conv).await;
+                let unread = if conv.unread() { " *unread*" } else { "" };
+                println!("{}  {name}  (max msg {}){unread}", &conv.id_hex()[..16], conv.max_msgid);
+            }
+            Ok(())
+        }
+        Some("read") => {
+            // <conv>: a conversation id (prefix) or its verified name (`a,b` / `team#channel`).
+            let want = args.get(1).ok_or("usage: kbcli read <conv id prefix | name>")?;
+            let num: u32 = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(50);
+            let mut c = Chat::connect().await?;
+            let convs = chat::get_inbox(&c.rpc).await.map_err(|e| e.to_string())?;
+            let mut found = None;
+            for conv in convs {
+                if conv.id_hex().starts_with(want.as_str()) || c.name(&conv).await == *want {
+                    found = Some(conv);
+                    break;
+                }
+            }
+            let conv = found.ok_or("no such conversation")?;
+            println!("conversation {} {}", conv.id_hex(), c.name(&conv).await);
+            let (boxed, _) = chat::get_thread(&c.rpc, &conv.id, num, None).await.map_err(|e| e.to_string())?;
+            let items = c.unbox_all(&conv, &boxed).await?;
+            let team = c.teams.get(&hex::encode(&conv.tlfid));
+            for m in chat::render(&items, team, &c.users) {
+                let edited = if m.edited { " (edited)" } else { "" };
+                let text = m.text.unwrap_or_else(|e| format!("<unable to decrypt: {e}>"));
+                println!("#{:<4} {} {} [{}]: {text}{edited}", m.id, fmt_time(m.ctime), m.sender, m.device);
+                for (emoji, who) in &m.reactions {
+                    println!("        {emoji} by {}", who.join(", "));
+                }
+                for w in &m.warnings {
+                    println!("        warning: {w}");
+                }
+            }
+            Ok(())
+        }
         Some("user") => {
             let name = args.get(1).ok_or("usage: kbcli user <name>")?;
             let api = Api::new().map_err(|e| e.to_string())?;
@@ -174,7 +360,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | user <name> | team <name | a,b> | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }

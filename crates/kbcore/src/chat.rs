@@ -1,0 +1,1368 @@
+//! Chat read path (docs/protocol/chat.md): remote inbox/thread RPCs, V2 unboxing, bodies, and
+//! applying edits/deletes/reactions for display.
+
+use crate::api::Session;
+use crate::crypto::{
+    KID_TYPE_ED25519, Kid, SigningKey, derive_symmetric_key, secretbox_open, sha256,
+};
+use crate::error::{Error, Result, decode_err};
+use crate::msgpack::{self, Value};
+use crate::rpc::{CALL_TIMEOUT, Rpc};
+use crate::team::{Role, Team};
+use crate::user::{KeyStatus, User};
+use sha2::{Digest, Sha512};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
+
+pub const TOPIC_CHAT: i64 = 1;
+pub const MEMBERS_TEAM: i64 = 1;
+pub const MEMBERS_IMPTEAM: i64 = 2;
+pub const VISIBILITY_PUBLIC: i64 = 1;
+const HEADER_KEY_REASON: &str = "Keybase-Chat-Message-1";
+const SIGNENCRYPT_PREFIX: &[u8] = b"Keybase-Chat-2";
+const CHUNK: usize = 1 << 20;
+const PACKET: usize = CHUNK + 16 + 64;
+const INBOX_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub const MT_TEXT: i64 = 1;
+pub const MT_ATTACHMENT: i64 = 2;
+pub const MT_EDIT: i64 = 3;
+pub const MT_DELETE: i64 = 4;
+pub const MT_METADATA: i64 = 5;
+pub const MT_HEADLINE: i64 = 7;
+pub const MT_JOIN: i64 = 9;
+pub const MT_LEAVE: i64 = 10;
+pub const MT_SYSTEM: i64 = 11;
+pub const MT_DELETEHISTORY: i64 = 12;
+pub const MT_REACTION: i64 = 13;
+
+fn chat_err(m: impl std::fmt::Display) -> Error {
+    decode_err(format!("chat: {m}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Value helpers (go-codec: missing and nil are the same; bytes may arrive as bin or str)
+
+fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    msgpack::get(v, k).filter(|v| !v.is_nil())
+}
+fn bytes(v: &Value, k: &str) -> Vec<u8> {
+    match field(v, k) {
+        Some(Value::Binary(b)) => b.clone(),
+        Some(Value::String(s)) => s.as_bytes().to_vec(),
+        _ => Vec::new(),
+    }
+}
+fn uint(v: &Value, k: &str) -> u64 {
+    field(v, k).and_then(Value::as_u64).unwrap_or(0)
+}
+fn int(v: &Value, k: &str) -> i64 {
+    field(v, k).and_then(Value::as_i64).unwrap_or(0)
+}
+fn string(v: &Value, k: &str) -> String {
+    field(v, k)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+fn list<'a>(v: &'a Value, k: &str) -> &'a [Value] {
+    field(v, k)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+fn uints(v: &Value, k: &str) -> Vec<u64> {
+    list(v, k).iter().filter_map(Value::as_u64).collect()
+}
+
+/// Canonical form for comparing the unsigned and the signed header: nil, empty arrays and empty
+/// bytes are "absent", strings compare as bytes, map keys are sorted.
+fn norm(v: Option<&Value>) -> Value {
+    match v {
+        None | Some(Value::Nil) => Value::Nil,
+        Some(Value::Array(a)) if a.is_empty() => Value::Nil,
+        Some(Value::Binary(b)) if b.is_empty() => Value::Nil,
+        Some(Value::String(s)) => Value::Binary(s.as_bytes().to_vec()),
+        Some(Value::Array(a)) => Value::Array(a.iter().map(|x| norm(Some(x))).collect()),
+        Some(Value::Map(m)) => {
+            let mut m: Vec<_> = m
+                .iter()
+                .map(|(k, v)| (k.clone(), norm(Some(v))))
+                .filter(|(_, v)| !v.is_nil())
+                .collect();
+            m.sort_by(|a, b| a.0.as_str().cmp(&b.0.as_str()));
+            Value::Map(m)
+        }
+        Some(v) => v.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote calls
+
+/// `gregor.1.auth.authenticateSessionToken` with a NIST; the server must say we are `session.uid`.
+pub async fn authenticate(rpc: &Rpc, session: &Session) -> Result<String> {
+    let arg = msgpack::map([("session", Value::from(session.nist().as_str()))]);
+    let res = match rpc
+        .call(
+            "gregor.1.auth.authenticateSessionToken",
+            arg.clone(),
+            CALL_TIMEOUT,
+        )
+        .await
+    {
+        Err(Error::Api { status, .. }) if status.code == crate::api::SC_BAD_SESSION => {
+            session.reset_nist();
+            rpc.call("gregor.1.auth.authenticateSessionToken", arg, CALL_TIMEOUT)
+                .await?
+        }
+        r => r?,
+    };
+    if hex::encode(bytes(&res, "uid")) != session.uid {
+        return Err(chat_err("chat server authenticated us as another user"));
+    }
+    Ok(string(&res, "username"))
+}
+
+/// One entry of `maxMsgSummaries` (server data, unverified).
+#[derive(Clone, Debug)]
+pub struct Summary {
+    pub msg_id: u64,
+    pub typ: i64,
+    pub tlf_name: String,
+    pub ctime: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Conversation {
+    pub id: Vec<u8>,
+    pub tlfid: Vec<u8>,
+    pub topic_type: i64,
+    pub topic_id: Vec<u8>,
+    pub members_type: i64,
+    pub visibility: i64,
+    pub status: i64,
+    /// Our membership status (0 active, 1 removed, 2 left, 3 preview, ...).
+    pub member_status: i64,
+    pub read_msgid: u64,
+    pub max_msgid: u64,
+    pub mtime: i64,
+    pub summaries: Vec<Summary>,
+}
+
+impl Conversation {
+    fn from_value(c: &Value) -> Result<Conversation> {
+        let md = field(c, "metadata").ok_or_else(|| chat_err("conversation without metadata"))?;
+        let triple =
+            field(md, "idTriple").ok_or_else(|| chat_err("conversation without idTriple"))?;
+        let ri = field(c, "readerInfo").cloned().unwrap_or(Value::Nil);
+        let conv = Conversation {
+            id: bytes(md, "conversationID"),
+            tlfid: bytes(triple, "tlfid"),
+            topic_type: int(triple, "topicType"),
+            topic_id: bytes(triple, "topicID"),
+            members_type: int(md, "membersType"),
+            visibility: int(md, "visibility"),
+            status: int(md, "status"),
+            member_status: int(&ri, "status"),
+            read_msgid: uint(&ri, "readMsgid"),
+            max_msgid: uint(&ri, "maxMsgid"),
+            mtime: int(&ri, "mtime"),
+            summaries: list(c, "maxMsgSummaries")
+                .iter()
+                .map(|s| Summary {
+                    msg_id: uint(s, "msgID"),
+                    typ: int(s, "messageType"),
+                    tlf_name: string(s, "tlfName"),
+                    ctime: int(s, "ctime"),
+                })
+                .collect(),
+        };
+        if !derivable(&conv.tlfid, conv.topic_type, &conv.topic_id, &conv.id) {
+            return Err(chat_err(format!(
+                "conversation {} is not derived from its triple",
+                hex::encode(&conv.id)
+            )));
+        }
+        Ok(conv)
+    }
+    pub fn id_hex(&self) -> String {
+        hex::encode(&self.id)
+    }
+    pub fn public(&self) -> bool {
+        self.visibility == VISIBILITY_PUBLIC
+    }
+    pub fn unread(&self) -> bool {
+        self.max_msgid > self.read_msgid
+    }
+    /// Server-claimed TLF name from the newest summary (display hint only).
+    pub fn tlf_name_hint(&self) -> &str {
+        self.summaries
+            .iter()
+            .max_by_key(|s| s.msg_id)
+            .map_or("", |s| s.tlf_name.as_str())
+    }
+}
+
+/// `ConversationIDTriple.Derivable`: sha256(tlfid || topicID || decimal topicType)[2..] == convID[2..].
+fn derivable(tlfid: &[u8], topic_type: i64, topic_id: &[u8], conv_id: &[u8]) -> bool {
+    let h = sha256(&[tlfid, topic_id, topic_type.to_string().as_bytes()].concat());
+    conv_id.len() == 32 && h[2..] == conv_id[2..]
+}
+
+/// All chat conversations (`getInboxRemote`, paged).
+pub async fn get_inbox(rpc: &Rpc) -> Result<Vec<Conversation>> {
+    let mut out = Vec::new();
+    let mut next: Option<Vec<u8>> = None;
+    loop {
+        let mut pag = vec![("num", Value::from(100))];
+        if let Some(n) = &next {
+            pag.push(("next", msgpack::bin(n.clone())));
+        }
+        let arg = msgpack::map([
+            ("vers", Value::from(0)),
+            (
+                "query",
+                msgpack::map([
+                    ("topicType", Value::from(TOPIC_CHAT)),
+                    ("computeActiveList", true.into()),
+                    ("summarizeMaxMsgs", true.into()),
+                ]),
+            ),
+            ("pagination", msgpack::map(pag)),
+        ]);
+        let res = rpc
+            .call("chat.1.remote.getInboxRemote", arg, INBOX_TIMEOUT)
+            .await?;
+        let full = field(&res, "inbox")
+            .and_then(|i| field(i, "full"))
+            .ok_or_else(|| chat_err("inbox reply without a full view"))?;
+        for c in list(full, "conversations") {
+            out.push(Conversation::from_value(c)?);
+        }
+        let pag = field(full, "pagination");
+        match pag.map(|p| {
+            (
+                bytes(p, "next"),
+                field(p, "last").and_then(Value::as_bool).unwrap_or(false),
+            )
+        }) {
+            Some((n, false)) if !n.is_empty() && list(full, "conversations").len() == 100 => {
+                next = Some(n)
+            }
+            _ => return Ok(out),
+        }
+    }
+}
+
+/// The newest `num` boxed messages of a conversation (newest first), and the cursor for older ones.
+pub async fn get_thread(
+    rpc: &Rpc,
+    conv_id: &[u8],
+    num: u32,
+    next: Option<&[u8]>,
+) -> Result<(Vec<Value>, Option<Vec<u8>>)> {
+    let mut pag = vec![("num", Value::from(num))];
+    if let Some(n) = next {
+        pag.push(("next", msgpack::bin(n.to_vec())));
+    }
+    let arg = msgpack::map([
+        ("conversationID", msgpack::bin(conv_id.to_vec())),
+        ("reason", Value::from(0)),
+        ("pagination", msgpack::map(pag)),
+    ]);
+    let res = rpc
+        .call("chat.1.remote.getThreadRemote", arg, CALL_TIMEOUT)
+        .await?;
+    let thread = field(&res, "thread").ok_or_else(|| chat_err("no thread in reply"))?;
+    let more = field(thread, "pagination")
+        .filter(|p| !field(p, "last").and_then(Value::as_bool).unwrap_or(false))
+        .map(|p| bytes(p, "next"))
+        .filter(|n| !n.is_empty());
+    Ok((list(thread, "messages").to_vec(), more))
+}
+
+/// Specific messages by id (`getMessagesRemote`).
+pub async fn get_messages(rpc: &Rpc, conv_id: &[u8], ids: &[u64]) -> Result<Vec<Value>> {
+    let arg = msgpack::map([
+        ("conversationID", msgpack::bin(conv_id.to_vec())),
+        (
+            "messageIDs",
+            Value::Array(ids.iter().map(|&i| i.into()).collect()),
+        ),
+    ]);
+    let res = rpc
+        .call("chat.1.remote.getMessagesRemote", arg, CALL_TIMEOUT)
+        .await?;
+    Ok(list(&res, "msgs").to_vec())
+}
+
+/// Uids of the (claimed) senders of boxed messages: the users to load before unboxing.
+pub fn sender_uids(boxed: &[Value]) -> BTreeSet<String> {
+    boxed
+        .iter()
+        .filter_map(|m| field(m, "clientHeader"))
+        .map(|h| hex::encode(bytes(h, "sender")))
+        .filter(|u| u.len() == 32)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// signencrypt (chat/signencrypt/codec.go)
+
+fn signencrypt_input(prefix: &[u8], key: &[u8; 32], nonce: &[u8; 24], chunk: &[u8]) -> Vec<u8> {
+    [prefix, b"\0", key, nonce, &Sha512::digest(chunk)].concat()
+}
+
+fn chunk_nonce(nonce: &[u8; 16], i: u64) -> [u8; 24] {
+    let mut n = [0; 24];
+    n[..16].copy_from_slice(nonce);
+    n[16..].copy_from_slice(&i.to_be_bytes());
+    n
+}
+
+/// `OpenWhole`: full packets of exactly `C+80` bytes, then exactly one terminal packet shorter
+/// than that (possibly an empty chunk, 80 bytes). Every chunk's signature binds key, nonce and
+/// the chunk's SHA-512.
+pub fn signencrypt_open(
+    sealed: &[u8],
+    key: &[u8; 32],
+    verify: &Kid,
+    prefix: &[u8],
+    nonce: &[u8; 16],
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = sealed;
+    for i in 0.. {
+        let n = rest.len().min(PACKET);
+        let terminal = rest.len() < PACKET;
+        let cn = chunk_nonce(nonce, i);
+        let signed = secretbox_open(key, &cn, &rest[..n])
+            .map_err(|_| chat_err("signencrypt: bad secretbox"))?;
+        if signed.len() < 64 {
+            return Err(chat_err("signencrypt: short packet"));
+        }
+        let (sig, chunk) = signed.split_at(64);
+        verify.verify(
+            &signencrypt_input(prefix, key, &cn, chunk),
+            sig.try_into().unwrap(),
+        )?;
+        out.extend_from_slice(chunk);
+        rest = &rest[n..];
+        if terminal {
+            return Ok(out);
+        }
+    }
+    unreachable!()
+}
+
+/// The sealing side, for tests and (later) sending.
+pub fn signencrypt_seal(
+    msg: &[u8],
+    key: &[u8; 32],
+    signer: &SigningKey,
+    prefix: &[u8],
+    nonce: &[u8; 16],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunks: Vec<&[u8]> = msg.chunks(CHUNK).collect();
+    if msg.len().is_multiple_of(CHUNK) {
+        chunks.push(&[]);
+    }
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let cn = chunk_nonce(nonce, i as u64);
+        let sig = signer.sign(&signencrypt_input(prefix, key, &cn, chunk));
+        out.extend(crate::crypto::secretbox_seal(
+            key,
+            &cn,
+            &[&sig[..], chunk].concat(),
+        ));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unboxing (chat/boxer.go unboxV2orV3orV4)
+
+/// Message content after unboxing (signed body).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    Text {
+        body: String,
+        reply_to: Option<u64>,
+    },
+    Attachment {
+        filename: String,
+    },
+    Edit {
+        target: u64,
+        body: String,
+    },
+    Delete {
+        targets: Vec<u64>,
+    },
+    Reaction {
+        target: u64,
+        emoji: String,
+    },
+    Metadata {
+        title: String,
+    },
+    Headline {
+        headline: String,
+    },
+    Join,
+    Leave,
+    DeleteHistory {
+        upto: u64,
+    },
+    /// Body removed by the server (deleted/expunged).
+    Deleted,
+    /// A nil body (e.g. the TLFNAME message that starts a conversation).
+    Empty,
+    /// A type we do not render (system, unfurl, payments, ...).
+    Unsupported {
+        typ: i64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub id: u64,
+    /// Server time (ms), unsigned.
+    pub ctime: i64,
+    pub typ: i64,
+    pub sender_uid: String,
+    pub sender_device: String,
+    /// From the sender's verified sigchain.
+    pub sender_name: String,
+    pub device_name: String,
+    /// The signing device key was revoked after this message was sent.
+    pub revoked_later: bool,
+    pub body: Body,
+    pub header_hash: [u8; 32],
+    pub body_hash: Option<[u8; 32]>,
+    pub prev: Vec<(u64, [u8; 32])>,
+}
+
+/// A thread entry: a verified message or the reason it could not be unboxed.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub id: u64,
+    pub ctime: i64,
+    pub msg: std::result::Result<Message, String>,
+}
+
+/// Where conversation keys come from.
+pub enum Keys<'a> {
+    Team(&'a Team),
+    /// Public conversations use the all-zero key at generation 1.
+    Public,
+}
+
+/// Hash over `int32_BE(v) || n || e` (`makeHeaderHash`/`makeBodyHash`).
+fn sealed_hash(d: &Value, nonce_len: usize) -> Result<[u8; 32]> {
+    let n = bytes(d, "n");
+    if n.len() != nonce_len {
+        return Err(chat_err("bad nonce length"));
+    }
+    let v = i32::try_from(int(d, "v")).map_err(|_| chat_err("bad version"))?;
+    Ok(sha256(&[&v.to_be_bytes()[..], &n, &bytes(d, "e")].concat()))
+}
+
+/// Unbox one message of `conv` (any failure becomes the `Err` of the item).
+pub fn unbox(
+    boxed: &Value,
+    conv: &Conversation,
+    keys: &Keys,
+    users: &HashMap<String, User>,
+) -> Item {
+    let sh = field(boxed, "serverHeader").cloned().unwrap_or(Value::Nil);
+    Item {
+        id: uint(&sh, "messageID"),
+        ctime: int(&sh, "ctime"),
+        msg: unbox_inner(boxed, &sh, conv, keys, users).map_err(|e| e.to_string()),
+    }
+}
+
+fn unbox_inner(
+    boxed: &Value,
+    sh: &Value,
+    conv: &Conversation,
+    keys: &Keys,
+    users: &HashMap<String, User>,
+) -> Result<Message> {
+    if sh.is_nil() {
+        return Err(chat_err("no server header"));
+    }
+    let version = int(boxed, "version");
+    if !matches!(version, 2 | 3) {
+        return Err(chat_err(format!(
+            "unsupported message box version {version}"
+        )));
+    }
+    let ch = field(boxed, "clientHeader").ok_or_else(|| chat_err("no client header"))?;
+    if field(ch, "tlfPublic")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        != conv.public()
+    {
+        return Err(chat_err("public flag does not match the conversation"));
+    }
+    if field(ch, "em").is_some() || !norm(field(ch, "pm")).is_nil() {
+        return Err(chat_err("exploding messages are not supported"));
+    }
+    if field(ch, "b").is_some() {
+        return Err(chat_err("bot messages are not supported"));
+    }
+    let hc = field(boxed, "headerCiphertext").ok_or_else(|| chat_err("no header ciphertext"))?;
+    let header_hash = sealed_hash(hc, 16)?;
+
+    // Key for the message's generation.
+    let generation = uint(boxed, "keyGeneration") as u32;
+    let base = match keys {
+        Keys::Public => [0; 32],
+        Keys::Team(t) => {
+            if conv.public() || hex::encode(&conv.tlfid) != t.id {
+                return Err(chat_err("conversation key source mismatch"));
+            }
+            if field(ch, "kbfsCryptKeysUsed").and_then(Value::as_bool) == Some(true) {
+                return Err(chat_err("legacy KBFS-keyed message"));
+            }
+            *t.chat_key(generation)?
+        }
+    };
+    if matches!(keys, Keys::Public) && generation != 1 {
+        return Err(chat_err("public message with key generation != 1"));
+    }
+    let key = derive_symmetric_key(&base, HEADER_KEY_REASON);
+
+    // Sender key: an Ed25519 sibkey of the claimed sender that belongs to the claimed device and
+    // was not revoked at or before the (server-supplied) ctime.
+    let verify = Kid::from_bytes(bytes(boxed, "verifyKey"))?;
+    if verify.nacl_public(KID_TYPE_ED25519).is_none()
+        || verify == SigningKey::from_seed(&[0; 32]).kid()
+    {
+        return Err(chat_err("bad verify key"));
+    }
+    let sender_uid = hex::encode(bytes(ch, "sender"));
+    let sender_device = hex::encode(bytes(ch, "senderDevice"));
+    let user = users
+        .get(&sender_uid)
+        .ok_or_else(|| chat_err(format!("sender {sender_uid} not loaded")))?;
+    let ki = user
+        .keys
+        .get(&verify)
+        .filter(|k| k.sibkey)
+        .ok_or_else(|| chat_err(format!("sender key not found for {}", user.username)))?;
+    let device = user
+        .device_of(&verify)
+        .filter(|d| d.id == sender_device)
+        .ok_or_else(|| chat_err("signing key does not belong to the sender device"))?;
+    let ctime = int(sh, "ctime");
+    let revoked_later = match (ki.status, ki.revoked_at) {
+        (KeyStatus::Active, _) => false,
+        (KeyStatus::Revoked, Some((_, at))) if at.saturating_mul(1000) > ctime => true,
+        _ => return Err(chat_err("key invalid for sender at message ctime")),
+    };
+
+    // Header: signencrypt, then compare with the unsigned copy.
+    let hn: [u8; 16] = bytes(hc, "n").try_into().unwrap();
+    let packed = signencrypt_open(&bytes(hc, "e"), &key, &verify, SIGNENCRYPT_PREFIX, &hn)?;
+    let hp = msgpack::decode(&packed)?;
+    if int(&hp, "version") != 1 {
+        return Err(chat_err("header plaintext needs a newer client"));
+    }
+    let hv = field(&hp, "v1").ok_or_else(|| chat_err("header plaintext without v1"))?;
+    if field(hv, "headerSignature").is_some() {
+        return Err(chat_err("MBv2 header with a v1 signature"));
+    }
+    for k in [
+        "conv",
+        "tlfName",
+        "tlfPublic",
+        "messageType",
+        "prev",
+        "sender",
+        "senderDevice",
+        "merkleRoot",
+        "outboxID",
+        "outboxInfo",
+    ]
+    .into_iter()
+    .chain((version > 2).then_some(["em", "b"]).into_iter().flatten())
+    {
+        if norm(field(ch, k)) != norm(field(hv, k)) {
+            return Err(chat_err(format!(
+                "server header does not match the signed {k}"
+            )));
+        }
+    }
+    if field(hv, "merkleRoot").is_none() {
+        return Err(chat_err("missing merkle root"));
+    }
+    let triple = field(hv, "conv").ok_or_else(|| chat_err("no conv triple"))?;
+    if !derivable(
+        &bytes(triple, "tlfid"),
+        int(triple, "topicType"),
+        &bytes(triple, "topicID"),
+        &conv.id,
+    ) {
+        return Err(chat_err("message belongs to another conversation"));
+    }
+    let typ = int(hv, "messageType");
+
+    // Body.
+    let bc = field(boxed, "bodyCiphertext")
+        .cloned()
+        .unwrap_or(Value::Nil);
+    let (body, body_hash) = if bytes(&bc, "e").is_empty() {
+        (Body::Deleted, None)
+    } else {
+        let bh = sealed_hash(&bc, 24)?;
+        if bytes(hv, "bodyHash") != bh {
+            return Err(chat_err("body hash mismatch"));
+        }
+        let bn: [u8; 24] = bytes(&bc, "n").try_into().unwrap();
+        let plain = secretbox_open(&key, &bn, &bytes(&bc, "e"))?;
+        let bp = msgpack::decode(&plain)?;
+        let mb = match int(&bp, "version") {
+            1 => field(&bp, "v1"),
+            2 => field(&bp, "v2"),
+            _ => None,
+        }
+        .and_then(|v| field(v, "messageBody"))
+        .ok_or_else(|| chat_err("body needs a newer client"))?;
+        // Go's `MessageBody.IsNil`: a zero body (`{messageType: 0}`) skips the type check.
+        let nil_body = matches!(norm(Some(mb)), Value::Map(m)
+            if m.iter().all(|(k, v)| k.as_str() == Some("messageType") && v.as_i64() == Some(0)));
+        if nil_body {
+            (Body::Empty, Some(bh))
+        } else if int(mb, "messageType") != typ {
+            return Err(chat_err("body type does not match the header"));
+        } else {
+            (parse_body(mb, typ), Some(bh))
+        }
+    };
+
+    Ok(Message {
+        id: uint(sh, "messageID"),
+        ctime,
+        typ,
+        sender_uid,
+        sender_device,
+        sender_name: user.username.clone(),
+        device_name: device.name.clone(),
+        revoked_later,
+        body,
+        header_hash,
+        body_hash,
+        prev: list(hv, "prev")
+            .iter()
+            .map(|p| {
+                Ok((
+                    uint(p, "id"),
+                    bytes(p, "hash")
+                        .try_into()
+                        .map_err(|_| chat_err("bad prev hash"))?,
+                ))
+            })
+            .collect::<Result<_>>()?,
+    })
+}
+
+fn parse_body(mb: &Value, typ: i64) -> Body {
+    let case = |k: &str| field(mb, k).cloned().unwrap_or(Value::Nil);
+    match typ {
+        MT_TEXT => {
+            let t = case("text");
+            Body::Text {
+                body: string(&t, "body"),
+                reply_to: field(&t, "replyTo").and_then(Value::as_u64),
+            }
+        }
+        MT_ATTACHMENT => Body::Attachment {
+            filename: field(&case("attachment"), "object")
+                .map_or(String::new(), |o| string(o, "filename")),
+        },
+        MT_EDIT => {
+            let e = case("edit");
+            Body::Edit {
+                target: uint(&e, "messageID"),
+                body: string(&e, "body"),
+            }
+        }
+        MT_DELETE => Body::Delete {
+            targets: uints(&case("delete"), "messageIDs"),
+        },
+        MT_REACTION => {
+            let r = case("reaction");
+            Body::Reaction {
+                target: uint(&r, "m"),
+                emoji: string(&r, "b"),
+            }
+        }
+        MT_METADATA => Body::Metadata {
+            title: string(&case("metadata"), "conversationTitle"),
+        },
+        MT_HEADLINE => Body::Headline {
+            headline: string(&case("headline"), "headline"),
+        },
+        MT_JOIN => Body::Join,
+        MT_LEAVE => Body::Leave,
+        MT_DELETEHISTORY => Body::DeleteHistory {
+            upto: uint(&case("deletehistory"), "upto"),
+        },
+        _ => Body::Unsupported { typ },
+    }
+}
+
+/// Thread-level consistency (`checkInvariants`, `chat/prev.go`) within what we fetched: unique ids,
+/// a body hash used by only one message (no replays), and prev pointers that agree with each other
+/// and with the headers we hold. Offending messages are turned into errors.
+pub fn check_thread(items: &mut [Item]) {
+    let mut bodies: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut headers: HashMap<u64, [u8; 32]> = HashMap::new();
+    let mut bad = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for it in items.iter() {
+        if !seen.insert(it.id) {
+            bad.insert(it.id);
+        }
+        let Ok(m) = &it.msg else { continue };
+        if let Some(bh) = m.body_hash
+            && *bodies.entry(bh).or_insert(m.id) != m.id
+        {
+            bad.insert(m.id);
+        }
+        if m.prev.iter().any(|(id, _)| *id >= m.id) {
+            bad.insert(m.id);
+        }
+        for (id, h) in std::iter::once((m.id, m.header_hash)).chain(m.prev.iter().copied()) {
+            if *headers.entry(id).or_insert(h) != h {
+                bad.insert(m.id);
+            }
+        }
+    }
+    for it in items.iter_mut() {
+        if bad.contains(&it.id) && it.msg.is_ok() {
+            it.msg =
+                Err("inconsistent with the rest of the thread (replay or forked history)".into());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Display
+
+/// A message as shown in a thread, after applying edits, deletes and reactions.
+#[derive(Clone, Debug)]
+pub struct Shown {
+    pub id: u64,
+    pub ctime: i64,
+    pub sender: String,
+    pub device: String,
+    /// Text to show, or the unboxing error.
+    pub text: std::result::Result<String, String>,
+    pub edited: bool,
+    /// emoji -> usernames.
+    pub reactions: BTreeMap<String, Vec<String>>,
+    /// Notes such as "sent from a since-revoked device" or ignored unauthorized edits.
+    pub warnings: Vec<String>,
+}
+
+/// Apply supersedes by the ids in the *signed* bodies. Edits must come from the author; deletes
+/// from the author or (in named teams) an admin. Messages are returned oldest first.
+pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>) -> Vec<Shown> {
+    let mut items: Vec<&Item> = items.iter().collect();
+    items.sort_by_key(|i| i.id);
+    let by_id: HashMap<u64, &Message> = items
+        .iter()
+        .filter_map(|i| i.msg.as_ref().ok())
+        .map(|m| (m.id, m))
+        .collect();
+    let is_admin = |m: &Message| {
+        team.filter(|t| !t.implicit).is_some_and(|t| {
+            let uv = format!(
+                "{}%{}",
+                m.sender_uid,
+                users.get(&m.sender_uid).map_or(0, |u| u.subchain_start)
+            );
+            t.role(&uv) >= Role::Admin
+        })
+    };
+    let mut removed = BTreeSet::new();
+    let mut warnings: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for m in by_id.values() {
+        // Delete history: admins, or anyone in an implicit team (all members are owners there).
+        let (targets, authorized): (Vec<u64>, bool) = match &m.body {
+            Body::Delete { targets } => (targets.clone(), is_admin(m)),
+            Body::DeleteHistory { upto } => (
+                by_id.keys().copied().filter(|id| id < upto).collect(),
+                is_admin(m) || team.is_some_and(|t| t.implicit),
+            ),
+            _ => continue,
+        };
+        for t in targets {
+            match by_id.get(&t) {
+                Some(target) if authorized || target.sender_uid == m.sender_uid => {
+                    removed.insert(t);
+                }
+                Some(_) => warnings
+                    .entry(t)
+                    .or_default()
+                    .push(format!("unauthorized delete by {} ignored", m.sender_name)),
+                None => {}
+            }
+        }
+    }
+    let mut out: Vec<Shown> = Vec::new();
+    let mut index = HashMap::new();
+    for it in &items {
+        let (text, m) = match &it.msg {
+            Err(e) => (Err(e.clone()), None),
+            Ok(m) if removed.contains(&m.id) => continue,
+            Ok(m) => (
+                match &m.body {
+                    Body::Text { body, .. } => Ok(body.clone()),
+                    Body::Attachment { filename } => Ok(format!("[attachment: {filename}]")),
+                    Body::Headline { headline } => {
+                        Ok(format!("[set the channel description: {headline}]"))
+                    }
+                    Body::Join => Ok("[joined]".into()),
+                    Body::Leave => Ok("[left]".into()),
+                    Body::Unsupported { typ } if *typ == MT_SYSTEM => Ok("[system message]".into()),
+                    Body::Unsupported { typ } => Ok(format!("[unsupported message type {typ}]")),
+                    _ => continue, // bookkeeping and deleted bodies
+                },
+                Some(m),
+            ),
+        };
+        index.insert(it.id, out.len());
+        let mut w = warnings.remove(&it.id).unwrap_or_default();
+        if m.is_some_and(|m| m.revoked_later) {
+            w.push("sent from a device that has since been revoked".into());
+        }
+        out.push(Shown {
+            id: it.id,
+            ctime: it.ctime,
+            sender: m.map_or(String::new(), |m| m.sender_name.clone()),
+            device: m.map_or(String::new(), |m| m.device_name.clone()),
+            text,
+            edited: false,
+            reactions: BTreeMap::new(),
+            warnings: w,
+        });
+    }
+    for it in &items {
+        let Ok(m) = &it.msg else { continue };
+        if removed.contains(&m.id) {
+            continue;
+        }
+        match &m.body {
+            Body::Edit { target, body } => {
+                let Some(&i) = index.get(target) else {
+                    continue;
+                };
+                if by_id.get(target).is_some_and(|t| {
+                    t.sender_uid == m.sender_uid && matches!(t.body, Body::Text { .. })
+                }) {
+                    out[i].text = Ok(body.clone());
+                    out[i].edited = true;
+                } else {
+                    out[i]
+                        .warnings
+                        .push(format!("unauthorized edit by {} ignored", m.sender_name));
+                }
+            }
+            Body::Reaction { target, emoji } => {
+                if let Some(&i) = index.get(target) {
+                    out[i]
+                        .reactions
+                        .entry(emoji.clone())
+                        .or_default()
+                        .push(m.sender_name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signencrypt_roundtrip_and_truncation() {
+        let key = [7; 32];
+        let signer = SigningKey::from_seed(&[1; 32]);
+        let nonce = [9; 16];
+        for len in [0, 5, CHUNK, CHUNK + 3] {
+            let msg = vec![0x5a; len];
+            let sealed = signencrypt_seal(&msg, &key, &signer, SIGNENCRYPT_PREFIX, &nonce);
+            assert_eq!(sealed.len(), len + (len / CHUNK + 1) * 80);
+            let opened =
+                signencrypt_open(&sealed, &key, &signer.kid(), SIGNENCRYPT_PREFIX, &nonce).unwrap();
+            assert_eq!(opened, msg);
+            // Dropping the terminal packet (or any byte) must fail.
+            if len >= CHUNK {
+                assert!(
+                    signencrypt_open(
+                        &sealed[..PACKET],
+                        &key,
+                        &signer.kid(),
+                        SIGNENCRYPT_PREFIX,
+                        &nonce
+                    )
+                    .is_err()
+                );
+            }
+            assert!(
+                signencrypt_open(
+                    &sealed[..sealed.len() - 1],
+                    &key,
+                    &signer.kid(),
+                    SIGNENCRYPT_PREFIX,
+                    &nonce
+                )
+                .is_err()
+            );
+            let other = SigningKey::from_seed(&[2; 32]).kid();
+            assert!(signencrypt_open(&sealed, &key, &other, SIGNENCRYPT_PREFIX, &nonce).is_err());
+            assert!(
+                signencrypt_open(&sealed, &key, &signer.kid(), b"Keybase-Chat-1", &nonce).is_err()
+            );
+        }
+        assert!(signencrypt_open(&[], &key, &signer.kid(), SIGNENCRYPT_PREFIX, &nonce).is_err());
+    }
+
+    /// A public conversation (all-zero key) with one sender whose device key is `[5; 32]`.
+    struct Fixture {
+        conv: Conversation,
+        users: HashMap<String, User>,
+        signer: SigningKey,
+    }
+
+    fn fixture() -> Fixture {
+        use crate::user::{Device, KeyInfo};
+        let (tlf, topic) = (vec![1u8; 16], vec![2u8; 16]);
+        let id = sha256(&[&tlf[..], &topic, b"1"].concat()).to_vec();
+        let conv = Conversation {
+            id,
+            tlfid: tlf,
+            topic_type: 1,
+            topic_id: topic,
+            members_type: MEMBERS_IMPTEAM,
+            visibility: VISIBILITY_PUBLIC,
+            status: 0,
+            member_status: 0,
+            read_msgid: 0,
+            max_msgid: 0,
+            mtime: 0,
+            summaries: vec![],
+        };
+        let signer = SigningKey::from_seed(&[5; 32]);
+        let mut u = User {
+            uid: "aa".repeat(15) + "19",
+            username: "alice".into(),
+            ..Default::default()
+        };
+        u.keys.insert(
+            signer.kid(),
+            KeyInfo {
+                kid: signer.kid(),
+                sibkey: true,
+                status: KeyStatus::Active,
+                parent: None,
+                delegated_ctime: 0,
+                revoked_at: None,
+            },
+        );
+        let dev = "bb".repeat(15) + "18";
+        u.devices.insert(
+            dev.clone(),
+            Device {
+                id: dev.clone(),
+                name: "laptop".into(),
+                typ: "desktop".into(),
+                status: 1,
+            },
+        );
+        u.kid_to_device.insert(signer.kid(), dev);
+        Fixture {
+            conv,
+            users: HashMap::from([(u.uid.clone(), u)]),
+            signer,
+        }
+    }
+
+    /// Box a message the way `boxV2orV3orV4` does.
+    fn boxed(f: &Fixture, id: u64, body: Value, typ: i64) -> Value {
+        let key = derive_symmetric_key(&[0; 32], HEADER_KEY_REASON);
+        let u = f.users.values().next().unwrap();
+        let bp = msgpack::encode(&msgpack::map([
+            ("version", Value::from(1)),
+            ("v1", msgpack::map([("messageBody", body)])),
+        ]));
+        let bn = [id as u8; 24];
+        let be = crate::crypto::secretbox_seal(&key, &bn, &bp);
+        let bc = msgpack::map([
+            ("v", Value::from(1)),
+            ("e", msgpack::bin(be)),
+            ("n", msgpack::bin(bn.to_vec())),
+        ]);
+        let triple = msgpack::map([
+            ("tlfid", msgpack::bin(f.conv.tlfid.clone())),
+            ("topicType", Value::from(1)),
+            ("topicID", msgpack::bin(f.conv.topic_id.clone())),
+        ]);
+        let common = vec![
+            ("conv", triple),
+            ("tlfName", Value::from("alice")),
+            ("tlfPublic", Value::from(true)),
+            ("messageType", Value::from(typ)),
+            ("prev", Value::Nil),
+            ("sender", msgpack::bin(hex::decode(&u.uid).unwrap())),
+            (
+                "senderDevice",
+                msgpack::bin(hex::decode(u.devices.keys().next().unwrap()).unwrap()),
+            ),
+            (
+                "merkleRoot",
+                msgpack::map([
+                    ("seqno", Value::from(9)),
+                    ("hash", msgpack::bin(vec![3; 32])),
+                ]),
+            ),
+        ];
+        let mut hv = common.clone();
+        hv.push((
+            "bodyHash",
+            msgpack::bin(sealed_hash(&bc, 24).unwrap().to_vec()),
+        ));
+        let hp = msgpack::encode(&msgpack::map([
+            ("version", Value::from(1)),
+            ("v1", msgpack::map(hv)),
+        ]));
+        let hn = [id as u8; 16];
+        let he = signencrypt_seal(&hp, &key, &f.signer, SIGNENCRYPT_PREFIX, &hn);
+        let mut ch = common;
+        ch.push(("supersedes", Value::from(0)));
+        msgpack::map([
+            ("version", Value::from(2)),
+            (
+                "serverHeader",
+                msgpack::map([
+                    ("messageID", Value::from(id)),
+                    ("ctime", Value::from(1_800_000_000_000i64)),
+                ]),
+            ),
+            ("clientHeader", msgpack::map(ch)),
+            (
+                "headerCiphertext",
+                msgpack::map([
+                    ("v", Value::from(1)),
+                    ("e", msgpack::bin(he)),
+                    ("n", msgpack::bin(hn.to_vec())),
+                ]),
+            ),
+            ("bodyCiphertext", bc),
+            (
+                "verifyKey",
+                msgpack::bin(f.signer.kid().as_bytes().to_vec()),
+            ),
+            ("keyGeneration", Value::from(1)),
+        ])
+    }
+
+    fn text(s: &str) -> Value {
+        msgpack::map([
+            ("messageType", Value::from(MT_TEXT)),
+            ("text", msgpack::map([("body", Value::from(s))])),
+        ])
+    }
+
+    fn set(v: &mut Value, path: &[&str], x: Value) {
+        let Value::Map(m) = v else { panic!() };
+        let e = &mut m
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == Some(path[0]))
+            .unwrap()
+            .1;
+        if path.len() == 1 {
+            *e = x;
+        } else {
+            set(e, &path[1..], x);
+        }
+    }
+
+    #[test]
+    fn unbox_v2_and_tampering() {
+        let f = fixture();
+        let ok = unbox(
+            &boxed(&f, 1, text("hi"), MT_TEXT),
+            &f.conv,
+            &Keys::Public,
+            &f.users,
+        );
+        let m = ok.msg.unwrap();
+        assert_eq!(
+            (m.body, m.sender_name.as_str(), m.device_name.as_str()),
+            (
+                Body::Text {
+                    body: "hi".into(),
+                    reply_to: None
+                },
+                "alice",
+                "laptop"
+            )
+        );
+
+        type Mutation = fn(&mut Value, &mut Fixture);
+        let cases: [(&str, Mutation); 8] = [
+            ("server header sender", |b, _| {
+                set(b, &["clientHeader", "tlfName"], "mallory".into())
+            }),
+            ("server header type", |b, _| {
+                set(b, &["clientHeader", "messageType"], Value::from(MT_EDIT))
+            }),
+            ("swapped body", |b, f| {
+                let other = boxed(f, 1, text("evil"), MT_TEXT);
+                set(
+                    b,
+                    &["bodyCiphertext"],
+                    field(&other, "bodyCiphertext").unwrap().clone(),
+                );
+            }),
+            ("other conversation", |_, f| f.conv.id[5] ^= 1),
+            ("key revoked before ctime", |_, f| {
+                let k = f
+                    .users
+                    .values_mut()
+                    .next()
+                    .unwrap()
+                    .keys
+                    .values_mut()
+                    .next()
+                    .unwrap();
+                k.status = KeyStatus::Revoked;
+                k.revoked_at = Some((3, 1_800_000_000));
+            }),
+            ("unknown sender key", |b, _| {
+                set(
+                    b,
+                    &["verifyKey"],
+                    msgpack::bin(SigningKey::from_seed(&[6; 32]).kid().as_bytes().to_vec()),
+                )
+            }),
+            ("truncated header", |b, _| {
+                let e = bytes(field(b, "headerCiphertext").unwrap(), "e");
+                set(
+                    b,
+                    &["headerCiphertext", "e"],
+                    msgpack::bin(e[..e.len() - 1].to_vec()),
+                );
+            }),
+            ("private conversation with the public key", |_, f| {
+                f.conv.visibility = 2
+            }),
+        ];
+        for (what, mutate) in cases {
+            let mut f = fixture();
+            let mut b = boxed(&f, 1, text("hi"), MT_TEXT);
+            mutate(&mut b, &mut f);
+            assert!(
+                unbox(&b, &f.conv, &Keys::Public, &f.users).msg.is_err(),
+                "accepted: {what}"
+            );
+        }
+        // Revoked after ctime: valid, flagged.
+        let mut f = fixture();
+        let k = f
+            .users
+            .values_mut()
+            .next()
+            .unwrap()
+            .keys
+            .values_mut()
+            .next()
+            .unwrap();
+        k.status = KeyStatus::Revoked;
+        k.revoked_at = Some((3, 1_800_000_001));
+        assert!(
+            unbox(
+                &boxed(&f, 1, text("hi"), MT_TEXT),
+                &f.conv,
+                &Keys::Public,
+                &f.users
+            )
+            .msg
+            .unwrap()
+            .revoked_later
+        );
+    }
+
+    #[test]
+    fn render_applies_only_authorized_supersedes() {
+        let f = fixture();
+        let mut other = fixture();
+        other.signer = SigningKey::from_seed(&[8; 32]);
+        let mut users = f.users.clone();
+        {
+            let u = users.values_mut().next().unwrap();
+            let k = u.keys.values().next().unwrap().clone();
+            let dev = u.kid_to_device.values().next().unwrap().clone();
+            u.keys.insert(
+                other.signer.kid(),
+                crate::user::KeyInfo {
+                    kid: other.signer.kid(),
+                    ..k
+                },
+            );
+            u.kid_to_device.insert(other.signer.kid(), dev);
+        }
+        let mut bob = users.values().next().unwrap().clone();
+        bob.uid = "cc".repeat(15) + "19";
+        bob.username = "bob".into();
+        users.insert(bob.uid.clone(), bob.clone());
+        let mut items = vec![
+            unbox(
+                &boxed(&f, 1, text("one"), MT_TEXT),
+                &f.conv,
+                &Keys::Public,
+                &users,
+            ),
+            unbox(
+                &boxed(&f, 2, text("two"), MT_TEXT),
+                &f.conv,
+                &Keys::Public,
+                &users,
+            ),
+            unbox(
+                &boxed(
+                    &f,
+                    3,
+                    msgpack::map([
+                        ("messageType", Value::from(MT_EDIT)),
+                        (
+                            "edit",
+                            msgpack::map([("messageID", Value::from(1)), ("body", "one!".into())]),
+                        ),
+                    ]),
+                    MT_EDIT,
+                ),
+                &f.conv,
+                &Keys::Public,
+                &users,
+            ),
+            unbox(
+                &boxed(
+                    &f,
+                    4,
+                    msgpack::map([
+                        ("messageType", Value::from(MT_DELETE)),
+                        (
+                            "delete",
+                            msgpack::map([("messageIDs", Value::Array(vec![2.into()]))]),
+                        ),
+                    ]),
+                    MT_DELETE,
+                ),
+                &f.conv,
+                &Keys::Public,
+                &users,
+            ),
+            unbox(
+                &boxed(
+                    &f,
+                    5,
+                    msgpack::map([
+                        ("messageType", Value::from(MT_REACTION)),
+                        (
+                            "reaction",
+                            msgpack::map([("m", Value::from(1)), ("b", ":+1:".into())]),
+                        ),
+                    ]),
+                    MT_REACTION,
+                ),
+                &f.conv,
+                &Keys::Public,
+                &users,
+            ),
+        ];
+        // An edit and a delete of alice's message 1 by bob (validly signed by bob's device) must
+        // not apply.
+        let fb = Fixture {
+            conv: f.conv.clone(),
+            users: HashMap::from([(bob.uid.clone(), bob.clone())]),
+            signer: SigningKey::from_seed(&[5; 32]),
+        };
+        let edit = msgpack::map([
+            ("messageType", Value::from(MT_EDIT)),
+            (
+                "edit",
+                msgpack::map([("messageID", Value::from(1)), ("body", "hijacked".into())]),
+            ),
+        ]);
+        let del = msgpack::map([
+            ("messageType", Value::from(MT_DELETE)),
+            (
+                "delete",
+                msgpack::map([("messageIDs", Value::Array(vec![1.into()]))]),
+            ),
+        ]);
+        items.push(unbox(
+            &boxed(&fb, 6, edit, MT_EDIT),
+            &f.conv,
+            &Keys::Public,
+            &users,
+        ));
+        items.push(unbox(
+            &boxed(&fb, 7, del, MT_DELETE),
+            &f.conv,
+            &Keys::Public,
+            &users,
+        ));
+        assert!(items.iter().all(|i| i.msg.is_ok()));
+        check_thread(&mut items);
+        let shown = render(&items, None, &users);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].text.as_deref(), Ok("one!"));
+        assert!(shown[0].edited);
+        assert_eq!(shown[0].reactions[":+1:"], vec!["alice".to_string()]);
+        assert_eq!(shown[0].warnings.len(), 2, "{:?}", shown[0].warnings);
+
+        // A replayed body (same ciphertext under another id) is caught by the thread check.
+        let mut replay = boxed(&f, 9, text("one"), MT_TEXT);
+        let orig = boxed(&f, 1, text("one"), MT_TEXT);
+        for k in ["headerCiphertext", "bodyCiphertext"] {
+            set(&mut replay, &[k], field(&orig, k).unwrap().clone());
+        }
+        items.push(unbox(&replay, &f.conv, &Keys::Public, &users));
+        check_thread(&mut items);
+        assert!(items.last().unwrap().msg.is_err());
+    }
+
+    #[test]
+    fn header_normalization() {
+        let a = msgpack::map([("hash", msgpack::bin(vec![1])), ("seqno", Value::from(5))]);
+        let b = Value::Map(vec![
+            ("seqno".into(), Value::from(5)),
+            ("hash".into(), msgpack::bin(vec![1])),
+        ]);
+        assert_eq!(norm(Some(&a)), norm(Some(&b)));
+        assert_eq!(norm(Some(&Value::Array(vec![]))), norm(None));
+        assert_ne!(norm(Some(&Value::from(1))), norm(None));
+    }
+
+    #[test]
+    fn conversation_id_derivation() {
+        let (tlf, topic) = ([1u8; 16], [2u8; 16]);
+        let mut id = sha256(&[&tlf[..], &topic, b"1"].concat());
+        id[0] = 0xff;
+        assert!(derivable(&tlf, 1, &topic, &id));
+        assert!(!derivable(&tlf, 2, &topic, &id));
+    }
+}
