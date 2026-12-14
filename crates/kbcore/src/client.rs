@@ -238,8 +238,9 @@ impl<T: Clone> Cache<T> {
 struct Store {
     vault: Arc<Mutex<Vault>>,
     data: Mutex<VaultState>,
-    /// Serializes updates and password changes; held across the blocking write.
-    writer: tokio::sync::Mutex<()>,
+    /// Serializes updates and password changes. Owned by the task doing the write (not by the
+    /// possibly cancelled caller) until the write and its in-memory commit are done.
+    writer: Arc<tokio::sync::Mutex<()>>,
     cancel: watch::Sender<bool>,
 }
 
@@ -258,8 +259,11 @@ impl Store {
     }
 
     /// Apply `f` to a copy of the state; if it reports a change, write it, then commit it.
-    async fn update(&self, f: impl FnOnce(&mut VaultState) -> Result<bool>) -> Result<()> {
-        let _w = self.writer.lock().await;
+    async fn update(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut VaultState) -> Result<bool>,
+    ) -> Result<()> {
+        let w = self.writer.clone().lock_owned().await;
         if self.closed() {
             return Err(locked());
         }
@@ -267,10 +271,18 @@ impl Store {
         if !f(&mut next)? {
             return Ok(());
         }
-        let (vault, snapshot) = (self.vault.clone(), next.clone());
-        blocking(move || vault.lock().unwrap().save(&snapshot)).await?;
-        *self.data.lock().unwrap() = next;
-        Ok(())
+        // From here on the write runs to completion even if the caller is cancelled, and
+        // `close` waits for it.
+        let s = self.clone();
+        tokio::spawn(async move {
+            let _w = w;
+            let (vault, snapshot) = (s.vault.clone(), next.clone());
+            blocking(move || vault.lock().unwrap().save(&snapshot)).await?;
+            *s.data.lock().unwrap() = next;
+            Ok(())
+        })
+        .await
+        .map_err(client_err)?
     }
 
     fn read<T>(&self, f: impl FnOnce(&VaultState) -> T) -> T {
@@ -1143,14 +1155,24 @@ impl Client {
         let Lock::Unlocked { store, .. } = &*st else {
             return Err(locked());
         };
-        let _w = store.writer.lock().await;
+        let w = store.writer.clone().lock_owned().await;
         if store.closed() {
             return Err(locked());
         }
         self.shared.epoch.fetch_add(1, SeqCst);
         let (vault, data) = (store.vault.clone(), store.read(Clone::clone));
         let pw = Zeroizing::new(new_password.to_string());
-        blocking(move || vault.lock().unwrap().change_password(&pw, &data)).await
+        let shared = self.shared.clone();
+        // Runs to completion even if the caller is cancelled. The epoch advances again after
+        // the rewrite, so an unlock that read the old file is discarded.
+        tokio::spawn(async move {
+            let _w = w;
+            let r = blocking(move || vault.lock().unwrap().change_password(&pw, &data)).await;
+            shared.epoch.fetch_add(1, SeqCst);
+            r
+        })
+        .await
+        .map_err(client_err)?
     }
 
     /// Log out: lock, then delete the vault once no write can follow.
