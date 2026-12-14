@@ -13,7 +13,7 @@ use crate::crypto::{
 use crate::error::{Error, Result, decode_err};
 use crate::msgpack::{self, Value};
 use crate::puk::PukRing;
-use crate::user::{self, KeyStatus, LinkId, User, UserRef, verify_reverse_sig};
+use crate::user::{KeyStatus, LinkId, User, UserSource, verify_reverse_sig};
 use crate::vault::ChainTail;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -104,6 +104,10 @@ pub struct Team {
     pub links: Vec<LinkId>,
     /// Link ids of the hidden chain, index = seqno - 1.
     pub hidden_links: Vec<LinkId>,
+    /// Number of leading visible/hidden links up to the last signature-authenticated one: trailing
+    /// stubs (and unauthenticated hidden links) are not part of the tail we vouch for.
+    signed_len: usize,
+    hidden_signed_len: usize,
     /// Verified usernames of the users loaded for this team (signers, implicit-team members).
     pub usernames: BTreeMap<String, String>,
     /// Role history per UV: (seqno, role) points in chain order.
@@ -144,11 +148,12 @@ impl Team {
     pub fn genesis(&self) -> Option<&LinkId> {
         self.links.first()
     }
+    /// The last signature-authenticated visible link (what may be pinned as a TOFU tail).
     pub fn tail(&self) -> Option<ChainTail> {
-        tail_of(&self.links)
+        tail_of(&self.links[..self.signed_len])
     }
     pub fn hidden_tail(&self) -> Option<ChainTail> {
-        tail_of(&self.hidden_links)
+        tail_of(&self.hidden_links[..self.hidden_signed_len])
     }
 
     /// TOFU check against pinned values (vault `team_pins` / `tails`): the genesis link must be the
@@ -413,7 +418,7 @@ pub async fn load(
     api: &Api,
     id: &str,
     me: Option<(&User, &PukRing)>,
-    user_pins: &BTreeMap<String, String>,
+    users: &impl UserSource,
 ) -> Result<Team> {
     let public = matches!(id.get(30..), Some("2e" | "2f"));
     let raw = api
@@ -434,24 +439,16 @@ pub async fn load(
             &[SC_OK],
         )
         .await?;
-    let mut users = HashMap::new();
+    let mut loaded = HashMap::new();
     if let Some((u, _)) = me {
-        users.insert(u.uid.clone(), u.clone());
+        loaded.insert(u.uid.clone(), u.clone());
     }
-    let mut tasks = tokio::task::JoinSet::new();
     for uid in needed_uids(&raw)? {
-        if users.contains_key(&uid) {
-            continue;
+        if !loaded.contains_key(&uid) {
+            loaded.insert(uid.clone(), users.user(&uid).await?);
         }
-        let pin = user_pins.get(&uid).map(|k| Kid::from_hex(k)).transpose()?;
-        let api = api.clone();
-        tasks.spawn(async move { user::load_user(&api, UserRef::Uid(&uid), pin.as_ref()).await });
     }
-    while let Some(r) = tasks.join_next().await {
-        let u = r.map_err(|e| team_err(format!("user load task: {e}")))??;
-        users.insert(u.uid.clone(), u);
-    }
-    let mut team = verify_team(&raw, id, public, &users)?;
+    let mut team = verify_team(&raw, id, public, &loaded)?;
     if let Some((u, puks)) = me
         && team
             .members
@@ -468,10 +465,10 @@ pub async fn load_by_name(
     api: &Api,
     name: &str,
     me: Option<(&User, &PukRing)>,
-    user_pins: &BTreeMap<String, String>,
+    users: &impl UserSource,
 ) -> Result<Team> {
     let id = root_team_id(name, false);
-    let team = load(api, &id, me, user_pins).await?;
+    let team = load(api, &id, me, users).await?;
     if !team.name.eq_ignore_ascii_case(name) {
         return Err(team_err(format!(
             "team {id} is named {:?}, not {name:?}",
@@ -487,7 +484,7 @@ pub async fn load_implicit(
     api: &Api,
     display_name: &str,
     me: Option<(&User, &PukRing)>,
-    user_pins: &BTreeMap<String, String>,
+    users: &impl UserSource,
 ) -> Result<Team> {
     let want = normalize_display_name(display_name)?;
     let r = api
@@ -499,9 +496,9 @@ pub async fn load_implicit(
         )
         .await?;
     let id = jstr(&r, "team_id")?.to_string();
-    let team = load(api, &id, me, user_pins).await?;
-    if !team.implicit {
-        return Err(team_err(format!("{id} is not an implicit team")));
+    let team = load(api, &id, me, users).await?;
+    if !team.implicit || team.public {
+        return Err(team_err(format!("{id} is not a private implicit team")));
     }
     let got = team.implicit_display_name()?;
     if got != want {
@@ -829,7 +826,14 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
         }
     };
     let Some((_, min_role)) = known else {
-        t.links.push(link_id); // unknown but ignorable: chained, not applied
+        // Unknown but ignorable: chained, not applied; still only from a current member.
+        if seqno == 1 || t.role(&signer) == Role::None {
+            return Err(team_err(format!(
+                "unknown link type {typ:?} from a non-member"
+            )));
+        }
+        t.links.push(link_id);
+        t.signed_len = t.links.len();
         return Ok(());
     };
 
@@ -921,6 +925,9 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
     if typ == "team.leave" {
         set_role(t, &signer, Role::None, seqno);
     }
+    if t.implicit && typ == "team.change_membership" {
+        check_implicit_change(t, &team["members"], &team["completed_invites"])?;
+    }
     if present("members") {
         apply_members(t, &team["members"], &signer, seqno, typ == "team.root")?;
     }
@@ -964,6 +971,7 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
         )?;
     }
     t.links.push(link_id);
+    t.signed_len = t.links.len();
     Ok(())
 }
 
@@ -1002,6 +1010,86 @@ fn apply_members(t: &mut Team, m: &Json, signer: &str, seqno: u64, root: bool) -
                 .retain(|_, i| !(i.typ == "keybase" && uv_uid(&i.name) == uid));
             set_role(t, &uv, role, seqno);
         }
+    }
+    Ok(())
+}
+
+/// Implicit teams allow only three kinds of membership change (`chain.go`, LinkTypeChangeMembership):
+/// resolving an invite (one addition per completed active invite), replacing a reset user by a
+/// newer incarnation of the same uid, and adding/removing bots.
+fn check_implicit_change(t: &Team, members: &Json, completed: &Json) -> Result<()> {
+    let eldest = |uv: &str| {
+        uv.split('%')
+            .nth(1)
+            .and_then(|e| e.parse::<u64>().ok())
+            .unwrap_or(1)
+    };
+    let mut invitees = BTreeSet::new();
+    let mut completed_uvs = Vec::new();
+    for (id, uv) in completed.as_object().into_iter().flatten() {
+        if !t.invites.contains_key(id) {
+            return Err(team_err(format!("completed invite {id} was not active")));
+        }
+        let uv = parse_uv(uv.as_str().unwrap_or(""))?;
+        invitees.insert(uv_uid(&uv).to_string());
+        completed_uvs.push(uv);
+    }
+    let mut n_completed = completed_uvs.len() as i64;
+    let list = |k: &str| -> Result<Vec<String>> {
+        members[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| parse_uv(v.as_str().unwrap_or("")))
+            .collect()
+    };
+    // uid -> (removed uv, satisfied)
+    let mut removals: BTreeMap<String, (String, bool)> = list("none")?
+        .into_iter()
+        .map(|uv| (uv_uid(&uv).to_string(), (uv, false)))
+        .collect();
+    let mut expected = 0i64;
+    let mut additions = BTreeSet::new();
+    for uv in list("owner")?.into_iter().chain(list("reader")?) {
+        let uid = uv_uid(&uv).to_string();
+        match removals.get_mut(&uid) {
+            Some((old, satisfied)) => {
+                if eldest(old) >= eldest(&uv) {
+                    return Err(team_err(format!(
+                        "{uv} replaces a newer or equal incarnation {old}"
+                    )));
+                }
+                *satisfied = true;
+                if invitees.contains(&uid) {
+                    expected += 1;
+                    additions.insert(uid);
+                }
+            }
+            None => {
+                expected += 1;
+                additions.insert(uid);
+            }
+        }
+    }
+    for (old, satisfied) in removals.values() {
+        if !satisfied && !matches!(t.role(old), Role::Bot | Role::RestrictedBot) {
+            return Err(team_err(format!(
+                "implicit team removal of {old} without a successor"
+            )));
+        }
+    }
+    for uv in &completed_uvs {
+        if !additions.contains(uv_uid(uv)) {
+            if t.role(uv) == Role::None {
+                return Err(team_err(format!("completed invite for non-member {uv}")));
+            }
+            n_completed -= 1;
+        }
+    }
+    if expected != n_completed {
+        return Err(team_err(format!(
+            "illegal implicit team membership change ({expected} != {n_completed})"
+        )));
     }
     Ok(())
 }
@@ -1207,6 +1295,7 @@ fn apply_hidden(t: &mut Team, h: &Json, users: &HashMap<String, User>) -> Result
         add_ptk(t, ptk)?;
     }
     t.hidden_links.push(link_id);
+    t.hidden_signed_len = t.hidden_links.len();
     Ok(())
 }
 
@@ -1247,7 +1336,7 @@ mod tests {
         };
         user.keys.insert(
             signer.clone(),
-            user::KeyInfo {
+            crate::user::KeyInfo {
                 kid: signer,
                 sibkey: true,
                 status: KeyStatus::Active,
@@ -1460,6 +1549,53 @@ mod tests {
             mutate(&mut r);
             assert!(t.open_keys(&r, &me, &ring).is_err());
         }
+    }
+
+    #[test]
+    fn implicit_membership_changes() {
+        let (a, b, c) = ("aa".repeat(16), "bb".repeat(16), "cc".repeat(16));
+        let mut t = Team {
+            implicit: true,
+            ..Default::default()
+        };
+        set_role(&mut t, &format!("{a}%1"), Role::Owner, 1);
+        set_role(&mut t, &format!("{b}%1"), Role::Owner, 1);
+        t.invites.insert(
+            "i1".into(),
+            Invite {
+                role: Role::Owner,
+                typ: "keybase".into(),
+                name: format!("{c}%1"),
+            },
+        );
+        let ok = |m: Json, done: Json| check_implicit_change(&t, &m, &done).is_ok();
+        // Reset user replaced by a newer incarnation.
+        assert!(ok(
+            serde_json::json!({"none": [format!("{b}%1")], "owner": [format!("{b}%2")]}),
+            Json::Null
+        ));
+        assert!(!ok(
+            serde_json::json!({"none": [format!("{b}%2")], "owner": [format!("{b}%1")]}),
+            Json::Null
+        ));
+        // Invite resolution adds exactly the invitee.
+        assert!(ok(
+            serde_json::json!({"owner": [format!("{c}%1")]}),
+            serde_json::json!({"i1": format!("{c}%1")})
+        ));
+        assert!(!ok(
+            serde_json::json!({"owner": [format!("{c}%1")]}),
+            Json::Null
+        ));
+        assert!(!ok(
+            serde_json::json!({"owner": [format!("{c}%1")]}),
+            serde_json::json!({"nope": format!("{c}%1")})
+        ));
+        // Plain removals of humans are not allowed.
+        assert!(!ok(
+            serde_json::json!({"none": [format!("{b}%1")]}),
+            Json::Null
+        ));
     }
 
     #[test]

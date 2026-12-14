@@ -75,7 +75,8 @@ pub struct Push {
 type Pending = Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>;
 
 struct Inner {
-    writer: tokio::sync::Mutex<WriteHalf<TlsStream<TcpStream>>>,
+    /// Encoded frames for the writer task: a write is never cut short by a cancelled caller.
+    writer: mpsc::UnboundedSender<Vec<u8>>,
     pending: Pending,
     seq: AtomicU64,
     closed: AtomicBool,
@@ -105,14 +106,16 @@ impl Rpc {
             .await
             .map_err(|_| rpc_err(format!("connect to {host}:{port} timed out")))??;
         let (rd, wr) = tokio::io::split(tls);
+        let (wtx, wrx) = mpsc::unbounded_channel();
         let rpc = Rpc(Arc::new(Inner {
-            writer: tokio::sync::Mutex::new(wr),
+            writer: wtx,
             pending: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
             closed: AtomicBool::new(false),
         }));
         let (tx, rx) = mpsc::unbounded_channel();
         let weak = Arc::downgrade(&rpc.0);
+        tokio::spawn(write_loop(wr, wrx, weak.clone()));
         tokio::spawn(async move {
             let err = read_loop(rd, &weak, &tx).await.err();
             if let Some(inner) = weak.upgrade() {
@@ -144,10 +147,8 @@ impl Rpc {
             method.into(),
             Value::Array(vec![arg]),
         ]);
-        let res = async {
-            write_frame(&self.0, &frame).await?;
-            rx.await.map_err(|_| rpc_err("connection closed"))?
-        };
+        write_frame(&self.0, &frame)?;
+        let res = async { rx.await.map_err(|_| rpc_err("connection closed"))? };
         let out = tokio::time::timeout(timeout, res).await;
         self.0.pending.lock().unwrap().remove(&seq);
         out.map_err(|_| rpc_err(format!("{method} timed out")))?
@@ -168,14 +169,35 @@ impl Rpc {
     }
 }
 
-async fn write_frame(inner: &Inner, v: &Value) -> Result<()> {
+/// Queue a frame for the writer task.
+fn write_frame(inner: &Inner, v: &Value) -> Result<()> {
     let body = msgpack::encode(v);
     let mut buf = msgpack::encode(&Value::from(body.len() as u64));
     buf.extend_from_slice(&body);
-    let mut w = inner.writer.lock().await;
-    w.write_all(&buf).await?;
-    w.flush().await?;
-    Ok(())
+    inner
+        .writer
+        .send(buf)
+        .map_err(|_| rpc_err("connection closed"))
+}
+
+/// Owns the write half; on a write error the connection is marked closed.
+async fn write_loop(
+    mut w: WriteHalf<TlsStream<TcpStream>>,
+    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
+    inner: std::sync::Weak<Inner>,
+) {
+    while let Some(buf) = frames.recv().await {
+        if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
+            if let Some(i) = inner.upgrade() {
+                i.closed.store(true, Ordering::SeqCst);
+                for (_, p) in i.pending.lock().unwrap().drain() {
+                    let _ = p.send(Err(rpc_err("write failed")));
+                }
+            }
+            return;
+        }
+    }
+    let _ = w.shutdown().await;
 }
 
 /// Read the msgpack integer that prefixes a frame (Go decodes it into an int32; accept any width).
@@ -284,7 +306,7 @@ async fn read_loop(
                     Value::Nil,
                     Value::Nil,
                 ]);
-                write_frame(&inner, &reply).await?;
+                write_frame(&inner, &reply)?;
                 let _ = pushes.send(Push { method, arg });
             }
             (Some(4), 5 | 6) => {
@@ -306,7 +328,7 @@ async fn read_loop(
                     )));
                 };
                 let reply = Value::Array(vec![1.into(), seq.unwrap_or(0).into(), Value::Nil, res]);
-                write_frame(&inner, &reply).await?;
+                write_frame(&inner, &reply)?;
                 let _ = pushes.send(Push { method, arg });
             }
             (Some(2), 3 | 4) => {

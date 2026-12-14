@@ -206,6 +206,24 @@ pub async fn fetch_sigs(api: &Api, uid: &str) -> Result<Vec<Json>> {
     Ok(r["sigs"].as_array().cloned().unwrap_or_default())
 }
 
+/// Where verified users come from when loading teams (a cache, or [`Direct`]).
+pub trait UserSource: Sync {
+    fn user(&self, uid: &str) -> impl std::future::Future<Output = Result<User>> + Send;
+}
+
+/// Load every user from the server, applying TOFU eldest pins (uid -> eldest KID hex).
+pub struct Direct<'a> {
+    pub api: &'a Api,
+    pub pins: &'a BTreeMap<String, String>,
+}
+
+impl UserSource for Direct<'_> {
+    async fn user(&self, uid: &str) -> Result<User> {
+        let pin = self.pins.get(uid).map(|k| Kid::from_hex(k)).transpose()?;
+        load_user(self.api, UserRef::Uid(uid), pin.as_ref()).await
+    }
+}
+
 /// Look up and verify a user. `pinned_eldest` is the TOFU-pinned eldest KID, if any.
 pub async fn load_user(api: &Api, who: UserRef<'_>, pinned_eldest: Option<&Kid>) -> Result<User> {
     let lk = lookup(api, who).await?;

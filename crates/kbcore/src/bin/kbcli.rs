@@ -139,7 +139,10 @@ impl Chat {
                 &self.li.api,
                 &id,
                 Some((&self.li.user, &self.li.puks)),
-                &Default::default(),
+                &user::Direct {
+                    api: &self.li.api,
+                    pins: &Default::default(),
+                },
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -167,10 +170,11 @@ impl Chat {
         if !conv.public() {
             self.team(conv).await?;
         }
-        let team = self.teams.get(&hex::encode(&conv.tlfid));
-        let keys = match team {
-            Some(t) => chat::Keys::Team(t),
-            None => chat::Keys::Public,
+        // Zero keys only for public conversations (unbox re-checks the TLF id and signed header).
+        let keys = if conv.public() {
+            chat::Keys::Public
+        } else {
+            chat::Keys::Team(&self.teams[&hex::encode(&conv.tlfid)])
         };
         let mut items: Vec<_> = boxed
             .iter()
@@ -217,7 +221,7 @@ impl Chat {
 
 impl Chat {
     async fn find(&mut self, want: &str) -> Result<chat::Conversation, String> {
-        let convs = chat::get_inbox(&self.rpc)
+        let convs = chat::get_inbox(&self.rpc, &[])
             .await
             .map_err(|e| e.to_string())?;
         for conv in convs {
@@ -288,6 +292,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             let li = login().await?;
             let me = Some((&li.user, &li.puks));
             let pins = Default::default();
+            let pins = user::Direct { api: &li.api, pins: &pins };
             let t = if name.contains(',') {
                 kbcore::team::load_implicit(&li.api, name, me, &pins).await
             } else {
@@ -327,7 +332,7 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         Some("inbox") => {
             let mut c = Chat::connect().await?;
-            let convs = chat::get_inbox(&c.rpc).await.map_err(|e| e.to_string())?;
+            let convs = chat::get_inbox(&c.rpc, &[]).await.map_err(|e| e.to_string())?;
             for conv in &convs {
                 let name = c.name(conv).await;
                 let unread = if conv.unread() { " *unread*" } else { "" };
@@ -408,7 +413,7 @@ async fn run(args: &[String]) -> Result<(), String> {
                     kbcore::conn::ConnEvent::Activity(chat::Activity::NewMessage { conv_id, boxed }) => {
                         if !convs.contains_key(&conv_id) {
                             let rpc = conn.rpc(std::time::Duration::from_secs(30)).await.map_err(|e| e.to_string())?;
-                            for conv in chat::get_inbox(&rpc).await.map_err(|e| e.to_string())? {
+                            for conv in chat::get_inbox(&rpc, &[]).await.map_err(|e| e.to_string())? {
                                 convs.insert(conv.id.clone(), conv);
                             }
                         }

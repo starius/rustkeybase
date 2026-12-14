@@ -13,6 +13,7 @@ use crate::user::{KeyStatus, User};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 pub const TOPIC_CHAT: i64 = 1;
 pub const MEMBERS_TEAM: i64 = 1;
@@ -210,8 +211,8 @@ fn derivable(tlfid: &[u8], topic_type: i64, topic_id: &[u8], conv_id: &[u8]) -> 
     conv_id.len() == 32 && h[2..] == conv_id[2..]
 }
 
-/// All chat conversations (`getInboxRemote`, paged).
-pub async fn get_inbox(rpc: &Rpc) -> Result<Vec<Conversation>> {
+/// All chat conversations (`getInboxRemote`, paged), or only `conv_ids` if not empty.
+pub async fn get_inbox(rpc: &Rpc, conv_ids: &[Vec<u8>]) -> Result<Vec<Conversation>> {
     let mut out = Vec::new();
     let mut next: Option<Vec<u8>> = None;
     loop {
@@ -223,11 +224,22 @@ pub async fn get_inbox(rpc: &Rpc) -> Result<Vec<Conversation>> {
             ("vers", Value::from(0)),
             (
                 "query",
-                msgpack::map([
-                    ("topicType", Value::from(TOPIC_CHAT)),
-                    ("computeActiveList", true.into()),
-                    ("summarizeMaxMsgs", true.into()),
-                ]),
+                msgpack::map(
+                    [
+                        ("topicType", Value::from(TOPIC_CHAT)),
+                        ("computeActiveList", true.into()),
+                        ("summarizeMaxMsgs", true.into()),
+                    ]
+                    .into_iter()
+                    .chain((!conv_ids.is_empty()).then(|| {
+                        (
+                            "convIDs",
+                            Value::Array(
+                                conv_ids.iter().map(|c| msgpack::bin(c.clone())).collect(),
+                            ),
+                        )
+                    })),
+                ),
             ),
             ("pagination", msgpack::map(pag)),
         ]);
@@ -310,8 +322,14 @@ pub fn sender_uids(boxed: &[Value]) -> BTreeSet<String> {
 // ---------------------------------------------------------------------------------------------
 // signencrypt (chat/signencrypt/codec.go)
 
-fn signencrypt_input(prefix: &[u8], key: &[u8; 32], nonce: &[u8; 24], chunk: &[u8]) -> Vec<u8> {
-    [prefix, b"\0", key, nonce, &Sha512::digest(chunk)].concat()
+/// Contains the encryption key, hence zeroizing.
+fn signencrypt_input(
+    prefix: &[u8],
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    chunk: &[u8],
+) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new([prefix, b"\0", key, nonce, &Sha512::digest(chunk)].concat())
 }
 
 fn chunk_nonce(nonce: &[u8; 16], i: u64) -> [u8; 24] {
@@ -522,16 +540,23 @@ fn unbox_inner(
 
     // Key for the message's generation.
     let generation = uint(boxed, "keyGeneration") as u32;
-    let base = match keys {
-        Keys::Public => [0; 32],
+    let base: Zeroizing<[u8; 32]> = match keys {
+        // The zero key only for conversations that are public by the server's flag, the
+        // (public-team) TLF id, and the signed header's tlfPublic (compared below).
+        Keys::Public => {
+            if !conv.public() || !matches!(conv.tlfid.last(), Some(0x2e | 0x2f)) {
+                return Err(chat_err("public key for a private conversation"));
+            }
+            Zeroizing::new([0; 32])
+        }
         Keys::Team(t) => {
-            if conv.public() || hex::encode(&conv.tlfid) != t.id {
+            if conv.public() || t.public || hex::encode(&conv.tlfid) != t.id {
                 return Err(chat_err("conversation key source mismatch"));
             }
             if field(ch, "kbfsCryptKeysUsed").and_then(Value::as_bool) == Some(true) {
                 return Err(chat_err("legacy KBFS-keyed message"));
             }
-            *t.chat_key(generation)?
+            Zeroizing::new(*t.chat_key(generation)?)
         }
     };
     if matches!(keys, Keys::Public) && generation != 1 {
@@ -618,8 +643,10 @@ fn unbox_inner(
     let bc = field(boxed, "bodyCiphertext")
         .cloned()
         .unwrap_or(Value::Nil);
+    // The signed body hash is kept even when the server removed the body (replay detection).
+    let signed_bh: Option<[u8; 32]> = bytes(hv, "bodyHash").try_into().ok();
     let (body, body_hash) = if bytes(&bc, "e").is_empty() {
-        (Body::Deleted, None)
+        (Body::Deleted, signed_bh)
     } else {
         let bh = sealed_hash(&bc, 24)?;
         if bytes(hv, "bodyHash") != bh {
@@ -988,7 +1015,7 @@ pub async fn send(
             } else {
                 t.name.clone()
             };
-            (Keys::Team(t), *t.chat_key(g)?, g, name)
+            (Keys::Team(t), Zeroizing::new(*t.chat_key(g)?), g, name)
         }
         None if cx.conv.public() => {
             return Err(chat_err("sending to public conversations is not supported"));
@@ -1113,25 +1140,29 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
         .filter_map(|i| i.msg.as_ref().ok())
         .map(|m| (m.id, m))
         .collect();
-    let is_admin = |m: &Message| {
-        team.filter(|t| !t.implicit).is_some_and(|t| {
+    // Verified team role of a message's sender (by user version).
+    let role = |m: &Message| {
+        team.map_or(Role::None, |t| {
             let uv = format!(
                 "{}%{}",
                 m.sender_uid,
                 users.get(&m.sender_uid).map_or(0, |u| u.subchain_start)
             );
-            t.role(&uv) >= Role::Admin
+            t.role(&uv)
         })
     };
+    // Deleting others' messages: admins of named teams.
+    let is_admin = |m: &Message| team.is_some_and(|t| !t.implicit) && role(m) >= Role::Admin;
     let mut removed = BTreeSet::new();
     let mut warnings: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for m in by_id.values() {
-        // Delete history: admins, or anyone in an implicit team (all members are owners there).
+        // Delete history: admins+ by verified role (in implicit teams the writers are owners,
+        // readers are not).
         let (targets, authorized): (Vec<u64>, bool) = match &m.body {
             Body::Delete { targets } => (targets.clone(), is_admin(m)),
             Body::DeleteHistory { upto } => (
                 by_id.keys().copied().filter(|id| id < upto).collect(),
-                is_admin(m) || team.is_some_and(|t| t.implicit),
+                role(m) >= Role::Admin,
             ),
             _ => continue,
         };
@@ -1201,6 +1232,14 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
                 }) {
                     out[i].text = Ok(body.clone());
                     out[i].edited = true;
+                    if m.device_name != out[i].device {
+                        out[i].device = format!("{}, edited on {}", out[i].device, m.device_name);
+                    }
+                    if m.revoked_later {
+                        out[i]
+                            .warnings
+                            .push("edited from a device that has since been revoked".into());
+                    }
                 } else {
                     out[i]
                         .warnings
@@ -1279,7 +1318,9 @@ mod tests {
 
     fn fixture() -> Fixture {
         use crate::user::{Device, KeyInfo};
-        let (tlf, topic) = (vec![1u8; 16], vec![2u8; 16]);
+        let mut tlf = vec![1u8; 16];
+        tlf[15] = 0x2e; // public team id
+        let topic = vec![2u8; 16];
         let id = sha256(&[&tlf[..], &topic, b"1"].concat()).to_vec();
         let conv = Conversation {
             id,

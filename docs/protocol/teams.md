@@ -210,6 +210,9 @@ B. **Stub policy** (`loader2.go:109 checkStubbed`, `chain_link_v2.go:163`): a st
    rotated the key; in practice the server only stubs links the reader may not see, and keys come
    back in `box`. A conservative v1: request all links unstubbed (`seqnos=` all) if a needed
    generation is missing from the chain.
+   A stub's link id is only vouched for by the next signed link's `prev`: a TOFU tail must be the
+   last *signed* link (trailing stubs are chained but not pinned). Unknown ignorable (unstubbed)
+   links must still be signed by a current member.
 
 C. **Inner/outer match** (`loader_types.go:139 AssertInnerOuterMatch`): parse `payload_json`
    (`SCChainLinkPayload`: `{tag, ctime, expire_in, prev, seq_type, seqno, ignore_if_unsupported,
@@ -277,6 +280,10 @@ its last log point** (`UserRole`); current members = UVs whose current role != N
   entry, typically in the same link.
 * Role at a historic seqno = last log point with `seqno <= S` (`chain.go:148`).
 * `team.leave`: `UserLog[signer] += NONE`.
+* Implicit teams allow only three `change_membership` shapes (`chain.go` LinkTypeChangeMembership):
+  completing active invites (one addition per completed invite), replacing a reset user with a
+  newer incarnation of the same uid (removal + addition with a larger eldest seqno), and
+  adding/removing bots. Anything else is rejected.
 * Invites do NOT change `members`. They matter for (a) implicit-team display names (section 4) and
   (b) tracking pending SBS members. Minimal: keep a map `inviteID -> {role, type, name, status}`;
   `invites.{owner,admin,writer,reader}: [{type,name,id,etime?,max_uses?}]` add as ACTIVE;

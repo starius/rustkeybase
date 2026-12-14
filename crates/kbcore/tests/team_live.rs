@@ -84,6 +84,25 @@ fn named_team_with_writer() {
     assert!(t.check_pins(None, Some(&ahead), None).is_err());
 }
 
+/// A trailing stub is chained but not signed: it must not become the vouched-for tail.
+#[test]
+fn trailing_stub_is_not_a_verified_tail() {
+    let mut raw = data("team/team_t.json");
+    let full = verify(&raw, NAMED).unwrap();
+    let last = full.links.last().unwrap();
+    let mut outer = vec![0x97, 0x02, 0x05, 0xc4, 0x20];
+    outer.extend_from_slice(last);
+    outer.extend_from_slice(&[0xc4, 0x20]);
+    outer.extend_from_slice(&[7; 32]);
+    outer.extend_from_slice(&[47, 0x03, 0xc2]); // team.kbfs (may be stubbed), seqtype 3, ignore=false
+    raw["chain"].as_array_mut().unwrap().push(serde_json::json!({
+        "seqno": 5, "version": 2, "s2": b64_encode(&outer), "sig": "", "payload_json": "", "uid": "", "eldest_seqno": 1
+    }));
+    let t = verify(&raw, NAMED).unwrap();
+    assert_eq!(t.links.len(), 5);
+    assert_eq!(t.tail(), full.tail());
+}
+
 #[test]
 fn tampering_is_rejected() {
     type Mutation = fn(&mut Value);
