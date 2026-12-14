@@ -1601,6 +1601,7 @@ dependencies = [
  "iced",
  "kbcore",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

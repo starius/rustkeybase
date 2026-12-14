@@ -26,7 +26,8 @@
           buildInputs = runtimeLibs pkgs;
           postFixup = ''
             wrapProgram $out/bin/rustkeybase \
-              --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath (runtimeLibs pkgs)}
+              --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath (runtimeLibs pkgs)} \
+              --set-default RUSTKEYBASE_EXTRA_FONTS ${pkgs.noto-fonts-color-emoji}/share/fonts/noto
           '';
           meta.mainProgram = "rustkeybase";
         };
@@ -37,6 +38,7 @@
         default = pkgs.mkShell {
           packages = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer pkg-config ];
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (runtimeLibs pkgs);
+          RUSTKEYBASE_EXTRA_FONTS = "${pkgs.noto-fonts-color-emoji}/share/fonts/noto";
         };
       });
     };

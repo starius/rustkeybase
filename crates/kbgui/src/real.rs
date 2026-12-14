@@ -85,17 +85,17 @@ impl Backend for RealBackend {
         })
     }
 
-    fn create_vault(&self, password: String) -> BoxFuture<()> {
+    fn create_vault(&self, password: Secret) -> BoxFuture<()> {
         self.with(|c| async move { c.create_vault(&password).await })
     }
 
-    fn unlock(&self, password: String) -> BoxFuture<Option<Account>> {
+    fn unlock(&self, password: Secret) -> BoxFuture<Option<Account>> {
         self.with(|c| async move {
             Ok(c.unlock(&password).await?.map(|a| Account { username: a.username }))
         })
     }
 
-    fn login(&self, username: String, paper_key: String) -> BoxFuture<Account> {
+    fn login(&self, username: String, paper_key: Secret) -> BoxFuture<Account> {
         self.with(|c| async move {
             let a = c.login(&username, &paper_key).await?;
             Ok(Account { username: a.username })

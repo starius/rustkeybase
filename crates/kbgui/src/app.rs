@@ -8,6 +8,7 @@ use iced::futures::{Future, StreamExt};
 use iced::keyboard::{Key, key::Named};
 use iced::widget::{operation, scrollable, text_editor};
 use iced::{Subscription, Task};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::*;
 
@@ -18,6 +19,7 @@ pub const FIRST_FIELD: &str = "field-a";
 
 type Res<T> = Result<T, BackendError>;
 
+/// A credentials form. Both fields may hold secrets and are wiped on drop.
 #[derive(Debug, Default)]
 pub struct Form {
     pub a: String,
@@ -29,6 +31,19 @@ pub struct Form {
     /// Unlock screen only: the backend failed to lock; unlocking stays
     /// disabled and the button retries locking.
     pub lock_failed: bool,
+}
+
+impl Drop for Form {
+    fn drop(&mut self) {
+        self.a.zeroize();
+        self.b.zeroize();
+    }
+}
+
+/// Replace a possibly secret string, wiping the old contents.
+fn set_secret(field: &mut String, new: String) {
+    field.zeroize();
+    *field = new;
 }
 
 #[derive(Debug)]
@@ -51,26 +66,94 @@ pub struct Outgoing {
     pub error: Option<String>,
 }
 
-#[derive(Debug)]
-pub enum Thread {
-    /// Snapshot in flight; pushes received meanwhile are kept here.
-    Loading(Vec<ChatMessage>),
-    Loaded {
-        msgs: Vec<ChatMessage>,
-        /// Outgoing messages not acknowledged yet.
-        outbox: Vec<Outgoing>,
-        /// Messages after this id get the orange "new" line.
-        new_after: Option<MsgId>,
-    },
-    Failed(String),
+/// Items merged by key: a later version replaces an earlier one.
+pub trait Merge: Sized {
+    fn merge(list: &mut Vec<Self>, item: Self);
 }
 
+impl Merge for ChatMessage {
+    fn merge(msgs: &mut Vec<Self>, m: Self) {
+        match msgs.binary_search_by_key(&m.id, |x| x.id) {
+            Ok(i) => msgs[i] = m,
+            Err(i) => msgs.insert(i, m),
+        }
+    }
+}
+
+impl Merge for ConvSummary {
+    fn merge(list: &mut Vec<Self>, s: Self) {
+        match list.iter_mut().find(|c| c.id == s.id) {
+            Some(c) => *c = s,
+            None => list.push(s),
+        }
+    }
+}
+
+/// A list fetched as a snapshot and kept current by pushes. Each fetch has
+/// its own request id: only the latest one is accepted, and pushes that
+/// arrive while it is in flight are merged into its result.
 #[derive(Debug)]
-pub enum Inbox {
-    /// Snapshot in flight; conversation updates received meanwhile.
-    Loading(Vec<ConvSummary>),
-    Loaded(Vec<ConvSummary>),
-    Failed(String),
+pub struct Loadable<T> {
+    pub data: Option<Vec<T>>,
+    /// Error of the last fetch (data, if any, is from an earlier fetch).
+    pub error: Option<String>,
+    in_flight: Option<u64>,
+    pending: Vec<T>,
+}
+
+impl<T> Default for Loadable<T> {
+    fn default() -> Self {
+        Self { data: None, error: None, in_flight: None, pending: Vec::new() }
+    }
+}
+
+impl<T: Merge + Clone> Loadable<T> {
+    fn start(&mut self, req: u64) {
+        self.in_flight = Some(req);
+        self.pending.clear();
+    }
+
+    fn push(&mut self, item: T) {
+        if self.in_flight.is_some() {
+            T::merge(&mut self.pending, item.clone());
+        }
+        if let Some(d) = &mut self.data {
+            T::merge(d, item);
+        }
+    }
+
+    /// Accept the result of request `req`; false if it is stale.
+    fn finish(&mut self, req: u64, r: Res<Vec<T>>) -> bool {
+        if self.in_flight != Some(req) {
+            return false;
+        }
+        self.in_flight = None;
+        match r {
+            Ok(mut v) => {
+                for p in self.pending.drain(..) {
+                    T::merge(&mut v, p);
+                }
+                self.data = Some(v);
+                self.error = None;
+            }
+            Err(e) => {
+                self.pending.clear();
+                self.error = Some(e.0);
+            }
+        }
+        true
+    }
+
+    pub fn loading(&self) -> bool {
+        self.in_flight.is_some()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Thread {
+    pub msgs: Loadable<ChatMessage>,
+    /// Messages after this id get the orange "new" line.
+    pub new_after: Option<MsgId>,
 }
 
 /// One unlocked session. Dropping it cancels all of its in-flight requests,
@@ -86,23 +169,28 @@ pub struct App {
     pub dark: bool,
     pub screen: Screen,
     pub me: String,
-    pub inbox: Inbox,
+    pub inbox: Loadable<ConvSummary>,
     pub filter: String,
     pub selected: Option<ConvId>,
     pub threads: HashMap<ConvId, Thread>,
+    /// Unacknowledged sends, independent of thread reloads.
+    pub outboxes: HashMap<ConvId, Vec<Outgoing>>,
     pub drafts: HashMap<ConvId, text_editor::Content>,
     pub connection: Connection,
+    /// Whether this session has been connected before (reconnects resync).
+    was_connected: bool,
     pub banner: Option<String>,
     pub about: bool,
     session: Option<Session>,
     generation: u64,
+    next_req: u64,
 }
 
 /// Results of session-scoped backend calls.
 #[derive(Debug, Clone)]
 pub enum Data {
-    Inbox(Res<Vec<ConvSummary>>),
-    Thread(ConvId, Res<Vec<ChatMessage>>),
+    Inbox(u64, Res<Vec<ConvSummary>>),
+    Thread(ConvId, u64, Res<Vec<ChatMessage>>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
     Event(Event),
     Done,
@@ -122,7 +210,7 @@ pub enum Msg {
     LockDone(Res<()>),
     /// A session-scoped result, tagged with its session generation.
     Data(u64, Data),
-    RetryInbox,
+    Resync,
     Filter(String),
     Select(ConvId),
     RetryThread(ConvId),
@@ -147,16 +235,19 @@ impl App {
             dark,
             screen: Screen::Loading,
             me: String::new(),
-            inbox: Inbox::Loading(Vec::new()),
+            inbox: Loadable::default(),
             filter: String::new(),
             selected: None,
             threads: HashMap::new(),
+            outboxes: HashMap::new(),
             drafts: HashMap::new(),
             connection: Connection::Connecting,
+            was_connected: false,
             banner: None,
             about: false,
             session: None,
             generation: 0,
+            next_req: 0,
         };
         (app, task)
     }
@@ -184,17 +275,11 @@ impl App {
     }
 
     pub fn conv(&self, id: &ConvId) -> Option<&ConvSummary> {
-        match &self.inbox {
-            Inbox::Loaded(l) => l.iter().find(|c| &c.id == id),
-            _ => None,
-        }
+        self.inbox.data.as_ref()?.iter().find(|c| &c.id == id)
     }
 
     fn conv_mut(&mut self, id: &ConvId) -> Option<&mut ConvSummary> {
-        match &mut self.inbox {
-            Inbox::Loaded(l) => l.iter_mut().find(|c| &c.id == id),
-            _ => None,
-        }
+        self.inbox.data.as_mut()?.iter_mut().find(|c| &c.id == id)
     }
 
     fn form(&mut self) -> Option<&mut Form> {
@@ -221,41 +306,62 @@ impl App {
         })
     }
 
+    fn req(&mut self) -> u64 {
+        self.next_req += 1;
+        self.next_req
+    }
+
     fn enter_main(&mut self, acct: Account) -> Task<Msg> {
         self.generation += 1;
         let (tx, rx) = oneshot::channel();
         self.session = Some(Session { generation: self.generation, _cancel: tx, cancelled: rx.shared() });
         self.me = acct.username;
         self.connection = Connection::Connecting;
+        self.was_connected = false;
         self.screen = Screen::Main;
         self.load_inbox()
     }
 
     fn load_inbox(&mut self) -> Task<Msg> {
-        self.inbox = Inbox::Loading(Vec::new());
-        self.spawn(self.backend.inbox(), Data::Inbox)
+        let req = self.req();
+        self.inbox.start(req);
+        self.spawn(self.backend.inbox(), move |r| Data::Inbox(req, r))
+    }
+
+    fn load_thread(&mut self, id: ConvId) -> Task<Msg> {
+        let req = self.req();
+        self.threads.entry(id.clone()).or_default().msgs.start(req);
+        self.spawn(self.backend.thread(id.clone()), move |r| Data::Thread(id, req, r))
+    }
+
+    /// Refetch after possibly missed pushes: the inbox and the open thread;
+    /// other threads are dropped and reloaded when opened. Outboxes survive.
+    fn resync(&mut self) -> Task<Msg> {
+        let selected = self.selected.clone();
+        self.threads.retain(|id, _| Some(id) == selected.as_ref());
+        let mut tasks = vec![self.load_inbox()];
+        if let Some(id) = selected {
+            tasks.push(self.load_thread(id));
+        }
+        Task::batch(tasks)
     }
 
     /// Mark the selected conversation read if it is loaded and unread.
     fn mark_read(&mut self) -> Task<Msg> {
         let Some(id) = self.selected.clone() else { return Task::none() };
-        let Some(Thread::Loaded { msgs, .. }) = self.threads.get(&id) else { return Task::none() };
-        let Some(last) = msgs.last().map(|m| m.id) else { return Task::none() };
+        let Some(last) = self.threads.get(&id).and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
+            return Task::none();
+        };
         match self.conv_mut(&id) {
             Some(c) if c.unread => {
                 c.unread = false;
                 c.read_upto = last;
-                let task = self.backend.mark_read(id, last);
                 // Best effort: the next inbox load shows the server's view.
+                let task = self.backend.mark_read(id, last);
                 self.spawn(task, |_| Data::Done)
             }
             _ => Task::none(),
         }
-    }
-
-    fn load_thread(&mut self, id: ConvId) -> Task<Msg> {
-        self.threads.insert(id.clone(), Thread::Loading(Vec::new()));
-        self.spawn(self.backend.thread(id.clone()), move |r| Data::Thread(id, r))
     }
 
     fn send(&self, conv: ConvId, out: OutboxId, text: String) -> Task<Msg> {
@@ -278,13 +384,13 @@ impl App {
             }
             Msg::FieldA(s) => {
                 if let Some(f) = self.form() {
-                    f.a = s;
+                    set_secret(&mut f.a, s);
                     f.error = None;
                 }
             }
             Msg::FieldB(s) => {
                 if let Some(f) = self.form() {
-                    f.b = s;
+                    set_secret(&mut f.b, s);
                     f.error = None;
                 }
             }
@@ -326,14 +432,7 @@ impl App {
                     return self.on_data(d);
                 }
             }
-            Msg::RetryInbox => {
-                self.threads.clear();
-                let mut tasks = vec![self.load_inbox()];
-                if let Some(id) = self.selected.clone() {
-                    tasks.push(self.load_thread(id));
-                }
-                return Task::batch(tasks);
-            }
+            Msg::Resync => return self.resync(),
             Msg::Filter(s) => self.filter = s,
             Msg::Select(id) => {
                 if self.selected.as_ref() == Some(&id) {
@@ -341,13 +440,13 @@ impl App {
                 }
                 self.selected = Some(id.clone());
                 self.drafts.entry(id.clone()).or_default();
-                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom()]);
                 if self.conv(&id).is_some_and(|c| c.error.is_some()) {
-                    return Task::none(); // shown as an error; Retry reloads the inbox
+                    return Task::none(); // shown as an error; Retry resyncs
                 }
+                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom()]);
                 return match self.threads.get(&id) {
-                    Some(Thread::Loaded { .. }) => Task::batch([focus, self.mark_read()]),
-                    Some(Thread::Loading(_)) => focus,
+                    Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
+                    Some(t) if t.msgs.loading() => focus,
                     _ => Task::batch([focus, self.load_thread(id)]),
                 };
             }
@@ -359,7 +458,6 @@ impl App {
             }
             Msg::Send => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
-                let Some(Thread::Loaded { outbox, .. }) = self.threads.get_mut(&id) else { return Task::none() };
                 let Some(draft) = self.drafts.get_mut(&id) else { return Task::none() };
                 let text = draft.text().trim().to_string();
                 if text.is_empty() {
@@ -367,12 +465,13 @@ impl App {
                 }
                 *draft = text_editor::Content::new();
                 let out = OutboxId::random();
-                outbox.push(Outgoing { id: out, text: text.clone(), error: None });
+                self.outboxes.entry(id.clone()).or_default().push(Outgoing { id: out, text: text.clone(), error: None });
                 return Task::batch([self.send(id, out, text), to_bottom()]);
             }
             Msg::Resend(id, out) => {
-                let Some(Thread::Loaded { outbox, .. }) = self.threads.get_mut(&id) else { return Task::none() };
-                let Some(o) = outbox.iter_mut().find(|o| o.id == out) else { return Task::none() };
+                let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) else {
+                    return Task::none();
+                };
                 o.error = None;
                 let text = o.text.clone();
                 return self.send(id, out, text);
@@ -383,13 +482,16 @@ impl App {
                 // End the session (cancels in-flight work, stale results are
                 // dropped by generation) and forget everything in memory.
                 self.session = None;
-                self.inbox = Inbox::Loading(Vec::new());
+                self.inbox = Loadable::default();
                 self.threads.clear();
+                self.outboxes.clear();
                 self.drafts.clear();
                 self.selected = None;
                 self.me.clear();
                 // Unlocking is allowed only once the backend has locked.
-                self.screen = Screen::Unlock(Form { busy: true, ..Form::default() });
+                let mut form = Form::default();
+                form.busy = true;
+                self.screen = Screen::Unlock(form);
                 return Task::perform(self.backend.lock(), Msg::LockDone);
             }
             Msg::DismissBanner => self.banner = None,
@@ -401,66 +503,66 @@ impl App {
 
     fn on_data(&mut self, d: Data) -> Task<Msg> {
         match d {
-            Data::Inbox(Ok(mut list)) => {
-                if let Inbox::Loading(pending) = &mut self.inbox {
-                    for s in pending.drain(..) {
-                        upsert_conv(&mut list, s);
-                    }
-                }
-                self.inbox = Inbox::Loaded(list);
-                // The fetch succeeded, so we are online (the Connected push may
-                // have been sent before we subscribed).
-                if self.connection == Connection::Connecting {
-                    self.connection = Connection::Connected;
+            Data::Inbox(req, r) => {
+                if self.inbox.finish(req, r) && self.inbox.error.is_none() {
+                    // The fetch succeeded, so we are online (the Connected
+                    // push may have been sent before we subscribed).
+                    return self.set_connection(Connection::Connected);
                 }
             }
-            Data::Inbox(Err(e)) => self.inbox = Inbox::Failed(e.0),
-            Data::Thread(id, r) => {
-                let new_after = self.conv(&id).filter(|c| c.unread).map(|c| c.read_upto);
-                let t = match (r, self.threads.remove(&id)) {
-                    (Ok(mut msgs), pending) => {
-                        // Pushes that arrived during the load win over the snapshot.
-                        if let Some(Thread::Loading(pending)) = pending {
-                            for m in pending {
-                                upsert(&mut msgs, m);
-                            }
-                        }
-                        Thread::Loaded { msgs, outbox: Vec::new(), new_after }
-                    }
-                    (Err(e), _) => Thread::Failed(e.0),
-                };
-                self.threads.insert(id.clone(), t);
-                if self.selected.as_ref() == Some(&id) {
-                    return Task::batch([self.mark_read(), to_bottom(), operation::focus(COMPOSER_ID)]);
-                }
-            }
-            Data::Sent(id, out, r) => {
-                if let (Ok(m), Some(c)) = (&r, self.conv_mut(&id)) {
-                    if let Body::Text(t) = &m.body {
-                        c.snippet = t.clone();
-                    }
-                    c.last_ts = c.last_ts.max(m.ts);
-                }
-                let Some(Thread::Loaded { msgs, outbox, new_after }) = self.threads.get_mut(&id) else {
+            Data::Thread(id, req, r) => {
+                let unread_from = self.conv(&id).filter(|c| c.unread).map(|c| c.read_upto);
+                let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+                let first = t.msgs.data.is_none();
+                if !t.msgs.finish(req, r) {
                     return Task::none();
-                };
-                match r {
-                    Ok(m) => {
-                        outbox.retain(|o| o.id != out);
-                        *new_after = None;
-                        upsert(msgs, m);
+                }
+                if first {
+                    t.new_after = unread_from;
+                }
+                if self.selected.as_ref() == Some(&id) {
+                    let mut tasks = vec![self.mark_read()];
+                    if first {
+                        tasks.extend([to_bottom(), operation::focus(COMPOSER_ID)]);
                     }
-                    Err(e) => {
-                        if let Some(o) = outbox.iter_mut().find(|o| o.id == out) {
-                            o.error = Some(e.0);
-                        }
-                    }
+                    return Task::batch(tasks);
                 }
             }
+            Data::Sent(id, out, r) => match r {
+                Ok(m) => {
+                    if let Some(v) = self.outboxes.get_mut(&id) {
+                        v.retain(|o| o.id != out);
+                    }
+                    if let Some(c) = self.conv_mut(&id) {
+                        if let Body::Text(t) = &m.body {
+                            c.snippet = t.clone();
+                        }
+                        c.last_ts = c.last_ts.max(m.ts);
+                    }
+                    // Lands in the thread, or in its in-flight reload.
+                    if let Some(t) = self.threads.get_mut(&id) {
+                        t.new_after = None;
+                        t.msgs.push(m);
+                    }
+                }
+                Err(e) => {
+                    if let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) {
+                        o.error = Some(e.0);
+                    }
+                }
+            },
             Data::Event(ev) => return self.on_event(ev),
             Data::Done => {}
         }
         Task::none()
+    }
+
+    fn set_connection(&mut self, c: Connection) -> Task<Msg> {
+        let reconnected = c == Connection::Connected && self.connection != c && self.was_connected;
+        self.was_connected |= c == Connection::Connected;
+        self.connection = c;
+        // Pushes may have been missed while disconnected.
+        if reconnected { self.resync() } else { Task::none() }
     }
 
     fn fail_form(&mut self, e: BackendError) {
@@ -480,17 +582,17 @@ impl App {
                     f.error = Some("Passwords don't match.".into());
                 } else {
                     f.busy = true;
-                    return Task::perform(b.create_vault(f.a.clone()), Msg::SetupDone);
+                    return Task::perform(b.create_vault(Zeroizing::new(f.a.clone())), Msg::SetupDone);
                 }
             }
             Screen::Unlock(f) if f.lock_failed && !f.busy => return Task::done(Msg::Lock),
             Screen::Unlock(f) if !f.busy && !f.a.is_empty() => {
                 f.busy = true;
-                return Task::perform(b.unlock(std::mem::take(&mut f.a)), Msg::Unlocked);
+                return Task::perform(b.unlock(Zeroizing::new(std::mem::take(&mut f.a))), Msg::Unlocked);
             }
             Screen::Login(f) if !f.busy => {
                 f.busy = true;
-                let paper = f.b.split_whitespace().collect::<Vec<_>>().join(" ");
+                let paper = Zeroizing::new(f.b.split_whitespace().collect::<Vec<_>>().join(" "));
                 return Task::perform(b.login(f.a.clone(), paper), Msg::LoggedIn);
             }
             _ => {}
@@ -500,25 +602,15 @@ impl App {
 
     fn on_event(&mut self, ev: Event) -> Task<Msg> {
         match ev {
-            Event::Connection(c) => self.connection = c,
-            Event::NewMessage(id, m) => match self.threads.get_mut(&id) {
-                Some(Thread::Loaded { msgs, .. }) => upsert(msgs, m),
-                Some(Thread::Loading(pending)) => upsert(pending, m),
-                _ => {}
-            },
-            Event::ConvUpdated(s) => match &mut self.inbox {
-                Inbox::Loaded(list) | Inbox::Loading(list) => upsert_conv(list, s),
-                Inbox::Failed(_) => {}
-            },
-            Event::Resync => {
-                // Events were lost: refetch the inbox and the open thread.
-                self.threads.clear();
-                let mut tasks = vec![self.load_inbox()];
-                if let Some(id) = self.selected.clone() {
-                    tasks.push(self.load_thread(id));
+            Event::Connection(c) => return Task::batch([self.set_connection(c), self.mark_read()]),
+            Event::NewMessage(id, m) => {
+                if let Some(t) = self.threads.get_mut(&id) {
+                    t.msgs.push(m);
                 }
-                return Task::batch(tasks);
             }
+            Event::ConvUpdated(s) => self.inbox.push(s),
+            // Events were lost: refetch.
+            Event::Resync => return self.resync(),
         }
         self.mark_read()
     }
@@ -527,21 +619,6 @@ impl App {
 /// The thread is bottom-anchored, so offset 0 is the newest message.
 fn to_bottom<T>() -> Task<T> {
     operation::snap_to(THREAD_ID, scrollable::RelativeOffset::START)
-}
-
-/// Insert or replace by message id, keeping id order.
-fn upsert(msgs: &mut Vec<ChatMessage>, m: ChatMessage) {
-    match msgs.binary_search_by_key(&m.id, |x| x.id) {
-        Ok(i) => msgs[i] = m,
-        Err(i) => msgs.insert(i, m),
-    }
-}
-
-fn upsert_conv(list: &mut Vec<ConvSummary>, s: ConvSummary) {
-    match list.iter_mut().find(|c| c.id == s.id) {
-        Some(c) => *c = s,
-        None => list.push(s),
-    }
 }
 
 /// Composer keys: Enter sends, Shift+Enter inserts a newline.

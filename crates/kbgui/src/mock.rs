@@ -75,24 +75,24 @@ impl Backend for MockBackend {
         })
     }
 
-    fn create_vault(&self, password: String) -> BoxFuture<()> {
+    fn create_vault(&self, password: Secret) -> BoxFuture<()> {
         self.call(move |st| {
             if password.chars().count() < 8 {
                 return fail("password must be at least 8 characters");
             }
-            st.password = Some(password);
+            st.password = Some(password.to_string());
             Ok(())
         })
     }
 
-    fn unlock(&self, password: String) -> BoxFuture<Option<Account>> {
+    fn unlock(&self, password: Secret) -> BoxFuture<Option<Account>> {
         self.call(move |st| match &st.password {
-            Some(p) if *p == password => Ok(st.account.clone()),
+            Some(p) if *p == *password => Ok(st.account.clone()),
             _ => fail("Incorrect password."),
         })
     }
 
-    fn login(&self, username: String, paper_key: String) -> BoxFuture<Account> {
+    fn login(&self, username: String, paper_key: Secret) -> BoxFuture<Account> {
         self.call(move |st| {
             let username = username.trim().to_lowercase();
             if username.is_empty() {

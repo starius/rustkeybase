@@ -12,6 +12,9 @@ use std::sync::Arc;
 
 use iced::futures::{Future, Stream};
 
+/// Passwords and paper keys: wiped from memory when dropped.
+pub type Secret = zeroize::Zeroizing<String>;
+
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send>>;
 pub type EventStream = Pin<Box<dyn Stream<Item = Event> + Send>>;
 
@@ -136,11 +139,11 @@ pub enum Event {
 pub trait Backend: Send + Sync + 'static {
     fn vault_state(&self) -> BoxFuture<VaultState>;
     /// First run: create the vault encrypted under `password`.
-    fn create_vault(&self, password: String) -> BoxFuture<()>;
+    fn create_vault(&self, password: Secret) -> BoxFuture<()>;
     /// Unlock the vault. `Ok(None)` means it holds no account yet (show login).
-    fn unlock(&self, password: String) -> BoxFuture<Option<Account>>;
+    fn unlock(&self, password: Secret) -> BoxFuture<Option<Account>>;
     /// Log in as the user's paper-key device and store it in the vault.
-    fn login(&self, username: String, paper_key: String) -> BoxFuture<Account>;
+    fn login(&self, username: String, paper_key: Secret) -> BoxFuture<Account>;
     /// Drop all secrets from memory and stop pushing events; `unlock` is needed
     /// again. The GUI waits for this before allowing a new unlock.
     fn lock(&self) -> BoxFuture<()>;

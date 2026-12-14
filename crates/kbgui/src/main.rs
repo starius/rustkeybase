@@ -26,5 +26,23 @@ fn main() -> iced::Result {
     for f in style::FONTS {
         a = a.font(f);
     }
+    for f in extra_fonts() {
+        a = a.font(f);
+    }
     a.run()
+}
+
+/// Fonts from the directories in RUSTKEYBASE_EXTRA_FONTS (colon-separated),
+/// e.g. a color emoji font set by the nix wrapper.
+fn extra_fonts() -> Vec<Vec<u8>> {
+    let Some(dirs) = std::env::var_os("RUSTKEYBASE_EXTRA_FONTS") else { return Vec::new() };
+    std::env::split_paths(&dirs)
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+            matches!(ext.as_str(), "ttf" | "otf").then(|| std::fs::read(path).ok())?
+        })
+        .collect()
 }

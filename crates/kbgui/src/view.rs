@@ -385,21 +385,21 @@ impl App {
         .padding([8, 8])
         .width(Fill);
 
-        let list: El<'_> = match &self.inbox {
-            Inbox::Loading(_) => {
-                container(t("Loading conversations…", 13.0, style::REGULAR, p.black_50)).center_x(Fill).padding(24).into()
-            }
-            Inbox::Failed(e) => column![
-                t("Couldn't load your inbox.", 13.0, style::SEMIBOLD, p.red_dark),
+        let error = self.inbox.error.as_ref().filter(|_| !self.inbox.loading()).map(|e| {
+            column![
+                t(if self.inbox.data.is_some() { "Couldn't refresh your inbox." } else { "Couldn't load your inbox." }, 13.0, style::SEMIBOLD, p.red_dark),
                 t(e, 12.0, style::REGULAR, p.black_50),
-                button(t("Retry", 13.0, style::SEMIBOLD, p.blue_dark)).on_press(Msg::RetryInbox).style(style::btn(p, Btn::Secondary)),
+                button(t("Retry", 13.0, style::SEMIBOLD, p.blue_dark)).on_press(Msg::Resync).style(style::btn(p, Btn::Secondary)),
             ]
             .spacing(8)
             .padding(16)
-            .into(),
-            Inbox::Loaded(convs) => self.inbox_rows(convs),
+        });
+        let list: El<'_> = match &self.inbox.data {
+            Some(convs) => self.inbox_rows(convs),
+            None if error.is_some() => space().into(),
+            None => container(t("Loading conversations…", 13.0, style::REGULAR, p.black_50)).center_x(Fill).padding(24).into(),
         };
-        container(column![filter, list])
+        container(column![filter].push(error).push(list))
             .width(INBOX_WIDTH)
             .height(Fill)
             .style(style::bg(p.blue_grey))
@@ -584,19 +584,33 @@ impl App {
         .align_y(Alignment::Center)
         .width(Fill);
 
-        let body: El<'_> = match (conv.and_then(|c| c.error.as_ref()), self.threads.get(id)) {
-            (Some(e), _) => error_panel(p, "This conversation couldn't be verified.", e, Msg::RetryInbox),
-            (None, None | Some(Thread::Loading(_))) => {
-                container(t("Loading messages…", 13.0, style::REGULAR, p.black_50)).center(Fill).into()
+        let thread = self.threads.get(id);
+        let outbox = self.outboxes.get(id).map_or(&[][..], |v| v.as_slice());
+        let body: El<'_> = match (conv.and_then(|c| c.error.as_ref()), thread) {
+            (Some(e), _) => error_panel(p, "This conversation couldn't be verified.", e, Msg::Resync),
+            (None, Some(Thread { msgs: Loadable { data: Some(msgs), error, .. }, new_after })) => {
+                let mut col = Column::new();
+                if let Some(e) = error {
+                    col = col.push(
+                        container(
+                            row![
+                                t(format!("Couldn't refresh: {e}"), 12.0, style::SEMIBOLD, p.red_dark).width(Fill),
+                                button(t("Retry", 12.0, style::BOLD, p.blue_dark))
+                                    .padding(0)
+                                    .on_press(Msg::RetryThread(id.clone()))
+                                    .style(style::plain(None)),
+                            ]
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([4, 16]),
+                    );
+                }
+                col.push(self.thread_view(id, msgs, outbox, *new_after)).push(self.composer(id, conv)).into()
             }
-            (None, Some(Thread::Failed(e))) => {
+            (None, Some(Thread { msgs: Loadable { error: Some(e), .. }, .. })) if !thread.is_some_and(|t| t.msgs.loading()) => {
                 error_panel(p, "This conversation couldn't be loaded.", e, Msg::RetryThread(id.clone()))
             }
-            (None, Some(Thread::Loaded { msgs, outbox, new_after })) => column![
-                self.thread_view(id, msgs, outbox, *new_after),
-                self.composer(id, conv),
-            ]
-            .into(),
+            (None, _) => container(t("Loading messages…", 13.0, style::REGULAR, p.black_50)).center(Fill).into(),
         };
         column![header, hline(p.black_10)].push(banners).push(body).into()
     }
