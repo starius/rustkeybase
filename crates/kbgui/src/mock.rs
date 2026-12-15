@@ -13,6 +13,15 @@ use crate::backend::*;
 
 const LATENCY: Duration = Duration::from_millis(400);
 const BROKEN_CONV: &str = "c5";
+/// Users the mock search knows (username, full name). `oldie` has no per-user key.
+const MOCK_USERS: &[(&str, &str)] = &[
+    ("alice", "Alice Liddell"),
+    ("bob", "Bob Builder"),
+    ("carol", "Carol Danvers"),
+    ("dave", ""),
+    ("erin", "Erin Example"),
+    ("oldie", "Account from 2015"),
+];
 
 struct Conv {
     summary: ConvSummary,
@@ -296,6 +305,55 @@ impl Backend for MockBackend {
                 c.summary.read_upto = upto;
             }
             Ok(())
+        })
+    }
+
+    fn search_users(&self, query: String) -> BoxFuture<Vec<UserHit>> {
+        self.call(move |_| {
+            let q = query.trim().to_lowercase();
+            if q == "fail" {
+                return fail("search failed (mock)");
+            }
+            Ok(MOCK_USERS
+                .iter()
+                .filter(|(u, n)| !q.is_empty() && (u.contains(&q) || n.to_lowercase().contains(&q)))
+                .map(|(u, n)| UserHit { username: u.to_string(), full_name: (!n.is_empty()).then(|| n.to_string()) })
+                .collect())
+        })
+    }
+
+    fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary> {
+        self.call(move |st| {
+            let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
+            if let Some(u) = usernames.iter().find(|u| u.as_str() == "oldie") {
+                return fail(&format!("team: {u} has no per-user key (an old account): starting a chat with them is not supported"));
+            }
+            let mut parts: Vec<String> = usernames.into_iter().chain([me.clone()]).collect();
+            parts.sort();
+            parts.dedup();
+            let others: Vec<&str> = parts.iter().filter(|p| **p != me).map(String::as_str).collect();
+            let name = if others.is_empty() { me.clone() } else { others.join(",") };
+            if let Some(c) = st.convs.values().find(|c| !c.summary.is_team && c.summary.participants == parts) {
+                return Ok(c.summary.clone());
+            }
+            st.next_id += 1;
+            let id = format!("new{}", st.next_id);
+            let summary = ConvSummary {
+                id: ConvId(id.clone()),
+                name,
+                snippet: String::new(),
+                unread: false,
+                unread_count: 0,
+                muted: false,
+                read_upto: 0,
+                last_ts: now(),
+                is_team: false,
+                channel: None,
+                participants: parts,
+                error: None,
+            };
+            st.convs.insert(id, Conv { summary: summary.clone(), msgs: Vec::new() });
+            Ok(summary)
         })
     }
 

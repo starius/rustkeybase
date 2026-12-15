@@ -18,6 +18,9 @@ pub const COMPOSER_ID: &str = "composer";
 pub const THREAD_ID: &str = "thread";
 pub const PICKER_ID: &str = "emoji-search";
 pub const FIRST_FIELD: &str = "field-a";
+pub const NEW_CHAT_ID: &str = "new-chat-search";
+/// Wait this long after the last keystroke before searching (as the official team builder).
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
 type Res<T> = Result<T, BackendError>;
 
@@ -87,6 +90,22 @@ pub struct Outgoing {
 pub enum Compose {
     Edit(MsgId),
     Reply(MsgId),
+}
+
+/// The "New chat" dialog (the official team-building screen, Keybase users only).
+#[derive(Debug, Default)]
+pub struct NewChat {
+    pub query: String,
+    /// Results for `query`; `None` until a search finished.
+    pub results: Option<Vec<UserHit>>,
+    pub searching: bool,
+    pub error: Option<String>,
+    /// Chosen usernames, in the order picked.
+    pub picked: Vec<String>,
+    /// Waiting for the conversation to be opened or created.
+    pub starting: bool,
+    /// The latest search request: older results and debounce timers are dropped.
+    search_req: u64,
 }
 
 /// Typing indicators expire like Go's typing monitor.
@@ -274,6 +293,7 @@ pub struct App {
     pub picker: Option<(ConvId, MsgId)>,
     pub picker_query: String,
     pub confirm_delete: Option<(ConvId, MsgId)>,
+    pub new_chat: Option<NewChat>,
     /// Who is typing where (expiring).
     pub typing: HashMap<ConvId, Vec<(String, Instant)>>,
     /// When we last told the server we are typing, and where.
@@ -300,6 +320,11 @@ pub enum Data {
     Notify(u64, Res<NotifyLevel>, bool),
     Device(Res<DeviceInfo>),
     Provisioned(Res<()>),
+    /// The search debounce for request `req` elapsed.
+    SearchDue(u64),
+    Searched(u64, Res<Vec<UserHit>>),
+    /// The conversation opened from the "New chat" dialog.
+    Started(Res<ConvSummary>),
     Event(Event),
     Done,
 }
@@ -350,6 +375,14 @@ pub enum Msg {
     WindowFocus(bool),
     /// Expire typing indicators.
     Tick,
+    /// Open (or close) the "New chat" dialog.
+    NewChat(bool),
+    NewChatQuery(String),
+    /// Enter in the search box: pick the first result, or start with an empty query.
+    NewChatSubmit,
+    Pick(String),
+    Unpick(String),
+    StartChat,
     ToggleSettings,
     /// Settings (paper-key-only mode): the name of the device to provision.
     ProvisionName(String),
@@ -404,6 +437,7 @@ impl App {
             picker: None,
             picker_query: String::new(),
             confirm_delete: None,
+            new_chat: None,
             typing: HashMap::new(),
             typing_sent: None,
             focused: true,
@@ -425,6 +459,12 @@ impl App {
             // Also when a text field has it: Esc closes the emoji picker from its search box.
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), .. }) => {
                 Some(Msg::CancelCompose)
+            }
+            // Ctrl/Cmd+N: new chat (the official shortcut).
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Character(c), modifiers, .. })
+                if modifiers.command() && c.as_str() == "n" =>
+            {
+                Some(Msg::NewChat(true))
             }
             iced::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocus(true)),
             iced::Event::Window(iced::window::Event::Unfocused) => Some(Msg::WindowFocus(false)),
@@ -845,7 +885,10 @@ impl App {
                 return operation::focus(COMPOSER_ID);
             }
             Msg::CancelCompose => {
-                if self.picker.take().is_some() || self.confirm_delete.take().is_some() {
+                if self.picker.take().is_some()
+                    || self.confirm_delete.take().is_some()
+                    || self.new_chat.take_if(|n| !n.starting).is_some()
+                {
                     return Task::none();
                 }
                 let Some(id) = self.selected.clone() else { return Task::none() };
@@ -949,6 +992,66 @@ impl App {
                 };
                 return operation::focus(FIRST_FIELD);
             }
+            Msg::NewChat(open) => {
+                if !open {
+                    self.new_chat.take_if(|n| !n.starting);
+                    return Task::none();
+                }
+                if self.session.is_some() && self.new_chat.is_none() {
+                    self.new_chat = Some(NewChat::default());
+                }
+                return operation::focus(NEW_CHAT_ID);
+            }
+            Msg::NewChatQuery(q) => {
+                let req = self.req();
+                let Some(n) = &mut self.new_chat else { return Task::none() };
+                n.query = q;
+                n.search_req = req;
+                n.error = None;
+                if n.query.trim().is_empty() {
+                    n.results = None;
+                    n.searching = false;
+                    return Task::none();
+                }
+                n.searching = true;
+                return self.spawn(tokio::time::sleep(SEARCH_DEBOUNCE), move |_| Data::SearchDue(req));
+            }
+            Msg::NewChatSubmit => {
+                let Some(n) = &self.new_chat else { return Task::none() };
+                if n.query.trim().is_empty() {
+                    return self.update(Msg::StartChat);
+                }
+                if let Some(first) = n.results.as_ref().and_then(|r| r.first()).filter(|_| !n.searching) {
+                    return self.update(Msg::Pick(first.username.clone()));
+                }
+            }
+            Msg::Pick(u) => {
+                let Some(n) = &mut self.new_chat else { return Task::none() };
+                if !n.picked.contains(&u) {
+                    n.picked.push(u);
+                }
+                // As the official builder: the query is cleared for the next name.
+                n.query.clear();
+                n.results = None;
+                n.searching = false;
+                n.error = None;
+                return operation::focus(NEW_CHAT_ID);
+            }
+            Msg::Unpick(u) => {
+                if let Some(n) = &mut self.new_chat {
+                    n.picked.retain(|p| *p != u);
+                }
+            }
+            Msg::StartChat => {
+                let Some(n) = &mut self.new_chat else { return Task::none() };
+                if n.picked.is_empty() || n.starting {
+                    return Task::none();
+                }
+                n.starting = true;
+                n.error = None;
+                let fut = self.backend.new_conversation(n.picked.clone());
+                return self.spawn(fut, Data::Started);
+            }
             Msg::SetNotify(l) => {
                 let old = self.notify.replace(l);
                 if old != Some(l) {
@@ -993,6 +1096,38 @@ impl App {
 
     fn on_data(&mut self, d: Data) -> Task<Msg> {
         match d {
+            Data::SearchDue(req) => {
+                let Some(n) = &self.new_chat else { return Task::none() };
+                if n.search_req != req {
+                    return Task::none();
+                }
+                let fut = self.backend.search_users(n.query.trim().to_string());
+                return self.spawn(fut, move |r| Data::Searched(req, r));
+            }
+            Data::Searched(req, r) => {
+                let Some(n) = &mut self.new_chat else { return Task::none() };
+                if n.search_req != req {
+                    return Task::none();
+                }
+                n.searching = false;
+                match r {
+                    Ok(v) => n.results = Some(v),
+                    Err(e) => n.error = Some(format!("Search failed: {e}")),
+                }
+            }
+            Data::Started(r) => {
+                let Some(n) = &mut self.new_chat else { return Task::none() };
+                n.starting = false;
+                match r {
+                    Ok(s) => {
+                        self.new_chat = None;
+                        let id = s.id.clone();
+                        self.inbox.push(s);
+                        return self.update(Msg::Select(id));
+                    }
+                    Err(e) => n.error = Some(e.0),
+                }
+            }
             Data::Inbox(req, r) => {
                 if self.inbox.finish(req, r) && self.inbox.error.is_none() {
                     // The fetch succeeded, so we are online (the Connected
@@ -1161,6 +1296,7 @@ impl App {
         self.failed_edit.clear();
         self.picker = None;
         self.confirm_delete = None;
+        self.new_chat = None;
         self.typing.clear();
         self.typing_sent = None;
         self.settings = false;

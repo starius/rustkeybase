@@ -133,6 +133,13 @@ pub struct ReplyRef {
     pub warnings: Vec<String>,
 }
 
+/// A user search result (server data: shown, and the username is verified when used).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserHit {
+    pub username: String,
+    pub full_name: Option<String>,
+}
+
 /// What desktop notifications may show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotifyLevel {
@@ -213,6 +220,10 @@ pub trait Backend: Send + Sync + 'static {
     fn notify_level(&self) -> BoxFuture<NotifyLevel>;
     fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()>;
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()>;
+    /// Search Keybase users by name.
+    fn search_users(&self, query: String) -> BoxFuture<Vec<UserHit>>;
+    /// Open the 1:1 or group chat with `usernames` (and us), creating it if needed.
+    fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary>;
     /// Push events. Called once after login; the stream should live forever.
     fn events(&self) -> EventStream;
 }

@@ -40,6 +40,8 @@ pub enum Icon {
     Reply = 0xe995,
     Edit = 0xe919,
     Trash = 0xe964,
+    /// `iconfont-compose` (new chat).
+    Compose = 0xe913,
 }
 
 pub fn icon<'a, M>(i: Icon, size: f32, c: Color) -> Element<'a, M> {

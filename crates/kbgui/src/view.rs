@@ -87,7 +87,7 @@ const ABOUT: [&str; 5] = [
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Not yet done: team and box audits, and identity-proof checks. The hidden team chain's length is stated by the server, as in the official client.",
     "Chat messages are kept in memory only and never written to disk. The vault holds only your account, device keys (or the paper key in paper-key-only mode), pins, the last Merkle root and settings, encrypted with your password.",
     "Signatures of every message are verified; messages from later-revoked keys are flagged.",
-    "Not supported yet: downloading attachments, exploding messages, public chats, creating new conversations.",
+    "Not supported yet: downloading attachments, exploding messages, public chats, chats with users who have no per-user key or with social-network identities.",
 ];
 
 /// Reactions arrive as shortcodes; show them as emoji when known.
@@ -396,6 +396,102 @@ impl App {
         .into()
     }
 
+    /// "New chat": search Keybase users, pick one or more, Start (shared/team-building).
+    fn new_chat_view<'a>(&'a self, n: &'a NewChat) -> El<'a> {
+        let p = self.pal();
+        let chips = row(n.picked.iter().map(|u| -> El<'a> {
+            container(
+                row![
+                    avatar(p, u, 20.0, false),
+                    t(u, 13.0, style::SEMIBOLD, p.black),
+                    button(icon(Icon::Close, 10.0, p.black_50))
+                        .padding([2, 4])
+                        .on_press_maybe((!n.starting).then(|| Msg::Unpick(u.clone())))
+                        .style(style::plain(Some(p.black_10))),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 6])
+            .style(style::rounded(p.blue_grey, 14.0, Some(p.black_10)))
+            .into()
+        }))
+        .spacing(6)
+        .wrap();
+        let search = text_input("Search Keybase", &n.query)
+            .id(NEW_CHAT_ID)
+            .on_input_maybe((!n.starting).then_some(Msg::NewChatQuery))
+            .on_submit(Msg::NewChatSubmit)
+            .icon(text_input::Icon {
+                font: iced::Font::with_name("kb"),
+                code_point: char::from_u32(Icon::Search as u32).unwrap_or(' '),
+                size: Some(14.into()),
+                spacing: 6.0,
+                side: text_input::Side::Left,
+            })
+            .size(14)
+            .font(style::REGULAR)
+            .padding([8, 10])
+            .style(style::input(p));
+        let note = |s: String, c: Color| -> El<'a> { container(t(s, 13.0, style::REGULAR, c)).padding([12, 4]).into() };
+        let body: El<'a> = match (&n.error, &n.results) {
+            (Some(e), _) => note(e.clone(), p.red_dark),
+            _ if n.searching => note("Searching…".into(), p.black_50),
+            (None, Some(r)) if r.is_empty() => note(format!("No Keybase users match \"{}\".", n.query.trim()), p.black_50),
+            (None, Some(r)) => {
+                let rows = r.iter().map(|h| -> El<'a> {
+                    let picked = n.picked.contains(&h.username);
+                    let mut who = column![t(&h.username, 14.0, style::BOLD, if picked { p.black_50 } else { p.blue_dark })];
+                    if let Some(f) = &h.full_name {
+                        who = who.push(t(f, 13.0, style::REGULAR, p.black_50).wrapping(Wrapping::None));
+                    }
+                    let mut line = row![avatar(p, &h.username, 32.0, false), container(who).width(Fill).clip(true)]
+                        .spacing(10)
+                        .align_y(Alignment::Center);
+                    if picked {
+                        line = line.push(t("Added", 12.0, style::SEMIBOLD, p.black_50));
+                    }
+                    button(line.padding([6, 8]))
+                        .width(Fill)
+                        .padding(0)
+                        .on_press_maybe((!picked && !n.starting).then(|| Msg::Pick(h.username.clone())))
+                        .style(style::plain(Some(p.blue_grey)))
+                        .into()
+                });
+                thin_scroll(scrollable(Column::with_children(rows)).height(Fill), p).into()
+            }
+            (None, None) => note("Search for people by their Keybase username or full name.".into(), p.black_50),
+        };
+        let hint = if n.picked.is_empty() {
+            String::new()
+        } else {
+            "Keep adding people, or click Start when done.".into()
+        };
+        let start_label = if n.starting { "Starting…" } else { "Start" };
+        column![
+            t("New chat", 20.0, style::BOLD, p.black),
+            chips,
+            search,
+            container(body).height(280).width(Fill),
+            row![
+                t(hint, 12.0, style::REGULAR, p.black_50).width(Fill),
+                button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark))
+                    .padding([8, 20])
+                    .on_press_maybe((!n.starting).then_some(Msg::NewChat(false)))
+                    .style(style::btn(p, Btn::Secondary)),
+                button(t(start_label, 14.0, style::SEMIBOLD, Color::WHITE))
+                    .padding([8, 24])
+                    .on_press_maybe((!n.picked.is_empty() && !n.starting).then_some(Msg::StartChat))
+                    .style(style::btn(p, Btn::Primary)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12)
+        .width(460)
+        .into()
+    }
+
     fn delete_view<'a>(&self) -> El<'a> {
         let p = self.pal();
         column![
@@ -460,6 +556,9 @@ impl App {
         }
         if self.settings {
             return self.modal(main, self.settings_view(), Msg::ToggleSettings);
+        }
+        if let Some(n) = &self.new_chat {
+            return self.modal(main, self.new_chat_view(n), Msg::NewChat(false));
         }
         if !self.about {
             return main;
@@ -566,8 +665,17 @@ impl App {
                 .padding([5, 8])
                 .style(style::filter_input(p)),
         )
-        .padding([8, 8])
         .width(Fill);
+        // The official desktop inbox header: filter plus a small primary "New chat" button.
+        let new_chat = button(
+            row![icon(Icon::Compose, 12.0, Color::WHITE), t("New chat", 13.0, style::SEMIBOLD, Color::WHITE)]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .padding([5, 10])
+        .on_press(Msg::NewChat(true))
+        .style(style::btn(p, Btn::Primary));
+        let filter = row![filter, new_chat].spacing(8).align_y(Alignment::Center).padding([8, 8]);
 
         let error = self.inbox.error.as_ref().filter(|_| !self.inbox.loading()).map(|e| {
             column![

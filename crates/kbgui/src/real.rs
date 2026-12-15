@@ -200,6 +200,20 @@ impl Backend for RealBackend {
         self.with(move |c| async move { c.mark_read(&conv.0, upto).await })
     }
 
+    fn search_users(&self, query: String) -> BoxFuture<Vec<UserHit>> {
+        self.with(move |c| async move {
+            Ok(c.search_users(&query)
+                .await?
+                .into_iter()
+                .map(|h| UserHit { username: h.username, full_name: h.full_name })
+                .collect())
+        })
+    }
+
+    fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary> {
+        self.with(move |c| async move { Ok(summary(c.new_conversation(&usernames).await?)) })
+    }
+
     fn events(&self) -> EventStream {
         let Ok(c) = &self.client else { return Box::pin(stream::empty()) };
         Box::pin(stream::unfold(c.subscribe(), |mut rx| async move {
