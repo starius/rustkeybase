@@ -49,6 +49,10 @@ pub enum Icon {
     Timer = 0xe963,
     /// `iconfont-boom` (an exploded message).
     Boom = 0xe909,
+    /// `iconfont-bot`.
+    Bot = 0xe9b2,
+    ArrowUp = 0xe906,
+    ArrowDown = 0xe901,
 }
 
 pub fn icon<'a, M>(i: Icon, size: f32, c: Color) -> Element<'a, M> {
@@ -186,6 +190,16 @@ pub fn plain(hover: Option<Color>) -> impl Fn(&iced::Theme, button::Status) -> b
             button::Status::Hovered | button::Status::Pressed => hover.map(Background::Color),
             _ => None,
         },
+        ..Default::default()
+    }
+}
+
+/// A clickable list row: tinted with `selected` when it is the current choice, `hover` else.
+pub fn choice(selected: Option<Color>, hover: Color) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: selected
+            .or(matches!(status, button::Status::Hovered | button::Status::Pressed).then_some(hover))
+            .map(Background::Color),
         ..Default::default()
     }
 }

@@ -6,7 +6,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::text::Span;
 use iced::widget::{
     Column, button, checkbox, column, container, mouse_area, pick_list, radio, rich_text, row, scrollable, space,
-    span, stack, text, text_editor, text_input,
+    span, stack, text, text_editor, text_input, tooltip,
 };
 use iced::{Alignment, Color, Element, Fill, Length, Padding};
 
@@ -17,6 +17,7 @@ use crate::style::{self, Btn, Icon, Pal, icon};
 use crate::teams::{ADD_MEMBER_ID, Confirm, DIALOG_NAME_ID, DialogKind, Info, InfoTab, TeamDialog, TeamMsg};
 
 mod attach;
+mod search;
 
 type El<'a> = Element<'a, Msg>;
 
@@ -922,6 +923,16 @@ impl App {
             .padding([4, 6])
             .on_press(Msg::Team(TeamMsg::ToggleInfo))
             .style(style::plain(Some(p.black_05)));
+        let searching = self.search.as_ref().is_some_and(|s| &s.conv == id);
+        let search_btn = tip(
+            p,
+            button(icon(Icon::Search, 18.0, if searching { p.blue } else { p.black_50 }))
+                .padding([4, 6])
+                .on_press(Msg::Search(SearchMsg::Toggle))
+                .style(style::plain(Some(p.black_05)))
+                .into(),
+            "Search in this chat (Ctrl+F)".into(),
+        );
         let header = container(
             row![
                 column![
@@ -930,8 +941,10 @@ impl App {
                 ]
                 .spacing(0)
                 .width(Fill),
+                search_btn,
                 info_btn,
             ]
+            .spacing(2)
             .align_y(Alignment::Center),
         )
         .padding([8, 16])
@@ -967,7 +980,9 @@ impl App {
             }
             (None, _) => container(t("Loading messages…", 13.0, style::REGULAR, p.black_50)).center(Fill).into(),
         };
-        column![header, hline(p.black_10)].push(banners).push(body).into()
+        // Always a (same-typed) child, so the thread and composer below keep their widget state.
+        let search = Column::new().push(self.search.as_ref().filter(|s| &s.conv == id).map(|s| self.search_bar(s, thread)));
+        column![header, hline(p.black_10), search].push(banners).push(body).into()
     }
 
     fn thread_view<'a>(
@@ -1031,7 +1046,7 @@ impl App {
             if let Some(r) = o.reply_to {
                 c = c.push(self.reply_quote(&self.quote_of(id, r)));
             }
-            c = c.push(self.markdown(&o.text, self.channels(), p.black_35, false));
+            c = c.push(self.markdown(&o.text, self.channels(), p.black_35, false, None));
             if let Some(l) = o.explode {
                 c = c.push(
                     row![icon(Icon::Timer, 11.0, p.black_35), t(kbcore::ephemeral::format_short(l as i64 * 1000), 10.0, style::BOLD, p.black_35)]
@@ -1052,7 +1067,7 @@ impl App {
                 );
             }
             col = col.push(if std::mem::take(&mut first) {
-                self.with_author(&self.me, Local::now().timestamp_millis(), c.into())
+                self.with_author(&self.me, false, Local::now().timestamp_millis(), c.into())
             } else {
                 container(c).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).into()
             });
@@ -1070,12 +1085,20 @@ impl App {
     }
 
     /// Avatar on the left; username + time on top of the first message body.
-    fn with_author<'a>(&self, sender: &str, ts: Timestamp, body: El<'a>) -> El<'a> {
+    /// A bot sender gets the official bot icon, and its alias as "alias [username]".
+    fn with_author<'a>(&self, sender: &str, is_bot: bool, ts: Timestamp, body: El<'a>) -> El<'a> {
         let p = self.pal();
         let name_c = if sender == self.me { p.black } else { p.blue_dark };
-        let name = row![t(sender.to_string(), 13.0, style::BOLD, name_c), t(clock(ts), 11.0, style::REGULAR, p.black_35)]
-            .spacing(6)
-            .align_y(Alignment::Center);
+        let alias = self.selected.as_ref().and_then(|c| self.bot_cmds.get(c)).and_then(|b| b.aliases.get(sender));
+        let shown = match alias {
+            Some(a) => format!("{a} [{sender}]"),
+            None => sender.to_string(),
+        };
+        let mut name = row![t(shown, 13.0, style::BOLD, name_c)].spacing(6).align_y(Alignment::Center);
+        if is_bot {
+            name = name.push(tip(p, icon(Icon::Bot, 12.0, p.black_50), "Bot".into()));
+        }
+        let name = name.push(t(clock(ts), 11.0, style::REGULAR, p.black_35));
         row![avatar(p, sender, 32.0, false), column![name, body].width(Fill)]
             .spacing(8)
             .padding(Padding { left: 16.0, right: 16.0, top: 8.0, bottom: 2.0 })
@@ -1084,42 +1107,33 @@ impl App {
 
     /// Markdown body of a message.
     /// Rendered markdown; `edited` adds the official client's inline "EDITED" after the text.
-    fn markdown<'a>(&self, src: &str, channels: bool, color: Color, edited: bool) -> El<'a> {
+    /// `highlight`: lowercase search text whose matches get a yellow background.
+    fn markdown<'a>(&self, src: &str, channels: bool, color: Color, edited: bool, highlight: Option<&str>) -> El<'a> {
         let p = self.pal();
         let blocks = markdown::parse(src, channels);
         let big = markdown::emoji_only(&blocks);
         let me = self.me.clone();
+        let needle = highlight.filter(|h| !h.is_empty()).map(str::to_string);
         let spans = move |inl: &[Inline]| -> Vec<Span<'static, String>> {
             inl.iter()
-                .map(|i| match i {
-                    Inline::Text(t, st) => {
-                        let font = if st.bold { style::BOLD } else if st.italic { style::ITALIC } else { style::REGULAR };
-                        span(t.clone()).font(font).color(color).strikethrough(st.strike).size(if big { 32.0 } else { 14.0 })
+                .flat_map(|i| -> Vec<Span<'static, String>> {
+                    let Inline::Text(t, st) = i else { return vec![inline_span(p, &me, big, color, i)] };
+                    let font = if st.bold { style::BOLD } else if st.italic { style::ITALIC } else { style::REGULAR };
+                    let plain = |s: &str| span(s.to_string()).font(font).color(color).strikethrough(st.strike).size(if big { 32.0 } else { 14.0 });
+                    let ranges = needle.as_deref().map(|n| kbcore::search::find_ranges(t, n)).unwrap_or_default();
+                    let mut out = Vec::new();
+                    let mut at = 0;
+                    for (a, b) in ranges {
+                        if a > at {
+                            out.push(plain(&t[at..a]));
+                        }
+                        out.push(plain(&t[a..b]).color(p.black).background(p.yellow));
+                        at = b;
                     }
-                    Inline::Code(c) => span(c.clone())
-                        .font(style::MONO)
-                        .size(13.0)
-                        .color(color)
-                        .background(p.black_05)
-                        .border(iced::Border { radius: 2.0.into(), width: 1.0, color: p.black_10 })
-                        .padding([0, 3]),
-                    Inline::Link(u, st) => span(u.clone())
-                        .font(if st.bold { style::BOLD } else { style::REGULAR })
-                        .color(p.blue_dark)
-                        .underline(true)
-                        .link(u.clone()),
-                    Inline::Mention(n) => {
-                        let you = *n == me || n == "here" || n == "channel" || n == "everyone";
-                        span(format!("@{n}"))
-                            .font(style::SEMIBOLD)
-                            .color(if you { p.black } else { p.blue_dark })
-                            .background(if you { p.yellow_alt } else { p.blue_lighter2 })
-                            .border(iced::Border { radius: 2.0.into(), ..Default::default() })
-                            .padding([0, 2])
+                    if at < t.len() || out.is_empty() {
+                        out.push(plain(&t[at..]));
                     }
-                    Inline::Channel(c) => span(format!("#{c}")).font(style::SEMIBOLD).color(p.blue_dark),
-                    Inline::Emoji(e) => span(e.clone()).font(style::EMOJI).size(if big { 32.0 } else { 15.0 }),
-                    Inline::LineBreak => span("\n"),
+                    out
                 })
                 .collect()
         };
@@ -1214,7 +1228,7 @@ impl App {
             body = body.push(container(self.reply_quote(r)).padding(Padding { bottom: 4.0, ..Padding::ZERO }));
         }
         let content: El<'a> = match &m.body {
-            Body::Text(s) => self.markdown(s, self.channels(), p.black, m.edited),
+            Body::Text(s) => self.markdown(s, self.channels(), p.black, m.edited, self.search.as_ref().and_then(|x| x.highlight(m.id))),
             Body::Placeholder(s) => t(s.as_str(), 14.0, style::REGULAR, p.black_50).into(),
             Body::Attachment(a) => match &self.selected {
                 Some(conv) => self.attachment_view(conv, m.id, a),
@@ -1256,13 +1270,21 @@ impl App {
         let hovered = self.hovered == Some(m.id);
         let actions = self.message_actions(m, hovered);
         let main: El<'a> = if show_author {
-            self.with_author(&m.sender, m.ts, body.into())
+            self.with_author(&m.sender, m.sender_is_bot, m.ts, body.into())
         } else {
             container(body).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).width(Fill).into()
         };
-        let line = row![container(main).width(Fill), self.explode_badge(m), actions].align_y(Alignment::Start);
-        let bgc = if hovered { p.blue_grey } else { Color::TRANSPARENT };
-        mouse_area(container(line).width(Fill).style(style::bg(bgc)))
+        // The official per-message bot icon: also readable by a restricted bot.
+        let bot: El<'a> = match &m.bot {
+            Some(b) => container(tip(p, icon(Icon::Bot, 12.0, p.black_35), format!("Encrypted for @{b}")))
+                .padding(Padding { top: 8.0, ..Padding::ZERO })
+                .into(),
+            None => space().into(),
+        };
+        let line = row![container(main).width(Fill), self.explode_badge(m), bot, actions].align_y(Alignment::Start);
+        let found = self.search.as_ref().and_then(Search::selected_id) == Some(m.id);
+        let bgc = if found { p.yellow_alt } else if hovered { p.blue_grey } else { Color::TRANSPARENT };
+        mouse_area(container(line).id(msg_widget_id(m.id)).width(Fill).style(style::bg(bgc)))
             .on_enter(Msg::Hover(m.id))
             .on_exit(Msg::Unhover(m.id))
             .into()
@@ -1402,11 +1424,12 @@ impl App {
         let Some(content) = self.drafts.get(id) else { return space().into() };
         let compose = self.compose.get(id).copied();
         let empty = content.text().trim().is_empty();
+        let suggestions = self.suggestions(id);
         let editor = text_editor(content)
             .id(COMPOSER_ID)
             .placeholder(hint)
             .on_action(Msg::Edit)
-            .key_binding(composer_keys(empty, compose.is_some()))
+            .key_binding(composer_keys(empty, compose.is_some(), !suggestions.is_empty()))
             .font(style::REGULAR)
             .size(14)
             .padding(Padding { top: 6.0, bottom: 4.0, left: 6.0, right: 6.0 })
@@ -1435,9 +1458,9 @@ impl App {
             }
             None => {}
         }
-        if self.explode_menu {
-            col = col.push(self.explode_menu(exploding));
-        }
+        // Always (same-typed) children, so the editor keeps its widget state (and its focus).
+        col = col.push(Column::new().push(self.explode_menu.then(|| self.explode_menu(exploding))));
+        col = col.push(Column::new().push((!suggestions.is_empty()).then(|| self.suggestions_view(id, suggestions))));
         let border = if editing {
             p.blue
         } else if exploding.is_some() && !editing {
@@ -1473,6 +1496,43 @@ impl App {
             .padding(Padding { left: 16.0, right: 16.0, top: 4.0, bottom: 6.0 })
             .into()
     }
+}
+
+/// A non-text inline of a message (code, link, mention, channel, emoji, line break).
+fn inline_span(p: Pal, me: &str, big: bool, color: Color, i: &Inline) -> Span<'static, String> {
+    match i {
+        Inline::Text(t, _) => span(t.clone()).color(color),
+        Inline::Code(c) => span(c.clone())
+            .font(style::MONO)
+            .size(13.0)
+            .color(color)
+            .background(p.black_05)
+            .border(iced::Border { radius: 2.0.into(), width: 1.0, color: p.black_10 })
+            .padding([0, 3]),
+        Inline::Link(u, st) => span(u.clone())
+            .font(if st.bold { style::BOLD } else { style::REGULAR })
+            .color(p.blue_dark)
+            .underline(true)
+            .link(u.clone()),
+        Inline::Mention(n) => {
+            let you = *n == me || n == "here" || n == "channel" || n == "everyone";
+            span(format!("@{n}"))
+                .font(style::SEMIBOLD)
+                .color(if you { p.black } else { p.blue_dark })
+                .background(if you { p.yellow_alt } else { p.blue_lighter2 })
+                .border(iced::Border { radius: 2.0.into(), ..Default::default() })
+                .padding([0, 2])
+        }
+        Inline::Channel(c) => span(format!("#{c}")).font(style::SEMIBOLD).color(p.blue_dark),
+        Inline::Emoji(e) => span(e.clone()).font(style::EMOJI).size(if big { 32.0 } else { 15.0 }),
+        Inline::LineBreak => span("\n"),
+    }
+}
+
+/// A small dark tooltip.
+fn tip<'a>(p: Pal, content: El<'a>, label: String) -> El<'a> {
+    tooltip(content, container(t(label, 12.0, style::REGULAR, Color::WHITE)).padding([4, 8]).style(style::rounded(p.black, 4.0, None)), tooltip::Position::Top)
+        .into()
 }
 
 // ---------- teams and channels ----------

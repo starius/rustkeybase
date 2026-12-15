@@ -70,25 +70,23 @@ impl Query {
 
     /// Whether a shown message matches (deleted and undecryptable ones never do).
     pub fn matches(&self, m: &ChatMessage) -> bool {
-        let Some(text) = searchable_text(&m.body) else {
-            return false;
-        };
-        if self
-            .from
-            .as_ref()
-            .is_some_and(|f| *f != m.sender.to_lowercase())
-            || self.before.is_some_and(|b| m.ts >= b)
-            || self.after.is_some_and(|a| m.ts < a)
+        searchable_text(&m.body).is_some_and(|t| self.matches_text(&m.sender, m.ts, &t))
+    }
+
+    /// Whether a message from `sender` at `ts` (ms) with searchable text `text` matches.
+    pub fn matches_text(&self, sender: &str, ts: i64, text: &str) -> bool {
+        if self.from.as_ref().is_some_and(|f| *f != sender.to_lowercase())
+            || self.before.is_some_and(|b| ts >= b)
+            || self.after.is_some_and(|a| ts < a)
         {
             return false;
         }
-        if let Some(to) = &self.to {
-            let mention = format!("@{to}");
-            if find_ranges(&text, &mention).is_empty() {
-                return false;
-            }
+        if let Some(to) = &self.to
+            && find_ranges(text, &format!("@{to}")).is_empty()
+        {
+            return false;
         }
-        self.text.is_empty() || !find_ranges(&text, &self.text).is_empty()
+        self.text.is_empty() || !find_ranges(text, &self.text).is_empty()
     }
 
     /// Whether messages older than `ts` can still match (for stopping a history scan early).

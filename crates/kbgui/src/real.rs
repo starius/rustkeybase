@@ -82,6 +82,8 @@ fn message(m: kc::ChatMessage) -> ChatMessage {
         reactions: m.reactions,
         reply_to: m.reply_to.map(|r| ReplyRef { id: r.id, parent: r.parent, warnings: r.warnings }),
         explode: m.explode,
+        sender_is_bot: m.sender_is_bot,
+        bot: m.bot,
     }
 }
 
@@ -255,6 +257,27 @@ impl Backend for RealBackend {
             NotifyLevel::Off => kv::NotifyLevel::Off,
         };
         self.with(move |c| async move { c.set_notify_level(l).await })
+    }
+
+    fn bot_commands(&self, conv: ConvId) -> BoxFuture<BotCommands> {
+        self.with(move |c| async move {
+            let b = c.bot_commands(&conv.0).await?;
+            Ok(BotCommands {
+                commands: b
+                    .commands
+                    .into_iter()
+                    .map(|cmd| BotCommand {
+                        listening: !b.disabled.contains(&cmd.bot),
+                        bot: cmd.bot,
+                        name: cmd.name,
+                        description: cmd.description,
+                        usage: cmd.usage,
+                        help: cmd.extended,
+                    })
+                    .collect(),
+                aliases: b.aliases,
+            })
+        })
     }
 
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()> {

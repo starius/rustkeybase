@@ -492,6 +492,32 @@ impl Backend for MockBackend {
         self.send_inner(conv, outbox_id, text, reply_to, Some(lifetime))
     }
 
+    fn bot_commands(&self, conv: ConvId) -> BoxFuture<BotCommands> {
+        self.call(move |st| {
+            let c = st.conv(&conv)?;
+            if !c.summary.is_team {
+                return Ok(BotCommands::default());
+            }
+            let cmd = |bot: &str, name: &str, usage: &str, description: &str, listening| BotCommand {
+                bot: bot.into(),
+                name: name.into(),
+                description: description.into(),
+                usage: usage.into(),
+                help: None,
+                listening,
+            };
+            Ok(BotCommands {
+                commands: vec![
+                    cmd("helperbot", "help", "", "What I can do", true),
+                    cmd("helperbot", "remind", "<when> <what>", "Set a reminder", true),
+                    cmd("helperbot", "weather", "[city]", "Today's weather", true),
+                    cmd("pollbot", "poll", "<question> <options...>", "Start a poll", false),
+                ],
+                aliases: [("helperbot".to_string(), "Helper".to_string())].into(),
+            })
+        })
+    }
+
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()> {
         self.call(move |st| {
             if let Some(c) = st.convs.get_mut(&conv.0) {
@@ -622,6 +648,8 @@ impl Backend for MockBackend {
                 reactions: Vec::new(),
                 reply_to: None,
                 explode: None,
+                sender_is_bot: false,
+                bot: None,
             };
             let Some(c) = st.convs.get_mut(&conv.0) else {
                 return Transfer::Done(fail("unknown conversation"));
@@ -702,6 +730,8 @@ fn text_msg(id: MsgId, sender: &str, ts: Timestamp, text: &str) -> ChatMessage {
         reactions: Vec::new(),
         reply_to: None,
         explode: None,
+        sender_is_bot: false,
+        bot: None,
     }
 }
 
@@ -782,7 +812,17 @@ fn seed(st: &mut State) {
         m("max", t - 3 * hour, "reminder: release freeze starts Friday"),
         m("chris", t - 2 * hour, "noted. I'll get the changelog in before then"),
         m("max", t - 25 * min, "standup moved to 10:30 today"),
+        m(&me, t - 22 * min, "!weather berlin"),
+        m("helperbot", t - 21 * min, "Berlin: 3°C, light snow"),
     ];
+    let general = {
+        let mut g = general;
+        let n = g.len();
+        g[n - 2].bot = Some("helperbot".into());
+        g[n - 1].bot = Some("helperbot".into());
+        g[n - 1].sender_is_bot = true;
+        g
+    };
     let random = vec![m("chris", t - 6 * day, "anyone tried the new coffee place downstairs?")];
     let dave = vec![m("dave", t - 30 * day, "see you at the conference!")];
 
@@ -845,6 +885,7 @@ fn seed(st: &mut State) {
                 (me.clone(), "admin".into()),
                 ("chris".into(), "writer".into()),
                 ("alice".into(), "reader".into()),
+                ("helperbot".into(), "restricted_bot".into()),
             ],
         },
     );
@@ -890,6 +931,8 @@ impl MockBackend {
                 reactions: Vec::new(),
                 reply_to,
                 explode: lifetime.map(|l| now() + l as i64 * 1000),
+                sender_is_bot: false,
+                bot: None,
             };
             c.msgs.push(msg.clone());
             c.summary.snippet = if lifetime.is_some() { "[exploding message]".into() } else { text };

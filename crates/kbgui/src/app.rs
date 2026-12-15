@@ -15,7 +15,11 @@ use crate::backend::*;
 use crate::teams::{Info, TeamData, TeamDialog, TeamMsg};
 
 mod attach;
+mod commands;
+mod search;
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, Files, Preview};
+pub use commands::{CommandDone, SuggestMsg, Suggestion};
+pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus, msg_widget_id};
 
 pub const MIN_PASSWORD: usize = 8;
 pub const COMPOSER_ID: &str = "composer";
@@ -333,6 +337,16 @@ pub struct App {
     pub focused: bool,
     /// Attachment previews, downloads, uploads and the attach dialog.
     pub files: Files,
+    /// The search bar of the open conversation (Ctrl+F).
+    pub search: Option<Search>,
+    /// Bot commands per conversation (for `!` suggestions and bot aliases).
+    pub bot_cmds: HashMap<ConvId, BotCommands>,
+    /// Conversations whose bot commands were requested this session.
+    bot_cmds_req: std::collections::HashSet<ConvId>,
+    /// The highlighted composer suggestion.
+    pub suggest_sel: usize,
+    /// Suggestions dismissed (Esc) in this conversation until its text changes.
+    suggest_closed: Option<ConvId>,
     pub(crate) session: Option<Session>,
     generation: u64,
     next_req: u64,
@@ -364,6 +378,9 @@ pub enum Data {
     Team(TeamData),
     Event(Event),
     Attach(attach::AttachData),
+    BotCommands(ConvId, Res<BotCommands>),
+    /// A built-in `/command` finished.
+    Command(Res<CommandDone>),
     Done,
 }
 
@@ -444,6 +461,10 @@ pub enum Msg {
     Attach(AttachMsg),
     /// Teams, channels and conversation settings.
     Team(TeamMsg),
+    /// Search in the open conversation.
+    Search(SearchMsg),
+    /// The composer's command suggestions.
+    Suggest(SuggestMsg),
     Ignore,
 }
 
@@ -493,6 +514,11 @@ impl App {
             typing_sent: None,
             focused: true,
             files: Files::default(),
+            search: None,
+            bot_cmds: HashMap::new(),
+            bot_cmds_req: Default::default(),
+            suggest_sel: 0,
+            suggest_closed: None,
             session: None,
             generation: 0,
             next_req: 0,
@@ -517,6 +543,17 @@ impl App {
                 if modifiers.command() && c.as_str() == "n" =>
             {
                 Some(Msg::NewChat(true))
+            }
+            // Ctrl/Cmd+F: search in the conversation; Ctrl+G / Ctrl+Shift+G: older / newer hit.
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Character(c), modifiers, .. })
+                if modifiers.command() && c.as_str() == "f" =>
+            {
+                Some(Msg::Search(SearchMsg::Toggle))
+            }
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Character(c), modifiers, .. })
+                if modifiers.command() && c.as_str().eq_ignore_ascii_case("g") =>
+            {
+                Some(Msg::Search(SearchMsg::Step(!modifiers.shift())))
             }
             iced::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocus(true)),
             iced::Event::Window(iced::window::Event::Unfocused) => Some(Msg::WindowFocus(false)),
@@ -695,8 +732,10 @@ impl App {
     fn resync(&mut self) -> Task<Msg> {
         let selected = self.selected.clone();
         self.threads.retain(|id, _| Some(id) == selected.as_ref());
+        self.bot_cmds_req.clear();
         let mut tasks = vec![self.load_inbox()];
         if let Some(id) = selected {
+            tasks.push(self.load_bot_commands(&id));
             tasks.push(self.load_thread(id));
         }
         Task::batch(tasks)
@@ -746,6 +785,18 @@ impl App {
             None => self.backend.send(conv.clone(), out, text, reply_to),
         };
         self.spawn(fut, move |r| Data::Sent(conv, out, r))
+    }
+
+    /// Queue `text` in the outbox of `conv` and send it (a reply if composing one).
+    fn send_text(&mut self, id: ConvId, text: String, compose: Option<Compose>) -> Task<Msg> {
+        let reply_to = match compose {
+            Some(Compose::Reply(p)) => Some(p),
+            _ => None,
+        };
+        let out = OutboxId::random();
+        let explode = self.explode.get(&id).copied();
+        self.outboxes.entry(id.clone()).or_default().push(Outgoing { id: out, text: text.clone(), reply_to, explode, error: None });
+        Task::batch([self.send(id, out, text, reply_to, explode), to_bottom()])
     }
 
     /// Run an edit/delete/reaction; the result updates the thread.
@@ -941,20 +992,23 @@ impl App {
                 }
                 self.selected = Some(id.clone());
                 self.drafts.entry(id.clone()).or_default();
+                self.search.take_if(|s| s.conv != id);
+                self.suggest_sel = 0;
+                let bots = self.load_bot_commands(&id);
                 // The info panel follows the selection.
                 let info = match self.info.as_ref().map(|i| (i.conv != id, i.tab)) {
                     Some((true, tab)) => self.open_info(id.clone(), tab),
                     _ => Task::none(),
                 };
                 if self.conv(&id).is_some_and(|c| c.error.is_some()) {
-                    return info; // shown as an error; Retry resyncs
+                    return Task::batch([info, bots]); // shown as an error; Retry resyncs
                 }
                 if let Some(t) = self.threads.get_mut(&id) {
                     (t.from_bottom, t.content_h, t.hold) = (0.0, 0.0, false);
                 }
                 self.hovered = None;
                 self.picker = None;
-                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom(), info]);
+                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom(), info, bots]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
                     Some(t) if t.msgs.loading() => focus,
@@ -975,6 +1029,10 @@ impl App {
                 let Some(c) = self.drafts.get_mut(&id) else { return Task::none() };
                 c.perform(action);
                 let empty = c.text().trim().is_empty();
+                if is_edit {
+                    self.suggest_sel = 0;
+                    self.suggest_closed = None;
+                }
                 // Edits of an existing message are not "typing" (as the official client).
                 if is_edit && !matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
                     return self.typing_update(&id, !empty);
@@ -1001,20 +1059,13 @@ impl App {
                 self.drafts.insert(id.clone(), text_editor::Content::new());
                 self.compose.remove(&id);
                 let stop = self.typing_update(&id, false);
-                let reply_to = match compose {
-                    Some(Compose::Reply(p)) => Some(p),
-                    _ => None,
+                // Built-in commands run here; /me and /shrug turn into the text to send.
+                let text = match self.slash_command(&id, &text) {
+                    Some((task, None)) => return Task::batch([stop, task]),
+                    Some((task, Some(t))) => return Task::batch([stop, task, self.send_text(id, t, compose)]),
+                    None => text,
                 };
-                let out = OutboxId::random();
-                let explode = self.explode.get(&id).copied();
-                self.outboxes.entry(id.clone()).or_default().push(Outgoing {
-                    id: out,
-                    text: text.clone(),
-                    reply_to,
-                    explode,
-                    error: None,
-                });
-                return Task::batch([stop, self.send(id, out, text, reply_to, explode), to_bottom()]);
+                return Task::batch([stop, self.send_text(id, text, compose)]);
             }
             Msg::Resend(id, out) => {
                 let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) else {
@@ -1065,11 +1116,15 @@ impl App {
                     return Task::none();
                 }
                 let Some(id) = self.selected.clone() else { return Task::none() };
+                if !self.suggestions(&id).is_empty() {
+                    return self.on_suggest(SuggestMsg::Close);
+                }
                 match self.compose.get(&id) {
                     Some(Compose::Edit(_)) => self.end_edit(&id),
                     Some(Compose::Reply(_)) => {
                         self.compose.remove(&id);
                     }
+                    None if self.search.is_some() => return self.search_update(SearchMsg::Close),
                     None => {}
                 }
             }
@@ -1287,6 +1342,8 @@ impl App {
             Msg::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
             Msg::Attach(m) => return self.on_attach(m),
             Msg::Team(m) => return self.team_update(m),
+            Msg::Search(m) => return self.search_update(m),
+            Msg::Suggest(m) => return self.on_suggest(m),
             Msg::Ignore => {}
         }
         Task::none()
@@ -1361,13 +1418,15 @@ impl App {
                     t.cursor = cursor;
                     t.more = cursor.is_some();
                 }
+                let search = self.search_thread_changed(&id);
                 if self.selected.as_ref() == Some(&id) {
-                    let mut tasks = vec![self.mark_read()];
+                    let mut tasks = vec![self.mark_read(), search];
                     if first {
                         tasks.extend([to_bottom(), operation::focus(COMPOSER_ID)]);
                     }
                     return Task::batch(tasks);
                 }
+                return search;
             }
             Data::Sent(id, out, r) => match r {
                 Ok(m) => {
@@ -1419,6 +1478,7 @@ impl App {
                     }
                     Err(e) => t.older_error = Some(e.0),
                 }
+                return self.search_thread_changed(&id);
             }
             Data::Changed(id, r) => match r {
                 Ok(msgs) => {
@@ -1487,6 +1547,16 @@ impl App {
                 }
             }
             Data::Attach(d) => return self.on_attach_data(d),
+            Data::BotCommands(id, r) => match r {
+                Ok(b) => {
+                    self.bot_cmds.insert(id, b);
+                }
+                // Best effort: asked again when the conversation is opened next.
+                Err(_) => {
+                    self.bot_cmds_req.remove(&id);
+                }
+            },
+            Data::Command(r) => return self.on_command_done(r),
             Data::Done => {}
         }
         Task::none()
@@ -1536,6 +1606,11 @@ impl App {
         self.outboxes.clear();
         self.clear_files();
         self.drafts.clear();
+        self.search = None;
+        self.bot_cmds.clear();
+        self.bot_cmds_req.clear();
+        self.suggest_sel = 0;
+        self.suggest_closed = None;
         self.selected = None;
         self.me.clear();
         self.device = None;
@@ -1656,9 +1731,12 @@ fn to_bottom<T>() -> Task<T> {
 
 /// Composer keys: Enter sends, Shift+Enter inserts a newline; Up in an empty
 /// composer edits our last message, Esc stops editing/replying.
-pub fn composer_keys(empty: bool, composing: bool) -> impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
+pub fn composer_keys(empty: bool, composing: bool, suggesting: bool) -> impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
     move |kp| {
         let focused = matches!(kp.status, text_editor::Status::Focused { .. });
+        if focused && suggesting && let Some(b) = commands::suggest_binding(&kp) {
+            return Some(b);
+        }
         if focused {
             match kp.key {
                 Key::Named(Named::Enter) if !kp.modifiers.shift() => return Some(text_editor::Binding::Custom(Msg::Send)),

@@ -167,6 +167,32 @@ pub struct ChatMessage {
     pub reply_to: Option<ReplyRef>,
     /// Exploding message: when it explodes (local clock).
     pub explode: Option<Timestamp>,
+    /// The sender is a bot member of the team (the official "bot" icon next to the name).
+    pub sender_is_bot: bool,
+    /// The restricted bot this message was also encrypted for ("Encrypted for @bot").
+    pub bot: Option<String>,
+}
+
+/// A bot command advertised into a conversation (suggested after `!`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotCommand {
+    /// The bot's username.
+    pub bot: String,
+    pub name: String,
+    pub description: String,
+    pub usage: String,
+    /// Extended help: title and body (markdown).
+    pub help: Option<(String, String)>,
+    /// The bot may hear commands here (else: "Bot disabled from listening").
+    pub listening: bool,
+}
+
+/// The bot commands of a conversation and the bots' display aliases.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotCommands {
+    pub commands: Vec<BotCommand>,
+    /// Bot username -> alias (shown as "alias [username]").
+    pub aliases: std::collections::BTreeMap<String, String>,
 }
 
 impl ChatMessage {
@@ -327,6 +353,8 @@ pub trait Backend: Send + Sync + 'static {
     fn notify_level(&self) -> BoxFuture<NotifyLevel>;
     fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()>;
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()>;
+    /// The bot commands advertised into a conversation.
+    fn bot_commands(&self, conv: ConvId) -> BoxFuture<BotCommands>;
     /// Search Keybase users by name.
     fn search_users(&self, query: String) -> BoxFuture<Vec<UserHit>>;
     /// Open the 1:1 or group chat with `usernames` (and us), creating it if needed.
