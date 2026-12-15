@@ -294,6 +294,91 @@ pub async fn get_thread(
     Ok((list(thread, "messages").to_vec(), more))
 }
 
+/// Up to `num` messages older than `before` (`ThreadPager`: the cursor is the msgpack-encoded id of
+/// the oldest message held), newest first, and whether older ones may exist.
+pub async fn get_thread_before(
+    rpc: &Rpc,
+    conv_id: &[u8],
+    num: u32,
+    before: u64,
+) -> Result<(Vec<Value>, bool)> {
+    let next = msgpack::encode(&Value::from(before));
+    let (page, more) = get_thread(rpc, conv_id, num, Some(&next)).await?;
+    // The server pages by id; anything not older is not ours to show here.
+    let page: Vec<Value> = page
+        .into_iter()
+        .filter(|b| field(b, "serverHeader").is_some_and(|h| uint(h, "messageID") < before))
+        .collect();
+    let more = more.is_some() && !page.is_empty();
+    Ok((page, more))
+}
+
+/// `updateTypingRemote`: tell the other members whether we are typing.
+pub async fn update_typing(
+    rpc: &Rpc,
+    uid: &str,
+    device_id: &str,
+    conv_id: &[u8],
+    typing: bool,
+) -> Result<()> {
+    let arg = msgpack::map([
+        ("uid", msgpack::bin(hex::decode(uid).map_err(chat_err)?)),
+        (
+            "deviceID",
+            msgpack::bin(hex::decode(device_id).map_err(chat_err)?),
+        ),
+        ("convID", msgpack::bin(conv_id.to_vec())),
+        ("typing", Value::from(typing)),
+    ]);
+    rpc.call("chat.1.remote.updateTypingRemote", arg, CALL_TIMEOUT)
+        .await
+        .map(drop)
+}
+
+/// Badge counts per conversation: the `badge` (`UnreadUpdateFull`) of `syncAll`, as Go's gregor
+/// client fetches on connect. Server-counted unread messages of visible types (no edits,
+/// reactions, ...). With inbox version 0 the chat part of the reply is only a "clear".
+pub async fn unread_counts(rpc: &Rpc, session: &Session) -> Result<HashMap<Vec<u8>, u32>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let arg = msgpack::map([
+        (
+            "uid",
+            msgpack::bin(hex::decode(&session.uid).map_err(chat_err)?),
+        ),
+        (
+            "deviceID",
+            msgpack::bin(hex::decode(&session.device_id).map_err(chat_err)?),
+        ),
+        ("session", Value::from(session.nist().as_str())),
+        ("inboxVers", Value::from(0)),
+        ("ctime", Value::from(now)),
+        ("fresh", Value::from(false)),
+        ("protVers", Value::from(1)),
+        ("hostName", Value::from("")),
+        ("summarizeMaxMsgs", Value::from(false)),
+        ("participantsMode", Value::from(1)),
+    ]);
+    let res = rpc
+        .call("chat.1.remote.syncAll", arg, INBOX_TIMEOUT)
+        .await?;
+    let badge = field(&res, "badge").ok_or_else(|| chat_err("syncAll without badge"))?;
+    Ok(list(badge, "updates")
+        .iter()
+        .filter_map(unread_update)
+        .collect())
+}
+
+/// `(convID, unreadMessages)` of an `UnreadUpdate`.
+fn unread_update(u: &Value) -> Option<(Vec<u8>, u32)> {
+    let id = bytes(u, "convID");
+    let n = field(u, "unreadMessages")
+        .or_else(|| field(u, "UnreadMessages"))
+        .and_then(Value::as_u64)?;
+    (!id.is_empty()).then_some((id, n as u32))
+}
+
 /// Specific messages by id (`getMessagesRemote`).
 pub async fn get_messages(rpc: &Rpc, conv_id: &[u8], ids: &[u64]) -> Result<Vec<Value>> {
     let arg = msgpack::map([
@@ -751,34 +836,126 @@ fn parse_body(mb: &Value, typ: i64) -> Body {
 /// a body hash used by only one message (no replays), and prev pointers that agree with each other
 /// and with the headers we hold. Offending messages are turned into errors.
 pub fn check_thread(items: &mut [Item]) {
-    let mut bodies: HashMap<[u8; 32], u64> = HashMap::new();
-    let mut headers: HashMap<u64, [u8; 32]> = HashMap::new();
-    let mut bad = BTreeSet::new();
-    let mut seen = BTreeSet::new();
-    for it in items.iter() {
-        if !seen.insert(it.id) {
-            bad.insert(it.id);
-        }
-        let Ok(m) = &it.msg else { continue };
-        if let Some(bh) = m.body_hash
-            && *bodies.entry(bh).or_insert(m.id) != m.id
-        {
-            bad.insert(m.id);
-        }
-        if m.prev.iter().any(|(id, _)| *id >= m.id) {
-            bad.insert(m.id);
-        }
-        for (id, h) in std::iter::once((m.id, m.header_hash)).chain(m.prev.iter().copied()) {
-            if *headers.entry(id).or_insert(h) != h {
+    ThreadIndex::default().check(items);
+}
+
+/// What the verified messages of one conversation have claimed so far: header hash per message
+/// id (its own, and those its prev pointers name) and the message id of each body hash. Kept
+/// across fetches (thread pages, pushes), so a page of older history must agree with the newer
+/// messages already shown. Holds hashes only, never plaintext.
+#[derive(Clone, Debug, Default)]
+pub struct ThreadIndex {
+    bodies: HashMap<[u8; 32], u64>,
+    headers: HashMap<u64, [u8; 32]>,
+}
+
+impl ThreadIndex {
+    /// [`check_thread`] against this index, which then also holds `items`.
+    pub fn check(&mut self, items: &mut [Item]) {
+        let mut bad = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for it in items.iter() {
+            if !seen.insert(it.id) {
+                bad.insert(it.id);
+            }
+            let Ok(m) = &it.msg else { continue };
+            if let Some(bh) = m.body_hash
+                && *self.bodies.entry(bh).or_insert(m.id) != m.id
+            {
                 bad.insert(m.id);
+            }
+            if m.prev.iter().any(|(id, _)| *id >= m.id) {
+                bad.insert(m.id);
+            }
+            for (id, h) in std::iter::once((m.id, m.header_hash)).chain(m.prev.iter().copied()) {
+                if *self.headers.entry(id).or_insert(h) != h {
+                    bad.insert(m.id);
+                }
+            }
+        }
+        for it in items.iter_mut() {
+            if bad.contains(&it.id) && it.msg.is_ok() {
+                it.msg = Err(
+                    "inconsistent with the rest of the thread (replay or forked history)".into(),
+                );
             }
         }
     }
-    for it in items.iter_mut() {
-        if bad.contains(&it.id) && it.msg.is_ok() {
-            it.msg =
-                Err("inconsistent with the rest of the thread (replay or forked history)".into());
+}
+
+/// Removed by a verified delete in `items` (by the target's author, as `render` allows without
+/// a team), or by the server (body gone).
+fn is_removed(items: &[Item], id: u64) -> bool {
+    let author = items
+        .iter()
+        .find(|i| i.id == id)
+        .and_then(|i| i.msg.as_ref().ok());
+    let Some(author) = author else { return true };
+    matches!(author.body, Body::Deleted)
+        || items.iter().filter_map(|i| i.msg.as_ref().ok()).any(|m| {
+            matches!(&m.body, Body::Delete { targets } if targets.contains(&id))
+                && m.sender_uid == author.sender_uid
+        })
+}
+
+fn verified(items: &[Item], id: u64) -> Option<&Message> {
+    items
+        .iter()
+        .find(|i| i.id == id)
+        .and_then(|i| i.msg.as_ref().ok())
+}
+
+/// The target of an edit by `me`: our own, verified, not deleted text message.
+pub fn check_editable(items: &[Item], target: u64, me: &str) -> Result<()> {
+    match verified(items, target) {
+        Some(m) if m.sender_uid != me => Err(chat_err("only your own messages can be edited")),
+        Some(Message {
+            body: Body::Text { .. },
+            ..
+        }) if !is_removed(items, target) => Ok(()),
+        Some(_) => Err(chat_err("this message cannot be edited")),
+        None => Err(chat_err("message not found or not verified")),
+    }
+}
+
+/// Ids a delete of our message `target` removes (Go's `getAllDeletedEdits`): the target, then
+/// its verified edits and reactions.
+pub fn delete_ids(items: &[Item], target: u64, me: &str) -> Result<Vec<u64>> {
+    let m = verified(items, target).ok_or_else(|| chat_err("message not found or not verified"))?;
+    if m.sender_uid != me {
+        return Err(chat_err("only your own messages can be deleted"));
+    }
+    let deletable = [MT_TEXT, MT_ATTACHMENT, MT_HEADLINE];
+    if !deletable.contains(&m.typ) || is_removed(items, target) {
+        return Err(chat_err("this message cannot be deleted"));
+    }
+    let mut ids = vec![target];
+    for o in items.iter().filter_map(|i| i.msg.as_ref().ok()) {
+        if let Body::Edit { target: t, .. } | Body::Reaction { target: t, .. } = &o.body
+            && *t == target
+            && !ids.contains(&o.id)
+        {
+            ids.push(o.id);
         }
+    }
+    Ok(ids)
+}
+
+/// Our live reaction `emoji` on `target`, if any (sending it again removes it).
+pub fn own_reaction(items: &[Item], target: u64, emoji: &str, me: &str) -> Option<u64> {
+    items
+        .iter()
+        .filter_map(|i| i.msg.as_ref().ok())
+        .filter(|m| m.sender_uid == me && !is_removed(items, m.id))
+        .find(|m| matches!(&m.body, Body::Reaction { target: t, emoji: e } if *t == target && e == emoji))
+        .map(|m| m.id)
+}
+
+/// The uid of the verified sender of a message we can react or reply to.
+pub fn target_sender(items: &[Item], target: u64) -> Result<String> {
+    match verified(items, target) {
+        Some(m) if !is_removed(items, target) => Ok(m.sender_uid.clone()),
+        _ => Err(chat_err("message not found or not verified")),
     }
 }
 
@@ -845,6 +1022,87 @@ pub struct Outgoing<'a> {
     pub outbox_id: &'a [u8],
     /// Highest message id we know of (outboxInfo.prev).
     pub max_msgid: u64,
+    /// Unsigned server hints: the message this one supersedes (edit/delete/reaction target, or
+    /// the parent of a reply) and the ids a delete removes.
+    pub supersedes: u64,
+    pub deletes: &'a [u64],
+}
+
+/// A message to send: type, body and the unsigned supersede hints (see [`Outgoing`]).
+pub struct Draft {
+    pub typ: i64,
+    pub body: Value,
+    pub supersedes: u64,
+    pub deletes: Vec<u64>,
+}
+
+impl Draft {
+    /// A text, optionally replying to `reply_to` (message id and its sender's uid). Like Go's
+    /// `handleReplyTo`, a reply supersedes its parent.
+    pub fn text(text: &str, reply_to: Option<(u64, &str)>) -> Result<Draft> {
+        let mut t = vec![("body", Value::from(text))];
+        if let Some((id, uid)) = reply_to {
+            t.push(("replyTo", Value::from(id)));
+            t.push((
+                "replyToUID",
+                msgpack::bin(hex::decode(uid).map_err(chat_err)?),
+            ));
+        }
+        Ok(Draft {
+            typ: MT_TEXT,
+            body: msgpack::map([
+                ("messageType", Value::from(MT_TEXT)),
+                ("text", msgpack::map(t)),
+            ]),
+            supersedes: reply_to.map_or(0, |r| r.0),
+            deletes: vec![],
+        })
+    }
+
+    pub fn edit(target: u64, text: &str) -> Draft {
+        let e = msgpack::map([
+            ("messageID", Value::from(target)),
+            ("body", Value::from(text)),
+        ]);
+        Draft {
+            typ: MT_EDIT,
+            body: msgpack::map([("messageType", Value::from(MT_EDIT)), ("edit", e)]),
+            supersedes: target,
+            deletes: vec![],
+        }
+    }
+
+    /// Delete `ids`; the first is the target, the rest its edits and reactions.
+    pub fn delete(ids: Vec<u64>) -> Draft {
+        let d = msgpack::map([(
+            "messageIDs",
+            Value::Array(ids.iter().map(|&i| i.into()).collect()),
+        )]);
+        Draft {
+            typ: MT_DELETE,
+            body: msgpack::map([("messageType", Value::from(MT_DELETE)), ("delete", d)]),
+            supersedes: ids.first().copied().unwrap_or(0),
+            deletes: ids,
+        }
+    }
+
+    /// React with `emoji` (a shortcode like `:+1:`) to `target`, sent by `target_uid`.
+    pub fn reaction(target: u64, emoji: &str, target_uid: &str) -> Result<Draft> {
+        let r = msgpack::map([
+            ("m", Value::from(target)),
+            ("b", Value::from(emoji)),
+            (
+                "t",
+                msgpack::bin(hex::decode(target_uid).map_err(chat_err)?),
+            ),
+        ]);
+        Ok(Draft {
+            typ: MT_REACTION,
+            body: msgpack::map([("messageType", Value::from(MT_REACTION)), ("reaction", r)]),
+            supersedes: target,
+            deletes: vec![],
+        })
+    }
 }
 
 pub fn text_body(text: &str) -> Value {
@@ -930,9 +1188,14 @@ pub fn box_message(o: &Outgoing, typ: i64, body: Value) -> Result<Value> {
     let hn: [u8; 16] = crate::crypto::random_bytes();
     let he = signencrypt_seal(&hp, &key, o.signer, SIGNENCRYPT_PREFIX, &hn);
     let mut ch = common;
+    let deletes = if o.deletes.is_empty() {
+        Value::Nil
+    } else {
+        Value::Array(o.deletes.iter().map(|&i| i.into()).collect())
+    };
     ch.extend([
-        ("supersedes", Value::from(0)),
-        ("deletes", Value::Nil),
+        ("supersedes", Value::from(o.supersedes)),
+        ("deletes", deletes),
         ("pm", Value::Nil),
     ]);
     Ok(msgpack::map([
@@ -1006,8 +1269,7 @@ pub async fn send(
     cx: &SendCtx<'_>,
     recent: &[Item],
     outbox_id: &[u8],
-    typ: i64,
-    body: Value,
+    draft: Draft,
 ) -> Result<Item> {
     let (keys, key, generation, tlf_name) = match cx.team {
         Some(t) => {
@@ -1057,8 +1319,10 @@ pub async fn send(
         merkle_root: &root,
         outbox_id,
         max_msgid,
+        supersedes: draft.supersedes,
+        deletes: &draft.deletes,
     };
-    let boxed = box_message(&o, typ, body)?;
+    let boxed = box_message(&o, draft.typ, draft.body)?;
     match post(rpc, &cx.conv.id, boxed).await {
         Ok(posted) => {
             let item = unbox(&posted, cx.conv, &keys, cx.users);
@@ -1103,6 +1367,15 @@ pub enum Activity {
     /// A `team.*` gregor item (membership change, key rotation, rename, ...): reload these teams
     /// (all teams if empty).
     TeamChanged { team_ids: Vec<String> },
+    /// A server-counted unread badge for a conversation (from a newMessage/readMessage push).
+    Unread { conv_id: Vec<u8>, count: u32 },
+    /// Someone (`uid`, unverified server claim) started or stopped typing.
+    Typing {
+        conv_id: Vec<u8>,
+        uid: String,
+        device_id: String,
+        typing: bool,
+    },
 }
 
 /// Decode a pushed `gregor.1.outgoing.broadcastMessage` into chat activity, if it is any.
@@ -1120,20 +1393,64 @@ pub fn parse_push(p: &crate::rpc::Push) -> Option<Activity> {
             team_ids: team_ids_of(&bytes(item, "body")),
         });
     }
-    let oobm = field(m, "oobm")?;
-    if string(oobm, "system") != "chat.activity" {
-        return None;
+    parse_oobm(field(m, "oobm")?).into_iter().next()
+}
+
+/// All activities of a pushed out-of-band message (`chat.activity`, `chat.typing`).
+pub fn parse_push_all(p: &crate::rpc::Push) -> Vec<Activity> {
+    if p.method != "gregor.1.outgoing.broadcastMessage" {
+        return vec![];
     }
-    let body = msgpack::decode(&bytes(oobm, "body")).ok()?;
-    let action = string(&body, "Action");
-    let conv_id = bytes(&body, "convID");
-    match action.as_str() {
-        "newMessage" => Some(Activity::NewMessage {
-            conv_id,
-            boxed: field(&body, "message")?.clone(),
-        }),
-        _ if !conv_id.is_empty() => Some(Activity::ConvChanged { conv_id, action }),
-        _ => None,
+    let Some(m) = field(&p.arg, "m") else {
+        return vec![];
+    };
+    match field(m, "oobm") {
+        Some(o) => parse_oobm(o),
+        None => parse_push(p).into_iter().collect(),
+    }
+}
+
+fn parse_oobm(oobm: &Value) -> Vec<Activity> {
+    let Ok(body) = msgpack::decode(&bytes(oobm, "body")) else {
+        return vec![];
+    };
+    match string(oobm, "system").as_str() {
+        "chat.typing" => {
+            let conv_id = bytes(&body, "convID");
+            if conv_id.is_empty() {
+                return vec![];
+            }
+            vec![Activity::Typing {
+                conv_id,
+                uid: hex::encode(bytes(&body, "uid")),
+                device_id: hex::encode(bytes(&body, "deviceID")),
+                typing: field(&body, "typing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            }]
+        }
+        "chat.activity" => {
+            let action = string(&body, "Action");
+            let conv_id = bytes(&body, "convID");
+            let mut out = Vec::new();
+            match action.as_str() {
+                "newMessage" => {
+                    if let Some(b) = field(&body, "message") {
+                        out.push(Activity::NewMessage {
+                            conv_id,
+                            boxed: b.clone(),
+                        });
+                    }
+                }
+                _ if !conv_id.is_empty() => out.push(Activity::ConvChanged { conv_id, action }),
+                _ => {}
+            }
+            if let Some((conv_id, count)) = field(&body, "unreadUpdate").and_then(unread_update) {
+                out.push(Activity::Unread { conv_id, count });
+            }
+            out
+        }
+        _ => vec![],
     }
 }
 
@@ -1165,6 +1482,8 @@ pub struct Shown {
     /// `text` is a bracketed description (join, attachment, ...), not a user's text.
     pub placeholder: bool,
     pub edited: bool,
+    /// The parent of a reply (signed `replyTo`).
+    pub reply_to: Option<u64>,
     /// emoji -> usernames.
     pub reactions: BTreeMap<String, Vec<String>>,
     /// Notes such as "sent from a since-revoked device" or ignored unauthorized edits.
@@ -1255,6 +1574,10 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
             placeholder: m.is_some_and(|m| !matches!(m.body, Body::Text { .. })),
             text,
             edited: false,
+            reply_to: m.and_then(|m| match m.body {
+                Body::Text { reply_to, .. } => reply_to,
+                _ => None,
+            }),
             reactions: BTreeMap::new(),
             warnings: w,
         });
@@ -1788,6 +2111,8 @@ mod tests {
             merkle_root: &root,
             outbox_id: &[7; 16],
             max_msgid: 1,
+            supersedes: 0,
+            deletes: &[],
         };
         let mut b = box_message(&o, MT_TEXT, text_body("two")).unwrap();
         assert!(box_message(&o, MT_EDIT, text_body("x")).is_err());
@@ -1811,6 +2136,65 @@ mod tests {
         check_thread(&mut items);
         assert!(items.iter().all(|i| i.msg.is_ok()));
         assert_eq!(unpreved(&items), vec![(2, m.header_hash)]);
+    }
+
+    #[test]
+    fn supersede_drafts_and_targets() {
+        let f = fixture();
+        let me = f.users.keys().next().unwrap().clone();
+        let d = |dr: Draft| (dr.body, dr.typ);
+        let reply = Draft::text("re", Some((1, &me))).unwrap();
+        assert_eq!(reply.supersedes, 1);
+        let mut items: Vec<Item> = [
+            (1, d(Draft::text("one", None).unwrap())),
+            (2, d(reply)),
+            (3, d(Draft::edit(1, "uno"))),
+            (4, d(Draft::reaction(1, ":+1:", &me).unwrap())),
+            (5, d(Draft::reaction(2, ":tada:", &me).unwrap())),
+            (6, d(Draft::delete(vec![5]))),
+        ]
+        .into_iter()
+        .map(|(id, (body, typ))| unbox(&boxed(&f, id, body, typ), &f.conv, &Keys::Public, &f.users))
+        .collect();
+        check_thread(&mut items);
+        assert!(items.iter().all(|i| i.msg.is_ok()));
+        let shown = render(&items, None, &f.users);
+        assert_eq!(shown[0].text.as_deref(), Ok("uno"));
+        assert_eq!(shown[1].reply_to, Some(1));
+        assert!(shown[1].reactions.is_empty()); // removed by the delete
+        assert_eq!(own_reaction(&items, 1, ":+1:", &me), Some(4));
+        assert_eq!(own_reaction(&items, 2, ":tada:", &me), None);
+        assert_eq!(own_reaction(&items, 1, ":+1:", "someone else"), None);
+        assert_eq!(delete_ids(&items, 1, &me).unwrap(), vec![1, 3, 4]);
+        assert!(delete_ids(&items, 1, "someone else").is_err());
+        assert!(delete_ids(&items, 3, &me).is_err()); // an edit itself
+        assert!(check_editable(&items, 1, &me).is_ok());
+        assert!(check_editable(&items, 4, &me).is_err());
+        let del = Draft::delete(vec![1, 3, 4]);
+        assert_eq!((del.supersedes, del.deletes.clone()), (1, vec![1, 3, 4]));
+    }
+
+    #[test]
+    fn thread_index_checks_across_pages() {
+        let f = fixture();
+        let mk = |id: u64, s: &str| {
+            unbox(
+                &boxed(&f, id, text(s), MT_TEXT),
+                &f.conv,
+                &Keys::Public,
+                &f.users,
+            )
+        };
+        let mut index = ThreadIndex::default();
+        let mut newer = vec![mk(3, "c"), mk(4, "d")];
+        index.check(&mut newer);
+        // The same message again (a reload) is fine; a different one under a known id is not.
+        let mut again = vec![mk(3, "c")];
+        index.check(&mut again);
+        assert!(again[0].msg.is_ok());
+        let mut forked = vec![mk(4, "other")];
+        index.check(&mut forked);
+        assert!(forked[0].msg.is_err());
     }
 
     #[test]

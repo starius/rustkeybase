@@ -77,8 +77,8 @@ use crate::msgpack::Value;
 use crate::rpc::Rpc;
 use crate::team::Team;
 use crate::user::UserSource;
-use crate::vault::{ChainTail, SecretString, Vault, VaultState};
-use std::collections::{BTreeMap, HashMap};
+use crate::vault::{ChainTail, NotifyLevel, SecretString, Vault, VaultState};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -120,6 +120,8 @@ pub struct ConvSummary {
     pub name: String,
     pub snippet: String,
     pub unread: bool,
+    /// Server-counted unread messages (the badge), 0 if unknown.
+    pub unread_count: u32,
     pub read_upto: u64,
     /// Last activity (ms).
     pub last_ts: i64,
@@ -158,6 +160,16 @@ pub struct ChatMessage {
     pub verification: Verification,
     /// emoji -> usernames.
     pub reactions: Vec<(String, Vec<String>)>,
+    /// The parent of a reply.
+    pub reply_to: Option<ReplyRef>,
+}
+
+/// The quoted parent of a reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyRef {
+    pub id: u64,
+    /// Sender and current text; `None` if the parent is deleted or could not be verified.
+    pub parent: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +179,14 @@ pub enum Event {
     NewMessage(String, ChatMessage),
     ConvUpdated(ConvSummary),
     Connection(ConnState),
+    /// The server's unread badge count of a conversation.
+    Unread(String, u32),
+    /// `username` (verified sigchain name of the claimed uid) started/stopped typing.
+    Typing {
+        conv: String,
+        username: String,
+        typing: bool,
+    },
 }
 
 fn client_err(m: impl std::fmt::Display) -> Error {
@@ -391,6 +411,11 @@ struct Online {
     users: Cache<User>,
     teams: Cache<Arc<Team>>,
     convs: Mutex<HashMap<Vec<u8>, Conversation>>,
+    /// Per conversation: hashes claimed by the messages verified so far (prev/replay checks
+    /// across pages and pushes).
+    index: Mutex<HashMap<Vec<u8>, chat::ThreadIndex>>,
+    /// Server badge counts per conversation.
+    unread: Mutex<HashMap<Vec<u8>, u32>>,
     events: broadcast::Sender<Event>,
     closed: watch::Sender<bool>,
 }
@@ -556,7 +581,12 @@ impl Online {
             .iter()
             .map(|b| chat::unbox(b, conv, &keys, &users))
             .collect();
-        chat::check_thread(&mut items);
+        self.index
+            .lock()
+            .unwrap()
+            .entry(conv.id.clone())
+            .or_default()
+            .check(&mut items);
         Ok(Unboxed { items, team, users })
     }
 
@@ -567,9 +597,96 @@ impl Online {
         Ok((conv, u))
     }
 
+    /// The thread from the newest message back to `oldest` (bounded), unboxed together.
+    async fn history_to(&self, conv: &Conversation, oldest: u64) -> Result<Unboxed> {
+        let rpc = self.rpc().await?;
+        let (mut boxed, mut next) = (Vec::new(), None);
+        for _ in 0..HISTORY_PAGES {
+            let (page, n) = chat::get_thread(&rpc, &conv.id, 100, next.as_deref()).await?;
+            let done = page.is_empty() || page.iter().filter_map(msg_id).any(|id| id <= oldest);
+            boxed.extend(page);
+            match n {
+                Some(n) if !done => next = Some(n),
+                _ => break,
+            }
+        }
+        let mut u = self.unbox(conv, &boxed).await?;
+        u.items.sort_by_key(|i| i.id);
+        Ok(u)
+    }
+
     async fn thread(&self, conv_id: &[u8]) -> Result<Vec<ChatMessage>> {
-        let (_, u) = self.recent(conv_id).await?;
-        Ok(u.render(&u.items))
+        let (conv, u) = self.recent(conv_id).await?;
+        self.shown(&conv, &u, &u.items).await
+    }
+
+    /// Messages older than `before`, oldest first, and whether there may be more.
+    async fn older(&self, conv_id: &[u8], before: u64) -> Result<(Vec<ChatMessage>, bool)> {
+        let conv = self.conversation(conv_id).await?;
+        let rpc = self.rpc().await?;
+        let (boxed, more) = chat::get_thread_before(&rpc, conv_id, THREAD_PAGE, before).await?;
+        let u = self.unbox(&conv, &boxed).await?;
+        Ok((self.shown(&conv, &u, &u.items).await?, more))
+    }
+
+    /// Render `items` and fill in the quoted parents of replies (fetched if not among them).
+    async fn shown(
+        &self,
+        conv: &Conversation,
+        u: &Unboxed,
+        items: &[Item],
+    ) -> Result<Vec<ChatMessage>> {
+        let shown = chat::render(items, Some(&u.team), &u.users);
+        let mut parents: HashMap<u64, Option<(String, String)>> = shown
+            .iter()
+            .filter_map(|m| Some((m.id, Some((m.sender.clone(), m.text.clone().ok()?)))))
+            .collect();
+        let missing: Vec<u64> = shown
+            .iter()
+            .filter_map(|m| m.reply_to)
+            .filter(|p| !parents.contains_key(p))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !missing.is_empty() {
+            // Best effort: a parent that cannot be fetched shows as unavailable. Not run through
+            // the thread index: these are out of sequence and only quoted.
+            if let Ok(boxed) = chat::get_messages(&self.rpc().await?, &conv.id, &missing).await {
+                let keys = chat::Keys::Team(&u.team);
+                let mut users = u.users.clone();
+                for uid in chat::sender_uids(&boxed) {
+                    if !users.contains_key(&uid)
+                        && let Ok(user) = self.user(&uid).await
+                    {
+                        users.insert(uid, user);
+                    }
+                }
+                let mut fetched: Vec<Item> = boxed
+                    .iter()
+                    .map(|b| chat::unbox(b, conv, &keys, &users))
+                    .collect();
+                chat::check_thread(&mut fetched);
+                for m in chat::render(&fetched, Some(&u.team), &users) {
+                    if let Ok(t) = m.text
+                        && !m.placeholder
+                    {
+                        parents.insert(m.id, Some((m.sender, t)));
+                    }
+                }
+            }
+        }
+        Ok(shown
+            .into_iter()
+            .map(|s| {
+                let reply = s.reply_to.map(|id| ReplyRef {
+                    id,
+                    parent: parents.get(&id).cloned().flatten(),
+                });
+                let mut m = to_chat_message(s);
+                m.reply_to = reply;
+                m
+            })
+            .collect())
     }
 
     /// One conversation's summary; failures and timeouts only set its `error`.
@@ -579,6 +696,13 @@ impl Online {
             name: conv.tlf_name_hint().to_string(),
             snippet: String::new(),
             unread: conv.unread(),
+            unread_count: self
+                .unread
+                .lock()
+                .unwrap()
+                .get(&conv.id)
+                .copied()
+                .unwrap_or(0),
             read_upto: conv.read_msgid,
             last_ts: conv.mtime,
             is_team: conv.members_type == chat::MEMBERS_TEAM,
@@ -660,12 +784,18 @@ impl Online {
 
     /// Send; on a server rejection (e.g. a stale key generation after a membership change)
     /// reload the team and retry once. The same outbox id makes the retry safe.
-    async fn send(&self, conv_id: &[u8], outbox_id: &[u8; 16], text: &str) -> Result<ChatMessage> {
-        match self.send_once(conv_id, outbox_id, text).await {
+    async fn send(
+        &self,
+        conv_id: &[u8],
+        outbox_id: &[u8; 16],
+        text: &str,
+        reply_to: Option<u64>,
+    ) -> Result<ChatMessage> {
+        match self.send_once(conv_id, outbox_id, text, reply_to).await {
             Err(Error::Api { .. }) => {
                 let conv = self.refresh_conversation(conv_id).await?;
                 self.teams.invalidate(&hex::encode(&conv.tlfid));
-                self.send_once(conv_id, outbox_id, text).await
+                self.send_once(conv_id, outbox_id, text, reply_to).await
             }
             r => r,
         }
@@ -676,32 +806,110 @@ impl Online {
         conv_id: &[u8],
         outbox_id: &[u8; 16],
         text: &str,
+        reply_to: Option<u64>,
     ) -> Result<ChatMessage> {
-        let (conv, u) = self.recent(conv_id).await?;
+        let (conv, mut u) = self.recent(conv_id).await?;
+        if let Some(p) = reply_to
+            && !u.items.iter().any(|i| i.id == p)
+        {
+            u = self.history_to(&conv, p).await?;
+        }
+        let parent = match reply_to {
+            Some(p) => Some((p, chat::target_sender(&u.items, p)?)),
+            None => None,
+        };
+        let draft = chat::Draft::text(text, parent.as_ref().map(|(p, uid)| (*p, uid.as_str())))?;
+        let item = self.post(&conv, &u, outbox_id, draft).await?;
+        let mut all = u.items.clone();
+        all.push(item.clone());
+        let mut shown = self.shown(&conv, &u, &all).await?;
+        shown.retain(|m| m.id == item.id);
+        shown
+            .pop()
+            .ok_or_else(|| client_err("the sent message cannot be shown"))
+    }
+
+    /// Box and post `draft` into `conv`; `u` holds the newest page (prev pointers).
+    async fn post(
+        &self,
+        conv: &Conversation,
+        u: &Unboxed,
+        outbox_id: &[u8],
+        draft: chat::Draft,
+    ) -> Result<Item> {
         let me = self.me();
         let cx = chat::SendCtx {
-            conv: &conv,
+            conv,
             team: Some(&u.team),
             me: &me.user,
             device_id: &self.device_id,
             signer: &self.paper.sig,
             users: &u.users,
         };
-        let body = chat::text_body(text);
         let rpc = self.rpc().await?;
-        let item = chat::send(
-            &rpc,
-            &self.api,
-            &cx,
-            &u.items,
-            outbox_id,
-            chat::MT_TEXT,
-            body,
-        )
-        .await?;
-        u.render(std::slice::from_ref(&item))
-            .pop()
-            .ok_or_else(|| client_err("the sent message cannot be shown"))
+        // Prev pointers come from the newest page only (Go's window), even when `u` reaches
+        // further back.
+        let newest: Vec<Item> = {
+            let mut v = u.items.clone();
+            v.sort_by_key(|i| std::cmp::Reverse(i.id));
+            v.truncate(THREAD_PAGE as usize);
+            v
+        };
+        chat::send(&rpc, &self.api, &cx, &newest, outbox_id, draft).await
+    }
+
+    /// Edit, delete or react to message `target`: build the draft from the verified thread
+    /// (reaching back to `target`), post it, and return the target's new state (the same
+    /// thing pushes deliver).
+    async fn supersede(
+        &self,
+        conv_id: &[u8],
+        target: u64,
+        make: impl FnOnce(&[Item], &str) -> Result<chat::Draft>,
+    ) -> Result<Vec<ChatMessage>> {
+        let conv = self.conversation(conv_id).await?;
+        let u = self.history_to(&conv, target).await?;
+        let draft = make(&u.items, &self.me().user.uid)?;
+        let outbox: [u8; 16] = crate::crypto::random_bytes();
+        let item = self.post(&conv, &u, &outbox, draft).await?;
+        let mut targets = vec![target];
+        // Removing a reaction deletes the reaction message, but changes its target.
+        if let Ok(m) = &item.msg
+            && let chat::Body::Delete { targets: t } = &m.body
+        {
+            for id in t {
+                if let Some(chat::Body::Reaction { target: r, .. }) = u
+                    .items
+                    .iter()
+                    .find(|i| i.id == *id)
+                    .and_then(|i| i.msg.as_ref().ok())
+                    .map(|m| &m.body)
+                {
+                    targets = vec![*r];
+                }
+            }
+        }
+        let boxed = chat::get_messages(&self.rpc().await?, &conv.id, &[item.id]).await?;
+        let pushed = boxed
+            .into_iter()
+            .next()
+            .ok_or_else(|| client_err("posted message not found"))?;
+        self.changed(&conv, &pushed, &targets).await
+    }
+
+    /// The usernames typing into a conversation are only shown, never trusted: resolve the
+    /// claimed uid through the verified user cache.
+    async fn on_typing(&self, conv_id: Vec<u8>, uid: String, typing: bool) -> Result<()> {
+        if uid == self.me().user.uid {
+            return Ok(());
+        }
+        let user = self.user(&uid).await?;
+        self.emit(Event::Typing {
+            conv: hex::encode(conv_id),
+            username: user.username,
+            typing,
+        });
+        Ok(())
     }
 
     /// A pushed activity of one conversation: emit the new message (or the messages it
@@ -718,7 +926,7 @@ impl Online {
                 Some(Ok(Body::Delete { targets })) => targets.clone(),
                 Some(Ok(Body::DeleteHistory { .. })) => vec![], // refetched on ConvUpdated
                 _ => {
-                    for m in u.render(&u.items) {
+                    for m in self.shown(&conv, &u, &u.items).await? {
                         self.emit(Event::NewMessage(id.clone(), m));
                     }
                     vec![]
@@ -745,32 +953,17 @@ impl Online {
         targets: &[u64],
     ) -> Result<Vec<ChatMessage>> {
         // Page back until the oldest target is included, so every supersede since then (edits,
-        // reactions, deletes) is applied, and the whole batch goes through one check_thread.
-        let rpc = self.rpc().await?;
+        // reactions, deletes) is applied, and the whole batch goes through one check.
         let oldest = targets.iter().copied().min().unwrap_or(0);
-        let msg_id = |b: &Value| {
-            crate::msgpack::get(b, "serverHeader")
-                .and_then(|h| crate::msgpack::get(h, "messageID"))
-                .and_then(Value::as_u64)
-        };
-        let (mut boxed, mut next) = (Vec::new(), None);
-        for _ in 0..HISTORY_PAGES {
-            let (page, n) = chat::get_thread(&rpc, &conv.id, 100, next.as_deref()).await?;
-            let done = page.is_empty() || page.iter().filter_map(msg_id).any(|id| id <= oldest);
-            boxed.extend(page);
-            match n {
-                Some(n) if !done => next = Some(n),
-                _ => break,
-            }
-        }
+        let mut all = self.history_to(conv, oldest).await?;
         if let Some(p) = msg_id(pushed)
-            && !boxed.iter().any(|b| msg_id(b) == Some(p))
+            && !all.items.iter().any(|i| i.id == p)
         {
-            boxed.push(pushed.clone());
+            let mut extra = self.unbox(conv, std::slice::from_ref(pushed)).await?;
+            all.items.append(&mut extra.items);
+            all.items.sort_by_key(|i| i.id);
         }
-        let mut all = self.unbox(conv, &boxed).await?;
-        all.items.sort_by_key(|i| i.id);
-        let shown = all.render(&all.items);
+        let shown = self.shown(conv, &all, &all.items).await?;
         Ok(targets
             .iter()
             .filter_map(|t| {
@@ -799,10 +992,17 @@ impl Online {
                     edited: false,
                     verification: Verification::Verified,
                     reactions: vec![],
+                    reply_to: None,
                 })
             })
             .collect())
     }
+}
+
+fn msg_id(b: &Value) -> Option<u64> {
+    crate::msgpack::get(b, "serverHeader")
+        .and_then(|h| crate::msgpack::get(h, "messageID"))
+        .and_then(Value::as_u64)
 }
 
 /// Forward connection events; pushes are handled by one worker per conversation (in order
@@ -829,6 +1029,25 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                 }
                 ConnEvent::Activity(Activity::TeamChanged { team_ids }) => {
                     o.team_changed(&team_ids);
+                    continue;
+                }
+                ConnEvent::Activity(Activity::Unread { conv_id, count }) => {
+                    o.unread.lock().unwrap().insert(conv_id.clone(), count);
+                    o.emit(Event::Unread(hex::encode(conv_id), count));
+                    continue;
+                }
+                ConnEvent::Activity(Activity::Typing {
+                    conv_id,
+                    uid,
+                    typing,
+                    ..
+                }) => {
+                    let o = o.clone();
+                    tasks.spawn(async move {
+                        let _ =
+                            tokio::time::timeout(CONV_TIMEOUT, o.on_typing(conv_id, uid, typing))
+                                .await;
+                    });
                     continue;
                 }
                 ConnEvent::Activity(Activity::NewMessage { conv_id, boxed }) => {
@@ -864,15 +1083,6 @@ struct Unboxed {
     users: HashMap<String, User>,
 }
 
-impl Unboxed {
-    fn render(&self, items: &[Item]) -> Vec<ChatMessage> {
-        chat::render(items, Some(&self.team), &self.users)
-            .into_iter()
-            .map(to_chat_message)
-            .collect()
-    }
-}
-
 fn to_chat_message(s: chat::Shown) -> ChatMessage {
     let mut warnings = s.warnings;
     let body = match s.text {
@@ -896,6 +1106,7 @@ fn to_chat_message(s: chat::Shown) -> ChatMessage {
             Verification::Warning(warnings.join("; "))
         },
         reactions: s.reactions.into_iter().collect(),
+        reply_to: None,
     }
 }
 
@@ -942,6 +1153,8 @@ async fn start(
         users: Cache::new(),
         teams: Cache::new(),
         convs: Default::default(),
+        index: Default::default(),
+        unread: Default::default(),
         events,
         closed: watch::channel(false).0,
     });
@@ -1197,6 +1410,15 @@ impl Client {
             })
             .await?;
             *o.convs.lock().unwrap() = convs.iter().map(|c| (c.id.clone(), c.clone())).collect();
+            // Badge counts are best effort: without them only the unread flag shows.
+            let session = o
+                .api
+                .session()
+                .ok_or_else(|| client_err("no session"))?
+                .clone();
+            if let Ok(counts) = chat::unread_counts(&o.rpc().await?, &session).await {
+                *o.unread.lock().unwrap() = counts;
+            }
             let mut tasks = tokio::task::JoinSet::new();
             for c in convs {
                 let o = o.clone();
@@ -1216,11 +1438,90 @@ impl Client {
         o.guard(timed("thread", o.thread(&id))).await
     }
 
-    /// Send a text. Calling again with the same `outbox_id` is a retry: it never posts twice.
-    pub async fn send(&self, conv: &str, outbox_id: [u8; 16], text: &str) -> Result<ChatMessage> {
+    /// Messages older than `before`, oldest first, and whether older ones may exist. They are
+    /// checked against everything verified in this conversation so far.
+    pub async fn older(&self, conv: &str, before: u64) -> Result<(Vec<ChatMessage>, bool)> {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
-        o.guard(timed("send", o.send(&id, &outbox_id, text))).await
+        o.guard(timed("older messages", o.older(&id, before))).await
+    }
+
+    /// Send a text, optionally as a reply to message `reply_to`. Calling again with the same
+    /// `outbox_id` is a retry: it never posts twice.
+    pub async fn send(
+        &self,
+        conv: &str,
+        outbox_id: [u8; 16],
+        text: &str,
+        reply_to: Option<u64>,
+    ) -> Result<ChatMessage> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let o = self.online().await?;
+        o.guard(timed("send", o.send(&id, &outbox_id, text, reply_to)))
+            .await
+    }
+
+    /// Replace the text of our message `target`. Returns its new state.
+    pub async fn edit(&self, conv: &str, target: u64, text: &str) -> Result<Vec<ChatMessage>> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let o = self.online().await?;
+        let make = |items: &[Item], me: &str| {
+            chat::check_editable(items, target, me)?;
+            Ok(chat::Draft::edit(target, text))
+        };
+        o.guard(timed("edit", o.supersede(&id, target, make))).await
+    }
+
+    /// Delete our message `target` with its edits and reactions.
+    pub async fn delete(&self, conv: &str, target: u64) -> Result<Vec<ChatMessage>> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let o = self.online().await?;
+        let make = |items: &[Item], me: &str| {
+            Ok(chat::Draft::delete(chat::delete_ids(items, target, me)?))
+        };
+        o.guard(timed("delete", o.supersede(&id, target, make)))
+            .await
+    }
+
+    /// Toggle our reaction `emoji` (a shortcode such as `:+1:`) on `target`: add it, or remove
+    /// it (delete our reaction message) if we already reacted with it, as Go does.
+    pub async fn react(&self, conv: &str, target: u64, emoji: &str) -> Result<Vec<ChatMessage>> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let o = self.online().await?;
+        let make = |items: &[Item], me: &str| match chat::own_reaction(items, target, emoji, me) {
+            Some(r) => Ok(chat::Draft::delete(vec![r])),
+            None => chat::Draft::reaction(target, emoji, &chat::target_sender(items, target)?),
+        };
+        o.guard(timed("reaction", o.supersede(&id, target, make)))
+            .await
+    }
+
+    /// Tell the conversation's members whether we are typing (best effort; throttle callers).
+    pub async fn typing(&self, conv: &str, typing: bool) -> Result<()> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let o = self.online().await?;
+        let uid = o.me().user.uid.clone();
+        o.guard(timed("typing", async {
+            chat::update_typing(&o.rpc().await?, &uid, &o.device_id, &id, typing).await
+        }))
+        .await
+    }
+
+    /// The notification privacy setting (requires an unlocked vault).
+    pub async fn notify_level(&self) -> Result<NotifyLevel> {
+        let (store, _, _) = self.current().await?;
+        Ok(store.read(|d| d.notify))
+    }
+
+    pub async fn set_notify_level(&self, level: NotifyLevel) -> Result<()> {
+        let (store, _, _) = self.current().await?;
+        store
+            .update(|d| {
+                let changed = d.notify != level;
+                d.notify = level;
+                Ok(changed)
+            })
+            .await
     }
 
     pub async fn mark_read(&self, conv: &str, upto: u64) -> Result<()> {

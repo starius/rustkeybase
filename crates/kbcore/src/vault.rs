@@ -66,6 +66,20 @@ pub struct VaultState {
     pub tails: BTreeMap<String, ChainTail>,
     /// Free-form last-seen hints (e.g. selected conversation).
     pub hints: BTreeMap<String, String>,
+    /// What desktop notifications may reveal (they leave the vault boundary).
+    pub notify: NotifyLevel,
+}
+
+/// Desktop notification privacy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotifyLevel {
+    /// Sender, conversation and message text.
+    Full,
+    /// Sender and conversation only.
+    #[default]
+    SenderOnly,
+    /// No notifications.
+    Off,
 }
 
 /// A string wiped from memory on drop and redacted in `Debug`.

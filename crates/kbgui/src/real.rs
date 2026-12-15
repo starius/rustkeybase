@@ -118,7 +118,7 @@ impl Backend for RealBackend {
     }
 
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String) -> BoxFuture<ChatMessage> {
-        self.with(move |c| async move { Ok(message(c.send(&conv.0, outbox_id.0, &text).await?)) })
+        self.with(move |c| async move { Ok(message(c.send(&conv.0, outbox_id.0, &text, None).await?)) })
     }
 
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()> {
@@ -128,14 +128,17 @@ impl Backend for RealBackend {
     fn events(&self) -> EventStream {
         let Ok(c) = &self.client else { return Box::pin(stream::empty()) };
         Box::pin(stream::unfold(c.subscribe(), |mut rx| async move {
-            let ev = match rx.recv().await {
-                Ok(kc::Event::NewMessage(id, m)) => Event::NewMessage(ConvId(id), message(m)),
-                Ok(kc::Event::ConvUpdated(s)) => Event::ConvUpdated(summary(s)),
-                Ok(kc::Event::Connection(s)) => Event::Connection(conn(s)),
-                Err(RecvError::Lagged(_)) => Event::Resync,
-                Err(RecvError::Closed) => return None,
-            };
-            Some((ev, rx))
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(kc::Event::NewMessage(id, m)) => Event::NewMessage(ConvId(id), message(m)),
+                    Ok(kc::Event::ConvUpdated(s)) => Event::ConvUpdated(summary(s)),
+                    Ok(kc::Event::Connection(s)) => Event::Connection(conn(s)),
+                    Ok(_) => continue,
+                    Err(RecvError::Lagged(_)) => Event::Resync,
+                    Err(RecvError::Closed) => return None,
+                };
+                return Some((ev, rx));
+            }
         }))
     }
 }

@@ -96,7 +96,7 @@ async fn run(
                 loop {
                     tokio::select! {
                         p = pushes.recv() => match p {
-                            Some(p) => if let Some(a) = chat::parse_push(&p) {
+                            Some(p) => for a in chat::parse_push_all(&p) {
                                 let _ = ev.send(ConnEvent::Activity(a));
                             },
                             None => break, // reader ended: connection is gone

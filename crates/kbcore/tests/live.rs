@@ -78,9 +78,12 @@ async fn client_facade() {
 
     let outbox: [u8; 16] = rand_bytes();
     let text = format!("façade live test {}", hex::encode(&outbox[..4]));
-    let sent = c.send(&conv.id, outbox, &text).await.unwrap();
+    let sent = c.send(&conv.id, outbox, &text, None).await.unwrap();
     assert_eq!(sent.body, MsgBody::Text(text.clone()));
-    assert_eq!(c.send(&conv.id, outbox, &text).await.unwrap().id, sent.id);
+    assert_eq!(
+        c.send(&conv.id, outbox, &text, None).await.unwrap().id,
+        sent.id
+    );
     c.mark_read(&conv.id, sent.id).await.unwrap();
 
     // Our own message comes back as a push.

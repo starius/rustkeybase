@@ -6,6 +6,11 @@
 //!   kbcli inbox                 list chat conversations (verified names)
 //!   kbcli read <conv> [n]       decrypt and verify the newest n messages (conv: id prefix or name)
 //!   kbcli send <conv> <text> [outbox hex]  send a text message (same outbox id = retry)
+//!   kbcli reply <conv> <id> <text>   reply to message <id>
+//!   kbcli edit <conv> <id> <text>    edit our message <id>
+//!   kbcli delete <conv> <id>         delete our message <id> (with its edits and reactions)
+//!   kbcli react <conv> <id> <:emoji:>  add our reaction, or remove it if already there
+//!   kbcli older <conv> <id> [n]      page of n messages older than <id>, checked against newer
 //!   kbcli mark-read <conv>      mark everything read
 //!   kbcli watch                 print pushed messages (reconnects on its own)
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
@@ -220,6 +225,63 @@ impl Chat {
 }
 
 impl Chat {
+    /// The newest messages back to (at least) message `oldest`, unboxed and checked together.
+    async fn history(
+        &mut self,
+        conv: &chat::Conversation,
+        oldest: u64,
+    ) -> Result<Vec<chat::Item>, String> {
+        let (mut boxed, mut next) = (Vec::new(), None);
+        for _ in 0..10 {
+            let (page, n) = chat::get_thread(&self.rpc, &conv.id, 100, next.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            let done = page.is_empty()
+                || page.iter().any(|b| {
+                    kbcore::msgpack::get(b, "serverHeader")
+                        .and_then(|h| kbcore::msgpack::get(h, "messageID"))
+                        .and_then(|v| v.as_u64())
+                        .is_some_and(|id| id <= oldest)
+                });
+            boxed.extend(page);
+            match n {
+                Some(n) if !done => next = Some(n),
+                _ => break,
+            }
+        }
+        self.unbox_all(conv, &boxed).await
+    }
+
+    /// Post `draft` (built from the verified history back to `target`) into `want`.
+    async fn post(
+        &mut self,
+        want: &str,
+        target: u64,
+        make: impl FnOnce(&[chat::Item], &str) -> kbcore::Result<chat::Draft>,
+    ) -> Result<(), String> {
+        let conv = self.find(want).await?;
+        let items = self.history(&conv, target).await?;
+        let draft = make(&items, &self.li.user.uid).map_err(|e| e.to_string())?;
+        let mut newest = items.clone();
+        newest.sort_by_key(|i| std::cmp::Reverse(i.id));
+        newest.truncate(50);
+        let outbox = kbcore::crypto::random_bytes::<16>();
+        let cx = chat::SendCtx {
+            conv: &conv,
+            team: self.teams.get(&hex::encode(&conv.tlfid)),
+            me: &self.li.user,
+            device_id: &self.li.device_id,
+            signer: &self.li.paper.sig,
+            users: &self.users,
+        };
+        let item = chat::send(&self.rpc, &self.li.api, &cx, &newest, &outbox, draft)
+            .await
+            .map_err(|e| e.to_string())?;
+        let typ = item.msg.as_ref().map(|m| m.typ).unwrap_or(0);
+        println!("posted message #{} (type {typ})", item.id);
+        Ok(())
+    }
+
     async fn find(&mut self, want: &str) -> Result<chat::Conversation, String> {
         let convs = chat::get_inbox(&self.rpc, &[])
             .await
@@ -333,9 +395,19 @@ async fn run(args: &[String]) -> Result<(), String> {
         Some("inbox") => {
             let mut c = Chat::connect().await?;
             let convs = chat::get_inbox(&c.rpc, &[]).await.map_err(|e| e.to_string())?;
+            let session = c.li.api.session().ok_or("no session")?.clone();
+            let counts = chat::unread_counts(&c.rpc, &session).await;
+            if let Err(e) = &counts {
+                eprintln!("(no badge counts: {e})");
+            }
+            let counts = counts.unwrap_or_default();
             for conv in &convs {
                 let name = c.name(conv).await;
-                let unread = if conv.unread() { " *unread*" } else { "" };
+                let unread = match counts.get(&conv.id) {
+                    Some(n) if *n > 0 => format!(" *{n} unread*"),
+                    _ if conv.unread() => " *unread*".into(),
+                    _ => String::new(),
+                };
                 println!("{}  {name}  (max msg {}){unread}", &conv.id_hex()[..16], conv.max_msgid);
             }
             Ok(())
@@ -351,7 +423,12 @@ async fn run(args: &[String]) -> Result<(), String> {
             let items = c.unbox_all(&conv, &boxed).await?;
             let team = c.teams.get(&hex::encode(&conv.tlfid));
             for m in chat::render(&items, team, &c.users) {
-                let edited = if m.edited { " (edited)" } else { "" };
+                let edited = match (m.edited, m.reply_to) {
+                    (true, Some(p)) => format!(" (edited, reply to #{p})"),
+                    (true, None) => " (edited)".into(),
+                    (false, Some(p)) => format!(" (reply to #{p})"),
+                    (false, None) => String::new(),
+                };
                 let text = m.text.unwrap_or_else(|e| format!("<unable to decrypt: {e}>"));
                 println!("#{:<4} {} {} [{}]: {text}{edited}", m.id, fmt_time(m.ctime), m.sender, m.device);
                 for (emoji, who) in &m.reactions {
@@ -384,10 +461,59 @@ async fn run(args: &[String]) -> Result<(), String> {
                 signer: &c.li.paper.sig,
                 users: &c.users,
             };
-            let item = chat::send(&c.rpc, &c.li.api, &cx, &recent, &outbox, chat::MT_TEXT, chat::text_body(text))
+            let draft = chat::Draft::text(text, None).map_err(|e| e.to_string())?;
+            let item = chat::send(&c.rpc, &c.li.api, &cx, &recent, &outbox, draft)
                 .await
                 .map_err(|e| e.to_string())?;
             println!("sent message #{} (outbox id {})", item.id, hex::encode(&outbox));
+            Ok(())
+        }
+        Some(cmd @ ("reply" | "edit" | "delete" | "react")) => {
+            let usage = "usage: kbcli reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:>";
+            let (Some(want), Some(target)) = (args.get(1), args.get(2).and_then(|i| i.parse::<u64>().ok())) else {
+                return Err(usage.into());
+            };
+            let arg = args.get(3).cloned();
+            if cmd != "delete" && arg.is_none() {
+                return Err(usage.into());
+            }
+            let arg = arg.unwrap_or_default();
+            let mut c = Chat::connect().await?;
+            c.post(want, target, |items, me| match cmd {
+                "reply" => chat::Draft::text(&arg, Some((target, &chat::target_sender(items, target)?))),
+                "edit" => {
+                    chat::check_editable(items, target, me)?;
+                    Ok(chat::Draft::edit(target, &arg))
+                }
+                "delete" => Ok(chat::Draft::delete(chat::delete_ids(items, target, me)?)),
+                _ => match chat::own_reaction(items, target, &arg, me) {
+                    Some(r) => Ok(chat::Draft::delete(vec![r])),
+                    None => chat::Draft::reaction(target, &arg, &chat::target_sender(items, target)?),
+                },
+            })
+            .await
+        }
+        Some("older") => {
+            // The newest page and an older page share one thread index (cross-page checks).
+            let (Some(want), Some(before)) = (args.get(1), args.get(2).and_then(|i| i.parse::<u64>().ok())) else {
+                return Err("usage: kbcli older <conv> <before id> [n]".into());
+            };
+            let num: u32 = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(20);
+            let mut c = Chat::connect().await?;
+            let conv = c.find(want).await?;
+            let (newest, _) = chat::get_thread(&c.rpc, &conv.id, 50, None).await.map_err(|e| e.to_string())?;
+            let (older, more) = chat::get_thread_before(&c.rpc, &conv.id, num, before).await.map_err(|e| e.to_string())?;
+            let mut index = chat::ThreadIndex::default();
+            let mut a = c.unbox_all(&conv, &newest).await?;
+            index.check(&mut a);
+            let mut b = c.unbox_all(&conv, &older).await?;
+            index.check(&mut b);
+            let team = c.teams.get(&hex::encode(&conv.tlfid));
+            for m in chat::render(&b, team, &c.users) {
+                let text = m.text.unwrap_or_else(|e| format!("<unable to decrypt: {e}>"));
+                println!("#{:<4} {} {}: {text}", m.id, fmt_time(m.ctime), m.sender);
+            }
+            println!("({} messages older than #{before}; more: {more})", b.len());
             Ok(())
         }
         Some("mark-read") => {
@@ -412,6 +538,12 @@ async fn run(args: &[String]) -> Result<(), String> {
                     }
                     kbcore::conn::ConnEvent::Activity(chat::Activity::TeamChanged { team_ids }) => {
                         println!("[team change: {team_ids:?}]");
+                    }
+                    kbcore::conn::ConnEvent::Activity(chat::Activity::Unread { conv_id, count }) => {
+                        println!("[unread {count} in {}]", &hex::encode(&conv_id)[..16]);
+                    }
+                    kbcore::conn::ConnEvent::Activity(chat::Activity::Typing { conv_id, uid, typing, .. }) => {
+                        println!("[typing={typing} uid {uid} in {}]", &hex::encode(&conv_id)[..16]);
                     }
                     kbcore::conn::ConnEvent::Activity(chat::Activity::NewMessage { conv_id, boxed }) => {
                         if !convs.contains_key(&conv_id) {
@@ -446,7 +578,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send <conv> <text> | watch | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send <conv> <text> | reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:> | older <conv> <id> [n] | watch | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }
