@@ -167,3 +167,49 @@ async fn client_watch_updates() {
     c.logout().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// An interrupted provisioning (device keys saved as pending, never posted) is finished on the
+/// next start: the pending device is posted with the stored paper key, then the phrase is
+/// dropped. Creates a device named KB_RESUME_DEVICE: revoke it afterwards.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn resume_pending_provisioning() {
+    use kbcore::client::Client;
+    use kbcore::vault::{SecretString, StoredDevice, Vault, VaultState};
+    let (Ok(user), Ok(phrase), Ok(name)) = (
+        std::env::var("KB_USER"),
+        std::env::var("KB_PAPERKEY"),
+        std::env::var("KB_RESUME_DEVICE"),
+    ) else {
+        eprintln!("KB_USER/KB_PAPERKEY/KB_RESUME_DEVICE not set, skipping");
+        return;
+    };
+    let li = kbcore::client::login_paper_key(&user, &phrase)
+        .await
+        .unwrap();
+    let dev = kbcore::provision::NewDevice::generate(&name);
+    let dir = std::env::temp_dir().join(format!("kbcore-resume-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vault.bin");
+    let state = VaultState {
+        username: li.user.username.clone(),
+        uid: li.user.uid.clone(),
+        device_id: li.device_id.clone(),
+        paper_phrase: SecretString::new(phrase.clone()),
+        device: Some(StoredDevice::new(&dev.id, &dev.name, &dev.keys)),
+        ..Default::default()
+    };
+    Vault::create(&path, "correct horse", &state).unwrap();
+    let c = Client::new(path.clone());
+    c.unlock("correct horse").await.unwrap().unwrap();
+    let d = c.device().await.unwrap();
+    assert!(d.pending);
+    assert!(!c.inbox().await.unwrap().is_empty());
+    let d = c.device().await.unwrap();
+    assert!(!d.pending && !d.paper_only && d.name == name);
+    c.lock().await;
+    let (_, st) = Vault::open(&path, "correct horse").unwrap();
+    assert!(st.paper_phrase.expose().is_empty());
+    assert_eq!(st.device_id, dev.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
