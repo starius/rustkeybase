@@ -420,6 +420,35 @@ impl Online {
             PendingAction::Resend(payload) => payload,
         };
         let payload: Json = serde_json::from_str(&payload)?;
+        // Never re-send boxes to keys that are no longer the recipients' current ones (a
+        // revoked PUK would get the team key even if the server refused the post).
+        let stored = teamops::stored_box_recipients(&payload)?;
+        if !stored.is_empty() {
+            let loads = futures_util::future::join_all(stored.keys().map(|u| self.fresh_uid(u)));
+            let users: HashMap<String, User> = loads
+                .await
+                .into_iter()
+                .flatten()
+                .map(|u| (u.uid.clone(), u))
+                .collect();
+            let intent = pending
+                .as_ref()
+                .and_then(|p| p.intent.clone())
+                .unwrap_or_default();
+            let uvs: BTreeSet<String> = t
+                .members
+                .keys()
+                .cloned()
+                .chain(intent.into_keys())
+                .collect();
+            if !teamops::stored_boxes_current(&stored, &users, &uvs) {
+                return Err(Error::Team(format!(
+                    "an earlier change to {} is unconfirmed and a recipient's keys changed since; \
+                     not re-sending it. Use Retry change to rebuild it with fresh keys",
+                    t.name
+                )));
+            }
+        }
         let sent = teamops::repost(&self.api, &payload).await;
         // Whatever the answer, only the chain tells what became of the link.
         self.teams.invalidate(&t.id);

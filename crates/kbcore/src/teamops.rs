@@ -11,7 +11,7 @@
 
 use crate::api::{Api, Auth, SC_OK};
 use crate::crypto::{
-    DhKey, SigningKey, b64_encode, random_bytes, secretbox_seal, sha256, team_derive,
+    DhKey, SigningKey, b64_decode, b64_encode, random_bytes, secretbox_seal, sha256, team_derive,
 };
 use crate::error::{Error, Result};
 use crate::impteam::{ADMIN_FRESHNESS, Signer};
@@ -810,6 +810,48 @@ async fn post_link(
     }
 }
 
+/// The key box recipients of a recorded post: uid -> the PUK seqno its box is sealed to.
+pub fn stored_box_recipients(payload: &Json) -> Result<BTreeMap<String, u64>> {
+    let mut out = BTreeMap::new();
+    let Some(boxes) = payload["per_team_key"]["boxes"].as_object() else {
+        return Ok(out);
+    };
+    for (uid, b) in boxes {
+        let raw = b64_decode(b.as_str().ok_or_else(|| team_err("bad stored box"))?)?;
+        let v = msgpack::decode(&raw)?;
+        let seqno = match &v {
+            Value::Array(a) if a.len() == 4 => a[1].as_u64(),
+            _ => None,
+        }
+        .ok_or_else(|| team_err("bad stored box"))?;
+        out.insert(uid.clone(), seqno);
+    }
+    Ok(out)
+}
+
+/// Are the boxes of a recorded post still sealed to each recipient's current verified PUK?
+/// `users` holds fresh, Merkle-anchored loads; `uvs` the user versions the post concerns (team
+/// members and the change's own). A recipient without a matching load, user version or PUK
+/// means no.
+pub fn stored_boxes_current(
+    stored: &BTreeMap<String, u64>,
+    users: &HashMap<String, User>,
+    uvs: &BTreeSet<String>,
+) -> bool {
+    stored.iter().all(|(uid, seqno)| {
+        let Some(u) = users.get(uid) else {
+            return false;
+        };
+        let Some(uv) = uvs
+            .iter()
+            .find(|uv| uv.split('%').next() == Some(uid.as_str()))
+        else {
+            return false;
+        };
+        box_recipient(u, uv).is_ok_and(|p| p.seqno == *seqno)
+    })
+}
+
 /// Post a (possibly earlier recorded) `sig/multi` body. A rejection
 /// ([`crate::provision::is_rejection`]) means nothing was done; any other error is ambiguous.
 pub async fn repost(api: &Api, payload: &Json) -> Result<()> {
@@ -1361,5 +1403,46 @@ mod tests {
         let t2 = load(&served, &id, &a, &[&a, &b]);
         assert_eq!(built.link.seqno, 2);
         assert_eq!(t2.links[1], built.link.link_id);
+    }
+
+    #[test]
+    fn stored_boxes_are_checked_against_current_puks() {
+        let a = fixture("alice", 10);
+        let b = fixture("bob", 20);
+        let (id, payload) = build_root_team(&signer(&a), &root(), "acme", 1_800_000_100).unwrap();
+        let mut served = Served {
+            chain: vec![],
+            posts: vec![],
+        };
+        served.push(&payload, &a.user);
+        let t = load(&served, &id, &a, &[&a, &b]);
+        let all = users(&[&a, &b]);
+        let p = Prepared {
+            users: &all,
+            lease: None,
+        };
+        let change = Change {
+            set: [(uv(&b), Role::Writer)].into(),
+        };
+        let built = build_change(&signer(&a), &t, &root(), 1_800_000_200, &change, &p).unwrap();
+        let stored = stored_box_recipients(&built.payload).unwrap();
+        assert_eq!(stored.keys().collect::<Vec<_>>(), vec![&b.user.uid]);
+        let uvs: BTreeSet<String> = [uv(&a), uv(&b)].into();
+        assert!(stored_boxes_current(&stored, &all, &uvs));
+        // A newer PUK (or a reset, or a missing load) makes the stored boxes stale.
+        let mut moved = stored.clone();
+        *moved.get_mut(&b.user.uid).unwrap() += 1;
+        assert!(!stored_boxes_current(&moved, &all, &uvs));
+        let mut reset = all.clone();
+        reset.get_mut(&b.user.uid).unwrap().subchain_start += 1;
+        assert!(!stored_boxes_current(&stored, &reset, &uvs));
+        let only_a = users(&[&a]);
+        assert!(!stored_boxes_current(&stored, &only_a, &uvs));
+        // No boxes (role change, leave): nothing to check.
+        assert!(
+            stored_box_recipients(&json!({"sigs": []}))
+                .unwrap()
+                .is_empty()
+        );
     }
 }
