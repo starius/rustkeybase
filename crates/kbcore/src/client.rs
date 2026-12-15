@@ -761,6 +761,7 @@ use crate::user::LinkId;
 
 mod audits;
 mod ephemeral;
+mod rotate;
 pub use audits::TeamAudits;
 pub use ephemeral::PAPER_ONLY as EXPLODING_PAPER_ONLY;
 
@@ -792,6 +793,8 @@ struct Online {
     subteam_ids: Mutex<HashMap<String, String>>,
     /// Background team audits.
     auditor: audits::Auditor,
+    /// Key rotation requests (CLKR), handled one at a time.
+    rotations: std::sync::OnceLock<mpsc::UnboundedSender<rotate::Job>>,
     /// Team ids of KBFS TLFs (`team/id`; server data, checked against the loaded team's chain).
     tlf_teams: Mutex<HashMap<Vec<u8>, String>>,
     /// Per conversation: hashes claimed by the messages verified so far (prev/replay checks
@@ -1898,7 +1901,14 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
             let Some(o) = weak.upgrade() else { return };
             let (conv_id, boxed) = match ev {
                 ConnEvent::State(s) => {
+                    if s == ConnState::Connected {
+                        o.queue_rotation(rotate::Job::Sync);
+                    }
                     o.emit(Event::Connection(s));
+                    continue;
+                }
+                ConnEvent::Activity(Activity::RotateRequest(item)) => {
+                    o.queue_rotation(rotate::Job::Item(item));
                     continue;
                 }
                 ConnEvent::Activity(Activity::TeamChanged { team_ids }) => {
@@ -2327,6 +2337,7 @@ async fn open_session(
         tlf_teams: Default::default(),
         subteam_ids: Default::default(),
         auditor: Default::default(),
+        rotations: Default::default(),
         team_locks: Default::default(),
         bot_commands: Default::default(),
         teambot_keys: Default::default(),
@@ -2342,6 +2353,7 @@ async fn open_session(
     spawn_dispatcher(&o, rx);
     ephemeral::spawn_ephemeral(&o);
     audits::spawn_auditor(&o);
+    rotate::spawn_rotator(&o);
     Ok(o)
 }
 

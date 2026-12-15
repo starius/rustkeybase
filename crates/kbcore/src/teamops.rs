@@ -33,6 +33,7 @@ const SIG_EXPIRE_IN: i64 = 16 * 365 * 24 * 3600;
 /// Outer link types (`SigchainV2Type*`).
 pub(crate) const LINK_TYPE_TEAM_ROOT: i64 = 33;
 const LINK_TYPE_CHANGE_MEMBERSHIP: i64 = 35;
+const LINK_TYPE_ROTATE_KEY: i64 = 36;
 const LINK_TYPE_LEAVE: i64 = 37;
 /// `SharedTeamKeyBoxVersion1`.
 const BOX_VERSION: u64 = 1;
@@ -718,6 +719,80 @@ pub fn build_change(
     })
 }
 
+/// Build a visible key rotation (`team.rotate_key`, Go's `Team.rotate` with
+/// `RotationType_VISIBLE`): a new generation, the previous seed sealed under it, boxed for
+/// every current member except restricted bots plus a subteam's implicit admins
+/// (`rotateBoxes`), from fresh loads in `p`. Writers and up may rotate (`chain.go`); an admin
+/// (explicit or implicit) names their admin location.
+pub fn build_rotate(s: &Signer, t: &Team, root: &Root, ctime: i64, p: &Prepared) -> Result<Built> {
+    let my_uv = format!("{}%{}", s.me.uid, s.me.subchain_start);
+    let admin = admin_location(t, &my_uv);
+    if admin.is_none() && t.role(&my_uv) < Role::Writer {
+        return Err(team_err(format!(
+            "only writers and up may rotate the key of {}",
+            t.name
+        )));
+    }
+    if t.public {
+        return Err(team_err("rotating a public team's key is not supported"));
+    }
+    let mut section = json!({"id": t.id});
+    if t.implicit {
+        section["is_implicit"] = Json::from(true);
+    }
+    if let Some((team, seqno)) = admin {
+        section["admin"] = json!({"seq_type": SEQTYPE_SEMIPRIVATE, "seqno": seqno, "team_id": team});
+    }
+    let ratchet = make_ratchet(t);
+    if let Some((r, _)) = &ratchet {
+        section["ratchets"] = json!([r]);
+    }
+    let generation = t.latest_generation();
+    let current = t
+        .seed(generation)
+        .ok_or_else(|| team_err("the team's keys are not open"))?;
+    let mut recipients: BTreeMap<String, PukPublic> = t
+        .box_recipients(&BTreeSet::new(), p.users)?
+        .into_iter()
+        .map(|(uv, k)| (uv.split('%').next().unwrap_or(&uv).to_string(), k))
+        .collect();
+    for uv in implicit_admin_uvs(t) {
+        let uid = uv.split('%').next().unwrap_or(&uv).to_string();
+        let u = p
+            .users
+            .get(&uid)
+            .ok_or_else(|| team_err(format!("recipient {uv} not loaded")))?;
+        recipients.insert(uid, box_recipient(u, &uv)?.clone());
+    }
+    let key = NewKey::generate(generation + 1);
+    let boxes = seal_boxes(s.dh, &key.seed, key.generation, &recipients, Some(current))?;
+    section["per_team_key"] = key.section();
+    section["box_summary_hash"] = Json::from(boxes.summary_hash.clone());
+    let link = link_json(
+        s,
+        root,
+        ctime,
+        "team.rotate_key",
+        t.links.len() as u64 + 1,
+        t.links.last(),
+        section,
+    )?;
+    let signed = sign_link(s, link, Some(&key.sig), LINK_TYPE_ROTATE_KEY)?;
+    let (enc, sig) = (key.enc.kid().to_hex(), key.sig.kid().to_hex());
+    let item = sig_item(s, "team.rotate_key", &t.id, &signed, Some((&enc, &sig)), 0);
+    let mut payload = json!({"sigs": [item], "per_team_key": boxes.json});
+    if let Some((_, keys)) = ratchet {
+        payload["ratchet_blinding_keys"] = Json::from(keys);
+    }
+    Ok(Built {
+        payload,
+        link: Posted {
+            seqno: t.links.len() as u64 + 1,
+            link_id: signed.link_id,
+        },
+    })
+}
+
 /// Build the `team.leave` post (`Team.Leave`): no keys change (the server has someone rotate
 /// later), only the ratchet.
 pub fn build_leave(s: &Signer, t: &Team, root: &Root, ctime: i64) -> Result<Built> {
@@ -782,6 +857,8 @@ pub enum Intent {
     /// Membership change: user version -> new role (`role_key`, `none` removes).
     Change(BTreeMap<String, String>),
     Leave,
+    /// A key rotation (no membership change).
+    Rotate,
 }
 
 impl Intent {
@@ -797,7 +874,7 @@ impl Intent {
     /// The membership change this intent describes (`None` for a leave).
     pub fn change(&self) -> Result<Option<Change>> {
         match self {
-            Intent::Leave => Ok(None),
+            Intent::Leave | Intent::Rotate => Ok(None),
             Intent::Change(m) => Ok(Some(Change {
                 set: m
                     .iter()
@@ -1010,6 +1087,39 @@ pub async fn change(
         cancel_lease(api, id).await;
     }
     r
+}
+
+/// Rotate the key of the freshly loaded team `t` (see [`build_rotate`]): every recipient is
+/// loaded fresh (Merkle-anchored, pinned, current incarnation) right before boxing.
+pub async fn rotate(
+    api: &Api,
+    merkle: &Merkle,
+    s: &Signer<'_>,
+    t: &Team,
+    loader: &impl Loader,
+) -> Result<Posted> {
+    let uids: BTreeSet<String> = t
+        .members
+        .iter()
+        .filter(|(_, r)| **r >= Role::Bot)
+        .map(|(uv, _)| uv.split('%').next().unwrap_or(uv).to_string())
+        .chain(
+            implicit_admin_uvs(t)
+                .iter()
+                .map(|uv| uv.split('%').next().unwrap_or(uv).to_string()),
+        )
+        .collect();
+    merkle.expire();
+    let loaded =
+        futures_util::future::try_join_all(uids.iter().map(|u| loader.fresh_uid(u))).await?;
+    let users: HashMap<String, User> = loaded.into_iter().map(|u| (u.uid.clone(), u)).collect();
+    let root = merkle.root(api, ADMIN_FRESHNESS).await?;
+    let p = Prepared {
+        users: &users,
+        lease: None,
+    };
+    let built = build_rotate(s, t, &root, now(), &p)?;
+    post_link(api, loader, &t.id, built, Intent::Rotate).await
 }
 
 /// Post a `team.leave` for us (after the caller demoted us to writer if we were an admin).
@@ -1372,6 +1482,60 @@ mod tests {
         let t = load(&served, &id, &a, &all);
         assert_eq!(t.role(&uv(&b)), Role::None);
         assert_eq!(t.members.len(), 1);
+    }
+
+    #[test]
+    fn rotations_by_writers_verify() {
+        let a = fixture("alice", 10);
+        let b = fixture("bob", 20);
+        let c = fixture("carol", 30);
+        let all = [&a, &b, &c];
+        let (id, payload) = build_root_team(&signer(&a), &root(), "acme", 1_800_000_100).unwrap();
+        let mut served = Served {
+            chain: vec![],
+            posts: vec![],
+        };
+        served.push(&payload, &a.user);
+        let t = load(&served, &id, &a, &all);
+        let change = Change {
+            set: [(uv(&b), Role::Writer), (uv(&c), Role::Reader)].into(),
+        };
+        let p = Prepared {
+            users: &users(&all),
+            lease: None,
+        };
+        served.push(
+            &build_change(&signer(&a), &t, &root(), 2, &change, &p)
+                .unwrap()
+                .payload,
+            &a.user,
+        );
+        // A reader may not rotate; a writer may (no admin section), boxed for everyone.
+        let t = load(&served, &id, &c, &all);
+        assert!(build_rotate(&signer(&c), &t, &root(), 3, &p).is_err());
+        let t = load(&served, &id, &b, &all);
+        let post = build_rotate(&signer(&b), &t, &root(), 3, &p).unwrap().payload;
+        let inner = post["sigs"][0]["sig_inner"].as_str().unwrap();
+        assert!(inner.contains("team.rotate_key") && !inner.contains("\"admin\""), "{inner}");
+        assert!(post["sigs"][0]["public_keys"].is_object());
+        let boxed: BTreeSet<&String> = post["per_team_key"]["boxes"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(boxed.len(), 3);
+        served.push(&post, &b.user);
+        for who in all {
+            let t = load(&served, &id, who, &all);
+            assert_eq!(t.latest_generation(), 2);
+            assert!(t.chat_key(1).is_ok() && t.chat_key(2).is_ok());
+        }
+        // The owner's rotation names their admin location.
+        let t = load(&served, &id, &a, &all);
+        let post = build_rotate(&signer(&a), &t, &root(), 4, &p).unwrap().payload;
+        assert!(post["sigs"][0]["sig_inner"].as_str().unwrap().contains("\"admin\""));
+        served.push(&post, &a.user);
+        assert_eq!(load(&served, &id, &c, &all).latest_generation(), 3);
     }
 
     #[test]

@@ -164,8 +164,9 @@ impl Online {
             payload: serde_json::to_string(payload)?,
             intent: match intent {
                 teamops::Intent::Change(m) => Some(m.clone()),
-                teamops::Intent::Leave => None,
+                teamops::Intent::Leave | teamops::Intent::Rotate => None,
             },
+            rotate: *intent == teamops::Intent::Rotate,
             retries: vec![],
         };
         let id = team_id.to_string();
@@ -199,6 +200,9 @@ impl Online {
         let me = self.me();
         let r = Retrying(self);
         match p.intent {
+            None if p.rotate => {
+                teamops::rotate(&self.api, &self.merkle, &self.signer(&me), &t, &r).await?;
+            }
             Some(m) => {
                 let change = teamops::Intent::Change(m)
                     .change()?
@@ -323,6 +327,31 @@ impl Online {
                 })
                 .collect(),
         })
+    }
+
+    /// Rotate team `id`'s key (Go's `Team.Rotate`, visible), under the team's write lock, from
+    /// a fresh load. With `if_generation`, only if the team is still at most at that generation
+    /// (a CLKR request for a generation already rotated past is done). Returns whether a
+    /// rotation was posted (and confirmed by a reload).
+    pub(super) async fn rotate_team(&self, id: &str, if_generation: Option<u32>) -> Result<bool> {
+        let lock = self.team_lock(id);
+        let _fence = lock.write().await;
+        let _keys = self.publish_fence().await?;
+        let _ = self.refresh_me().await;
+        self.invalidate_team(id);
+        self.merkle.expire();
+        let t = self.team(id).await?;
+        let t = self.settle_pending(t).await?;
+        if if_generation.is_some_and(|g| t.latest_generation() > g) {
+            return Ok(false);
+        }
+        let me = self.me();
+        teamops::rotate(&self.api, &self.merkle, &self.signer(&me), &t, self).await?;
+        self.invalidate_team(id);
+        self.merkle.expire();
+        let t = self.load_created_team(id).await?;
+        self.store.update(|d| pin_team(d, &t)).await?;
+        Ok(true)
     }
 
     /// The member's user version in `t` by verified username.
@@ -454,6 +483,7 @@ impl Online {
                 .keys()
                 .cloned()
                 .chain(intent.into_keys())
+                .chain(teamops::implicit_admin_uvs(&t))
                 .collect();
             if !teamops::stored_boxes_current(&stored, &users, &uvs) {
                 return Err(Error::Team(format!(
@@ -869,6 +899,16 @@ impl Client {
     pub async fn team_info(&self, name: &str) -> Result<TeamInfo> {
         self.team_op("team", async |o| o.team_info(name).await)
             .await
+    }
+
+    /// Rotate a team's key now (a visible `team.rotate_key`; writers and up), as the official
+    /// client does for a key rotation request or a failed box audit.
+    pub async fn rotate_team_key(&self, name: &str) -> Result<()> {
+        self.team_op("rotate", async |o| {
+            let t = o.named_team(name, true).await?;
+            o.rotate_team(&t.id, None).await.map(drop)
+        })
+        .await
     }
 
     /// Run the team's audits now (as the background auditor would, if due; with `force`, a

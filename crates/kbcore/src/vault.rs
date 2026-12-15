@@ -69,6 +69,9 @@ pub struct PendingLink {
     /// What the change does (`uv -> role`; `None` for a leave), to rebuild it on "Retry".
     #[serde(default)]
     pub intent: Option<BTreeMap<String, String>>,
+    /// The link is a key rotation (`intent` is `None`).
+    #[serde(default)]
+    pub rotate: bool,
     /// Rebuilt attempts at the same seqno (after the original's re-send was refused): any of
     /// them, or the original, may be the one the chain holds.
     #[serde(default)]

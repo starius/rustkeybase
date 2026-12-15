@@ -139,7 +139,18 @@ impl Online {
         // Box audits need our keys in the team: not for teams seen only as an ancestor.
         if !t.subteam_reader && (force || state.boxes.due(now)) {
             let fresh = Fresh(self);
-            let r = audit::box_audit(&self.api, &self.merkle, t, &my_uv, &fresh).await;
+            let mut r = audit::box_audit(&self.api, &self.merkle, t, &my_uv, &fresh).await;
+            // A retry that fails again rotates the team's key and audits once more (Go's
+            // `boxAuditTeamLocked`: `attemptLocked(rotateBeforeAudit)`), so a member's old
+            // per-user key (e.g. a revoked device's) stops reaching the team's key.
+            let failing = !matches!(r, Ok(BoxResult::Verified | BoxResult::NotAttempted(_)));
+            if failing
+                && state.boxes.failed_attempts > 0
+                && matches!(self.rotate_team(&t.id, None).await, Ok(true))
+                && let Ok(t2) = self.team(&t.id).await
+            {
+                r = audit::box_audit(&self.api, &self.merkle, &t2, &my_uv, &fresh).await;
+            }
             let b = &mut next.boxes;
             b.last_attempt = now;
             match r {

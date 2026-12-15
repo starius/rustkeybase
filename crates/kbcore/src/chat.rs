@@ -57,6 +57,96 @@ fn chat_err(m: impl std::fmt::Display) -> Error {
 }
 
 // ---------------------------------------------------------------------------------------------
+/// Gregor category of key rotation requests (`team.clkr`).
+pub const CLKR_CATEGORY: &str = "team.clkr";
+
+/// A gregor state item (server data).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GregorItem {
+    pub msg_id: Vec<u8>,
+    pub category: String,
+    pub body: Vec<u8>,
+}
+
+/// A `team.clkr` body (`TeamCLKRMsg`, JSON): the team and the generation to rotate past.
+pub fn parse_clkr(body: &[u8]) -> Option<(String, u32)> {
+    let j: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let id = j["team_id"].as_str()?.to_lowercase();
+    if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let g = u32::try_from(j["generation"].as_u64()?).ok()?;
+    Some((id, g))
+}
+
+/// The user's gregor items in categories starting with `prefix`
+/// (`gregor.1.incoming.stateByCategoryPrefix`).
+pub async fn gregor_state(
+    rpc: &Rpc,
+    uid: &str,
+    device_id: &str,
+    prefix: &str,
+) -> Result<Vec<GregorItem>> {
+    let arg = msgpack::map([
+        ("uid", msgpack::bin(hex::decode(uid).map_err(chat_err)?)),
+        (
+            "deviceid",
+            msgpack::bin(hex::decode(device_id).map_err(chat_err)?),
+        ),
+        (
+            "timeOrOffset",
+            msgpack::map([("time", Value::from(0)), ("offset", Value::from(0))]),
+        ),
+        ("categoryPrefix", Value::from(prefix)),
+    ]);
+    let res = rpc
+        .call("gregor.1.incoming.stateByCategoryPrefix", arg, CALL_TIMEOUT)
+        .await?;
+    Ok(list(&res, "items")
+        .iter()
+        .filter_map(|im| {
+            let item = field(im, "item")?;
+            Some(GregorItem {
+                msg_id: field(im, "md").map(|md| bytes(md, "msgID")).unwrap_or_default(),
+                category: string(item, "category"),
+                body: bytes(item, "body"),
+            })
+        })
+        .collect())
+}
+
+/// Dismiss a gregor item (`FormMessageForDismissItem` + `gregor.1.incoming.consumeMessage`).
+pub async fn gregor_dismiss(rpc: &Rpc, uid: &str, msg_id: &[u8]) -> Result<()> {
+    let md = msgpack::map([
+        ("uid", msgpack::bin(hex::decode(uid).map_err(chat_err)?)),
+        (
+            "msgID",
+            msgpack::bin(crate::crypto::random_bytes::<16>().to_vec()),
+        ),
+        ("ctime", Value::from(0)),
+        ("deviceID", Value::Nil),
+        ("inBandMsgType", Value::from(0)),
+    ]);
+    let dismissal = msgpack::map([
+        ("msgIDs", Value::Array(vec![msgpack::bin(msg_id.to_vec())])),
+        ("ranges", Value::Array(vec![])),
+    ]);
+    let m = msgpack::map([(
+        "ibm",
+        msgpack::map([(
+            "stateUpdate",
+            msgpack::map([("md", md), ("dismissal", dismissal)]),
+        )]),
+    )]);
+    rpc.call(
+        "gregor.1.incoming.consumeMessage",
+        msgpack::map([("m", m)]),
+        CALL_TIMEOUT,
+    )
+    .await
+    .map(drop)
+}
+
 // Value helpers (go-codec: missing and nil are the same; bytes may arrive as bin or str)
 
 fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
@@ -2570,6 +2660,10 @@ pub enum Activity {
     /// A `team.*` gregor item (membership change, key rotation, rename, ...): reload these teams
     /// (all teams if empty).
     TeamChanged { team_ids: Vec<String> },
+    /// A `team.clkr` gregor item: the server asks members to rotate the team's key (a member's
+    /// per-user key changed, e.g. a device was revoked). Untrusted: the handler checks the
+    /// verified team.
+    RotateRequest(GregorItem),
     /// A server-counted unread badge for a conversation (from a newMessage/readMessage push).
     Unread {
         conv_id: Vec<u8>,
@@ -2592,9 +2686,18 @@ pub fn parse_push(p: &crate::rpc::Push) -> Option<Activity> {
         return None;
     }
     let m = field(&p.arg, "m")?;
-    if let Some(item) = field(m, "ibm")
-        .and_then(|i| field(i, "stateUpdate"))
-        .and_then(|u| field(u, "creation"))
+    let update = field(m, "ibm").and_then(|i| field(i, "stateUpdate"));
+    if let Some(u) = update
+        && let Some(item) = field(u, "creation")
+        && string(item, "category") == CLKR_CATEGORY
+    {
+        return Some(Activity::RotateRequest(GregorItem {
+            msg_id: field(u, "md").map(|md| bytes(md, "msgID")).unwrap_or_default(),
+            category: CLKR_CATEGORY.into(),
+            body: bytes(item, "body"),
+        }));
+    }
+    if let Some(item) = update.and_then(|u| field(u, "creation"))
         && string(item, "category").starts_with("team.")
     {
         return Some(Activity::TeamChanged {
@@ -2983,6 +3086,48 @@ fn past_note(m: &Message, what: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rotate_requests_from_gregor() {
+        let body = br#"{"team_id":"EF3799E574CAAD017C68370058E58124","generation":11,"score":0,"reset_users":null}"#;
+        let push = |cat: &str| crate::rpc::Push {
+            method: "gregor.1.outgoing.broadcastMessage".into(),
+            arg: msgpack::map([(
+                "m",
+                msgpack::map([(
+                    "ibm",
+                    msgpack::map([(
+                        "stateUpdate",
+                        msgpack::map([
+                            ("md", msgpack::map([("msgID", msgpack::bin(vec![7; 16]))])),
+                            (
+                                "creation",
+                                msgpack::map([
+                                    ("category", Value::from(cat)),
+                                    ("body", msgpack::bin(body.to_vec())),
+                                ]),
+                            ),
+                        ]),
+                    )]),
+                )]),
+            )]),
+        };
+        match parse_push(&push("team.clkr")) {
+            Some(Activity::RotateRequest(i)) => {
+                assert_eq!(i.msg_id, vec![7; 16]);
+                assert_eq!(
+                    parse_clkr(&i.body),
+                    Some(("ef3799e574caad017c68370058e58124".into(), 11))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse_push(&push("team.change")),
+            Some(Activity::TeamChanged { .. })
+        ));
+        assert_eq!(parse_clkr(br#"{"team_id":"x","generation":1}"#), None);
+    }
+
     #[test]
     fn unread_deltas_are_signed() {
         let u = msgpack::map([

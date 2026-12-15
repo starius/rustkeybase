@@ -42,6 +42,7 @@
 //!
 //! Teams and channels (KB_VAULT only: they run through the app's client, as the GUI does):
 //!   kbcli team-info <team>                 members, roles and description
+//!   kbcli team-rotate <team>              rotate the team key (writers and up)
 //!   kbcli team-audit <team> [force]        run the team's Merkle and box audits now (S4)
 //!   kbcli team-create <team>               create a team (and its #general channel)
 //!   kbcli team-add <team> <user> <role>    add a member (owner, admin, writer, reader)
@@ -597,6 +598,12 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
                 println!("subteam: {sub}");
             }
         }
+        "team-rotate" => {
+            c.rotate_team_key(&arg(1, "team-rotate <team>")?)
+                .await
+                .map_err(e)?;
+            println!("team key rotated");
+        }
         "team-audit" => {
             let u = "team-audit <team> [force]";
             let force = args.get(2).is_some_and(|a| a == "force");
@@ -931,7 +938,7 @@ async fn identify_cli(
 async fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some(
-            cmd @ ("team-info" | "team-audit" | "team-create" | "team-add" | "team-rm" | "team-role"
+            cmd @ ("team-info" | "team-audit" | "team-rotate" | "team-create" | "team-add" | "team-rm" | "team-role"
             | "team-leave" | "team-desc" | "team-dismiss" | "team-retry" | "channels" | "channel-create" | "channel-join"
             | "channel-leave" | "headline" | "mute" | "hide" | "convs" | "search"
             | "bot-commands" | "say"),
@@ -1370,6 +1377,24 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("gregor") => {
+            // Dev aid: the user's gregor items in categories with this prefix (e.g. team.clkr).
+            let prefix = args.get(1).map_or("team.", String::as_str);
+            let c = Chat::connect().await?;
+            let items = chat::gregor_state(&c.rpc, &c.li.user.uid, &c.li.device_id, prefix)
+                .await
+                .map_err(|e| e.to_string())?;
+            for i in items {
+                println!("{} {} {}", hex::encode(&i.msg_id), i.category, String::from_utf8_lossy(&i.body));
+            }
+            // `gregor <prefix> dismiss <msg id hex>`: dismiss one item.
+            if let (Some("dismiss"), Some(id)) = (args.get(2).map(String::as_str), args.get(3)) {
+                let id = hex::decode(id).map_err(|e| e.to_string())?;
+                chat::gregor_dismiss(&c.rpc, &c.li.user.uid, &id).await.map_err(|e| e.to_string())?;
+                println!("dismissed");
+            }
+            Ok(())
+        }
         Some("typing") => {
             let (Some(want), Some(on)) = (args.get(1), args.get(2)) else {
                 return Err("usage: kbcli typing <conv> on|off".into());
@@ -1433,6 +1458,9 @@ async fn run(args: &[String]) -> Result<(), String> {
                     }
                     kbcore::conn::ConnEvent::Activity(chat::Activity::TeamChanged { team_ids }) => {
                         println!("[team change: {team_ids:?}]");
+                    }
+                    kbcore::conn::ConnEvent::Activity(chat::Activity::RotateRequest(i)) => {
+                        println!("[key rotation request: {:?}]", chat::parse_clkr(&i.body));
                     }
                     kbcore::conn::ConnEvent::Activity(chat::Activity::Unread { conv_id, count, diff }) => {
                         let d = if diff { "+" } else { "" };
