@@ -81,6 +81,9 @@ pub struct User {
     /// For a past incarnation: when the account was reset after it (seconds), from the
     /// Merkle-anchored reset chain; `None` if not known.
     pub reset_ctime: Option<i64>,
+    /// For a past incarnation: the Merkle root seqno of the reset that ended it (from the
+    /// Merkle-anchored reset chain); `None` if not known.
+    pub reset_merkle_seqno: Option<u64>,
 }
 
 impl User {
@@ -440,10 +443,9 @@ pub fn verify_anchored(
 fn set_reset_times(user: &mut User, resets: &[crate::merkle::Reset]) {
     for p in &mut user.past {
         let last = p.tail.map_or(0, |(s, _)| s);
-        p.reset_ctime = resets
-            .iter()
-            .find(|r| r.public_seqno >= last)
-            .map(|r| r.ctime);
+        let end = resets.iter().find(|r| r.public_seqno >= last);
+        p.reset_ctime = end.map(|r| r.ctime);
+        p.reset_merkle_seqno = end.map(|r| r.merkle_seqno).filter(|&s| s > 0);
     }
 }
 

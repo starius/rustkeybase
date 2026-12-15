@@ -378,6 +378,7 @@ fn leaf_disagreements_are_rejected() {
         delete: false,
         public_seqno: 2,
         ctime: 0,
+        merkle_seqno: 0,
     }];
     assert!(is_merkle_err(verify_anchored(&lk, &links, None, &reset)));
     // TOFU pins still apply on top.

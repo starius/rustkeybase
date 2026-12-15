@@ -452,17 +452,26 @@ pub fn puk_checkpoints(t: &Team, at: u64, fast_forward: bool) -> BTreeMap<String
     out
 }
 
-/// The per-user key (its sigchain seqno) incarnation `eldest_seqno` of `u` had when its chain
-/// was at `chain_seqno`, given the user's eldest KID in the tree then
-/// (`GetPerUserKeyAtSeqno`): `None` once that incarnation was reset, or before its first PUK.
-pub fn puk_at(u: &User, eldest_seqno: u64, chain_seqno: u64, leaf_eldest: Option<&crate::crypto::Kid>) -> Result<Option<u64>> {
-    let inc = std::iter::once(u)
-        .chain(&u.past)
-        .find(|i| i.subchain_start == eldest_seqno)
+/// The per-user key (its sigchain seqno) incarnation `eldest_seqno` of `u` had at Merkle root
+/// `root`, when its chain was at `chain_seqno` (`GetPerUserKeyAtSeqno`): `None` once that
+/// incarnation was reset (its reset's root <= `root`, from the verified reset chain), or if it
+/// never had a PUK.
+pub fn puk_at(u: &User, eldest_seqno: u64, chain_seqno: u64, root: u64) -> Result<Option<u64>> {
+    let (current, inc) = std::iter::once((true, u))
+        .chain(u.past.iter().map(|p| (false, p)))
+        .find(|(_, i)| i.subchain_start == eldest_seqno)
         .ok_or_else(|| Error::Team(format!("{} has no incarnation at seqno {eldest_seqno}", u.username)))?;
-    if inc.eldest.is_none() || leaf_eldest != inc.eldest.as_ref() {
-        // Reset by then (or not yet started).
+    if current && inc.eldest.is_none() {
+        // Reset, with no new eldest link: the current "incarnation" has no keys.
         return Ok(None);
+    }
+    if !current {
+        let reset = inc.reset_merkle_seqno.ok_or_else(|| {
+            Error::Team(format!("{}: reset of incarnation {eldest_seqno} not dated", u.username))
+        })?;
+        if reset <= root {
+            return Ok(None);
+        }
     }
     if u.tail.is_none_or(|(s, _)| s < chain_seqno) {
         return Err(Error::Team(format!("{}'s loaded sigchain is stale", u.username)));
@@ -497,7 +506,7 @@ async fn summary(
         let public = leaf
             .public
             .ok_or_else(|| Error::Team(format!("{} not in the Merkle tree at {m}", u.username)))?;
-        Ok((uid.to_string(), puk_at(u, e, public.seqno, leaf.eldest.as_ref())?))
+        Ok((uid.to_string(), puk_at(u, e, public.seqno, m)?))
         })
     });
     let lookups: Vec<_> = lookups.collect();
@@ -714,6 +723,7 @@ mod tests {
             eldest: Some(kid(1)),
             subchain_start: 1,
             puks: [(1, puk(3)), (2, puk(8))].into(),
+            reset_merkle_seqno: Some(6_000_000),
             ..Default::default()
         };
         let u = User {
@@ -724,16 +734,20 @@ mod tests {
             past: vec![old.clone()],
             ..old
         };
-        let (k1, k2) = (kid(1), kid(2));
-        assert_eq!(puk_at(&u, 1, 5, Some(&k1)).unwrap(), Some(3));
-        assert_eq!(puk_at(&u, 1, 10, Some(&k1)).unwrap(), Some(8));
-        assert!(puk_at(&u, 1, 2, Some(&k1)).is_err());
+        // The old incarnation was reset at root 6_000_000 (even if it reused its eldest key).
+        assert_eq!(puk_at(&u, 1, 5, 5_900_000).unwrap(), Some(3));
+        assert_eq!(puk_at(&u, 1, 10, 5_900_000).unwrap(), Some(8));
+        assert!(puk_at(&u, 1, 2, 5_900_000).is_err());
         // Reset by then: the old incarnation has no key.
-        assert_eq!(puk_at(&u, 1, 22, Some(&k2)).unwrap(), None);
-        assert_eq!(puk_at(&u, 20, 22, Some(&k2)).unwrap(), Some(21));
+        assert_eq!(puk_at(&u, 1, 10, 6_000_000).unwrap(), None);
+        assert_eq!(puk_at(&u, 20, 22, 6_100_000).unwrap(), Some(21));
         // A chain position beyond what we loaded: reload first.
-        assert!(puk_at(&u, 20, 30, Some(&k2)).is_err());
-        assert!(puk_at(&u, 7, 22, Some(&k2)).is_err());
+        assert!(puk_at(&u, 20, 30, 6_100_000).is_err());
+        assert!(puk_at(&u, 7, 22, 6_100_000).is_err());
+        // An undated reset is not guessed.
+        let mut undated = u.clone();
+        undated.past[0].reset_merkle_seqno = None;
+        assert!(puk_at(&undated, 1, 5, 5_900_000).is_err());
     }
 
     #[test]

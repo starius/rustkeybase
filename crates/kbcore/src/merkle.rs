@@ -379,6 +379,8 @@ pub struct Reset {
     /// The user's public chain seqno when the reset happened.
     pub public_seqno: u64,
     pub ctime: i64,
+    /// The Merkle root the reset was made at (`merkle_root.seqno`, hash-chained to the leaf).
+    pub merkle_seqno: u64,
 }
 
 /// What the Merkle tree says about a user.
@@ -551,6 +553,7 @@ pub fn verify_reset_chain(tail: &Json, chain: &Json) -> Result<Vec<Reset>> {
             delete: typ == 2,
             public_seqno: l["prev"]["public_seqno"].as_u64().unwrap_or(0),
             ctime: l["ctime"].as_i64().unwrap_or(0),
+            merkle_seqno: l["merkle_root"]["seqno"].as_u64().unwrap_or(0),
         });
     }
     if want.is_some() {
