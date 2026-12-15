@@ -303,19 +303,47 @@ pub fn verify_path_opt(top: &[u8], id: &str, path: &Json) -> Result<Option<Json>
             return Err(merkle_err(format!("node hash mismatch at level {i}")));
         }
         let node: Json = serde_json::from_str(val)?;
-        let prefix = step["prefix"].as_str().unwrap_or("");
-        if !id.starts_with(prefix) {
-            return Err(merkle_err(format!("path prefix mismatch at level {i}")));
-        }
+        // The tree branches on one hex digit per level: the node at level `i` covers
+        // `id[..i]`, and an interior node's children are keyed by `id[..i + 1]`-long prefixes.
+        // Derived here, not taken from the server's `prefix`, so that a valid node cannot
+        // "prove" absence through a child key it could never hold.
+        let own = id
+            .get(..i)
+            .ok_or_else(|| merkle_err(format!("path deeper than {id}")))?;
+        let tab = node["tab"]
+            .as_object()
+            .ok_or_else(|| merkle_err(format!("node without a table at level {i}")))?;
         match node["type"].as_i64() {
-            Some(NODE_TYPE_INTERIOR) if !prefix.is_empty() => match &node["tab"][prefix] {
-                Json::Null => return Ok(None),
-                c => {
-                    curr = hex::decode(c.as_str().unwrap_or(""))
-                        .map_err(|_| merkle_err(format!("bad child {prefix:?} at level {i}")))?;
+            Some(NODE_TYPE_INTERIOR) => {
+                let want = id
+                    .get(..i + 1)
+                    .ok_or_else(|| merkle_err(format!("path deeper than {id}")))?;
+                let prefix = step["prefix"].as_str().unwrap_or("");
+                if prefix != want {
+                    return Err(merkle_err(format!("path prefix mismatch at level {i}")));
                 }
-            },
+                if tab.is_empty() || tab.keys().any(|k| k.len() != i + 1 || !k.starts_with(own)) {
+                    return Err(merkle_err(format!("malformed interior node at level {i}")));
+                }
+                match &tab.get(want) {
+                    None | Some(Json::Null) => {
+                        // Absence counts only at the end of the path.
+                        if i != steps.len() - 1 {
+                            return Err(merkle_err(format!("path continues past level {i}")));
+                        }
+                        return Ok(None);
+                    }
+                    Some(c) => {
+                        curr = hex::decode(c.as_str().unwrap_or("")).map_err(|_| {
+                            merkle_err(format!("bad child {want:?} at level {i}"))
+                        })?;
+                    }
+                }
+            }
             Some(NODE_TYPE_LEAF) if i == steps.len() - 1 => {
+                if tab.keys().any(|k| !k.starts_with(own)) {
+                    return Err(merkle_err(format!("malformed leaf node at level {i}")));
+                }
                 let leaf = &node["tab"][id];
                 return Ok((!leaf.is_null()).then(|| leaf.clone()));
             }
@@ -979,6 +1007,43 @@ pub fn check_advance(root: &Root, skips: &[String], anchor: &RootPin) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A two-level tree: a root keyed by one hex digit, and leaf nodes below.
+    fn node(typ: i64, tab: Json) -> String {
+        serde_json::json!({"type": typ, "tab": tab}).to_string()
+    }
+
+    #[test]
+    fn absence_needs_the_derived_child() {
+        let id = "ab12";
+        let leaf_a = node(NODE_TYPE_LEAF, serde_json::json!({"a999": [2, [], []]}));
+        let leaf_hash = hex::encode(sha512(leaf_a.as_bytes()));
+        let root = node(NODE_TYPE_INTERIOR, serde_json::json!({"a": leaf_hash, "c": leaf_hash}));
+        let top = sha512(root.as_bytes()).to_vec();
+        let step = |prefix: Option<&str>, val: &str| match prefix {
+            Some(p) => serde_json::json!({"prefix": p, "node": {"val": val}}),
+            None => serde_json::json!({"node": {"val": val}}),
+        };
+        // Present branch, absent id in the leaf node: absent.
+        let path = Json::Array(vec![step(Some("a"), &root), step(None, &leaf_a)]);
+        assert_eq!(verify_path_opt(&top, id, &path).unwrap(), None);
+        // A longer server-chosen prefix that no child of this node could have: rejected.
+        let path = Json::Array(vec![step(Some("ab1"), &root)]);
+        assert!(verify_path_opt(&top, id, &path).is_err());
+        // Stopping at an interior node that does hold the child: not absence.
+        let path = Json::Array(vec![step(Some("a"), &root)]);
+        assert!(verify_path_opt(&top, id, &path).is_err());
+        // A real absence: no child "b" at the root.
+        assert_eq!(
+            verify_path_opt(&top, "b123", &Json::Array(vec![step(Some("b"), &root)])).unwrap(),
+            None
+        );
+        // A leaf node holding keys outside its branch is malformed.
+        let bad = node(NODE_TYPE_LEAF, serde_json::json!({"c999": [2, [], []]}));
+        let r2 = node(NODE_TYPE_INTERIOR, serde_json::json!({"a": hex::encode(sha512(bad.as_bytes()))}));
+        let path = Json::Array(vec![step(Some("a"), &r2), step(None, &bad)]);
+        assert!(verify_path_opt(&sha512(r2.as_bytes()), id, &path).is_err());
+    }
 
     #[test]
     fn skip_patterns() {
