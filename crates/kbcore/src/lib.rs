@@ -8,6 +8,7 @@ pub mod chat;
 pub mod client;
 pub mod conn;
 pub mod crypto;
+pub mod devices;
 pub mod dns;
 pub mod ephemeral;
 pub mod error;

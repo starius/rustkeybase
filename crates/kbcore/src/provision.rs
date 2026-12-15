@@ -22,7 +22,7 @@ use serde_json::{Value as Json, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `libkb.NaclEdDSAExpireIn` / `NaclDHExpireIn`: 16 years.
-const KEY_EXPIRE_IN: i64 = 16 * 365 * 24 * 3600;
+pub(crate) const KEY_EXPIRE_IN: i64 = 16 * 365 * 24 * 3600;
 /// `SCDeviceNameInUse`.
 pub const SC_DEVICE_NAME_IN_USE: i64 = 1408;
 /// `SCDeviceBadName`.
@@ -169,15 +169,16 @@ pub(crate) fn go_json(j: &Json) -> Result<String> {
 }
 
 /// The fields common to both links (`ProofMetadata.ToJSON2` + `KeyProof2`).
-struct LinkArgs<'a> {
-    user: &'a User,
-    eldest: &'a Kid,
-    root: &'a Root,
-    ctime: i64,
+pub(crate) struct LinkArgs<'a> {
+    pub user: &'a User,
+    pub eldest: &'a Kid,
+    pub root: &'a Root,
+    pub ctime: i64,
 }
 
 impl LinkArgs<'_> {
-    fn link(
+    /// A v1 link body; a null `device` is left out.
+    pub(crate) fn link(
         &self,
         typ: &str,
         signer: &Kid,
@@ -186,7 +187,7 @@ impl LinkArgs<'_> {
         section: Json,
         device: Json,
     ) -> Json {
-        json!({
+        let mut j = json!({
             "body": {
                 "device": device,
                 "key": {
@@ -212,7 +213,13 @@ impl LinkArgs<'_> {
             "prev": hex::encode(prev),
             "seqno": seqno,
             "tag": "signature",
-        })
+        });
+        if j["body"]["device"].is_null()
+            && let Some(b) = j["body"].as_object_mut()
+        {
+            b.remove("device");
+        }
+        j
     }
 }
 

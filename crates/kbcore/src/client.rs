@@ -10,7 +10,9 @@ use crate::user::{self, User, UserRef};
 use std::sync::Arc;
 
 mod attach;
+mod profile;
 pub use attach::SaveMode;
+pub use profile::IdentifyMode;
 
 /// A logged-in device: our own provisioned device, or the paper key itself (paper-only mode).
 pub struct LoggedIn {
@@ -790,6 +792,8 @@ struct Online {
     /// Acting as a paper key (no device of our own, hence no ephemeral keys).
     paper_only: bool,
     ephemeral: ephemeral::EkState,
+    /// Identify results, kits and the proof cache (see [`profile`]).
+    ident: profile::Ident,
 }
 
 impl UserSource for Online {
@@ -2230,6 +2234,7 @@ async fn open_session(
         closed: watch::channel(false).0,
         paper_only: store.read(|d| d.device.is_none()),
         ephemeral: Default::default(),
+        ident: Default::default(),
     });
     spawn_dispatcher(&o, rx);
     ephemeral::spawn_ephemeral(&o);

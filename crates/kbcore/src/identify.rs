@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn id_err(m: impl std::fmt::Display) -> Error {
-    Error::Chain(format!("identify: {m}"))
+    Error::Identify(m.to_string())
 }
 
 /// One fetch of a proof (Go's external API has no tighter bound).

@@ -30,6 +30,10 @@ pub enum Error {
     Ephemeral(String),
     #[error("login: {0}")]
     Login(String),
+    #[error("identify: {0}")]
+    Identify(String),
+    #[error("device: {0}")]
+    Device(String),
     #[error("api {endpoint}: {status}")]
     Api { endpoint: String, status: ApiStatus },
     #[error("http {endpoint}: {source}")]

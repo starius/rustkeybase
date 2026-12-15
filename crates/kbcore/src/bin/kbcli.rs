@@ -1472,6 +1472,64 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("devices") => {
+            let li = login().await?;
+            let used = kbcore::devices::last_used_times(&li.api)
+                .await
+                .unwrap_or_default();
+            for d in kbcore::devices::list(&li.user, &li.device_id, &used) {
+                let state = match d.revoked {
+                    Some(t) => format!("revoked {}", fmt_time(t * 1000)),
+                    None => match d.last_used {
+                        Some(t) => format!("last used {}", fmt_time(t * 1000)),
+                        None => "active".into(),
+                    },
+                };
+                println!(
+                    "{}  {:<24} {:<8} added {}  {state}{}",
+                    d.id,
+                    d.name,
+                    d.typ,
+                    fmt_time(d.added * 1000),
+                    if d.current { "  (this device)" } else { "" },
+                );
+            }
+            Ok(())
+        }
+        Some("revoke") => {
+            let want = args.get(1).ok_or("usage: kbcli revoke <device name or id>")?;
+            let li = login().await?;
+            let dev = li
+                .user
+                .devices
+                .values()
+                .find(|d| d.id == *want || d.name == *want)
+                .ok_or("no such device")?
+                .clone();
+            let e = |e: kbcore::Error| e.to_string();
+            kbcore::devices::check_revocable(&li.user, &li.device_id, &dev.id, false).map_err(e)?;
+            println!("revoking {:?} ({}) and rotating the per-user key...", dev.name, dev.id);
+            let u = kbcore::devices::revoke(
+                &li.api,
+                &li.merkle,
+                &li.user,
+                &li.puks,
+                &li.keys,
+                &li.device_id,
+                &dev.id,
+                false,
+            )
+            .await
+            .map_err(e)?;
+            let puks = kbcore::puk::fetch(&li.api, &u, &li.device_id, &li.keys.dh)
+                .await
+                .map_err(e)?;
+            println!(
+                "revoked; per-user key now generation {} (opened and verified)",
+                puks.latest().map_or(0, |(g, _)| g)
+            );
+            Ok(())
+        }
         Some("user") => {
             let name = args.get(1).ok_or("usage: kbcli user <name>")?;
             let api = Api::new().map_err(|e| e.to_string())?;

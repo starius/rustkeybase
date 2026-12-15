@@ -120,6 +120,8 @@ pub struct VaultState {
     /// Ephemeral keys for exploding messages: our device EK secrets and the user/team EKs boxed
     /// for us, deleted on the official client's schedule.
     pub ephemeral: crate::ephemeral::EkVault,
+    /// Results of remote proof checks by sig id (Go persists its proof cache too).
+    pub proof_cache: BTreeMap<String, crate::identify::CachedProof>,
 }
 
 /// A device provisioned by this app: its secret keys live only here.
