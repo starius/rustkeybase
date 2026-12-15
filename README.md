@@ -137,3 +137,7 @@ Known gaps, also shown in the app under *About security*:
 
 - Attachments: resuming interrupted uploads, aborting the multipart upload on cancel, and pasting from the clipboard.
 - An opt-in encrypted message cache.
+
+## License
+
+MIT, see `LICENSE`. Embedded fonts keep their own licenses (listed above).

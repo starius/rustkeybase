@@ -27,7 +27,7 @@
           nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
           buildInputs = runtimeLibs pkgs;
           postInstall = ''
-            install -Dm644 -t $out/share/licenses/rustkeybase \
+            install -Dm644 -t $out/share/licenses/rustkeybase LICENSE \
               crates/kbgui/assets/fonts/Figtree-OFL.txt crates/kbgui/assets/fonts/SourceCodePro-OFL.txt \
               crates/kbgui/assets/fonts/kb-LICENSE.txt
           '';
@@ -37,6 +37,7 @@
               --set-default RUSTKEYBASE_EXTRA_FONTS ${pkgs.noto-fonts-color-emoji}/share/fonts/noto
           '';
           meta.mainProgram = "rustkeybase";
+          meta.license = pkgs.lib.licenses.mit;
         };
         default = rustkeybase;
       });
