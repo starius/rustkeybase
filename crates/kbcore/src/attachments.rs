@@ -1697,11 +1697,27 @@ fn limits(budget: u64) -> image::Limits {
 /// Decode a still image (the first frame of a GIF), applying the EXIF orientation as Go's
 /// camlistore decoder does.
 /// At most `budget` bytes are allocated for pixels.
+/// The only image formats decoded (previews, display, uploads).
+const DECODABLE: [image::ImageFormat; 4] = [
+    image::ImageFormat::Png,
+    image::ImageFormat::Jpeg,
+    image::ImageFormat::Gif,
+    image::ImageFormat::WebP,
+];
+
 fn decode(data: &[u8], budget: u64) -> Result<image::DynamicImage> {
     use image::ImageDecoder;
     let mut r = image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
         .map_err(|e| att_err(format!("image: {e}")))?;
+    // Only these decoders are compiled in, but check explicitly anyway: untrusted
+    // attachment bytes must never reach any other decoder (a feature added elsewhere in
+    // the dependency tree would otherwise enable it silently).
+    match r.format() {
+        Some(f) if DECODABLE.contains(&f) => {}
+        Some(f) => return Err(att_err(format!("image: unsupported format {f:?}"))),
+        None => return Err(att_err("image: unknown format")),
+    }
     r.limits(limits(budget));
     let mut dec = r
         .into_decoder()
@@ -2213,6 +2229,35 @@ mod tests {
         drop(o);
         assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_allowlisted_formats_are_decoded() {
+        let img = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            8,
+            6,
+            image::Rgba([10, 200, 30, 255]),
+        ));
+        for f in DECODABLE {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            match f {
+                image::ImageFormat::Jpeg => img.to_rgb8().write_to(&mut buf, f),
+                _ => img.write_to(&mut buf, f),
+            }
+            .unwrap();
+            let d = decode(&buf.into_inner(), 1 << 20).unwrap();
+            assert_eq!((d.width(), d.height()), (8, 6), "{f:?}");
+        }
+        // Recognized by magic, but never handed to a decoder.
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        tiff.resize(64, 0);
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(64, 0);
+        for (bytes, name) in [(tiff, "Tiff"), (bmp, "Bmp")] {
+            let e = decode(&bytes, 1 << 20).unwrap_err().to_string();
+            assert!(e.contains(&format!("unsupported format {name}")), "{e}");
+        }
+        assert!(decode(b"not an image at all", 1 << 20).is_err());
     }
 
     #[test]
