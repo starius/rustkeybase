@@ -10,8 +10,10 @@ use crate::user::{self, User, UserRef};
 use std::sync::Arc;
 
 mod attach;
+mod kex2;
 mod profile;
 pub use attach::SaveMode;
+pub use kex2::{DeviceLogin, OtherDevice};
 pub use profile::IdentifyMode;
 
 /// A logged-in device: our own provisioned device, or the paper key itself (paper-only mode).

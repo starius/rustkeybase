@@ -228,14 +228,14 @@ pub struct SignedLink {
     pub payload: String,
     pub link_id: [u8; 32],
     pub seqno: u64,
-    sig: NaclSigInfo,
+    pub(crate) sig: NaclSigInfo,
     typ: &'static str,
     public_key: Kid,
     eldest: Kid,
 }
 
 impl SignedLink {
-    fn new(
+    pub(crate) fn new(
         payload: String,
         signer: &crate::crypto::SigningKey,
         seqno: u64,
@@ -246,6 +246,26 @@ impl SignedLink {
         SignedLink {
             link_id: crate::crypto::sha256(payload.as_bytes()),
             sig: signer.sign_info_v0(payload.as_bytes()),
+            payload,
+            seqno,
+            typ,
+            public_key,
+            eldest: eldest.clone(),
+        }
+    }
+
+    /// A link signed elsewhere (kex2: the provisioner's signature over our sibkey link).
+    pub(crate) fn from_signature(
+        payload: String,
+        sig: NaclSigInfo,
+        seqno: u64,
+        typ: &'static str,
+        public_key: Kid,
+        eldest: &Kid,
+    ) -> SignedLink {
+        SignedLink {
+            link_id: crate::crypto::sha256(payload.as_bytes()),
+            sig,
             payload,
             seqno,
             typ,

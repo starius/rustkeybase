@@ -193,6 +193,9 @@ pub struct Api {
     http: reqwest::Client,
     base: String,
     session: Option<Arc<Session>>,
+    /// A legacy session token and CSRF token handed to us by another device (kex2's `hello2`),
+    /// used when there is no NIST session.
+    token: Option<Arc<(Zeroizing<String>, Zeroizing<String>)>>,
 }
 
 fn tls_config() -> Result<rustls::ClientConfig> {
@@ -252,6 +255,7 @@ impl Api {
             http,
             base: format!("{}{}", server.trim_end_matches('/'), API_PATH),
             session: None,
+            token: None,
         })
     }
 
@@ -259,6 +263,16 @@ impl Api {
     pub fn with_session(&self, session: Arc<Session>) -> Api {
         Api {
             session: Some(session),
+            ..self.clone()
+        }
+    }
+
+    /// A handle that authenticates with another device's session token and CSRF token
+    /// (`APITokener`, kex2 only).
+    pub fn with_token(&self, token: Zeroizing<String>, csrf: Zeroizing<String>) -> Api {
+        Api {
+            session: None,
+            token: Some(Arc::new((token, csrf))),
             ..self.clone()
         }
     }
@@ -344,6 +358,17 @@ impl Api {
                 req = req
                     .header("X-Keybase-Session", tok)
                     .header("X-Keybase-Device-ID", &s.device_id);
+            }
+            (None, _) if let Some(t) = &self.token => {
+                let header = |v: &str| {
+                    let mut h = reqwest::header::HeaderValue::from_str(v)
+                        .map_err(|e| decode_err(format!("session header: {e}")))?;
+                    h.set_sensitive(true);
+                    Ok::<_, Error>(h)
+                };
+                req = req
+                    .header("X-Keybase-Session", header(&t.0)?)
+                    .header("X-CSRF-Token", header(&t.1)?);
             }
             (None, Auth::Optional) => {}
             (None, Auth::Required) => {

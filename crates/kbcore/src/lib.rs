@@ -15,6 +15,7 @@ pub mod ephemeral;
 pub mod error;
 pub mod identify;
 pub mod impteam;
+pub mod kex2;
 pub mod log;
 pub mod merkle;
 pub mod msgpack;

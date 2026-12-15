@@ -4,6 +4,11 @@
 //!   kbcli provision <name>      provision this computer as device <name> with the paper key, keeping
 //!                               its keys in the vault KB_VAULT (created if missing; password from
 //!                               KB_VAULT_PASSWORD or a prompt). The paper phrase is not stored.
+//!   kbcli provision-device <name> [computer|phone]
+//!                               provision this computer as device <name> from another device of
+//!                               the account (kex2): prints this computer's secret phrase (and its
+//!                               QR code) for the other device, or takes the phrase the other
+//!                               device shows on stdin. Keys go to the vault KB_VAULT as above.
 //!
 //! Public conversations are only selected with `kbcli --public <command> ...` (a global option
 //! before the command; later arguments, such as message text, are kept verbatim): without
@@ -989,6 +994,69 @@ async fn run(args: &[String]) -> Result<(), String> {
             c.lock().await;
             Ok(())
         }
+        Some("provision-device") => {
+            let usage = "usage: kbcli provision-device <device name> [computer|phone]";
+            let name = args.get(1).ok_or(usage)?;
+            let other = match args.get(2).map(String::as_str) {
+                None | Some("computer") => kbcore::client::OtherDevice::Computer,
+                Some("phone") => kbcore::client::OtherDevice::Phone,
+                Some(_) => return Err(usage.into()),
+            };
+            let (path, pw) = vault_args()?.ok_or("set KB_VAULT to the vault to keep the device keys in")?;
+            let username = read_input("KB_USER", "username", false)?;
+            let c = kbcore::client::Client::new(path);
+            let e = |e: kbcore::Error| e.to_string();
+            match c.vault_state() {
+                kbcore::client::VaultPresence::Missing => c.create_vault(&pw).await.map_err(e)?,
+                kbcore::client::VaultPresence::Locked => {
+                    if c.unlock(&pw).await.map_err(e)?.is_some() {
+                        return Err("this vault is already logged in".into());
+                    }
+                }
+            }
+            let dl = c.start_device_login(&username, name, other).await.map_err(e)?;
+            let qr = kbcore::qr::QrCode::encode_with(dl.phrase().as_bytes(), kbcore::qr::Ecc::Low, 4, None)
+                .ok_or("phrase too long for a QR code")?;
+            println!("{}", qr.to_half_blocks(2));
+            println!("On your other device, add a new device and type this secret phrase:\n\n    {}\n", dl.phrase());
+            println!("Or type the secret phrase your other device shows here, then Enter:");
+            // Typed phrases: checked as the official prompt does (up to 10 attempts).
+            let typing = dl.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+                for _ in 0..10 {
+                    let Ok(Some(line)) = lines.next_line().await else { return };
+                    let line = Zeroizing::new(line);
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match typing.enter_phrase(&line).await {
+                        Ok(()) => {
+                            eprintln!("phrase accepted; connecting…");
+                            return;
+                        }
+                        Err(err) => eprintln!("{}", err.to_string().trim_start_matches("login: ")),
+                    }
+                }
+            });
+            let r = match c.finish_device_login(&dl).await {
+                Ok(a) => c.device().await.map(|d| (a, d)),
+                Err(err) => Err(err),
+            };
+            c.lock().await;
+            // Exit now: the runtime would wait for the blocking stdin read.
+            match r {
+                Ok((a, d)) => {
+                    println!("provisioned device {:?} for {}", d.name, a.username);
+                    std::process::exit(0)
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1)
+                }
+            }
+        }
         Some("login") => {
             // Without KB_VAULT nothing is written to disk.
             let li = login().await?;
@@ -1700,7 +1768,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | user <name> | id <name> | follow <name> | unfollow <name> | devices | revoke <device> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | provision <name> | provision-device <name> [computer|phone] | user <name> | id <name> | follow <name> | unfollow <name> | devices | revoke <device> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }

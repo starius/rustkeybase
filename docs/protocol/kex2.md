@@ -109,7 +109,8 @@ name **before** starting (so no delay during kex). Device id: `NewDeviceID` (15 
 3. `sigBody` is X's *skeleton* sibkey link (`KeyProof` with `Delegator{ExistingKey: X's signing
    key, DelegationType: sibkey}`): a complete v1 link (`body.key` = X's KID, uid, username,
    eldest; `body.merkle_root`; `body.type = "sibkey"`; `ctime`, `expire_in`, `prev`, `seqno`,
-   `tag`, `client`) whose `body.device` and `body.sibkey.kid` Y fills in:
+   `tag`, `client`), without `body.device` and without a `body.sibkey` section (no new key
+   yet), which Y fills in:
    `body.device = {id, kid: Y's signing KID, name, status: 1, type: "desktop"}`
    (`Device.Export(sibkey)`), `body.sibkey.kid = Y's signing KID`.
 4. Reverse signature: set `body.sibkey.reverse_sig = null`, sign the JSON (Go `encoding/json`:
