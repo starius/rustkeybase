@@ -3,11 +3,13 @@
 //! Policy (stricter than Go where cheap): every unstubbed NaCl link's signature is verified, and its signer
 //! must be an active sibkey at that point of the replay. PGP-signed links are accepted only when Go would
 //! not verify them either (no key changes, no revocations, not the last link); otherwise we fail closed.
-//! Without Merkle checks the eldest KID and chain tail are server-asserted (callers pin them, TOFU).
+//! [`load_user`] anchors the chain in the Merkle tree (docs/protocol/merkle.md §4.1): the replayed tail
+//! is the leaf's, and the eldest KID and reset state are the leaf's. TOFU pins stay as defence in depth.
 
 use crate::api::{Api, Auth, SC_DELETED, SC_NOT_FOUND, SC_OK};
 use crate::crypto::{Kid, NaclSigInfo, b64_decode, sha256};
 use crate::error::{Error, Result, chain_err, decode_err};
+use crate::merkle::{Merkle, UserLeaf};
 use crate::msgpack;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -216,21 +218,116 @@ pub trait UserSource: Sync {
 /// Load every user from the server, applying TOFU eldest pins (uid -> eldest KID hex).
 pub struct Direct<'a> {
     pub api: &'a Api,
+    pub merkle: &'a Merkle,
     pub pins: &'a BTreeMap<String, String>,
 }
 
 impl UserSource for Direct<'_> {
     async fn user(&self, uid: &str) -> Result<User> {
         let pin = self.pins.get(uid).map(|k| Kid::from_hex(k)).transpose()?;
-        load_user(self.api, UserRef::Uid(uid), pin.as_ref()).await
+        load_user(self.api, self.merkle, UserRef::Uid(uid), pin.as_ref()).await
     }
 }
 
-/// Look up and verify a user. `pinned_eldest` is the TOFU-pinned eldest KID, if any.
-pub async fn load_user(api: &Api, who: UserRef<'_>, pinned_eldest: Option<&Kid>) -> Result<User> {
+/// Look up and verify a user, anchored in the Merkle tree. `pinned_eldest` is the TOFU-pinned
+/// eldest KID, if any. As in Go, the leaf is fetched before the chain.
+pub async fn load_user(
+    api: &Api,
+    merkle: &Merkle,
+    who: UserRef<'_>,
+    pinned_eldest: Option<&Kid>,
+) -> Result<User> {
     let lk = lookup(api, who).await?;
+    let leaf = merkle.lookup_user(api, &lk.uid).await?;
     let sigs = fetch_sigs(api, &lk.uid).await?;
-    verify_chain(&lk.uid, &lk.username, &sigs, &lk.bundles, pinned_eldest)
+    verify_anchored(&lk, &sigs, pinned_eldest, &leaf)
+}
+
+fn merkle_err(m: impl std::fmt::Display) -> Error {
+    Error::Merkle(m.to_string())
+}
+
+/// Verify a chain against the user's Merkle leaf (docs/protocol/merkle.md §4.1):
+/// - the uid and username are the leaf's (`MatchUser`);
+/// - the chain reaches the leaf's tail, and links after it (not anchored yet) are dropped;
+/// - the replayed tail is the leaf's (seqno and link id), so nothing is hidden or forked;
+/// - the eldest KID is the leaf's; a leaf without one means a reset account (no keys);
+/// - the current subchain starts after the last reset in the verified reset chain.
+pub fn verify_anchored(
+    lk: &Lookup,
+    raw_links: &[Json],
+    pinned_eldest: Option<&Kid>,
+    leaf: &UserLeaf,
+) -> Result<User> {
+    if leaf.uid != lk.uid || !leaf.username.eq_ignore_ascii_case(&lk.username) {
+        return Err(merkle_err(format!(
+            "Merkle leaf is for {} ({}), not {} ({})",
+            leaf.username, leaf.uid, lk.username, lk.uid
+        )));
+    }
+    let n = leaf.tail.map_or(0, |t| t.seqno) as usize;
+    if raw_links.len() < n {
+        return Err(merkle_err(format!(
+            "server withholds links of {}: {} served, the Merkle tree has {n}",
+            lk.username,
+            raw_links.len()
+        )));
+    }
+    let raw_links = &raw_links[..n];
+    let tail = leaf.tail.map(|t| (t.seqno, t.link_id));
+    if leaf.eldest.is_none() || leaf.resets.last().is_some_and(|r| r.delete) {
+        // Reset (or deleted) with no new eldest link: no current subchain and no keys
+        // (`cropToRightmostSubchain` with the leaf's eldest). Old links are only chained.
+        let (user, _) = chain_links(&lk.uid, &lk.username, raw_links)?;
+        if user.tail != tail {
+            return Err(merkle_err(format!(
+                "chain tail of {} is not the Merkle leaf's",
+                lk.username
+            )));
+        }
+        return Ok(user);
+    }
+    let user = verify_chain(&lk.uid, &lk.username, raw_links, &lk.bundles, pinned_eldest)?;
+    if user.tail != tail {
+        return Err(merkle_err(format!(
+            "chain tail of {} is not the Merkle leaf's",
+            lk.username
+        )));
+    }
+    if user.eldest != leaf.eldest {
+        return Err(merkle_err(format!(
+            "eldest key of {} is not the Merkle leaf's",
+            lk.username
+        )));
+    }
+    if let Some(r) = leaf.resets.last()
+        && user.subchain_start <= r.public_seqno
+    {
+        return Err(merkle_err(format!(
+            "current subchain of {} predates its reset #{}",
+            lk.username, r.reset_seqno
+        )));
+    }
+    Ok(user)
+}
+
+/// Check that a freshly loaded (Merkle-anchored) user may receive a key box for user version
+/// `uv` (`uid%eldest_seqno`), and return the per-user key to box for (`memberFromUPAK`,
+/// `teams/member_set.go:216-231`): the account must not be reset since `uv`, and must have a PUK.
+pub fn box_recipient<'a>(u: &'a User, uv: &str) -> Result<&'a PukPublic> {
+    if u.eldest.is_none() || format!("{}%{}", u.uid, u.subchain_start) != uv {
+        return Err(chain_err(format!(
+            "{} was reset since {uv}; not boxing keys for them",
+            u.username
+        )));
+    }
+    let p = u
+        .latest_puk()
+        .ok_or_else(|| chain_err(format!("{} has no per-user key", u.username)))?;
+    if p.seqno < u.subchain_start || p.enc_kid.nacl_public(crate::crypto::KID_TYPE_DH).is_none() {
+        return Err(chain_err(format!("bad per-user key for {}", u.username)));
+    }
+    Ok(p)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -551,15 +648,9 @@ fn reconstruct_outer_v2(
 // ---------------------------------------------------------------------------------------------
 // Replay
 
-/// Verify a full chain (as returned by `sig/get` from seqno 1) and compute the current key state.
-/// `bundles` are the user's NaCl KIDs from `user/lookup`; every delegated key must be among them.
-pub fn verify_chain(
-    uid: &str,
-    username: &str,
-    raw_links: &[Json],
-    bundles: &HashSet<Kid>,
-    pinned_eldest: Option<&Kid>,
-) -> Result<User> {
+/// Parse links and check the chain-level structure (`VerifyChain`): seqnos 1..=n, prev hashes.
+/// Returns a user with only the tail and link ids filled in.
+fn chain_links(uid: &str, username: &str, raw_links: &[Json]) -> Result<(User, Vec<Link>)> {
     let mut user = User {
         uid: uid.into(),
         username: username.into(),
@@ -570,10 +661,8 @@ pub fn verify_chain(
         .map(|l| parse_link(l, uid, username))
         .collect::<Result<Vec<_>>>()?;
     let Some(last) = links.last() else {
-        return Ok(user);
+        return Ok((user, links));
     };
-
-    // Chain-level checks (VerifyChain).
     if links[0].seqno != 1 {
         return Err(chain_err("chain does not start at seqno 1"));
     }
@@ -593,6 +682,22 @@ pub fn verify_chain(
     }
     user.tail = Some((last.seqno, last.id));
     user.link_ids = links.iter().map(|l| l.id).collect();
+    Ok((user, links))
+}
+
+/// Verify a full chain (as returned by `sig/get` from seqno 1) and compute the current key state.
+/// `bundles` are the user's NaCl KIDs from `user/lookup`; every delegated key must be among them.
+pub fn verify_chain(
+    uid: &str,
+    username: &str,
+    raw_links: &[Json],
+    bundles: &HashSet<Kid>,
+    pinned_eldest: Option<&Kid>,
+) -> Result<User> {
+    let (mut user, links) = chain_links(uid, username, raw_links)?;
+    let Some(last) = links.last() else {
+        return Ok(user);
+    };
 
     // Current subchain (cropToRightmostSubchain).
     let last_body = last

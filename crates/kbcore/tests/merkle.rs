@@ -3,10 +3,12 @@
 //! test users A and B, the team rkbt249306, the implicit team of A and B, and the legacy user
 //! `max` (uid not derived from the name: proved through the username tree). Plus tampering.
 
+use kbcore::crypto::Kid;
 use kbcore::merkle::{
-    Root, RootPin, check_advance, check_user_reply, verify_path, verify_reset_chain,
-    verify_skip_sequence,
+    Reset, Root, RootPin, Triple, UserLeaf, check_advance, check_user_reply, verify_path,
+    verify_reset_chain, verify_skip_sequence,
 };
+use kbcore::user::{Lookup, User, verify_anchored, verify_chain};
 use serde_json::{Value, json};
 
 const A: &str = "87616a9b7d025881c505a97a8558f819";
@@ -24,6 +26,24 @@ fn root() -> Root {
 
 fn skips(r: &Value) -> Vec<String> {
     serde_json::from_value(r["skips"].clone()).unwrap()
+}
+
+fn lookup(file: &str) -> Lookup {
+    let them = data(file)["them"].clone();
+    Lookup {
+        uid: them["id"].as_str().unwrap().into(),
+        username: them["basics"]["username"].as_str().unwrap().into(),
+        bundles: them["public_keys"]["all_bundles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|k| Kid::from_hex(k.as_str().unwrap()).ok())
+            .collect(),
+    }
+}
+
+fn sigs(file: &str) -> Vec<Value> {
+    data(file)["sigs"].as_array().unwrap().clone()
 }
 
 fn is_merkle_err<T: std::fmt::Debug>(r: kbcore::Result<T>) -> bool {
@@ -120,7 +140,116 @@ fn skip_sequence_tampering_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Paths
+// Users
+
+#[test]
+fn user_a_is_anchored() {
+    let leaf = check_user_reply(&root(), A, &data("merkle/path_a.json")).unwrap();
+    assert_eq!(leaf.username, "rkba249306");
+    assert_eq!(leaf.tail.unwrap().seqno, 5);
+    assert!(leaf.resets.is_empty());
+    let u = verify_anchored(
+        &lookup("live/lookup_a.json"),
+        &sigs("live/sigs_a.json"),
+        None,
+        &leaf,
+    )
+    .unwrap();
+    assert_eq!(u.eldest, leaf.eldest);
+    assert_eq!(u.tail.unwrap().0, 5);
+}
+
+#[test]
+fn user_b_is_anchored_and_old_chains_are_refused() {
+    let leaf = check_user_reply(&root(), B, &data("merkle/path_b.json")).unwrap();
+    let lk = lookup("merkle/lookup_b.json");
+    let u = verify_anchored(&lk, &sigs("merkle/sigs_b.json"), None, &leaf).unwrap();
+    assert_eq!(u.tail.unwrap().0, 5);
+    // The chain recorded earlier (3 links) is what a server hiding B's new device would serve.
+    assert!(is_merkle_err(verify_anchored(
+        &lk,
+        &sigs("live/sigs_b.json"),
+        None,
+        &leaf
+    )));
+    // Links after the leaf are not anchored yet and are dropped.
+    let mut short = leaf.clone();
+    let three = verify_chain(
+        &lk.uid,
+        &lk.username,
+        &sigs("live/sigs_b.json"),
+        &lk.bundles,
+        None,
+    )
+    .unwrap();
+    let (s, id) = three.tail.unwrap();
+    short.tail = Some(Triple {
+        seqno: s,
+        link_id: id,
+    });
+    let u = verify_anchored(&lk, &sigs("merkle/sigs_b.json"), None, &short).unwrap();
+    assert_eq!(u.tail.unwrap().0, 3);
+    // A leaf for someone else.
+    let a = check_user_reply(&root(), A, &data("merkle/path_a.json")).unwrap();
+    assert!(is_merkle_err(verify_anchored(
+        &lk,
+        &sigs("merkle/sigs_b.json"),
+        None,
+        &a
+    )));
+}
+
+fn b_leaf() -> (Lookup, Vec<Value>, UserLeaf) {
+    let leaf = check_user_reply(&root(), B, &data("merkle/path_b.json")).unwrap();
+    (
+        lookup("merkle/lookup_b.json"),
+        sigs("merkle/sigs_b.json"),
+        leaf,
+    )
+}
+
+#[test]
+fn leaf_disagreements_are_rejected() {
+    let (lk, links, leaf) = b_leaf();
+    // Forked: same seqno, another link id.
+    let mut fork = leaf.clone();
+    fork.tail.as_mut().unwrap().link_id[0] ^= 1;
+    assert!(is_merkle_err(verify_anchored(&lk, &links, None, &fork)));
+    // Another eldest key in the tree than in the chain.
+    let mut eldest = leaf.clone();
+    eldest.eldest = Some(Kid::from_hex(&format!("0120{}0a", "11".repeat(32))).unwrap());
+    assert!(is_merkle_err(verify_anchored(&lk, &links, None, &eldest)));
+    // A reset after the current subchain started.
+    let mut reset = leaf.clone();
+    reset.resets = vec![Reset {
+        reset_seqno: 1,
+        delete: false,
+        public_seqno: 2,
+        ctime: 0,
+    }];
+    assert!(is_merkle_err(verify_anchored(&lk, &links, None, &reset)));
+    // TOFU pins still apply on top.
+    let pin = Kid::from_hex(&format!("0120{}0a", "22".repeat(32))).unwrap();
+    assert!(matches!(
+        verify_anchored(&lk, &links, Some(&pin), &leaf),
+        Err(kbcore::Error::PinMismatch(_))
+    ));
+}
+
+#[test]
+fn reset_leaf_means_no_keys() {
+    let (lk, links, leaf) = b_leaf();
+    let mut reset = leaf.clone();
+    reset.eldest = None;
+    let u: User = verify_anchored(&lk, &links, None, &reset).unwrap();
+    assert!(u.eldest.is_none() && u.keys.is_empty() && u.puks.is_empty());
+    assert_eq!(u.subchain_start, 0);
+    // A reset user is never a key box recipient.
+    assert!(kbcore::user::box_recipient(&u, &format!("{B}%1")).is_err());
+    let full = verify_anchored(&lk, &links, None, &leaf).unwrap();
+    assert!(kbcore::user::box_recipient(&full, &format!("{B}%1")).is_ok());
+    assert!(kbcore::user::box_recipient(&full, &format!("{B}%3")).is_err());
+}
 
 #[test]
 fn legacy_username_is_proved_through_the_uid_tree() {

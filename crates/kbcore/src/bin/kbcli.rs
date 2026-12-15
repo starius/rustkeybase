@@ -147,6 +147,7 @@ impl Chat {
                 Some((&self.li.user, &self.li.puks)),
                 &user::Direct {
                     api: &self.li.api,
+                    merkle: &self.li.merkle,
                     pins: &Default::default(),
                 },
             )
@@ -160,7 +161,8 @@ impl Chat {
     async fn load_users(&mut self, uids: impl IntoIterator<Item = String>) {
         for uid in uids {
             if !self.users.contains_key(&uid)
-                && let Ok(u) = user::load_user(&self.li.api, UserRef::Uid(&uid), None).await
+                && let Ok(u) =
+                    user::load_user(&self.li.api, &self.li.merkle, UserRef::Uid(&uid), None).await
             {
                 self.users.insert(uid, u);
             }
@@ -355,7 +357,11 @@ async fn run(args: &[String]) -> Result<(), String> {
             let li = login().await?;
             let me = Some((&li.user, &li.puks));
             let pins = Default::default();
-            let pins = user::Direct { api: &li.api, pins: &pins };
+            let pins = user::Direct {
+                api: &li.api,
+                merkle: &li.merkle,
+                pins: &pins,
+            };
             let t = if name.contains(',') {
                 kbcore::team::load_implicit(&li.api, name, me, &pins).await
             } else {
@@ -584,10 +590,14 @@ async fn run(args: &[String]) -> Result<(), String> {
         Some("user") => {
             let name = args.get(1).ok_or("usage: kbcli user <name>")?;
             let api = Api::new().map_err(|e| e.to_string())?;
-            let u = user::load_user(&api, UserRef::Name(name), None)
+            let merkle = kbcore::merkle::Merkle::new(None);
+            let u = user::load_user(&api, &merkle, UserRef::Name(name), None)
                 .await
                 .map_err(|e| e.to_string())?;
-            println!("sigchain verified");
+            println!(
+                "sigchain verified, anchored in Merkle root {}",
+                merkle.pin().seqno
+            );
             print_user(&u);
             Ok(())
         }

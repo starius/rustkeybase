@@ -68,6 +68,8 @@ pub struct VaultState {
     pub hints: BTreeMap<String, String>,
     /// What desktop notifications may reveal (they leave the vault boundary).
     pub notify: NotifyLevel,
+    /// The newest verified Merkle root: later roots must link back to it (rollback protection).
+    pub merkle: Option<crate::merkle::RootPin>,
 }
 
 /// Desktop notification privacy.
