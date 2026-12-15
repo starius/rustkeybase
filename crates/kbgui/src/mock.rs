@@ -564,6 +564,18 @@ impl Backend for MockBackend {
         })
     }
 
+    fn mark_unread(&self, conv: ConvId, from: MsgId) -> BoxFuture<()> {
+        self.call(move |st| {
+            if let Some(c) = st.convs.get_mut(&conv.0) {
+                let n = c.msgs.iter().filter(|m| m.id >= from).count();
+                c.summary.unread = true;
+                c.summary.unread_count = n as u32;
+                c.summary.read_upto = from.saturating_sub(1);
+            }
+            Ok(())
+        })
+    }
+
     fn search_users(&self, query: String) -> BoxFuture<Vec<UserHit>> {
         self.call(move |_| {
             let q = query.trim().to_lowercase();

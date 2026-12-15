@@ -40,6 +40,8 @@ pub enum Icon {
     Reply = 0xe995,
     Edit = 0xe919,
     Trash = 0xe964,
+    /// `iconfont-envelope-solid` (mark as unread).
+    Envelope = 0xe9c2,
     /// `iconfont-compose` (new chat).
     Compose = 0xe913,
     Attachment = 0xe907,

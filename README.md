@@ -18,7 +18,7 @@ nix develop            # cargo, clippy, rust-analyzer; sets LD_LIBRARY_PATH for 
 cargo run -p kbgui     # inside nix develop
 ```
 
-Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|provision|provision-device|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `revoke`) run through the app's client and need `KB_VAULT`.
+Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|provision|provision-device|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|mark-unread|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `revoke`) run through the app's client and need `KB_VAULT`.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 

@@ -1061,6 +1061,8 @@ impl App {
         }
         let mut prev: Option<&ChatMessage> = None;
         let mut orange_done = false;
+        // Marked unread by hand: the line goes right above that message, whoever sent it.
+        let marked = self.threads.get(id).is_some_and(|t| t.marked_unread);
         // Deleted messages disappear, as in the official client.
         for m in msgs.iter().filter(|m| m.body != Body::Deleted) {
             let new_day = prev.is_none_or(|q| local(q.ts).date() != local(m.ts).date());
@@ -1069,7 +1071,7 @@ impl App {
                     container(t(day_label(m.ts), 12.0, style::SEMIBOLD, p.black_50)).center_x(Fill).padding([8, 0]),
                 );
             }
-            let orange = !orange_done && new_after.is_some_and(|n| m.id > n) && m.sender != self.me;
+            let orange = !orange_done && new_after.is_some_and(|n| m.id > n) && (marked || m.sender != self.me);
             if orange {
                 orange_done = true;
                 col = col.push(
@@ -1357,32 +1359,37 @@ impl App {
         .into()
     }
 
-    /// React / reply / edit / delete, shown while the message is hovered (a
+    /// React / reply / edit / delete / mark as unread, shown while the message is hovered (a
     /// same-sized blank otherwise, so nothing reflows).
     fn message_actions<'a>(&self, m: &ChatMessage, visible: bool) -> El<'a> {
         let p = self.pal();
         let own_text = m.sender == self.me && matches!(m.body, Body::Text(_));
-        let mut acts: Vec<(Icon, Msg)> = Vec::new();
+        let mut acts: Vec<(Icon, &str, Msg)> = Vec::new();
         if matches!(m.body, Body::Text(_) | Body::Placeholder(_) | Body::Attachment(_)) && !m.sender.is_empty() {
-            acts.push((Icon::Reacji, Msg::OpenPicker(m.id)));
-            acts.push((Icon::Reply, Msg::StartReply(m.id)));
+            acts.push((Icon::Reacji, "Add a reaction", Msg::OpenPicker(m.id)));
+            acts.push((Icon::Reply, "Reply", Msg::StartReply(m.id)));
         }
         if own_text {
-            acts.push((Icon::Edit, Msg::StartEdit(m.id)));
+            acts.push((Icon::Edit, "Edit", Msg::StartEdit(m.id)));
         }
         if m.sender == self.me && !matches!(m.body, Body::Deleted | Body::Exploded { .. }) {
-            acts.push((Icon::Trash, Msg::AskDelete(m.id)));
+            acts.push((Icon::Trash, "Delete", Msg::AskDelete(m.id)));
         }
-        let w = 28.0 * 4.0 + 12.0;
+        // "Mark as unread" (official message menu): from this message on.
+        if m.body != Body::Deleted {
+            acts.push((Icon::Envelope, "Mark as unread", Msg::MarkUnread(m.id)));
+        }
+        // Five 28px buttons 2px apart, in a 2px-padded box, 12px from the edge.
+        let w = 28.0 * 5.0 + 2.0 * 4.0 + 4.0 + 12.0;
         if !visible || acts.is_empty() {
             return space().width(w).into();
         }
-        let buttons = acts.into_iter().map(|(ic, msg)| {
-            button(container(icon(ic, 14.0, p.black_50)).center(24))
+        let buttons = acts.into_iter().map(|(ic, label, msg)| {
+            let b = button(container(icon(ic, 14.0, p.black_50)).center(24))
                 .padding(2)
                 .on_press(msg)
-                .style(style::plain(Some(p.black_05)))
-                .into()
+                .style(style::plain(Some(p.black_05)));
+            tip(p, b.into(), label.into())
         });
         container(
             container(row(buttons).spacing(2)).padding(2).style(style::rounded(p.white, 4.0, Some(p.black_10))),

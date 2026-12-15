@@ -34,6 +34,7 @@
 //!   kbcli older <conv> <id> [n]      page of n messages older than <id>, checked against newer
 //!   kbcli typing <conv> on|off       send a typing indicator
 //!   kbcli mark-read <conv>      mark everything read
+//!   kbcli mark-unread <conv> <id>  mark unread from message <id> on (it becomes the first unread)
 //!   kbcli watch                 print pushed messages (reconnects on its own)
 //!   kbcli users <query>         search Keybase users (username, full name)
 //!   kbcli newconv <a,b,...>     open the chat with these users, creating the implicit team
@@ -1573,8 +1574,19 @@ async fn run(args: &[String]) -> Result<(), String> {
             let want = args.get(1).ok_or("usage: kbcli mark-read <conv>")?;
             let mut c = Chat::connect().await?;
             let conv = c.find(want).await?;
-            chat::mark_as_read(&c.rpc, &conv.id, conv.max_msgid).await.map_err(|e| e.to_string())?;
+            chat::mark_as_read(&c.rpc, &conv.id, conv.max_msgid, false).await.map_err(|e| e.to_string())?;
             println!("marked read up to #{}", conv.max_msgid);
+            Ok(())
+        }
+        Some("mark-unread") => {
+            let (Some(want), Some(Ok(from))) = (args.get(1), args.get(2).map(|n| n.parse::<u64>())) else {
+                return Err("usage: kbcli mark-unread <conv> <id>".into());
+            };
+            let upto = kbcore::client::unread_marker(from).map_err(|e| e.to_string())?;
+            let mut c = Chat::connect().await?;
+            let conv = c.find(want).await?;
+            chat::mark_as_read(&c.rpc, &conv.id, upto, true).await.map_err(|e| e.to_string())?;
+            println!("marked unread from #{from} (read up to #{upto})");
             Ok(())
         }
         Some("watch") => {

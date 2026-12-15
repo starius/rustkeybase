@@ -373,6 +373,10 @@ impl Backend for RealBackend {
         self.with(move |c| async move { c.mark_read(&conv.0, upto).await })
     }
 
+    fn mark_unread(&self, conv: ConvId, from: MsgId) -> BoxFuture<()> {
+        self.with(move |c| async move { c.mark_unread(&conv.0, from).await })
+    }
+
     fn search_users(&self, query: String) -> BoxFuture<Vec<UserHit>> {
         self.with(move |c| async move {
             Ok(c.search_users(&query)

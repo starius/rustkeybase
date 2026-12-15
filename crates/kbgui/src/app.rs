@@ -240,6 +240,9 @@ pub struct Thread {
     pub msgs: Loadable<ChatMessage>,
     /// Messages after this id get the orange "new" line.
     pub new_after: Option<MsgId>,
+    /// `new_after` is from "Mark as unread": the line goes above the next message even if it
+    /// is ours.
+    pub marked_unread: bool,
     /// Scroll position from the last viewport notification: distance from
     /// the bottom (the scrollable is bottom-anchored) and content height.
     pub from_bottom: f32,
@@ -338,6 +341,10 @@ pub struct App {
     pub picker: Option<(ConvId, MsgId)>,
     pub picker_query: String,
     pub confirm_delete: Option<(ConvId, MsgId)>,
+    /// Marked unread while open: not marked read again until the user selects it anew or a
+    /// message arrives in it (the official client marks read on navigation and new messages,
+    /// not while it just stays open).
+    kept_unread: Option<ConvId>,
     pub new_chat: Option<NewChat>,
     /// The info panel of the open conversation (members, channels, settings).
     pub info: Option<Info>,
@@ -437,6 +444,8 @@ pub enum Msg {
     /// Up arrow in the empty composer.
     EditLast,
     StartReply(MsgId),
+    /// "Mark as unread" from this message of the open conversation.
+    MarkUnread(MsgId),
     /// Esc in the composer: stop editing/replying.
     CancelCompose,
     AskDelete(MsgId),
@@ -529,6 +538,7 @@ impl App {
             picker: None,
             picker_query: String::new(),
             confirm_delete: None,
+            kept_unread: None,
             new_chat: None,
             info: None,
             dialog: None,
@@ -792,7 +802,7 @@ impl App {
     /// window has focus: reading happens on screen).
     fn mark_read(&mut self) -> Task<Msg> {
         let Some(id) = self.selected.clone() else { return Task::none() };
-        if !self.focused {
+        if !self.focused || self.kept_unread.as_ref() == Some(&id) {
             return Task::none();
         }
         let Some(last) = self.threads.get(&id).and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
@@ -1019,6 +1029,7 @@ impl App {
                     return Task::none();
                 }
                 self.selected = Some(id.clone());
+                self.kept_unread = None;
                 self.drafts.entry(id.clone()).or_default();
                 self.search.take_if(|s| s.conv != id);
                 self.suggest_sel = 0;
@@ -1136,6 +1147,24 @@ impl App {
                 }
                 self.compose.insert(id, Compose::Reply(target));
                 return operation::focus(COMPOSER_ID);
+            }
+            Msg::MarkUnread(from) => {
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                let Ok(upto) = kbcore::client::unread_marker(from) else { return Task::none() };
+                let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+                // The server's count (pushed back) settles it; until then, the loaded messages
+                // (ours too: the server counts everything after the read marker).
+                let count = t.msgs.data.iter().flatten().filter(|m| m.id >= from && m.body != Body::Deleted).count();
+                t.new_after = Some(upto);
+                t.marked_unread = true;
+                self.kept_unread = Some(id.clone());
+                if let Some(c) = self.conv_mut(&id) {
+                    c.unread = true;
+                    c.unread_count = count as u32;
+                    c.read_upto = upto;
+                }
+                let task = self.backend.mark_unread(id, from);
+                return self.spawn(task, |_| Data::Done);
             }
             Msg::CancelCompose => {
                 if self.picker.take().is_some()
@@ -1495,9 +1524,10 @@ impl App {
                     }
                     // Lands in the thread, or in its in-flight reload.
                     if let Some(t) = self.threads.get_mut(&id) {
-                        t.new_after = None;
+                        (t.new_after, t.marked_unread) = (None, false);
                         t.msgs.push(m);
                     }
+                    self.kept_unread.take_if(|k| *k == id);
                 }
                 Err(e) => {
                     if let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) {
@@ -1646,6 +1676,7 @@ impl App {
         self.exploded.clear();
         self.picker = None;
         self.confirm_delete = None;
+        self.kept_unread = None;
         self.new_chat = None;
         self.info = None;
         self.dialog = None;
@@ -1759,6 +1790,8 @@ impl App {
                     v.retain(|(u, _)| *u != m.sender);
                 }
                 let open = self.selected.as_ref() == Some(&id);
+                // A new message ends "Mark as unread": the open conversation is read again.
+                self.kept_unread.take_if(|k| *k == id);
                 if let Some(t) = self.threads.get_mut(&id) {
                     let appended = t.msgs.data.as_ref().is_some_and(|d| d.last().is_none_or(|l| l.id < m.id));
                     // Reading history: don't move the view (at the bottom,
@@ -1950,6 +1983,87 @@ mod tests {
         let c = a.conv(&id).unwrap();
         assert!(!c.snippet.contains("secret"), "{}", c.snippet);
         assert_eq!(c.snippet_warning.as_deref(), Some("w"));
+    }
+
+    fn summary(id: &ConvId) -> ConvSummary {
+        ConvSummary {
+            id: id.clone(),
+            name: "alice".into(),
+            snippet: String::new(),
+            snippet_warning: None,
+            unread: false,
+            unread_count: 0,
+            muted: false,
+            hidden: false,
+            left: false,
+            read_upto: 0,
+            last_ts: 0,
+            is_team: false,
+            channel: None,
+            headline: None,
+            participants: Vec::new(),
+            reset: Vec::new(),
+            public: false,
+            finalized_by: None,
+            superseded_by: None,
+            supersedes: None,
+            error: None,
+        }
+    }
+
+    fn text(id: MsgId, sender: &str) -> ChatMessage {
+        ChatMessage {
+            id,
+            sender: sender.into(),
+            sender_device: "d".into(),
+            ts: id as i64,
+            body: Body::Text(format!("m{id}")),
+            edited: false,
+            verification: Verification::Verified,
+            reactions: Vec::new(),
+            reply_to: None,
+            explode: None,
+            sender_is_bot: false,
+            bot: None,
+        }
+    }
+
+    #[test]
+    fn marked_unread_stays_unread_until_a_new_message_or_reselect() {
+        let mut a = app();
+        a.me = "me".into();
+        let (id, other) = (ConvId("c".into()), ConvId("d".into()));
+        a.inbox.data = Some(vec![summary(&id), summary(&other)]);
+        a.selected = Some(id.clone());
+        let mut t = Thread::default();
+        t.msgs.data = Some(vec![text(2, "alice"), text(3, "me"), text(4, "alice"), text(5, "alice")]);
+        a.threads.insert(id.clone(), t);
+
+        let _ = a.update(Msg::MarkUnread(3));
+        let c = a.conv(&id).unwrap();
+        assert!(c.unread);
+        assert_eq!((c.unread_count, c.read_upto), (3, 2));
+        let t = &a.threads[&id];
+        assert_eq!((t.new_after, t.marked_unread), (Some(2), true));
+
+        // The server's own pushes and focus changes don't mark it read again.
+        let _ = a.on_event(Event::Unread(id.clone(), 2));
+        let _ = a.on_event(Event::Connection(Connection::Connected));
+        let _ = a.update(Msg::WindowFocus(true));
+        assert!(a.conv(&id).unwrap().unread);
+
+        // A new message does (it is open and on screen).
+        let _ = a.on_event(Event::NewMessage(id.clone(), text(6, "alice")));
+        let c = a.conv(&id).unwrap();
+        assert!(!c.unread && c.unread_count == 0 && c.read_upto == 6);
+
+        // Selecting it anew does too.
+        let _ = a.update(Msg::MarkUnread(4));
+        assert!(a.conv(&id).unwrap().unread);
+        let _ = a.update(Msg::Select(other.clone()));
+        assert!(a.conv(&id).unwrap().unread);
+        let _ = a.update(Msg::Select(id.clone()));
+        assert!(!a.conv(&id).unwrap().unread);
     }
 
     fn hit(u: &str) -> UserHit {

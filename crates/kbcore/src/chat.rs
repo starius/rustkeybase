@@ -2420,12 +2420,18 @@ pub async fn new_conversation(
     Err(last.unwrap_or_else(|| chat_err("could not create the conversation")))
 }
 
-/// `markAsRead` up to `msg_id`.
-pub async fn mark_as_read(rpc: &Rpc, conv_id: &[u8], msg_id: u64) -> Result<()> {
+/// `markAsRead` up to `msg_id`. With `force_unread` the read marker may move backwards (the
+/// official "Mark as unread"); without it the server only moves it forwards.
+pub async fn mark_as_read(
+    rpc: &Rpc,
+    conv_id: &[u8],
+    msg_id: u64,
+    force_unread: bool,
+) -> Result<()> {
     let arg = msgpack::map([
         ("conversationID", msgpack::bin(conv_id.to_vec())),
         ("msgID", Value::from(msg_id)),
-        ("forceUnread", Value::from(false)),
+        ("forceUnread", Value::from(force_unread)),
     ]);
     rpc.call("chat.1.remote.markAsRead", arg, CALL_TIMEOUT)
         .await

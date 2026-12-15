@@ -497,6 +497,8 @@ pub trait Backend: Send + Sync + 'static {
     fn notify_level(&self) -> BoxFuture<NotifyLevel>;
     fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()>;
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()>;
+    /// "Mark as unread": message `from` becomes the first unread one.
+    fn mark_unread(&self, conv: ConvId, from: MsgId) -> BoxFuture<()>;
     /// The bot commands advertised into a conversation.
     fn bot_commands(&self, conv: ConvId) -> BoxFuture<BotCommands>;
     /// Search Keybase users by name.

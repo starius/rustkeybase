@@ -3176,16 +3176,46 @@ impl Client {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
         o.guard(timed("mark read", async {
-            chat::mark_as_read(&o.rpc().await?, &id, upto).await
+            chat::mark_as_read(&o.rpc().await?, &id, upto, false).await
         }))
         .await
     }
+
+    /// "Mark as unread" from message `from` on: it becomes the first unread message. The read
+    /// marker moves back to just before it (`forceUnread`). The official client sends the
+    /// previous visible message; the ids between that and `from` are only non-visible messages
+    /// (edits, reactions, deletions), which the server does not count as unread, so the badge
+    /// and the unread line are the same.
+    pub async fn mark_unread(&self, conv: &str, from: u64) -> Result<()> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let upto = unread_marker(from)?;
+        let o = self.online().await?;
+        o.guard(timed("mark unread", async {
+            chat::mark_as_read(&o.rpc().await?, &id, upto, true).await
+        }))
+        .await
+    }
+}
+
+/// The read marker that makes `from` the first unread message (message 1 is the conversation's
+/// first, non-visible one).
+pub fn unread_marker(from: u64) -> Result<u64> {
+    from.checked_sub(1)
+        .filter(|&upto| upto > 0)
+        .ok_or_else(|| client_err(format!("can't mark unread from message #{from}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn unread_marker_is_just_before_the_first_unread_message() {
+        assert_eq!(unread_marker(7).unwrap(), 6);
+        assert_eq!(unread_marker(2).unwrap(), 1);
+        assert!(unread_marker(1).is_err() && unread_marker(0).is_err());
+    }
 
     #[tokio::test]
     async fn cache_dedups_in_flight_loads_and_retries_failures() {
