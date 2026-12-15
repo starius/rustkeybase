@@ -221,7 +221,12 @@ security decisions. Follower counts: `user/list_followers_for_display` / `user/l
 - Follow refuses without a fresh checked identify (made just before signing); unfollow requires an active track.
 - Revoke (Client and `kbcli revoke`): refuses the last device; the current device only with an explicit choice
   (GUI dialog), after which the app logs out and deletes its vault (the official client deprovisions).
-  No user EK is published (no EKs). Official devices pick up the new PUK generation lazily: Go's
+  As Go's `RevokeEngine`, a new user EK signed by the new PUK goes in the same `key/multi` call (`user_ek:
+  {sig, boxes}`), boxed for the non-stale device EKs of our devices except the revoked one, under the EK keygen
+  lock; if it cannot be made (no device EKs, paper-key-only mode, a failed request) the revocation goes ahead
+  without it, and devices make one when they next need it. Verified live: revoking a throwaway device moved the
+  user EK from generation 8 to 9; exploding messages then went both ways between rustkeybase and the official
+  A and B devices, and generation 9 stayed current (no client found it invalid). Official devices pick up the new PUK generation lazily: Go's
   `keybase decrypt` uses the local keyring without syncing, so a PUK-only message to oneself fails on another
   official device until something syncs its keyring (any team load boxed for the new generation does); this is
   the same after a revoke made by an official client on another device. Verified live: after such a sync the

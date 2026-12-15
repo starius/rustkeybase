@@ -246,6 +246,7 @@ impl Client {
                 &o.device_id,
                 device_id,
                 this_device,
+                (!o.paper_only).then(|| o.ek()).as_ref(),
             )
             .await?;
             if !current {

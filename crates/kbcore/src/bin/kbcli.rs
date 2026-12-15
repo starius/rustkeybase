@@ -30,8 +30,8 @@
 //!   kbcli follow <name>         identify, then sign and post a follow (track) statement
 //!   kbcli unfollow <name>       sign and post an unfollow (untrack) statement
 //!   kbcli devices               our devices (from our verified sigchain)
-//!   kbcli revoke <device>       revoke one of our devices (name or id), rotating the per-user key;
-//!                               refuses the current device and the last one
+//!   kbcli revoke <device>       revoke one of our devices (name or id; KB_VAULT), rotating the
+//!                               per-user key; refuses the current device and the last one
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
 //!
 //! Teams and channels (KB_VAULT only: they run through the app's client, as the GUI does):
@@ -1498,37 +1498,27 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         Some("revoke") => {
             let want = args.get(1).ok_or("usage: kbcli revoke <device name or id>")?;
-            let li = login().await?;
-            let dev = li
-                .user
-                .devices
-                .values()
-                .find(|d| d.id == *want || d.name == *want)
-                .ok_or("no such device")?
-                .clone();
+            let c = app_client().await?;
             let e = |e: kbcore::Error| e.to_string();
-            kbcore::devices::check_revocable(&li.user, &li.device_id, &dev.id, false).map_err(e)?;
-            println!("revoking {:?} ({}) and rotating the per-user key...", dev.name, dev.id);
-            let u = kbcore::devices::revoke(
-                &li.api,
-                &li.merkle,
-                &li.user,
-                &li.puks,
-                &li.keys,
-                &li.device_id,
-                &dev.id,
-                false,
-            )
-            .await
-            .map_err(e)?;
-            let puks = kbcore::puk::fetch(&li.api, &u, &li.device_id, &li.keys.dh)
-                .await
-                .map_err(e)?;
-            println!(
-                "revoked; per-user key now generation {} (opened and verified)",
-                puks.latest().map_or(0, |(g, _)| g)
-            );
-            Ok(())
+            let r = async {
+                let dev = c
+                    .devices()
+                    .await
+                    .map_err(e)?
+                    .into_iter()
+                    .find(|d| d.active && (d.id == *want || d.name == *want))
+                    .ok_or("no such active device")?;
+                if dev.current {
+                    return Err("refusing to revoke the device this vault is (use another device)".into());
+                }
+                println!("revoking {:?} ({}) and rotating the per-user key...", dev.name, dev.id);
+                c.revoke_device(&dev.id, false).await.map_err(e)?;
+                println!("revoked; the per-user key was rotated (and a new user EK published if our devices have device EKs)");
+                Ok::<_, String>(())
+            }
+            .await;
+            c.lock().await;
+            r
         }
         Some("user") => {
             let name = args.get(1).ok_or("usage: kbcli user <name>")?;

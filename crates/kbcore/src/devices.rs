@@ -10,6 +10,7 @@
 
 use crate::api::{Api, Auth};
 use crate::crypto::{DeviceKeys, Kid, NaclEncryptionInfo, PukKeys, b64_encode, random_bytes};
+use crate::ephemeral::{Ek, EkHost};
 use crate::error::{Error, Result};
 use crate::merkle::{Merkle, Root};
 use crate::msgpack;
@@ -281,10 +282,13 @@ async fn root_at_least(api: &Api, merkle: &Merkle, seqno: u64) -> Result<Root> {
 }
 
 /// Revoke `device_id` (one of `me`'s devices) as our device `ours` (`current` is its id), with
-/// `me` and `puks` freshly loaded. Returns our updated, verified self (the caller reloads the
+/// `me` and `puks` freshly loaded. With `ek` (a device of our own with ephemeral keys), a new
+/// user EK signed by the new per-user key is posted along, boxed for our other devices, as Go
+/// does; if that cannot be made the revocation goes ahead without it (devices then make one
+/// when they next need it). Returns our updated, verified self (the caller reloads the
 /// per-user keys).
 #[allow(clippy::too_many_arguments)]
-pub async fn revoke(
+pub async fn revoke<H: EkHost>(
     api: &Api,
     merkle: &Merkle,
     me: &User,
@@ -293,6 +297,7 @@ pub async fn revoke(
     current: &str,
     device_id: &str,
     force_self: bool,
+    ek: Option<&Ek<'_, H>>,
 ) -> Result<User> {
     check_revocable(me, current, device_id, force_self)?;
     if !me.is_active_sibkey(&ours.sig.kid()) {
@@ -314,7 +319,7 @@ pub async fn revoke(
         .to_string();
     let lease_seqno = lease["merkle_seqno"].as_u64().unwrap_or(0);
 
-    let posted: Result<(u64, [u8; 32])> = async {
+    let posted = async {
         let root = root_at_least(api, merkle, lease_seqno).await?;
         let puk = if me.puks.is_empty() {
             None
@@ -327,12 +332,23 @@ pub async fn revoke(
         if let Some(p) = &puk {
             body["per_user_key"] = p.server_arg.clone();
         }
+        let mut user_ek = None;
+        if let (Some(ek), Some(p)) = (ek, &puk) {
+            // An EK failure must not stop revoking a lost device.
+            if let Ok((Some(u), guard)) = ek
+                .user_ek_for_revoke(me, &root, &p.keys.sig, device_id)
+                .await
+            {
+                body["user_ek"] = u.section.clone();
+                user_ek = Some((u, guard));
+            }
+        }
         api.post_json("key/multi", &body, Auth::Required, &[0])
             .await?;
-        Ok((seqno, id))
+        Ok::<_, Error>((seqno, id, user_ek))
     }
     .await;
-    let (seqno, id) = match posted {
+    let (seqno, id, user_ek) = match posted {
         Ok(x) => x,
         Err(e) => {
             // Free the lease so a retry is possible (Go's CancelDowngradeLease).
@@ -348,6 +364,11 @@ pub async fn revoke(
         }
     };
     let pin = me.eldest.clone();
+    if let (Some(ek), Some((u, _guard))) = (ek, user_ek)
+        && device_id != current
+    {
+        let _ = ek.store_user_ek(u).await;
+    }
     let u = wait_for_link(api, merkle, &me.uid, pin.as_ref(), seqno, &id, 30).await?;
     if device_kids(&u, device_id).iter().any(|k| kids.contains(k)) {
         return Err(dev_err("the revoked device still shows as active"));

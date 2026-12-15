@@ -18,7 +18,7 @@ nix develop            # cargo, clippy, rust-analyzer; sets LD_LIBRARY_PATH for 
 cargo run -p kbgui     # inside nix develop
 ```
 
-Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`) run through the app's client and need `KB_VAULT`.
+Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `revoke`) run through the app's client and need `KB_VAULT`.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
@@ -59,7 +59,8 @@ What is verified:
   Proof fetches go to the proof sites (twitter, github, DNS, your own web site…) over normal web
   PKI, not the pinned Keybase CAs, like the official client.
 - Devices: revoking a device posts the revoke link together with a new per-user key boxed for the
-  remaining devices (with the previous key in its prev box), under a downgrade lease, as Go does.
+  remaining devices (with the previous key in its prev box) and a new user ephemeral key for their
+  device EKs, under a downgrade lease, as Go does.
 - Teams: the visible and hidden chains are replayed with role rules and generation continuity.
   - The visible tail must be the team's Merkle leaf.
   - The hidden chain must reach the length the server states, and every ratchet in the visible chain must point at a served, matching hidden link.

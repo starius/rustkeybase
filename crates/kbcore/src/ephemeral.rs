@@ -398,6 +398,15 @@ pub struct TeamEk {
     pub seed: Zeroizing<[u8; 32]>,
 }
 
+/// A new user EK, signed and boxed, ready to post.
+pub struct NewUserEk {
+    pub generation: u64,
+    /// `{sig, boxes}` as `user/user_ek` and `key/multi`'s `user_ek` take them.
+    pub section: Json,
+    /// Our device's box, kept once posted.
+    mine: Option<StoredBox>,
+}
+
 /// One EK operation context: the session's API, Merkle client, device and host.
 pub struct Ek<'a, H> {
     pub api: &'a Api,
@@ -735,15 +744,33 @@ impl<H: EkHost> Ek<'_, H> {
                 "our per-user key secrets are not the latest generation",
             ));
         }
-        let st = self.user_statement(&me, async || Ok(me.clone())).await?;
+        let ek = self.prepare_user_ek(&me, root, &puk.sig, None).await?;
+        let boxes = serde_json::to_string(&ek.section["boxes"])?;
+        let sig = ek.section["sig"].as_str().unwrap_or_default().to_string();
+        self.post("user/user_ek", &[("sig", &sig), ("boxes", &boxes)])
+            .await?;
+        self.store_user_ek(ek).await
+    }
+
+    /// `prepareNewUserEK`: the next user EK of `me` (whose latest statement must be signed by
+    /// its latest PUK to count as valid), signed by `puk_sig`, boxed for our devices' non-stale
+    /// device EKs except `skip`'s.
+    async fn prepare_user_ek(
+        &self,
+        me: &User,
+        root: &Root,
+        puk_sig: &SigningKey,
+        skip: Option<&str>,
+    ) -> Result<NewUserEk> {
+        let st = self.user_statement(me, async || Ok(me.clone())).await?;
         let generation = st.meta.map_or(st.latest_generation, |m| m.generation) + 1;
         let seed = Zeroizing::new(random_bytes::<32>());
         let meta = EkMeta::new(Kind::User, &seed, generation, root);
-        let sig = sign_statement(Kind::User, &meta, &puk.sig);
+        let sig = sign_statement(Kind::User, &meta, puk_sig);
         let mut boxes = Vec::new();
         let mut mine = None;
         for (device, d) in self.device_eks(true).await? {
-            if is_stale(d.ctime, root_ms(root)) {
+            if is_stale(d.ctime, root_ms(root)) || skip == Some(device.as_str()) {
                 continue;
             }
             let boxed = seal_seed(&seed, &d.kid)?;
@@ -760,10 +787,17 @@ impl<H: EkHost> Ek<'_, H> {
                 "recipient_device_id": device,
             }));
         }
-        let boxes = serde_json::to_string(&boxes)?;
-        self.post("user/user_ek", &[("sig", &sig), ("boxes", &boxes)])
-            .await?;
-        if let Some(b) = mine {
+        Ok(NewUserEk {
+            generation,
+            section: serde_json::json!({"sig": sig, "boxes": boxes}),
+            mine,
+        })
+    }
+
+    /// Keep our box of a user EK that was posted.
+    pub async fn store_user_ek(&self, ek: NewUserEk) -> Result<()> {
+        if let Some(b) = ek.mine {
+            let generation = ek.generation;
             self.host
                 .ek_update(move |v| {
                     v.user.insert(generation, b);
@@ -772,6 +806,27 @@ impl<H: EkHost> Ek<'_, H> {
                 .await?;
         }
         Ok(())
+    }
+
+    /// The user EK a device revocation posts with the new per-user key (Go's `RevokeEngine`):
+    /// signed by the new PUK's signing key, boxed for the device EKs of our devices except the
+    /// one being revoked. `None` if no device would get it. Holds off our own key generation
+    /// (`keygen` lock) until the returned guard is dropped, so the generation is not raced.
+    pub async fn user_ek_for_revoke(
+        &self,
+        me: &User,
+        root: &Root,
+        new_puk_sig: &SigningKey,
+        revoking: &str,
+    ) -> Result<(Option<NewUserEk>, tokio::sync::MutexGuard<'_, ()>)> {
+        let guard = self.lib.keygen.lock().await;
+        let ek = self
+            .prepare_user_ek(me, root, new_puk_sig, Some(revoking))
+            .await?;
+        let has = ek.section["boxes"]
+            .as_array()
+            .is_some_and(|b| !b.is_empty());
+        Ok((has.then_some(ek), guard))
     }
 
     /// Our user EK seed of `generation` (`UserEKBoxStorage.Get`): from the vault, else fetched
