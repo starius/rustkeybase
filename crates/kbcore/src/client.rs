@@ -223,8 +223,6 @@ const PAGE: u32 = 100;
 /// workers; smaller batches (pushes) are unboxed in place.
 const UNBOX_WORKERS: usize = 4;
 const UNBOX_PARALLEL_MIN: usize = 16;
-/// At most this many server-named superseders are fetched for one page.
-const MAX_SUPERSEDERS: usize = 300;
 /// User search results asked for (the official client asks for up to 100; the list shows ~10).
 const SEARCH_RESULTS: usize = 20;
 /// Pages of 100 searched back for the history of a changed message.
@@ -1330,7 +1328,6 @@ impl Online {
             chat::superseder_ids(boxed)
                 .into_iter()
                 .filter(|id| !have.is_some_and(|h| h.contains_key(id)))
-                .take(MAX_SUPERSEDERS)
                 .collect()
         };
         if !missing.is_empty() {
@@ -1358,14 +1355,18 @@ impl Online {
     }
 
     /// Keep only the loaded messages with ids in `keep` (none: forget the conversation's
-    /// history), wiping the plaintext of the others.
+    /// history), and what they depend on: the messages that change them (edits, reactions,
+    /// deletes, attachment uploads, wherever they are) and history deletes. The plaintext of the
+    /// others is wiped.
     fn trim(&self, conv_id: &[u8], keep: Option<std::ops::RangeInclusive<u64>>) {
         let Some(keep) = keep else {
             return self.forget(conv_id);
         };
         let mut all = self.loaded.lock().unwrap();
         if let Some(l) = all.get_mut(conv_id) {
-            let gone: Vec<u64> = l.items.keys().copied().filter(|id| !keep.contains(id)).collect();
+            let page: BTreeSet<u64> = l.items.keys().copied().filter(|id| keep.contains(id)).collect();
+            let kept: BTreeSet<u64> = chat::related(&l.items, &page).iter().map(|i| i.id).collect();
+            let gone: Vec<u64> = l.items.keys().copied().filter(|id| !kept.contains(id)).collect();
             for id in gone {
                 if let Some(mut it) = l.items.remove(&id) {
                     it.wipe();
@@ -1387,6 +1388,23 @@ impl Online {
         {
             p.task.abort();
         }
+    }
+
+    /// Messages `ids` and all the messages the server names as superseding them (latest edit or
+    /// delete, reactions, uploads), fetched in pages; an error if any of them cannot be fetched
+    /// (so nothing is shown without what changed it).
+    async fn with_superseders(&self, conv: &Conversation, ids: &[u64]) -> Result<Vec<Value>> {
+        let rpc = self.rpc().await?;
+        let mut boxed = Vec::new();
+        for chunk in ids.chunks(PAGE as usize) {
+            boxed.extend(chat::get_messages(&rpc, &conv.id, chunk).await?);
+        }
+        let have: BTreeSet<u64> = boxed.iter().filter_map(msg_id).collect();
+        let supers: Vec<u64> = chat::superseder_ids(&boxed).into_iter().filter(|id| !have.contains(id)).collect();
+        for chunk in supers.chunks(PAGE as usize) {
+            boxed.extend(chat::get_messages(&rpc, &conv.id, chunk).await?);
+        }
+        Ok(boxed)
     }
 
     /// Render `items` and fill in the quoted parents of replies (fetched if not among them).
@@ -1420,7 +1438,7 @@ impl Online {
             // Best effort: a parent that cannot be fetched shows as unavailable. Checked against
             // the conversation's thread index like any page, so a replayed or forked message
             // cannot appear as a trusted quote.
-            if let Ok(boxed) = chat::get_messages(&self.rpc().await?, &conv.id, &missing).await {
+            if let Ok(boxed) = self.with_superseders(conv, &missing).await {
                 let keys = chat::Keys::of(conv, &u.team);
                 let mut users = u.users.clone();
                 for uid in chat::sender_uids(&boxed) {
@@ -1440,8 +1458,10 @@ impl Online {
                     .entry(conv.id.clone())
                     .or_default()
                     .check(&mut fetched);
+                // Rendered with their edits, deletes and explosions, so a quote never shows
+                // text its sender changed or took back.
                 for m in chat::render(&fetched, Some(&u.team), &users) {
-                    if let Some(q) = quote(&m).filter(|_| !m.placeholder) {
+                    if let Some(q) = quote(&m).filter(|_| !m.placeholder && missing.contains(&m.id)) {
                         parents.insert(m.id, Some(q));
                     }
                 }

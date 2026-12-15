@@ -1170,10 +1170,38 @@ fn sealed_hash(d: &Value, nonce_len: usize) -> Result<[u8; 32]> {
     Ok(sha256(&[&v.to_be_bytes()[..], &n, &bytes(d, "e")].concat()))
 }
 
-/// [`unbox_with`] for each of `boxed` (in order) on `workers` blocking workers; returns the
-/// items and the users back. Each worker unboxes a contiguous chunk with the same keys, so the
-/// result is what unboxing one by one gives (checks across messages, [`ThreadIndex`], run after,
-/// in order).
+/// Blocking unboxing workers for the whole process: pages unboxed at once (or a page whose
+/// caller went away while its workers still run) share them.
+pub const UNBOX_POOL: usize = 4;
+
+fn unbox_pool() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static POOL: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(UNBOX_POOL))).clone()
+}
+
+/// Items wiped when dropped unless taken: what a cancelled worker unboxed.
+struct Unboxed(Vec<Item>);
+
+impl Drop for Unboxed {
+    fn drop(&mut self) {
+        self.0.iter_mut().for_each(Item::wipe);
+    }
+}
+
+/// Sets the flag when dropped: the caller of [`unbox_parallel`] went away.
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`unbox_with`] for each of `boxed` (in order) in chunks for up to `workers` blocking workers
+/// of the process-wide pool ([`UNBOX_POOL`]); returns the items and the users back. Each worker
+/// unboxes a contiguous chunk with the same keys, so the result is what unboxing one by one
+/// gives (checks across messages, [`ThreadIndex`], run after, in order). Dropping the future
+/// stops the workers at their next message and wipes what they unboxed (and their key copies).
 pub async fn unbox_parallel(
     conv: &Conversation,
     team: &std::sync::Arc<Team>,
@@ -1182,6 +1210,7 @@ pub async fn unbox_parallel(
     boxed: &[Value],
     workers: usize,
 ) -> Result<(Vec<Item>, HashMap<String, User>)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     struct Job {
         conv: Conversation,
         team: std::sync::Arc<Team>,
@@ -1191,7 +1220,10 @@ pub async fn unbox_parallel(
         ek_team: HashMap<u64, std::result::Result<Zeroizing<[u8; 32]>, String>>,
         now: i64,
         device_ctime: i64,
+        cancelled: std::sync::Arc<AtomicBool>,
     }
+    let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+    let _cancel = CancelOnDrop(cancelled.clone());
     let job = std::sync::Arc::new(Job {
         conv: conv.clone(),
         team: team.clone(),
@@ -1200,15 +1232,20 @@ pub async fn unbox_parallel(
         ek_team: ek.team,
         now: ek.now,
         device_ctime: ek.device_ctime,
+        cancelled,
     });
     let boxed: std::sync::Arc<[Value]> = boxed.into();
     let n = boxed.len();
-    let chunk = n.div_ceil(workers.max(1)).max(1);
-    let workers: Vec<_> = (0..n)
-        .step_by(chunk)
-        .map(|start| {
-            let (job, boxed) = (job.clone(), boxed.clone());
+    let chunk = n.div_ceil(workers.clamp(1, UNBOX_POOL)).max(1);
+    let pool = unbox_pool();
+    let chunks = (0..n).step_by(chunk).map(|start| {
+        let (job, boxed, pool) = (job.clone(), boxed.clone(), pool.clone());
+        async move {
+            // The permit goes with the worker: it is held until the worker returns, even if
+            // this future is dropped first.
+            let permit = pool.acquire_owned().await.map_err(|_| chat_err("unboxing pool closed"))?;
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let keys = Keys::of(&job.conv, &job.team);
                 let ek = EkKeys {
                     device_dh: job.dh.as_ref(),
@@ -1216,16 +1253,23 @@ pub async fn unbox_parallel(
                     now: job.now,
                     device_ctime: job.device_ctime,
                 };
-                boxed[start..(start + chunk).min(n)]
-                    .iter()
-                    .map(|b| unbox_with(b, &job.conv, &keys, &job.users, &ek))
-                    .collect::<Vec<Item>>()
+                let mut out = Unboxed(Vec::with_capacity(chunk));
+                for b in &boxed[start..(start + chunk).min(n)] {
+                    if job.cancelled.load(Ordering::Relaxed) {
+                        return out;
+                    }
+                    out.0.push(unbox_with(b, &job.conv, &keys, &job.users, &ek));
+                }
+                out
             })
-        })
-        .collect();
+            .await
+            .map_err(|e| chat_err(format!("unboxing: {e}")))
+        }
+    });
+    let done = futures_util::future::join_all(chunks).await;
     let mut items = Vec::with_capacity(n);
-    for w in workers {
-        items.extend(w.await.map_err(|e| chat_err(format!("unboxing: {e}")))?);
+    for r in done {
+        items.append(&mut r?.0);
     }
     let users = std::sync::Arc::try_unwrap(job).map_or_else(|j| j.users.clone(), |j| j.users);
     Ok((items, users))

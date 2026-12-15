@@ -103,7 +103,6 @@ impl Online {
         let missing: Vec<u64> = chat::superseder_ids(&boxed)
             .into_iter()
             .filter(|id| !ids.contains(id) && !scan.supers.contains_key(id))
-            .take(MAX_SUPERSEDERS)
             .collect();
         let mut extra = Vec::new();
         for chunk in missing.chunks(PAGE as usize) {
