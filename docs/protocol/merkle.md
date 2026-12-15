@@ -147,8 +147,9 @@ for each step i:
 The `node.hash` field and the step `ctime` are not trusted. In Go, a path ending at an interior
 node, or a leaf node without `id`, is "not found". The caller then treats the leaf as empty
 (`mc:1649-1675`), so Go accepts a truncated path as proof of absence.
-**rustkeybase** requires the walk to end at a type-2 node that contains `id`. We only look up
-users and teams that must exist.
+**rustkeybase** requires the walk to end at a type-2 node that contains `id` for current lookups
+(we only look up users and teams that must exist); historical lookups (§3.4) accept absence as
+Go does, since audits probe roots from before a team existed.
 
 ### 3.2 User leaf (`parseMerkleUserLeaf` `mc:1516-1555`, `parseV2` `mc:1475-1514`, `parseTriple` `mc:1426-1462`)
 `[2, public_triple, private_triple, eldest_kid|null, reset_tail|null]` (live:
@@ -179,6 +180,20 @@ team `rkbt249306`: `[2,[],[4,"d715…","11f2…"],null,null]`. The hidden chain 
 main tree. `last_hidden_seqno` comes from the server outside the tree, and Go trusts it
 (`teams/hidden/hidden.go:310-348`: "we trust the server on this as the blind tree is an
 experimental feature").
+
+### 3.4 Historical lookups (`lookupLeafHistorical`, `LookupLeafAtSeqno`, `LookupLeafAtHashMeta`)
+Used for happens-before proofs (`teams/proofs.go`) and audits (`teams/audit.go`,
+`box_audit.go`). Request: `merkle/path` with `leaf_id=<uid or team id>`, `start_seqno=<old root>`
+or `start_hash_meta=<hex>`, `no_root_sigs=1`, `tail=<our current root seqno>`, `poll=10`, `c=1`.
+The reply's `root.payload_json` is the **old** root (unsigned: `no_root_sigs`); it is bound to
+our verified current root by the reply's `skips` (§2: `verify_skip_sequence(current, skips,
+old)`), and must be the root asked for (seqno, or `hash_meta`). The path is walked from the old
+root's hash; absence (an interior node without the child, or a leaf node without `id`) means the
+leaf did not exist then. Roots before the checkpoint (5323658) cannot be examined
+(`FirstExaminableHistoricalRoot`); a link's `merkle_root` older than that is bumped to the
+checkpoint (`merkleLookupTripleInPast`). If our root is older than the one asked for, refresh it
+first; status 300 also means refresh. Implemented as `Merkle::lookup_leaf_at` /
+`lookup_historical`; `kbcli leaf-at <id> <root>` is a dev aid.
 
 ## 4. How Go uses the leaves
 

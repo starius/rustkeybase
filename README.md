@@ -105,14 +105,19 @@ What is verified:
 Known gaps, also shown in the app under *About security*:
 - **Not yet as strong as the official client:**
   - The hidden team chain's length is stated by the server, not committed in the tree; Go trusts it as well. The hidden chain is anchored only up to the newest ratchet in the visible chain.
-  - Team audits, box audits and happens-before ordering proofs are not done yet (S4).
+  - Team Merkle audits and box audits run in the background as Go's do (S4), but a failed box
+    audit is only reported: unlike Go, the app does not rotate the team's key itself.
   - Follower/following counts are not shown on profiles.
 - Exploding messages: the vault file is rewritten in place, so deleted key secrets may linger in
   old disk blocks until overwritten (as with any file deletion). Paper-key-only mode has no
   device EKs: exploding messages can be neither sent nor read there. Bots' ephemeral keys
   (teambot EKs: exploding messages are not keyed for restricted bots), sending exploding attachments and conversation-forced exploding retention are not
   supported yet; new team members get the current team EK only when someone next makes one.
-- Not supported yet: subteams, team invites (email/phone/seitan), performing server-requested key rotations (CLKR), video/audio playback of attachments, and provisioning from another device (QR/secret phrase).
+- Subteams: chat in them, see them in the team panel, and manage their members as an admin of a
+  parent team (implicit admin). Not supported yet: creating, renaming or deleting subteams, and
+  granting admin in a team that has subteams. Conflicted copies of implicit teams are shown with
+  the official "(conflicted copy …)" name and can be read.
+- Not supported yet: team invites (email/phone/seitan), performing server-requested key rotations (CLKR), video/audio playback of attachments, and provisioning from another device (QR/secret phrase).
 - Legacy and edge cases (S3): V1 messages are verified byte-exactly (Go's canned vectors);
   KBFS-upgraded conversations read their pre-upgrade messages with the team's stored KBFS keys;
   public chats can be read and posted to; messages signed by a user's earlier incarnation are

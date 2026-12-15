@@ -242,8 +242,7 @@ E. **Authorisation** (`loader2.go:285-347`, `chain.go:addInnerLink`): the signer
    role). For another team (usually an ancestor): load that team's chain and check the signer
    became admin at/before that location and was not demoted in between (`loader2.go:440-480`). This
    is how parent-team admins act on subteams ("implicit admins"). For `team.root` the signer must be
-   in `members.owner` of that same link (`chain.go:1126`). **If v1 only supports root/implicit teams
-   (no subteams) the `admin` path can be rejected outright.**
+   in `members.owner` of that same link (`chain.go:1126`). Implemented for subteams in §2.7.
 
 F. **Type-specific rules** (`chain.go` `addInnerLink` switch). Field presence is Tristate-enforced
    per type (Require/Disallow/Optional) - the minimum useful subset:
@@ -267,8 +266,43 @@ F. **Type-specific rules** (`chain.go` `addInnerLink` switch). Field presence is
    * `team.kbfs`: `kbfs.tlf.id` adds a TLF ID; `kbfs.legacy_tlf_upgrade` records
      `{app_type, team_generation, legacy_generation, encrypted_keyset_hash}` (`chain.go:2510`).
    * Subteam ops (`new_subteam`, `subteam_head`, `rename_*`, `delete_*`): require parent/child
-     cross-checks (`checkParentChildOperations`, `loader2.go:~640`). Out of scope for v1.
+     cross-checks (`checkParentChildOperations`, `loader2.go:~640`); implemented, see §2.7.
    * `delete_root`/`delete_up_pointer`: team deleted -> fail the load.
+
+### 2.7 Subteams (implemented: `crates/kbcore/src/team.rs`)
+Ids end in `0x25` (private; public subteams `0x2f` are refused). Loading (Go's `loader2.go`,
+`chain.go`, `proofs.go`):
+- **Parent first.** The subteam's head names its parent (`subteam_head.parent {id, seqno,
+  seq_type: 3}`); the parent is loaded recursively with `read_subteam_id=<subteam id>`, which a
+  non-member gets as a *subteam reader* (`subteam_reader: true`: membership only, no `box`, no
+  hidden links, no `ratchet_blinding_keys`). A subteam-reader answer is accepted only in such a
+  recursive load. Its links are anchored by its Merkle leaf like any team's (no hidden state).
+- **Head (type 38).** Requires `name`, `members`, `parent`, `per_team_key`; optional
+  `admin`, `settings`, `box_summary_hash`. No role check on the signer (Go: state nil), but the
+  parent must have recorded the subteam: its `SubteamLog` at `parent.seqno` names this id with
+  the same last name part (`checkParentChildOperations`). Subteams have no owners
+  (`sanityCheckMembers disallowOwners`), and no `none` in the head.
+- **Name.** `assertSubteamName`: same root, depth + 1, the second-to-last part equals the
+  parent's last part at that seqno (`NameLog`). The current name is computed from the parent's
+  current name plus the subteam's latest last part (`calculateName`); renames via
+  `rename_up_pointer` (type 41) must match the parent's `rename_subteam`. `new_subteam` /
+  `rename_subteam` / `delete_subteam` fill the parent's `SubteamLog` (stubbed for non-admins:
+  only `has_subteams` is known then). Links may carry an `entropy` field (ignored).
+- **Implicit admins.** A link's `admin {team_id, seqno, seq_type}` may point into an ancestor:
+  the signer must have become admin+ exactly at that seqno there (`assertBecameAdminAt`). If they
+  were later demoted there, the link needs a happens-before proof: the subteam's leaf at the
+  demotion link's `merkle_root` must already hold this link (tail seqno >= ours and the same link
+  id at that seqno) (`merkleLookupTripleInPast`; roots before the checkpoint are bumped to it).
+  `team.leave` and `team.kbfs` need an explicit role. Implicit admins get the PTK seeds (box)
+  but no reader key masks: they can manage the subteam but not read its chat; their
+  conversations are not listed.
+- **Changes** by implicit admins sign `admin` = their promotion link in the nearest ancestor
+  where they are admin (`getAdminPermission`); a rotation in a subteam is boxed for the remaining
+  members *and* all implicit admins (`rotateBoxes`). Granting admin in a team with subteams stays
+  refused (it needs `implicit_team_keys` boxes for every descendant), as do creating, renaming
+  and deleting subteams.
+- **Name -> id** for subteams: `team/get name=<a.b> lookup_only=1 public=0` (untrusted; the
+  verified team must carry the computed name).
 
 ### 2.3 Membership state (what you need for "current members + roles")
 `body.team.members` is `{owner|admin|writer|reader|bot|restricted_bot|none: ["uid%eldest", ...]}`
@@ -612,6 +646,14 @@ path, and verify:
   *including conflict suffix as requested*. This is "how we make sure the server returned a team
   with the right members".
 * `team.IsPublic() == requested public` and `team ID is root team` (implicit teams never subteams).
+* **Conflicted copies** (implemented): `ParseImplicitTeamDisplayName` splits a name at its first
+  space; the suffix must be `(conflicted copy YYYY-MM-DD[ #N])` (generation 1 by default, > 0).
+  A loaded implicit team's own conflict info comes from `GET team/conflict_info tid=<id>
+  display_name=<name without suffix> public=<0|1>` -> `conflict_info {generation, time (ms)}`
+  (`generation` 0: not a conflict); Go caches it when final (a conflict, or no pending invites)
+  and shows `<name> (conflicted copy <UTC date of time> #<generation>)`. The suffix is server
+  data for display only: the members are verified as for any implicit team. Chat keeps using
+  `ImplicitTeamDisplayNameNoConflicts` for TLF names. Conflicted copies are never created.
 Then chat TLF ID = team ID hex (except IMPTEAMUPGRADE which uses an old KBFS TLF id from the chain's
 `kbfs.tlf.id`, first one; `chat/teams.go:632-670`).
 
@@ -781,17 +823,43 @@ security claim, and cache the highest seen tail and refuse to go backwards.
 *revoked or demoted* user's key (or a server holding stolen old keys) append a back-dated link that
 the client accepts; it needs a key that was once legitimate. Moderate risk.
 
-### 5.4 Team audit (`teams/audit.go`) - DEFER
-Random probes of the team's history against the Merkle tree to detect a server that omitted older
-links from the chain it served (`AuditCurrentVersion V4`; probe counts 20/20 desktop). Deferring:
-undetected server-side omission/reorder of *old* links as long as chain hashes are self-consistent
-(requires collusion with link-hash consistency; the chain hashes already prevent most). Low-moderate.
+### 5.4 Team audit (`teams/audit.go`) - implemented (`crates/kbcore/src/audit.rs`)
+Random probes of the team's leaf at historical Merkle roots (looked up through skip pointers from
+our verified root, `merkle.md` §3.4), detecting a server that showed others a different chain or
+rolled ours back. Desktop parameters: 20 pre-probes, 20 post-probes, re-audit after the tree moved
+10000 roots, 4 lookups in parallel. Per audit (`auditLocked`):
+1. Short-circuit if the last audit covered the chain's current length; else the last audited tail
+   (`Tails[MaxChainSeqno]`, and the hidden one unless no-hidden mode) must still be in the chain
+   (`checkTail`, a failure); then skip if the tree moved less than the trigger since that audit.
+2. Pre-probes: random roots in `[checkpoint, HeadMerkle]` (`HeadMerkle` = link 1's
+   `merkle_root.seqno`); the team's leaf must be absent at each (no one held the id earlier). Like
+   Go, they are not recorded.
+3. Post-probes: random roots in `[max(low, checkpoint), latest]`, `low` = the last audit's
+   highest probe (its recorded team seqno is the ordering start), else `HeadMerkle`; previously
+   probed roots are skipped. Each probe's tail (private triple; public for public teams), when
+   seqno > 0, must be our link at that seqno; seqnos must not decrease in root order.
+4. On success append `{time, MaxMerkleSeqno, MaxChainSeqno, MaxHiddenSeqno, MaxMerkleProbe}`, the
+   tails and probes; on failure keep the probes to retry first next time.
+Restricted bots and ancestors loaded as subteam readers are audited without the hidden chain
+(`STANDARD_NO_HIDDEN`). Go audits synchronously in the load and fails it; rustkeybase audits in
+the background (one team at a time, after each verified load) and shows a failure as a warning on
+the team ("Keybase is buggy, please report this: ..."). Network errors are retried silently.
 
-### 5.5 Box audit (`teams/box_audit.go`, `box_public_summary.go`) - DEFER
-Checks that the box-summary hash in each rotation link, the `box_summary_hash`, and the server's
-actual per-user boxes agree (anti "server did not key a member / keyed a non-member"). Deferring:
-cannot detect a malicious/buggy **signer** that rotated keys without keying a legitimate member
-(availability) or keyed an extra party; a server cannot read keys anyway.
+### 5.5 Box audit (`teams/box_audit.go`, `box_public_summary.go`) - implemented except rotation
+For writers+ in closed teams: the members' per-user keys as of the latest key rotation must still
+be their keys now (otherwise someone rotated their PUK, e.g. revoked a device, and the team key
+should be rotated). Summaries (`calculateSummaryAtMerkleSeqno`): for every current UV (and, in a
+subteam, every ancestor admin) a checkpoint root - the latest PTK link's `merkle_root` (visible
+or hidden link), or for the past summary the UV's latest role-change link's root if later; the
+user's leaf at that root gives their public chain seqno and eldest KID; the PUK of that
+incarnation with the highest seqno <= the chain seqno (none if the incarnation was reset by then:
+the leaf's eldest KID differs); table uid -> max PUK seqno. Past vs. current (at the current
+root) must be equal. A last rotation before the checkpoint is not audited. Go retries a failed
+audit with a rotation (`team.Rotate`), and after 6 failed attempts jails the team (loads then
+fail with "Keybase had a problem loading a team..."). rustkeybase does not rotate: it re-audits
+daily (hourly while failing) and shows the warning after 6 failed attempts. Matches the
+official client live (`keybase audit box --attempt`: FAILURE_RETRYABLE / OK_VERIFIED on the same
+teams).
 
 ### 5.6 Hidden-chain ratchets and blind tree - ratchets implemented (`merkle.md` §4.2); blind tree not served
 Parse `hidden` (mandatory) but skip ratchet cross-checks and blind-tree commitment checks. Deferring:
@@ -869,9 +937,9 @@ chat_key(team, gen): derive(seed_gen,"Keybase-Derived-Team-NaCl-Chat-1") XOR rkm
 8. **PUK-at-seqno** lookup (3.2): relies on the user-sigchain spec's `per_user_key` seqno -> seed map
    incl. the prev chain for old PUKs. A device that was provisioned after a team box was written may
    lack older PUKs; recovering them uses the PUK prev chain (`libkb/per_user_key.go`).
-9. **Name verification for subteams** (`calculateName`) and parent/child cross-checks are only
-   sketched; if chat starts supporting non-implicit teams, read `loader.go:calculateName`
-   (`teams/loader.go`), `chain.go:assertSubteamName`, `loader2.go:checkParentChildOperations`.
+9. **Subteams** (§2.7): implemented and live-tested (members, readers through a subteam-reader
+   parent, implicit admins, a deep subteam). Not covered live: renames and deletions of
+   subteams, and demoted implicit admins' happens-before proofs (unit-tested only).
 10. **go-codec quirks**: `OuterLinkV2` optional trailing fields, `omitempty` not working for arrays
     (comment at `chain_link_v2.go:340`), msgpack map key ordering of inner sig3 links (struct field
     order), and ints encoded as the smallest width. Write decoders tolerant of both str/bin where the
