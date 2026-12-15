@@ -75,6 +75,7 @@ fn summary(s: kc::ConvSummary) -> ConvSummary {
         finalized_by: s.finalized_by,
         superseded_by: s.superseded_by.map(ConvId),
         supersedes: s.supersedes.map(ConvId),
+        retention: s.retention,
         error: s.error,
     }
 }

@@ -612,6 +612,14 @@ impl App {
         }
     }
 
+    /// The composer's exploding lifetime in `conv`: the one chosen, at most what the
+    /// conversation's retention policy forces, which applies when none is chosen (the official
+    /// `explodingModeSeconds`).
+    pub fn composer_lifetime(&self, conv: &ConvId) -> Option<u64> {
+        let forced = self.conv(conv).and_then(ConvSummary::forced_lifetime);
+        kbcore::chat::retention::send_lifetime(kbcore::chat::MT_TEXT, self.explode.get(conv).copied(), forced)
+    }
+
     /// The explosion time of message `target` being edited, if it is exploding.
     fn edit_deadline(&self, conv: &ConvId, target: MsgId) -> Option<i64> {
         self.msg(conv, target)
@@ -788,7 +796,10 @@ impl App {
     }
 
     fn send(&self, conv: ConvId, out: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>) -> Task<Msg> {
-        let fut = match explode {
+        // In paper-key-only mode the core explains why a conversation that forces exploding
+        // messages cannot be written to.
+        let paper_only = self.device.as_ref().is_some_and(|d| d.paper_only);
+        let fut = match explode.filter(|_| !paper_only) {
             Some(l) => self.backend.send_exploding(conv.clone(), out, text, reply_to, l),
             None => self.backend.send(conv.clone(), out, text, reply_to),
         };
@@ -802,7 +813,7 @@ impl App {
             _ => None,
         };
         let out = OutboxId::random();
-        let explode = self.explode.get(&id).copied();
+        let explode = self.composer_lifetime(&id);
         self.outboxes.entry(id.clone()).or_default().push(Outgoing { id: out, text: text.clone(), reply_to, explode, error: None });
         Task::batch([self.send(id, out, text, reply_to, explode), to_bottom()])
     }
@@ -1197,6 +1208,10 @@ impl App {
                 match lifetime {
                     // Not offered in paper-key-only mode (the picker explains why).
                     Some(_) if self.device.as_ref().is_some_and(|d| d.paper_only) => {}
+                    // The retention policy's own lifetime (or longer) is no choice of ours.
+                    Some(l) if self.conv(&id).and_then(ConvSummary::forced_lifetime).is_some_and(|f| l >= f) => {
+                        self.explode.remove(&id);
+                    }
                     Some(l) => {
                         self.explode.insert(id, l);
                     }
@@ -1893,6 +1908,7 @@ mod tests {
             finalized_by: None,
             superseded_by: None,
             supersedes: None,
+            retention: Default::default(),
             error: None,
         }]);
         let m = ChatMessage {

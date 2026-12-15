@@ -108,8 +108,30 @@ pub struct ConvSummary {
     pub finalized_by: Option<String>,
     pub superseded_by: Option<ConvId>,
     pub supersedes: Option<ConvId>,
+    /// The conversation's and its team's retention policies (server data).
+    pub retention: Retention,
     /// Set when the conversation could not be verified/loaded; it is still listed.
     pub error: Option<String>,
+}
+
+pub use kbcore::chat::retention::{ConvKind, Policy, Retention};
+
+impl ConvSummary {
+    /// The exploding lifetime (seconds) the retention policy forces on what is sent here.
+    pub fn forced_lifetime(&self) -> Option<u64> {
+        self.retention.forced_lifetime()
+    }
+
+    /// Implicit-team chat, small team or big-team channel (for the retention notice).
+    pub fn kind(&self) -> ConvKind {
+        if self.channel.is_some() {
+            ConvKind::BigTeam
+        } else if self.is_team {
+            ConvKind::SmallTeam
+        } else {
+            ConvKind::Adhoc
+        }
+    }
 }
 
 /// A file attached to a message (from its verified body; no keys).

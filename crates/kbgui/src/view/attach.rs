@@ -309,7 +309,9 @@ impl App {
         let mut col = column![t("Send attachment", 18.0, style::BOLD, p.black)]
             .spacing(12)
             .width(460);
-        if self.explode.contains_key(&d.conv) {
+        if self.conv(&d.conv).and_then(ConvSummary::forced_lifetime).is_some() {
+            col = col.push(t(kbcore::client::FORCED_ATTACHMENT, 13.0, style::REGULAR, p.red));
+        } else if self.explode.contains_key(&d.conv) {
             col = col.push(t(
                 "Attachments are not sent as exploding messages yet: this one will not explode.",
                 13.0,

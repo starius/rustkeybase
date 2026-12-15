@@ -478,6 +478,7 @@ mod tests {
                 finalized_by: None,
                 superseded_by: None,
                 supersedes: None,
+                retention: Default::default(),
                 error: None,
             };
         a.inbox.data = Some(vec![
@@ -487,6 +488,35 @@ mod tests {
             conv("grp", "bob,carol", false, None, &["me", "carol", "bob"]),
         ]);
         a
+    }
+
+    #[test]
+    fn an_exploding_retention_policy_sets_the_composer_timer() {
+        use kbcore::chat::retention::{Policy, Retention};
+        let mut a = app();
+        let r = ConvId("r".into());
+        a.selected = Some(r.clone());
+        assert_eq!(a.composer_lifetime(&r), None);
+        // The team's policy (the channel inherits): its lifetime by default.
+        a.inbox.data.as_mut().unwrap()[1].retention = Retention { conv: Some(Policy::Inherit), team: Some(Policy::Ephemeral(3600)) };
+        assert_eq!(a.composer_lifetime(&r), Some(3600));
+        // A shorter timer is kept; a longer one or the policy's own means the policy's.
+        let _ = a.update(Msg::SetExplode(Some(300)));
+        assert_eq!(a.composer_lifetime(&r), Some(300));
+        let _ = a.update(Msg::SetExplode(Some(86_400)));
+        assert_eq!(a.composer_lifetime(&r), Some(3600));
+        assert!(!a.explode.contains_key(&r));
+        let _ = a.update(Msg::SetExplode(Some(30)));
+        let _ = a.update(Msg::SetExplode(Some(3600)));
+        assert_eq!(a.composer_lifetime(&r), Some(3600));
+        // Turning the timer off is not possible either.
+        let _ = a.update(Msg::SetExplode(None));
+        assert_eq!(a.composer_lifetime(&r), Some(3600));
+        // A timer chosen before the policy is clamped to it.
+        let g = ConvId("g".into());
+        a.explode.insert(g.clone(), 86_400);
+        a.inbox.data.as_mut().unwrap()[0].retention = Retention { conv: Some(Policy::Ephemeral(300)), team: None };
+        assert_eq!(a.composer_lifetime(&g), Some(300));
     }
 
     fn type_in(a: &mut App, conv: &str, text: &str) {

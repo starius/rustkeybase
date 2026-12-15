@@ -1005,7 +1005,28 @@ impl App {
                     .into(),
                 )
             } else if !th.more {
-                Some(t("This is the beginning of the conversation.", 12.0, style::REGULAR, p.black_35).into())
+                // The official retention notice replaces the default header (special-top-message).
+                match self.conv(id).and_then(|c| c.retention.notice(c.kind()).map(|n| (c, n))) {
+                    Some((c, n)) => {
+                        let bomb = matches!(c.retention.effective(), Some(Policy::Ephemeral(_)));
+                        Some(
+                            container(
+                                column![
+                                    icon(if bomb { Icon::BombSolid } else { Icon::TimerSolid }, 20.0, p.black_20),
+                                    t(n, 12.0, style::SEMIBOLD, p.black),
+                                ]
+                                .spacing(4)
+                                .align_x(Alignment::Center),
+                            )
+                            .padding([8, 24])
+                            .width(Fill)
+                            .center_x(Fill)
+                            .style(style::bg(p.blue_lighter2))
+                            .into(),
+                        )
+                    }
+                    None => Some(t("This is the beginning of the conversation.", 12.0, style::REGULAR, p.black_35).into()),
+                }
             } else {
                 None
             };
@@ -1395,12 +1416,18 @@ impl App {
     }
 
     /// The lifetime picker (`set-explode-popup`), or why exploding messages are unavailable.
-    fn explode_menu<'a>(&self, current: Option<u64>) -> El<'a> {
+    /// Under a retention policy that forces a lifetime, only that one ("(Chat policy)") and
+    /// shorter ones are offered, and never "Never explode".
+    fn explode_menu<'a>(&self, current: Option<u64>, forced: Option<u64>) -> El<'a> {
         let p = self.pal();
         let mut c = Column::new().spacing(0);
         c = c.push(container(t("Explode message after:", 11.0, style::SEMIBOLD, p.black_50)).padding([6, 12]));
         if self.device.as_ref().is_some_and(|d| d.paper_only) {
-            let why = kbcore::client::EXPLODING_PAPER_ONLY;
+            let why = if forced.is_some() {
+                kbcore::client::EXPLODING_PAPER_ONLY_FORCED
+            } else {
+                kbcore::client::EXPLODING_PAPER_ONLY
+            };
             c = c.push(container(t(why, 12.0, style::REGULAR, p.black)).padding([4, 12]).width(300));
         } else {
             let item = |label: String, value: Option<u64>| -> El<'a> {
@@ -1416,10 +1443,13 @@ impl App {
                     .style(style::plain(Some(p.blue_lighter2)))
                     .into()
             };
-            for l in EXPLODE_LIFETIMES {
+            for l in EXPLODE_LIFETIMES.into_iter().filter(|l| forced.is_none_or(|f| *l < f)) {
                 c = c.push(item(lifetime_label(l), Some(l)));
             }
-            c = c.push(item("Never explode (turn off)".into(), None));
+            c = c.push(match forced {
+                Some(f) => item(format!("{} (Chat policy)", kbcore::chat::retention::title(f)), Some(f)),
+                None => item("Never explode (turn off)".into(), None),
+            });
         }
         container(c.width(240)).padding([4, 0]).style(style::rounded(p.white, 4.0, Some(p.black_10))).into()
     }
@@ -1439,9 +1469,17 @@ impl App {
             }
             None => "Write a message".into(),
         };
-        let exploding = self.explode.get(id).copied();
+        let exploding = self.composer_lifetime(id);
+        let forced = conv.and_then(ConvSummary::forced_lifetime);
         let editing = matches!(self.compose.get(id), Some(Compose::Edit(_)));
-        let hint = if exploding.is_some() && !editing { "Write an exploding message".to_string() } else { hint };
+        let paper_only = self.device.as_ref().is_some_and(|d| d.paper_only);
+        let hint = if forced.is_some() && paper_only && !editing {
+            "Messages here must explode: not possible in paper-key-only mode".to_string()
+        } else if exploding.is_some() && !editing {
+            "Write an exploding message".to_string()
+        } else {
+            hint
+        };
         // Anyone can read a public conversation: say so where the message is written.
         let hint = if conv.is_some_and(|c| c.public) { format!("{hint} (public: anyone can read it)") } else { hint };
         let Some(content) = self.drafts.get(id) else { return space().into() };
@@ -1482,7 +1520,7 @@ impl App {
             None => {}
         }
         // Always (same-typed) children, so the editor keeps its widget state (and its focus).
-        col = col.push(Column::new().push(self.explode_menu.then(|| self.explode_menu(exploding))));
+        col = col.push(Column::new().push(self.explode_menu.then(|| self.explode_menu(exploding, forced))));
         col = col.push(Column::new().push((!suggestions.is_empty()).then(|| self.suggestions_view(id, suggestions))));
         let border = if editing {
             p.blue
@@ -1896,6 +1934,12 @@ impl App {
             ),
         );
         col = col.push(small("Hidden conversations come back when there is new activity."));
+        // The retention policy, read-only (changing it is done in the official app).
+        let retention = c.retention.notice(c.kind()).unwrap_or_else(|| "Messages are kept until they are deleted.".into());
+        col = col
+            .push(hline(p.black_10))
+            .push(t("Message deletion", 14.0, style::SEMIBOLD, p.black))
+            .push(t(retention, 13.0, style::REGULAR, p.black));
         if info.team.is_some() {
             col = col.push(hline(p.black_10)).push(t("Channel description", 14.0, style::SEMIBOLD, p.black));
             match &info.headline_edit {

@@ -476,6 +476,7 @@ mod tests {
             finalized_by: None,
             superseded_by: None,
             supersedes: None,
+            retention: Default::default(),
             error: None,
         }
     }

@@ -102,6 +102,7 @@ impl State {
             finalized_by: None,
             superseded_by: None,
             supersedes: None,
+            retention: Default::default(),
             error: None,
         };
         self.convs.insert(id, Conv { summary: summary.clone(), msgs: Vec::new() });
@@ -590,6 +591,7 @@ impl Backend for MockBackend {
                 finalized_by: None,
                 superseded_by: None,
                 supersedes: None,
+                retention: Default::default(),
                 error: None,
             };
             st.convs.insert(id, Conv { summary: summary.clone(), msgs: Vec::new() });
@@ -1005,6 +1007,12 @@ fn seed(st: &mut State) {
             finalized_by: None,
             superseded_by: None,
             supersedes: None,
+            // #random has an exploding channel policy (`keybase chat retention-policy`).
+            retention: if channel == Some("random") {
+                kbcore::chat::retention::Retention { conv: Some(kbcore::chat::retention::Policy::Ephemeral(86_400)), team: None }
+            } else {
+                Default::default()
+            },
             error: None,
         };
         st.convs.insert(id.into(), Conv { summary, msgs });

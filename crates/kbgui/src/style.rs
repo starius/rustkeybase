@@ -53,6 +53,10 @@ pub enum Icon {
     Timer = 0xe963,
     /// `iconfont-boom` (an exploded message).
     Boom = 0xe909,
+    /// `iconfont-bomb-solid` (an exploding retention policy).
+    BombSolid = 0xe908,
+    /// `iconfont-timer-solid` (an expiring retention policy).
+    TimerSolid = 0xe9d0,
     /// `iconfont-bot`.
     Bot = 0xe9b2,
     ArrowUp = 0xe906,
