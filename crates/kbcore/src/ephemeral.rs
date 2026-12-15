@@ -232,8 +232,10 @@ pub struct StoredDeviceEk {
     /// Hex seed.
     pub seed: SecretString,
     pub meta: EkMeta,
-    /// Saved before its statement was posted and not yet known to be published: reconciled
-    /// with the server (kept if published, else dropped) before any new key is made.
+    /// Saved before its statement was posted and not known to be published (the post was
+    /// interrupted or its outcome lost). Such a key does not count as our current one (so it
+    /// never holds back a new one), but its seed is kept until normal expiry, since boxes may
+    /// have been made for it; it is marked published once the server shows its statement.
     pub unpublished: bool,
 }
 
@@ -484,43 +486,42 @@ impl<H: EkHost> Ek<'_, H> {
     }
 
     fn device_ek_needed(&self, root: &Root) -> bool {
-        match self.host.ek_vault().device.values().next_back() {
+        let v = self.host.ek_vault();
+        match v.device.values().rfind(|d| !d.unpublished) {
             None => true,
             Some(d) => keygen_needed(d.meta.ctime, root_ms(root)),
         }
     }
 
-    /// Settle device EKs saved but not known to be published (the post was interrupted or its
-    /// outcome lost): kept if the server holds their statement, else deleted, so an unpublished
-    /// key never stands in for a published one.
+    /// Settle device EKs saved but not known to be published: one the server shows as our
+    /// device's statement is published. Others stay unpublished (kept to expiry, never
+    /// current). Asked only while an unpublished key is newer than every published one.
     async fn reconcile_device_eks(&self) -> Result<()> {
-        let pending: Vec<(u64, String)> = self
-            .host
-            .ek_vault()
+        let v = self.host.ek_vault();
+        let newest_published = v
             .device
             .iter()
-            .filter(|(_, d)| d.unpublished)
-            .map(|(g, d)| (*g, d.meta.kid.clone()))
-            .collect();
-        if pending.is_empty() {
+            .filter(|(_, d)| !d.unpublished)
+            .map(|(g, _)| *g)
+            .max();
+        let pending = v
+            .device
+            .iter()
+            .any(|(g, d)| d.unpublished && newest_published.is_none_or(|p| *g > p));
+        if !pending {
             return Ok(());
         }
         let server = self.device_eks(true).await?;
-        let published = server
-            .get(self.device_id)
-            .map(|m| (m.generation, m.kid.clone()));
+        let Some(m) = server.get(self.device_id).cloned() else {
+            return Ok(());
+        };
         self.host
-            .ek_update(move |v| {
-                for (g, kid) in pending {
-                    if published.as_ref() == Some(&(g, kid)) {
-                        if let Some(d) = v.device.get_mut(&g) {
-                            d.unpublished = false;
-                        }
-                    } else {
-                        v.device.remove(&g);
-                    }
+            .ek_update(move |v| match v.device.get_mut(&m.generation) {
+                Some(d) if d.unpublished && d.meta.kid == m.kid => {
+                    d.unpublished = false;
+                    true
                 }
-                true
+                _ => false,
             })
             .await
     }
@@ -578,8 +579,8 @@ impl<H: EkHost> Ek<'_, H> {
                     })
                     .await
             }
-            // Refused: never published.
-            Err(e @ Error::Api { .. }) => {
+            // Definitively refused (an API status in a 2xx reply): never published.
+            Err(e) if crate::provision::is_rejection(&e) => {
                 let _ = self
                     .host
                     .ek_update(move |v| v.device.remove(&generation).is_some())

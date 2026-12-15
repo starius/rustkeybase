@@ -306,6 +306,10 @@ pub struct App {
     stash: HashMap<ConvId, (String, Option<Compose>)>,
     /// An edit that failed while another was being composed: reopened when that one ends.
     failed_edit: HashMap<ConvId, std::collections::VecDeque<(MsgId, String)>>,
+    /// Explosion times of exploding messages being edited (in the composer, in flight or
+    /// failed), kept apart from threads (which a resync may drop): past it, the edit's text
+    /// goes.
+    edit_deadlines: HashMap<(ConvId, MsgId), i64>,
     /// Emoji picker for a message, and its search text.
     pub picker: Option<(ConvId, MsgId)>,
     pub picker_query: String,
@@ -341,7 +345,8 @@ pub enum Data {
     /// Result of an edit, delete or reaction.
     Changed(ConvId, Res<Vec<ChatMessage>>),
     /// An edit's result: on failure its text goes back into the composer.
-    Edited(ConvId, MsgId, String, Res<Vec<ChatMessage>>),
+    /// An edit's result, with the target's explosion time if it is exploding.
+    Edited(ConvId, MsgId, String, Option<i64>, Res<Vec<ChatMessage>>),
     /// The setting loaded, or (`true`) a failed save, for the setting generation it was
     /// started at.
     Notify(u64, Res<NotifyLevel>, bool),
@@ -471,6 +476,7 @@ impl App {
             compose: HashMap::new(),
             stash: HashMap::new(),
             failed_edit: HashMap::new(),
+            edit_deadlines: HashMap::new(),
             picker: None,
             picker_query: String::new(),
             confirm_delete: None,
@@ -521,7 +527,7 @@ impl App {
             }));
         }
         // Typing indicators expire; exploding messages count down and explode.
-        if !self.typing.is_empty() || self.any_live_exploding() {
+        if !self.typing.is_empty() || self.any_live_exploding() || !self.edit_deadlines.is_empty() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
         Subscription::batch(subs)
@@ -550,9 +556,18 @@ impl App {
                 m.body = Body::Exploded { by: None };
             }
         }
-        for (conv, id) in gone {
+        let due: Vec<(ConvId, MsgId)> =
+            self.edit_deadlines.iter().filter(|(_, d)| **d <= now).map(|(k, _)| k.clone()).collect();
+        for (conv, id) in gone.into_iter().chain(due) {
             self.purge_exploded(&conv, id);
         }
+    }
+
+    /// The explosion time of message `target` being edited, if it is exploding.
+    fn edit_deadline(&self, conv: &ConvId, target: MsgId) -> Option<i64> {
+        self.msg(conv, target)
+            .and_then(|m| m.explode)
+            .or_else(|| self.edit_deadlines.get(&(conv.clone(), target)).copied())
     }
 
     /// Whether message `id` of `conv` is shown as exploded.
@@ -570,6 +585,7 @@ impl App {
     /// (the editor gets back what was put aside), failed edits waiting to be reopened, a reply
     /// to it being composed, and its decoded preview.
     fn purge_exploded(&mut self, conv: &ConvId, id: MsgId) {
+        self.edit_deadlines.remove(&(conv.clone(), id));
         match self.compose.get(conv) {
             Some(Compose::Edit(t)) if *t == id => {
                 if let Some(q) = self.failed_edit.get_mut(conv) {
@@ -760,6 +776,9 @@ impl App {
 
     /// Edit `target` with `text` in the composer, putting the composer's own text aside.
     fn enter_edit(&mut self, id: &ConvId, target: MsgId, text: &str) {
+        if let Some(d) = self.edit_deadline(id, target) {
+            self.edit_deadlines.insert((id.clone(), target), d);
+        }
         let current = self.drafts.get(id).map(|d| d.text()).unwrap_or_default();
         let compose = self.compose.get(id).copied();
         if !matches!(compose, Some(Compose::Edit(_))) && (!current.trim().is_empty() || compose.is_some()) {
@@ -969,8 +988,9 @@ impl App {
                     if unchanged {
                         return Task::none();
                     }
+                    let deadline = self.edit_deadline(&id, target);
                     let fut = self.backend.edit(id.clone(), target, text.clone());
-                    return self.spawn(fut, move |r| Data::Edited(id, target, text, r));
+                    return self.spawn(fut, move |r| Data::Edited(id, target, text, deadline, r));
                 }
                 self.drafts.insert(id.clone(), text_editor::Content::new());
                 self.compose.remove(&id);
@@ -1409,11 +1429,21 @@ impl App {
                 }
                 Err(e) => self.banner = Some(e.0),
             },
-            Data::Edited(id, target, mut text, r) => match r {
+            Data::Edited(id, target, mut text, deadline, r) => match r {
                 Ok(msgs) => return self.on_data(Data::Changed(id, Ok(msgs))),
-                // The message exploded meanwhile: the edit is not kept.
-                Err(_) if self.is_exploded(&id, target) => text.zeroize(),
+                // The message exploded meanwhile (also if its thread is gone): the edit is not
+                // kept.
+                Err(_)
+                    if self.is_exploded(&id, target)
+                        || deadline.is_some_and(|d| d <= chrono::Local::now().timestamp_millis()) =>
+                {
+                    text.zeroize();
+                    self.edit_deadlines.remove(&(id, target));
+                }
                 Err(e) => {
+                    if let Some(d) = deadline {
+                        self.edit_deadlines.insert((id.clone(), target), d);
+                    }
                     self.banner = Some(format!("Couldn't edit the message: {}", e.0));
                     if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
                         self.failed_edit.entry(id).or_default().push_back((target, text));
@@ -1484,6 +1514,7 @@ impl App {
         self.compose.clear();
         self.stash.clear();
         self.failed_edit.clear();
+        self.edit_deadlines.clear();
         self.picker = None;
         self.confirm_delete = None;
         self.new_chat = None;

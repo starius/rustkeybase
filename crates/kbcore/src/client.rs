@@ -836,14 +836,14 @@ impl Online {
         }
     }
 
-    /// Reload our own sigchain and per-user keys (at most every [`SELF_REFRESH`]). Returns
-    /// whether it did.
+    /// Reload our own sigchain and per-user keys (at most every [`SELF_REFRESH`] after one
+    /// that succeeded: a failed or cancelled reload leaves the old snapshot stale, and the next
+    /// call tries again). Returns whether it did.
     async fn refresh_me(&self) -> Result<bool> {
         let mut last = self.me_refreshed.lock().await;
         if last.is_some_and(|t| t.elapsed() < SELF_REFRESH) {
             return Ok(false);
         }
-        *last = Some(Instant::now());
         let uid = self.me().user.uid.clone();
         let pin = self.store.read(|d| d.user_pins.get(&uid).cloned());
         let pin = pin.map(|k| Kid::from_hex(&k)).transpose()?;
@@ -857,6 +857,7 @@ impl Online {
         }
         let puks = puk::fetch(&self.api, &user, &self.device_id, &self.keys.dh).await?;
         *self.me.lock().unwrap() = Arc::new(Me { user, puks });
+        *last = Some(Instant::now());
         Ok(true)
     }
 
