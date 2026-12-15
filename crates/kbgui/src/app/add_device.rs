@@ -19,12 +19,14 @@ pub enum AddStage {
     Choose,
     /// Checking whether we can approve one, or starting.
     Starting { phone: bool },
-    /// The Keybase password is needed (again, if `changed`).
-    Password { phone: bool, input: String, changed: bool, busy: bool },
+    /// The Keybase password is needed (again, if `changed`). Wiped whenever the stage is
+    /// replaced or dropped.
+    Password { phone: bool, input: Zeroizing<String>, changed: bool, busy: bool },
     /// The account has no password: why, and what to do instead.
     NoPassword(String),
-    /// Our phrase is shown; waiting for the new device.
-    Code { handle: AddDevice, phone: bool, qr: Option<image::Handle>, input: String, busy: bool, entered: bool },
+    /// Our phrase is shown; waiting for the new device. `input` (the new device's phrase) is
+    /// wiped whenever the stage is replaced or dropped.
+    Code { handle: AddDevice, phone: bool, qr: Option<image::Handle>, input: Zeroizing<String>, busy: bool, entered: bool },
     /// The new device connected: add it?
     Confirm { handle: AddDevice, dev: NewDevice, busy: bool },
 }
@@ -40,13 +42,9 @@ pub struct AddFlow {
 
 impl Drop for AddFlow {
     fn drop(&mut self) {
-        match &mut self.stage {
-            AddStage::Code { handle, input, .. } => {
-                handle.0.cancel();
-                input.zeroize();
-            }
-            AddStage::Confirm { handle, .. } => handle.0.cancel(),
-            AddStage::Password { input, .. } => input.zeroize(),
+        // The secret fields wipe themselves (`Zeroizing`).
+        match &self.stage {
+            AddStage::Code { handle, .. } | AddStage::Confirm { handle, .. } => handle.0.cancel(),
             _ => {}
         }
     }
@@ -137,7 +135,7 @@ impl App {
                     Ok(AddReadiness::Ready) => return self.add_start(n, phone),
                     Ok(AddReadiness::NeedPassword) | Ok(AddReadiness::PasswordChanged) => {
                         let changed = matches!(r, Ok(AddReadiness::PasswordChanged));
-                        f.stage = AddStage::Password { phone, input: String::new(), changed, busy: false };
+                        f.stage = AddStage::Password { phone, input: Zeroizing::default(), changed, busy: false };
                         return operation::focus(ADD_PASSWORD_ID);
                     }
                     Ok(AddReadiness::NoPassword(why)) => f.stage = AddStage::NoPassword(why),
@@ -151,7 +149,7 @@ impl App {
                 if let Some(AddFlow { stage: AddStage::Password { input, busy: false, .. }, error, .. }) =
                     &mut self.people.devices.add
                 {
-                    set_secret(input, s);
+                    set_secret(&mut *input, s);
                     *error = None;
                 }
             }
@@ -165,7 +163,7 @@ impl App {
                     *busy = true;
                     f.error = None;
                     let phone = *phone;
-                    let fut = self.backend.enter_keybase_password(Secret::new(input.clone()));
+                    let fut = self.backend.enter_keybase_password(input.clone());
                     return self.spawn(fut, move |r| Data::Add(AddMsg::PwDone(n, phone, r)));
                 }
             }
@@ -200,7 +198,7 @@ impl App {
                     Ok(handle) => {
                         let qr = super::device_login::qr_image(handle.0.phrase());
                         let hello = handle.0.hello();
-                        f.stage = AddStage::Code { handle, phone, qr, input: String::new(), busy: false, entered: false };
+                        f.stage = AddStage::Code { handle, phone, qr, input: Zeroizing::default(), busy: false, entered: false };
                         return Task::batch([
                             self.spawn(hello, move |r| Data::Add(AddMsg::Hello(n, r))),
                             operation::focus(ADD_PHRASE_ID),
@@ -216,7 +214,7 @@ impl App {
                 if let Some(AddFlow { stage: AddStage::Code { input, busy: false, entered: false, .. }, error, .. }) =
                     &mut self.people.devices.add
                 {
-                    set_secret(input, s);
+                    set_secret(&mut *input, s);
                     *error = None;
                 }
             }
@@ -229,7 +227,7 @@ impl App {
                     && !input.trim().is_empty()
                 {
                     *busy = true;
-                    let fut = handle.0.enter_phrase(Secret::new(input.clone()));
+                    let fut = handle.0.enter_phrase(input.clone());
                     return self.spawn(fut, move |r| Data::Add(AddMsg::Entered(n, r)));
                 }
             }
@@ -253,10 +251,8 @@ impl App {
                 match r {
                     Ok(dev) => {
                         let handle = handle.clone();
-                        let old = std::mem::replace(&mut f.stage, AddStage::Confirm { handle, dev, busy: false });
-                        if let AddStage::Code { mut input, .. } = old {
-                            input.zeroize();
-                        }
+                        // The code stage's typed phrase is wiped as it is dropped.
+                        f.stage = AddStage::Confirm { handle, dev, busy: false };
                     }
                     Err(e) => {
                         handle.0.cancel();
