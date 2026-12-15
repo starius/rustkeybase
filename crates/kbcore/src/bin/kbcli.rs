@@ -649,7 +649,8 @@ async fn run(args: &[String]) -> Result<(), String> {
             let conv = c.find(want).await?;
             // The same resolution as the app: the body plus the sender's latest upload.
             let items = c.history(&conv, id).await?;
-            let a = chat::resolve_attachment(&items, id).map_err(|e| e.to_string())?;
+            let team = c.teams.get(&hex::encode(&conv.tlfid));
+            let a = chat::resolve_attachment(&items, id, team, &c.users).map_err(|e| e.to_string())?;
             let sender = items
                 .iter()
                 .find(|i| i.id == id)
@@ -661,8 +662,10 @@ async fn run(args: &[String]) -> Result<(), String> {
             } else {
                 &a.object
             };
-            let path = std::path::Path::new(out);
-            let mut file = tokio::fs::File::create(path).await.map_err(|e| e.to_string())?;
+            // Written to a temporary sibling (0600) and moved over `out` only once verified.
+            let mut file = attachments::OutputFile::create(std::path::Path::new(out), attachments::SaveMode::Replace)
+                .await
+                .map_err(|e| e.to_string())?;
             let last = std::sync::atomic::AtomicU64::new(u64::MAX);
             let progress = |d: u64, t: u64| {
                 let pct = d * 100 / t.max(1);
@@ -670,22 +673,16 @@ async fn run(args: &[String]) -> Result<(), String> {
                     eprint!("\rdownloading {pct}% of {t} bytes");
                 }
             };
-            let r = attachments::download_asset(&c.rpc, &conv.id, asset, &mut file, &progress).await;
+            let r = attachments::download_asset(&c.rpc, &conv.id, asset, file.file(), &progress).await;
             eprintln!();
-            match r {
-                Ok(n) => {
-                    println!(
-                        "saved {n} bytes of {:?} ({}) from {} to {out}",
-                        asset.filename, asset.mime_type, sender
-                    );
-                    Ok(())
-                }
-                Err(e) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(path);
-                    Err(e.to_string())
-                }
-            }
+            // On failure `file` is dropped: its temporary file is removed, `out` is untouched.
+            let n = r.map_err(|e| e.to_string())?;
+            file.commit().await.map_err(|e| e.to_string())?;
+            println!(
+                "saved {n} bytes of {:?} ({}) from {} to {out}",
+                asset.filename, asset.mime_type, sender
+            );
+            Ok(())
         }
         Some(cmd @ ("reply" | "edit" | "delete" | "react")) => {
             let usage = "usage: kbcli reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:>";

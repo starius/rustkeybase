@@ -999,14 +999,67 @@ pub fn check_editable(items: &[Item], target: u64, me: &str) -> Result<()> {
 
 /// The latest verified ATTACHMENTUPLOADED by the original sender that replaces the assets of
 /// attachment `target` (legacy two-phase uploads; Go's supersedes).
+/// Messages removed by authorized deletes (and warnings for unauthorized ones): the one rule
+/// for rendering and for resolving attachments.
+fn removals(
+    by_id: &HashMap<u64, &Message>,
+    team: Option<&Team>,
+    users: &HashMap<String, User>,
+) -> (BTreeSet<u64>, BTreeMap<u64, Vec<String>>) {
+    // Verified team role of a message's sender (by user version).
+    let role = |m: &Message| {
+        team.map_or(Role::None, |t| {
+            let uv = format!(
+                "{}%{}",
+                m.sender_uid,
+                users.get(&m.sender_uid).map_or(0, |u| u.subchain_start)
+            );
+            t.role(&uv)
+        })
+    };
+    // Deleting others' messages: admins of named teams.
+    let is_admin = |m: &Message| team.is_some_and(|t| !t.implicit) && role(m) >= Role::Admin;
+    let mut removed = BTreeSet::new();
+    let mut warnings: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    let mut all: Vec<&&Message> = by_id.values().collect();
+    all.sort_by_key(|m| m.id);
+    for m in all {
+        // Delete history: admins+ by verified role (in implicit teams the writers are owners,
+        // readers are not).
+        let (targets, authorized): (Vec<u64>, bool) = match &m.body {
+            Body::Delete { targets } => (targets.clone(), is_admin(m)),
+            Body::DeleteHistory { upto } => (
+                by_id.keys().copied().filter(|id| id < upto).collect(),
+                role(m) >= Role::Admin,
+            ),
+            _ => continue,
+        };
+        for t in targets {
+            match by_id.get(&t) {
+                Some(target) if authorized || target.sender_uid == m.sender_uid => {
+                    removed.insert(t);
+                }
+                Some(_) => warnings
+                    .entry(t)
+                    .or_default()
+                    .push(format!("unauthorized delete by {} ignored", m.sender_name)),
+                None => {}
+            }
+        }
+    }
+    (removed, warnings)
+}
+
 fn uploaded_for<'a>(
     items: &'a [Item],
     target: &Message,
+    removed: &BTreeSet<u64>,
 ) -> Option<(&'a Message, &'a crate::attachments::Attachment)> {
     items
         .iter()
         .filter_map(|i| i.msg.as_ref().ok())
         .filter(|m| m.sender_uid == target.sender_uid && m.id > target.id)
+        .filter(|m| !removed.contains(&m.id))
         .filter_map(|m| match &m.body {
             Body::AttachmentUploaded {
                 target: t,
@@ -1019,16 +1072,36 @@ fn uploaded_for<'a>(
 
 /// The attachment of message `target` as shown: its verified body with the assets of the
 /// original sender's latest upload applied. The one resolver for rendering and transfers.
-pub fn resolve_attachment(items: &[Item], target: u64) -> Result<crate::attachments::Attachment> {
+/// Deletes count as `render` applies them (`team` and `users` give the senders' roles).
+pub fn resolve_attachment(
+    items: &[Item],
+    target: u64,
+    team: Option<&Team>,
+    users: &HashMap<String, User>,
+) -> Result<crate::attachments::Attachment> {
+    let by_id: HashMap<u64, &Message> = items
+        .iter()
+        .filter_map(|i| i.msg.as_ref().ok())
+        .map(|m| (m.id, m))
+        .collect();
+    let (removed, _) = removals(&by_id, team, users);
+    resolve_with(items, target, &removed)
+}
+
+fn resolve_with(
+    items: &[Item],
+    target: u64,
+    removed: &BTreeSet<u64>,
+) -> Result<crate::attachments::Attachment> {
     let m = verified(items, target).ok_or_else(|| chat_err("message not found or not verified"))?;
     let Body::Attachment(a) = &m.body else {
         return Err(chat_err("not an attachment"));
     };
-    if is_removed(items, target) {
+    if removed.contains(&target) || matches!(m.body, Body::Deleted) {
         return Err(chat_err("the attachment was deleted"));
     }
     let mut a = (**a).clone();
-    if let Some((_, up)) = uploaded_for(items, m) {
+    if let Some((_, up)) = uploaded_for(items, m, removed) {
         let title = std::mem::take(&mut a.object.title);
         a = up.clone();
         a.uploaded = true;
@@ -1990,45 +2063,7 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
         .filter_map(|i| i.msg.as_ref().ok())
         .map(|m| (m.id, m))
         .collect();
-    // Verified team role of a message's sender (by user version).
-    let role = |m: &Message| {
-        team.map_or(Role::None, |t| {
-            let uv = format!(
-                "{}%{}",
-                m.sender_uid,
-                users.get(&m.sender_uid).map_or(0, |u| u.subchain_start)
-            );
-            t.role(&uv)
-        })
-    };
-    // Deleting others' messages: admins of named teams.
-    let is_admin = |m: &Message| team.is_some_and(|t| !t.implicit) && role(m) >= Role::Admin;
-    let mut removed = BTreeSet::new();
-    let mut warnings: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-    for m in by_id.values() {
-        // Delete history: admins+ by verified role (in implicit teams the writers are owners,
-        // readers are not).
-        let (targets, authorized): (Vec<u64>, bool) = match &m.body {
-            Body::Delete { targets } => (targets.clone(), is_admin(m)),
-            Body::DeleteHistory { upto } => (
-                by_id.keys().copied().filter(|id| id < upto).collect(),
-                role(m) >= Role::Admin,
-            ),
-            _ => continue,
-        };
-        for t in targets {
-            match by_id.get(&t) {
-                Some(target) if authorized || target.sender_uid == m.sender_uid => {
-                    removed.insert(t);
-                }
-                Some(_) => warnings
-                    .entry(t)
-                    .or_default()
-                    .push(format!("unauthorized delete by {} ignored", m.sender_name)),
-                None => {}
-            }
-        }
-    }
+    let (removed, mut warnings) = removals(&by_id, team, users);
     let mut out: Vec<Shown> = Vec::new();
     let mut index = HashMap::new();
     for it in &items {
@@ -2114,8 +2149,8 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                 });
                 if let Some(t) = original {
                     // Only the latest upload applies (the same rule as for transfers).
-                    if uploaded_for(all, t).is_some_and(|(u, _)| u.id == m.id)
-                        && let Ok(a) = resolve_attachment(all, *target)
+                    if uploaded_for(all, t, &removed).is_some_and(|(u, _)| u.id == m.id)
+                        && let Ok(a) = resolve_with(all, *target, &removed)
                     {
                         let edited_title = out[i].attachment.as_ref().map(|a| a.title.clone());
                         let mut meta = a.meta();
@@ -2577,7 +2612,7 @@ mod tests {
         assert_eq!(shown[0].text.as_deref(), Ok("[attachment: a dog]"));
         assert!(shown[0].edited);
         // Transfers resolve the same assets as shown.
-        let r = resolve_attachment(&items, 1).unwrap();
+        let r = resolve_attachment(&items, 1, None, &users).unwrap();
         assert_eq!(r.object.path, "obj");
         assert!(r.uploaded);
         // Deleting it also deletes the upload message, and lists every asset for S3.
@@ -2589,6 +2624,26 @@ mod tests {
             .map(|a| a.path)
             .collect();
         assert_eq!(paths, ["obj", "obj50"]);
+        // A deleted upload no longer applies, for display and transfers alike.
+        let del = msgpack::map([
+            ("messageType", Value::from(MT_DELETE)),
+            (
+                "delete",
+                msgpack::map([("messageIDs", Value::Array(vec![Value::from(2)]))]),
+            ),
+        ]);
+        let mut more = items.clone();
+        more.push(unbox(
+            &boxed(&f, 4, del, MT_DELETE),
+            &f.conv,
+            &Keys::Public,
+            &users,
+        ));
+        check_thread(&mut more);
+        let shown = render(&more, None, &users);
+        assert!(!shown[0].attachment.as_ref().unwrap().ready);
+        let r = resolve_attachment(&more, 1, None, &users).unwrap();
+        assert!(r.object.path.is_empty());
         // The caption is what mentions are parsed from.
         let d = Draft::attachment(attachment_body(&placeholder, None));
         assert_eq!(d.text_of(), Some("a cat"));

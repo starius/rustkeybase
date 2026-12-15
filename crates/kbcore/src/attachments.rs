@@ -19,7 +19,7 @@ use crate::msgpack::{self, Value};
 use crate::rpc::{CALL_TIMEOUT, Rpc};
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
@@ -1300,6 +1300,162 @@ pub async fn upload_file(
 // ---------------------------------------------------------------------------------------------
 // Download (S3Store.DownloadAsset / DecryptAsset)
 
+/// Where a download goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveMode {
+    /// Replace the file at the path (the user chose it, e.g. in a save dialog). An existing
+    /// file is kept until the download has fully succeeded.
+    Replace,
+    /// Never overwrite: use the path, or `name (n).ext` next to it, reserved atomically.
+    Unique,
+}
+
+/// A file this download created. Removed on drop unless kept, and only if it is still the
+/// file we created (same inode on unix).
+struct Owned {
+    path: PathBuf,
+    #[cfg(unix)]
+    id: (u64, u64),
+    keep: bool,
+}
+
+impl Owned {
+    async fn create(path: PathBuf) -> std::io::Result<(Owned, tokio::fs::File)> {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let file = opts.open(&path).await?;
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            let m = file.metadata().await?;
+            (m.dev(), m.ino())
+        };
+        Ok((
+            Owned {
+                path,
+                #[cfg(unix)]
+                id,
+                keep: false,
+            },
+            file,
+        ))
+    }
+
+    fn ours(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.id)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.keep && self.ours() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// `stem (n).ext` for `n > 0`.
+fn numbered(name: &str, n: u32) -> String {
+    if n == 0 {
+        return name.to_string();
+    }
+    let p = Path::new(name);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match p.extension() {
+        Some(e) => format!("{stem} ({n}).{}", e.to_string_lossy()),
+        None => format!("{stem} ({n})"),
+    }
+}
+
+/// The output of a download: plaintext goes (mode 0600) to an owned temporary sibling of the
+/// destination, which `commit` renames into place once the download is verified. Dropped
+/// without `commit` (failure, cancellation), it removes only the files it created; an
+/// existing destination is untouched until then.
+pub struct OutputFile {
+    temp: Owned,
+    placeholder: Option<Owned>,
+    target: PathBuf,
+    file: Option<tokio::fs::File>,
+}
+
+impl OutputFile {
+    pub async fn create(dest: &Path, mode: SaveMode) -> Result<OutputFile> {
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| att_err("the destination has no file name"))?;
+        let dir = match dest.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        // Reserve the final name first (never overwriting), unless replacing was asked for.
+        let mut placeholder = None;
+        let target = match mode {
+            SaveMode::Replace => dest.to_path_buf(),
+            SaveMode::Unique => {
+                let mut n = 0;
+                loop {
+                    match Owned::create(dir.join(numbered(&name, n))).await {
+                        Ok((o, _)) => {
+                            let p = o.path.clone();
+                            placeholder = Some(o);
+                            break p;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => {
+                            n += 1
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+        };
+        let tag = hex::encode(crate::crypto::random_bytes::<6>());
+        let (temp, file) = Owned::create(dir.join(format!(".{name}.{tag}.part"))).await?;
+        Ok(OutputFile {
+            temp,
+            placeholder,
+            target,
+            file: Some(file),
+        })
+    }
+
+    /// Where the plaintext is written.
+    pub fn file(&mut self) -> &mut tokio::fs::File {
+        self.file.as_mut().expect("not committed")
+    }
+
+    /// Flush and move the verified file into place; returns its path.
+    pub async fn commit(mut self) -> Result<PathBuf> {
+        if let Some(f) = self.file.take() {
+            f.sync_all().await?;
+        }
+        if self.placeholder.as_ref().is_some_and(|p| !p.ours()) {
+            return Err(att_err(
+                "the destination file was replaced during the download",
+            ));
+        }
+        tokio::fs::rename(&self.temp.path, &self.target).await?;
+        self.temp.keep = true;
+        if let Some(p) = &mut self.placeholder {
+            p.keep = true;
+        }
+        Ok(self.target.clone())
+    }
+}
+
 /// Delete `assets` of conversation `conv_id` from S3 after their messages were deleted (Go's
 /// `deleteAssets`). Best effort, like Go: every asset is tried; the first error is returned.
 pub async fn delete_assets(rpc: &Rpc, conv_id: &[u8], assets: &[Asset]) -> Result<()> {
@@ -1786,13 +1942,17 @@ const MAX_LOCAL_PREVIEW_FILE: u64 = 64 * 1024 * 1024;
 const MAX_LOCAL_PREVIEW_ALLOC: u64 = 256 * 1024 * 1024;
 
 async fn bounded<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    let _permit = DECODERS
+    let permit = DECODERS
         .acquire()
         .await
         .map_err(|_| att_err("image decoder closed"))?;
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| att_err(format!("image decoder: {e}")))?
+    // The permit lives as long as the decoding itself, even if the caller is cancelled.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| att_err(format!("image decoder: {e}")))?
 }
 
 /// `decode_for_display` on the shared, bounded decoder pool (off the async threads).
@@ -1802,7 +1962,7 @@ pub async fn decode_preview(data: Zeroizing<Vec<u8>>) -> Result<(u32, u32, Vec<u
 
 /// A preview of a local image for the attach dialog, on the same bounded pool: the file is
 /// size-checked, decoded within a budget and scaled to at most 640x640.
-pub async fn decode_local_preview(path: std::path::PathBuf) -> Result<(u32, u32, Vec<u8>)> {
+pub async fn decode_local_preview(path: PathBuf) -> Result<(u32, u32, Vec<u8>)> {
     bounded(move || {
         let len = std::fs::metadata(&path)?.len();
         if len > MAX_LOCAL_PREVIEW_FILE {
@@ -2020,6 +2180,39 @@ mod tests {
         assert!(check_endpoint("https://s3.amazonaws.com\\@evil.com").is_err());
         assert!(check_url("https://kb-chat.s3.amazonaws.com/a/b?uploads=").is_ok());
         assert!(check_url("https://evil.com/x.s3.amazonaws.com").is_err());
+    }
+
+    #[test]
+    fn numbered_names() {
+        assert_eq!(numbered("a.txt", 0), "a.txt");
+        assert_eq!(numbered("a.txt", 2), "a (2).txt");
+        assert_eq!(numbered("README", 1), "README (1)");
+    }
+
+    #[tokio::test]
+    async fn only_owned_files_are_cleaned_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb-owned-{}",
+            hex::encode(crate::crypto::random_bytes::<6>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.bin");
+        // Reserving fails on an existing file (never overwritten).
+        std::fs::write(&p, b"theirs").unwrap();
+        assert!(Owned::create(p.clone()).await.is_err());
+        std::fs::remove_file(&p).unwrap();
+        // Ours is removed on drop...
+        let (o, _) = Owned::create(p.clone()).await.unwrap();
+        drop(o);
+        assert!(!p.exists());
+        // ...but not once something else replaced it.
+        let (o, _) = Owned::create(p.clone()).await.unwrap();
+        let other = dir.join("other");
+        std::fs::write(&other, b"theirs").unwrap();
+        std::fs::rename(&other, &p).unwrap();
+        drop(o);
+        assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
