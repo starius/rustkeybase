@@ -1,6 +1,6 @@
 # Roadmap after v1: parity with the official client
 
-Order: F1 → S1 → F2 → F3 → F4 → F5 → F6 → F7 → F8 → S2 → S3 → S4. User-visible work comes first, except that S1 (Merkle) and the team-key safety items must land before any feature that writes key material for other users or devices (F2, F3, F5). Each batch is one or more commits, and Codex reviews each before the next batch starts. Every batch is live-tested against the test accounts and the official CLI.
+Order: F1 → S1 → F2 → F3 → F4 → F5 → F6 → F7 → F8 → F9 → S2 → S3 → S4. User-visible work comes first, except that S1 (Merkle) and the team-key safety items must land before any feature that writes key material for other users or devices (F2, F3, F5). Each batch is one or more commits, and Codex reviews each before the next batch starts. Every batch is live-tested against the test accounts and the official CLI.
 
 ## Features (user-visible)
 - **F1: everyday chat**
@@ -18,7 +18,7 @@ Order: F1 → S1 → F2 → F3 → F4 → F5 → F6 → F7 → F8 → S2 → S3 
 - **F6: exploding messages.** Read and send them: device, user and team ephemeral keys, plus a countdown in the UI. Requires S1 freshness, V4 pairwise-MAC authentication, EK rotation and deletion persisted in the vault, and removal of expired plaintext across restarts and offline periods.
 - **F7: people and profile panel.** Profile with bio and identity proofs, checked lazily in the background so a slow or failed proof never blocks anything. Follow and unfollow, which needs S2's checked identity snapshot and an explicit confirmation. Device list and device revocation, including PUK rotation and reboxing, plus user-EK rotation once F6 is in. Settings: change password, log out, theme, notification preferences.
 - **F8: search.** In-conversation search over the messages loaded in memory, plus server-side paging back through history.
-- **F9: more chat features.** Block, unblock and report; retention policies (show them and honour them); pin and unpin; link previews (unfurls, opt-in, as in the official client); custom emoji; GIF search (opt-in, because it calls a third party). Global search across all conversations needs a local index and is deferred, because messages are not persisted.
+- **F9: bots.** Show bot messages with the "bot" label as in the official client (bot members and restricted bots). Interact with bots: commands and the advertised command list in the composer. Read messages encrypted with bot keys where we are entitled to. Running bots ourselves is out of scope.
 
 ## Security (under the hood)
 - **S1: Merkle tree verification and team-key safety.** Check the root signature against Keybase's pinned key, verify paths for users and teams (including the hidden-chain tail), and apply freshness rules. The team-key items pulled forward from S4 are hidden-chain ratchets, recipient checks before boxing keys to anyone, and PTK rotation when a member is removed. This replaces pin-on-first-use as the primary anchor; the pins remain as defence in depth.
@@ -26,5 +26,5 @@ Order: F1 → S1 → F2 → F3 → F4 → F5 → F6 → F7 → F8 → S2 → S3 
 - **S3: Legacy and edge cases.** V1 messages, KBFS-keyed (pre-team) conversations, public chats, subteams, conflicted implicit teams, reset users (older incarnations).
 - **S4: Audits.** Team box audits and hidden-chain ratchets, as Go does.
 
-## Out of scope unless requested
-KBFS (Files), Wallet (Stellar), Git, bots, and voice notes (we can play them as attachments, but not record them).
+## Out of scope (user decision, 2026-12-15)
+KBFS beyond chat attachments, Wallet (Stellar), Git, running our own bots. Account lifecycle (signup, reset, delete, email and phone, invites). Block, unblock and report; retention policies; pin and unpin; link previews; custom emoji; GIF search. Inbox extras (smart-team grouping, reordering, pinned conversations, inbox search by person). Audio and video playback or recording.
