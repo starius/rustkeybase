@@ -1456,6 +1456,12 @@ fn subteam_name(t: &Team, parent: &Team) -> Result<String> {
 
 /// The parts of a team name (`TeamNameFromString`), lowercased: 2-16 characters each, letters,
 /// digits and underscores (implicit team names are longer, and root only).
+/// Whether `s` is a team id (32 lowercase hex digits; team names are at most 16 characters
+/// per part, so a plain name never looks like one).
+pub fn is_team_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn parse_team_name(name: &str) -> Result<Vec<String>> {
     let name = name.to_lowercase();
     let parts: Vec<String> = name.split('.').map(String::from).collect();

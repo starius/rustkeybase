@@ -181,13 +181,32 @@ impl Online {
     /// re-send and the chain has not moved) at the same seqno with fresh recipients, boxes and
     /// lease. Both attempts stay recorded; sends stay blocked until the chain shows which one
     /// won. A refusal of the rebuilt one keeps the original barrier.
-    async fn retry_change(&self, name: &str) -> Result<()> {
-        let lock = self.named_team_lock(name).await?;
+    /// `team` is a team name or, for any team including implicit ones, its id.
+    async fn retry_change(&self, team: &str) -> Result<()> {
+        let by_id = crate::team::is_team_id(team);
+        let lock = if by_id {
+            self.team_lock(team)
+        } else {
+            self.named_team_lock(team).await?
+        };
         let _fence = lock.write().await;
         // Team changes box keys for our per-user key: not while a revocation is unsettled
         // (and none starts until this change is posted).
         let _keys = self.publish_fence().await?;
-        let t = self.team_for_write(name).await?;
+        let t = if by_id {
+            self.refresh_me().await?;
+            self.invalidate_team(team);
+            self.merkle.expire();
+            self.team(team).await?
+        } else {
+            self.team_for_write(team).await?
+        };
+        self.rebuild_pending(&t).await
+    }
+
+    /// [`Self::retry_change`] with the team's write lock and the publish fence held and `t`
+    /// freshly loaded.
+    async fn rebuild_pending(&self, t: &Team) -> Result<()> {
         let Some(p) = self.store.read(|d| d.pending_links.get(&t.id).cloned()) else {
             return Err(Error::Team(format!("{} has no unconfirmed change", t.name)));
         };
@@ -201,17 +220,17 @@ impl Online {
         let r = Retrying(self);
         match p.intent {
             None if p.rotate => {
-                teamops::rotate(&self.api, &self.merkle, &self.signer(&me), &t, &r).await?;
+                teamops::rotate(&self.api, &self.merkle, &self.signer(&me), t, &r).await?;
             }
             Some(m) => {
                 let change = teamops::Intent::Change(m)
                     .change()?
                     .ok_or_else(|| client_err("bad change"))?;
-                teamops::change(&self.api, &self.merkle, &self.signer(&me), &t, &r, &change)
+                teamops::change(&self.api, &self.merkle, &self.signer(&me), t, &r, &change)
                     .await?;
             }
             None => {
-                teamops::leave(&self.api, &self.merkle, &self.signer(&me), &t, &r).await?;
+                teamops::leave(&self.api, &self.merkle, &self.signer(&me), t, &r).await?;
                 self.invalidate_team(&t.id);
                 return Ok(());
             }
@@ -280,7 +299,7 @@ impl Online {
     /// keys cannot be opened yet.
     async fn team_for_write(&self, name: &str) -> Result<Arc<Team>> {
         // A refresh of our own chain first: the links we sign must be by live keys.
-        let _ = self.refresh_me().await;
+        self.refresh_me().await?;
         self.named_team(name, true).await
     }
 
@@ -337,10 +356,17 @@ impl Online {
         let lock = self.team_lock(id);
         let _fence = lock.write().await;
         let _keys = self.publish_fence().await?;
-        let _ = self.refresh_me().await;
+        self.refresh_me().await?;
         self.invalidate_team(id);
         self.merkle.expire();
         let t = self.team(id).await?;
+        // Our earlier rotation is unconfirmed and can't be re-sent as it was (a recipient's
+        // keys changed): rebuild it with fresh recipients at the same seqno, through the same
+        // durable record as "Retry change" (by id, so implicit teams too).
+        if self.pending_rotation(&t) && self.pending_boxes_stale(&t).await? {
+            self.rebuild_pending(&t).await?;
+            return Ok(true);
+        }
         let t = self.settle_pending(t).await?;
         if if_generation.is_some_and(|g| t.latest_generation() > g) {
             return Ok(false);
@@ -352,6 +378,16 @@ impl Online {
         let t = self.load_created_team(id).await?;
         self.store.update(|d| pin_team(d, &t)).await?;
         Ok(true)
+    }
+
+    /// Whether our unresolved link for `t` is a rotation that could be rebuilt (the chain ends
+    /// just before it).
+    fn pending_rotation(&self, t: &Team) -> bool {
+        self.store.read(|d| {
+            d.pending_links.get(&t.id).is_some_and(|p| {
+                p.rotate && !p.failed && p.seqno == t.links.len() as u64 + 1
+            })
+        })
     }
 
     /// The member's user version in `t` by verified username.
@@ -465,33 +501,12 @@ impl Online {
         let payload: Json = serde_json::from_str(&payload)?;
         // Never re-send boxes to keys that are no longer the recipients' current ones (a
         // revoked PUK would get the team key even if the server refused the post).
-        let stored = teamops::stored_box_recipients(&payload)?;
-        if !stored.is_empty() {
-            let loads = futures_util::future::join_all(stored.keys().map(|u| self.fresh_uid(u)));
-            let users: HashMap<String, User> = loads
-                .await
-                .into_iter()
-                .flatten()
-                .map(|u| (u.uid.clone(), u))
-                .collect();
-            let intent = pending
-                .as_ref()
-                .and_then(|p| p.intent.clone())
-                .unwrap_or_default();
-            let uvs: BTreeSet<String> = t
-                .members
-                .keys()
-                .cloned()
-                .chain(intent.into_keys())
-                .chain(teamops::implicit_admin_uvs(&t))
-                .collect();
-            if !teamops::stored_boxes_current(&stored, &users, &uvs) {
-                return Err(Error::Team(format!(
-                    "an earlier change to {} is unconfirmed and a recipient's keys changed since; \
-                     not re-sending it. Use Retry change to rebuild it with fresh keys",
-                    t.name
-                )));
-            }
+        if self.boxes_stale(&t, pending.as_ref(), &payload).await? {
+            return Err(Error::Team(format!(
+                "an earlier change to {} is unconfirmed and a recipient's keys changed since; \
+                 not re-sending it. Use Retry change (team {}) to rebuild it with fresh keys",
+                t.name, t.id
+            )));
         }
         let sent = teamops::repost(&self.api, &payload).await;
         // Whatever the answer, only the chain tells what became of the link.
@@ -506,6 +521,45 @@ impl Online {
             (Err(e), Ok(())) => Err(e),
             (Err(_), Err(e)) => Err(unconfirmed(&e)),
         }
+    }
+
+    /// Whether our recorded post for `t` (if any) boxes keys for a recipient key that is no
+    /// longer that recipient's current one.
+    async fn pending_boxes_stale(&self, t: &Team) -> Result<bool> {
+        let pending = self.store.read(|d| d.pending_links.get(&t.id).cloned());
+        let Some(p) = pending.as_ref().filter(|p| !p.payload.is_empty()) else {
+            return Ok(false);
+        };
+        let payload: Json = serde_json::from_str(&p.payload)?;
+        self.boxes_stale(t, pending.as_ref(), &payload).await
+    }
+
+    async fn boxes_stale(
+        &self,
+        t: &Team,
+        pending: Option<&crate::vault::PendingLink>,
+        payload: &Json,
+    ) -> Result<bool> {
+        let stored = teamops::stored_box_recipients(payload)?;
+        if stored.is_empty() {
+            return Ok(false);
+        }
+        let loads = futures_util::future::join_all(stored.keys().map(|u| self.fresh_uid(u)));
+        let users: HashMap<String, User> = loads
+            .await
+            .into_iter()
+            .flatten()
+            .map(|u| (u.uid.clone(), u))
+            .collect();
+        let intent = pending.and_then(|p| p.intent.clone()).unwrap_or_default();
+        let uvs: BTreeSet<String> = t
+            .members
+            .keys()
+            .cloned()
+            .chain(intent.into_keys())
+            .chain(teamops::implicit_admin_uvs(t))
+            .collect();
+        Ok(!teamops::stored_boxes_current(&stored, &users, &uvs))
     }
 
     /// The team's write lock, by name.
@@ -645,7 +699,7 @@ impl Online {
     async fn create_team(&self, name: &str) -> Result<ConvSummary> {
         let name = teamops::check_team_name(name)?;
         let _keys = self.publish_fence().await?;
-        let _ = self.refresh_me().await;
+        self.refresh_me().await?;
         let me = self.me();
         let id = teamops::create_team(&self.api, &self.merkle, &self.signer(&me), &name).await?;
         let t = self.load_created_team(&id).await?;
@@ -962,7 +1016,8 @@ impl Client {
     }
 
     /// Rebuild our unconfirmed membership change of `team` (see [`TeamInfo::pending_change`])
-    /// with fresh recipients, boxes and lease at the same point of the chain.
+    /// with fresh recipients, boxes and lease at the same point of the chain. `team` is a name
+    /// or a team id (implicit teams have only the latter).
     pub async fn retry_change(&self, team: &str) -> Result<()> {
         self.team_op("retry change", async |o| o.retry_change(team).await)
             .await

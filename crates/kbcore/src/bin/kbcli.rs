@@ -51,7 +51,7 @@
 //!   kbcli team-leave <team>                leave a team
 //!   kbcli team-desc <team> <text>          set the team description ("" clears it)
 //!   kbcli team-dismiss <team>              forget a change of ours that did not apply
-//!   kbcli team-retry <team>                rebuild our unconfirmed change (fresh boxes/lease)
+//!   kbcli team-retry <team|team id>        rebuild our unconfirmed change (fresh boxes/lease)
 //!   kbcli channels <team>                  list the team's channels (joined or not)
 //!   kbcli channel-create <team> <name> [description]
 //!   kbcli channel-join <team> <name>       join a channel
