@@ -1625,8 +1625,16 @@ impl App {
     fn members_tab<'a>(&'a self, info: &'a Info, conv: Option<&'a ConvSummary>) -> El<'a> {
         let p = self.pal();
         let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
+        // Clicking a member's avatar or name opens their profile, as in the official client;
+        // the role controls on the right keep their own clicks.
         let member = |name: &'a str, role: El<'a>| -> El<'a> {
-            row![avatar(p, name, 32.0, false), t(name, 14.0, style::SEMIBOLD, p.black).width(Fill), role]
+            let who = to_profile(
+                row![avatar(p, name, 32.0, false), t(name, 14.0, style::SEMIBOLD, p.black)]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                name,
+            );
+            row![container(who).width(Fill), role]
                 .spacing(10)
                 .align_y(Alignment::Center)
                 .into()
