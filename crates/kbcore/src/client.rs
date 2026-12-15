@@ -2347,6 +2347,16 @@ struct Account0 {
 }
 
 impl Account0 {
+    /// A vault without an account (where a device login starts).
+    fn empty() -> Account0 {
+        Account0 {
+            username: String::new(),
+            uid: String::new(),
+            device_id: String::new(),
+            paper_phrase: SecretString::default(),
+        }
+    }
+
     fn of(d: &VaultState) -> Account0 {
         Account0 {
             username: d.username.clone(),
@@ -2388,6 +2398,7 @@ async fn provisioned(store: &Arc<Store>, one: &Provisioning, li: &LoggedIn) -> R
                 .filter(|s| s.id == id)
                 .ok_or_else(|| client_err("the vault's device changed"))?;
             dev.pending = false;
+            dev.kex2 = None;
             d.device_id = id;
             d.paper_phrase = SecretString::default();
             Ok(true)
@@ -2439,6 +2450,12 @@ async fn resume_pending(
         let phrase = Zeroizing::new(d.paper_phrase.expose().to_string());
         (d.uid.clone(), d.username.clone(), phrase)
     });
+    // Staged by a device login: settled with the sigchain only (no paper key to post it).
+    if phrase.is_empty()
+        && let Some(staged) = dev.kex2.clone()
+    {
+        return kex2::resume(events, store, one, dev, staged).await;
+    }
     let pin = pinned_eldest(&store, &uid)?;
     let new = provision::NewDevice {
         id: dev.id.clone(),

@@ -168,6 +168,31 @@ pub struct StoredDevice {
     pub dh_secret: SecretString,
     /// Generated and saved before posting, but not yet seen in our Merkle-anchored sigchain.
     pub pending: bool,
+    /// Staged by a device-to-device login (kex2): how a pending device is settled without a
+    /// paper key.
+    pub kex2: Option<Kex2Staged>,
+    /// The account's local key security (LKS) client half and its generation, as the device
+    /// that signed this one in sent it (kex2 `ppsEncrypted`). Kept for approving new devices
+    /// later (`docs/protocol/kex2.md` §6).
+    pub lks: Option<StoredLks>,
+}
+
+/// A device staged by a device-to-device login, until it is on our sigchain.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Kex2Staged {
+    /// The seqno our sibkey link takes on the account's sigchain (the other device signed it).
+    pub seqno: u64,
+    /// When `key/multi` was about to be sent (Unix seconds); `None`: it never was.
+    pub posted: Option<i64>,
+}
+
+/// The LKS client half (32 bytes, hex) of a passphrase generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredLks {
+    pub client_half: SecretString,
+    pub generation: i64,
 }
 
 impl StoredDevice {
@@ -178,6 +203,8 @@ impl StoredDevice {
             sig_seed: SecretString::new(hex::encode(keys.sig.seed().as_ref())),
             dh_secret: SecretString::new(hex::encode(keys.dh.secret().as_ref())),
             pending: true,
+            kex2: None,
+            lks: None,
         }
     }
 

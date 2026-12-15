@@ -14,24 +14,34 @@ pub const PHRASE_ID: &str = "kex2-phrase";
 const QR_SCALE: usize = 6;
 const QR_QUIET: usize = 4;
 
+/// Results carry the attempt they belong to: one of a cancelled or replaced attempt is
+/// ignored (a late success still logs in, as the account now exists).
 #[derive(Debug, Clone)]
 pub enum LinkMsg {
     /// Login form: use another device instead of a paper key (or back).
     Toggle,
     /// Login form: the other device is a phone (or a computer).
     Phone(bool),
-    Started(Res<DeviceLogin>),
+    Started(u64, Res<DeviceLogin>),
     /// Code page: the other device's phrase being typed.
     Input(String),
     Submit,
-    Entered(Res<()>),
+    Entered(u64, Res<()>),
     Cancel,
-    Done(Res<Account>),
+    Done(u64, Res<Account>),
+}
+
+/// Device login attempts, numbered from 1.
+static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_attempt() -> u64 {
+    ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 /// The code page.
 #[derive(Debug)]
 pub struct LinkPage {
+    pub attempt: u64,
     pub login: DeviceLogin,
     /// The login form, kept to go back to.
     pub form: Form,
@@ -92,15 +102,17 @@ impl App {
                     f.phone = p;
                 }
             }
-            LinkMsg::Started(Ok(login)) => {
+            LinkMsg::Started(n, Ok(login)) => {
                 if let Screen::Login(f) = &mut self.screen
                     && f.busy
+                    && f.link_attempt == n
                 {
                     let mut form = std::mem::take(f);
                     form.busy = false;
                     let qr = qr_image(login.0.phrase());
                     let finish = login.0.finish();
                     self.screen = Screen::DeviceLink(LinkPage {
+                        attempt: n,
                         login,
                         form,
                         qr,
@@ -109,12 +121,15 @@ impl App {
                         busy: false,
                         entered: false,
                     });
-                    return Task::perform(finish, |r| Msg::Link(LinkMsg::Done(r)));
+                    return Task::perform(finish, move |r| Msg::Link(LinkMsg::Done(n, r)));
                 }
                 login.0.cancel();
             }
-            LinkMsg::Started(Err(e)) => {
-                if let Screen::Login(f) = &mut self.screen {
+            LinkMsg::Started(n, Err(e)) => {
+                if let Screen::Login(f) = &mut self.screen
+                    && f.busy
+                    && f.link_attempt == n
+                {
                     f.busy = false;
                     f.error = Some(clean(e));
                 }
@@ -135,12 +150,15 @@ impl App {
                     && !p.input.trim().is_empty()
                 {
                     p.busy = true;
+                    let n = p.attempt;
                     let fut = p.login.0.enter_phrase(Zeroizing::new(p.input.clone()));
-                    return Task::perform(fut, |r| Msg::Link(LinkMsg::Entered(r)));
+                    return Task::perform(fut, move |r| Msg::Link(LinkMsg::Entered(n, r)));
                 }
             }
-            LinkMsg::Entered(r) => {
-                if let Screen::DeviceLink(p) = &mut self.screen {
+            LinkMsg::Entered(n, r) => {
+                if let Screen::DeviceLink(p) = &mut self.screen
+                    && p.attempt == n
+                {
                     p.busy = false;
                     match r {
                         Ok(()) => {
@@ -158,12 +176,14 @@ impl App {
                     return operation::focus(FIRST_FIELD);
                 }
             }
-            LinkMsg::Done(r) => {
-                if !matches!(self.screen, Screen::DeviceLink(_)) {
-                    return Task::none();
-                }
+            LinkMsg::Done(n, r) => {
+                let current = matches!(&self.screen, Screen::DeviceLink(p) if p.attempt == n);
+                let at_login = matches!(self.screen, Screen::Login(_) | Screen::DeviceLink(_));
                 match r {
-                    Ok(acct) => return self.enter_main(acct),
+                    // This computer is now a device of the account, whichever attempt added it.
+                    Ok(acct) if at_login => return self.enter_main(acct),
+                    Ok(_) => {}
+                    Err(_) if !current => {}
                     Err(e) => {
                         if let Screen::DeviceLink(p) = &mut self.screen {
                             let mut form = std::mem::take(&mut p.form);
@@ -196,8 +216,10 @@ impl App {
         }
         f.busy = true;
         f.error = None;
+        let n = next_attempt();
+        f.link_attempt = n;
         let fut = b.device_login(f.a.trim().to_string(), f.c.trim().to_string(), f.phone);
-        Task::perform(fut, |r| Msg::Link(LinkMsg::Started(r)))
+        Task::perform(fut, move |r| Msg::Link(LinkMsg::Started(n, r)))
     }
 }
 
@@ -237,19 +259,55 @@ mod tests {
         let _ = a.link_update(LinkMsg::Phone(true));
         let _ = a.submit();
         assert!(matches!(&a.screen, Screen::Login(f) if f.busy && f.device && f.phone));
+        let n = match &a.screen {
+            Screen::Login(f) => f.link_attempt,
+            _ => unreachable!(),
+        };
         let fake = std::sync::Arc::new(Fake { cancelled: false.into() });
-        let _ = a.link_update(LinkMsg::Started(Ok(DeviceLogin(fake.clone()))));
+        let _ = a.link_update(LinkMsg::Started(n, Ok(DeviceLogin(fake.clone()))));
         let Screen::DeviceLink(pg) = &a.screen else { panic!("no code page") };
         assert!(pg.qr.is_some() && !pg.form.busy);
         let _ = a.link_update(LinkMsg::Input("zoo zoo".into()));
         let _ = a.link_update(LinkMsg::Submit);
-        let _ = a.link_update(LinkMsg::Entered(Err(BackendError("login: Wrong secret phrase. Please try again.".into()))));
+        let _ = a.link_update(LinkMsg::Entered(n, Err(BackendError("login: Wrong secret phrase. Please try again.".into()))));
         let Screen::DeviceLink(pg) = &a.screen else { panic!("no code page") };
         assert_eq!(pg.error.as_deref(), Some("Wrong secret phrase. Please try again."));
         // A failed exchange goes back to the form with the error; leaving the page cancels.
-        let _ = a.link_update(LinkMsg::Done(Err(BackendError("login: the other device is not an active device of this account".into()))));
+        let _ = a.link_update(LinkMsg::Done(n, Err(BackendError("login: the other device is not an active device of this account".into()))));
         let Screen::Login(f) = &a.screen else { panic!("not back at the form") };
         assert!(f.device && f.a == "alice" && f.error.as_deref().unwrap().starts_with("the other device"));
         assert!(fake.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn late_results_of_a_cancelled_attempt_are_ignored() {
+        let mut a = app();
+        a.screen = Screen::Login(Form::login());
+        let _ = a.link_update(LinkMsg::Toggle);
+        let _ = a.update(Msg::FieldA("alice".into()));
+        let attempt = |a: &mut App| {
+            let _ = a.submit();
+            let n = match &a.screen {
+                Screen::Login(f) => f.link_attempt,
+                _ => unreachable!(),
+            };
+            let fake = std::sync::Arc::new(Fake { cancelled: false.into() });
+            let _ = a.link_update(LinkMsg::Started(n, Ok(DeviceLogin(fake))));
+            n
+        };
+        let first = attempt(&mut a);
+        let _ = a.link_update(LinkMsg::Cancel);
+        // A late start of the cancelled attempt does not open a page.
+        let _ = a.link_update(LinkMsg::Started(first, Err(BackendError("late".into()))));
+        assert!(matches!(&a.screen, Screen::Login(f) if f.error.is_none()));
+        let second = attempt(&mut a);
+        assert_ne!(first, second);
+        // The first attempt's failure and phrase result leave the second alone.
+        let _ = a.link_update(LinkMsg::Done(first, Err(BackendError("login: cancelled".into()))));
+        let _ = a.link_update(LinkMsg::Entered(first, Ok(())));
+        let Screen::DeviceLink(p) = &a.screen else { panic!("the second page was closed") };
+        assert!(p.attempt == second && !p.entered && p.error.is_none());
+        let _ = a.link_update(LinkMsg::Done(second, Err(BackendError("login: timed out".into()))));
+        assert!(matches!(&a.screen, Screen::Login(f) if f.error.as_deref() == Some("timed out")));
     }
 }

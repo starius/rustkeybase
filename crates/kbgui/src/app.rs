@@ -58,6 +58,8 @@ pub struct Form {
     /// whether that device is a phone.
     pub device: bool,
     pub phone: bool,
+    /// The device login being started from this form (see `LinkMsg`).
+    pub link_attempt: u64,
 }
 
 impl Form {

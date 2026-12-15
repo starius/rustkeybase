@@ -48,6 +48,58 @@ pub struct Accepted {
     pub user: User,
     /// The provisioner's device name.
     pub provisioner: String,
+    /// The account's LKS client half and its generation, from `ppsEncrypted` (`None` if the
+    /// other device sent none we could open).
+    pub lks: Option<Lks>,
+}
+
+/// The local key security part of a passphrase stream (`stream[96..128]`) and its generation.
+pub struct Lks {
+    pub client_half: Zeroizing<[u8; 32]>,
+    pub generation: i64,
+}
+
+/// Bytes of a passphrase stream (pwh, eddsa, dh, lks: 32 each) and where the LKS part starts.
+const PPS_LEN: usize = 128;
+const LKS_INDEX: usize = 96;
+
+/// Open `ppsEncrypted` (a `PassphraseStream` sealed to our new encryption key from an
+/// ephemeral key, `EncryptToString(packed, nil)`) and keep only its LKS part. Never logged.
+pub fn open_pps(armored: &str, ours: &DhKey) -> Result<Lks> {
+    let opened = NaclEncryptionInfo::from_armored(armored.trim())?
+        .open(ours)
+        .map_err(|_| err("kex2: cannot open the passphrase stream"))?;
+    let mut v = msgpack::decode(&opened)?;
+    let lks = lks_of(&v);
+    // The decoded copy of the stream is wiped too.
+    if let Value::Map(m) = &mut v {
+        for (_, x) in m.iter_mut() {
+            if let Value::Binary(b) = x {
+                zeroize::Zeroize::zeroize(b);
+            }
+        }
+    }
+    lks
+}
+
+fn lks_of(v: &Value) -> Result<Lks> {
+    let stream = Zeroizing::new(msgpack::as_bytes(msgpack::req(v, "passphraseStream")?)?);
+    if stream.len() != PPS_LEN {
+        return Err(err("kex2: bad passphrase stream length"));
+    }
+    let generation = msgpack::as_i64(msgpack::req(v, "generation")?)?;
+    if generation < 1 {
+        return Err(err("kex2: bad passphrase generation"));
+    }
+    let client_half =
+        secret32(&stream[LKS_INDEX..]).ok_or_else(|| err("kex2: bad passphrase stream"))?;
+    if client_half.iter().all(|b| *b == 0) {
+        return Err(err("kex2: empty LKS client half"));
+    }
+    Ok(Lks {
+        client_half,
+        generation,
+    })
 }
 
 fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
@@ -258,12 +310,24 @@ impl Provisionee {
         let links = [sib, sub];
         let body = provision::key_multi_body(&links, puk);
         let api = self.api.with_token(hello.token, hello.csrf);
+        // Not needed to log in; kept for approving devices later (kex2.md §6).
+        let lks = match msgpack::get(arg, "ppsEncrypted").and_then(Value::as_str) {
+            Some(a) if !a.is_empty() => match open_pps(a, &self.device.keys.dh) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    crate::log::failed(module_path!(), "opening the kex2 passphrase stream", &e);
+                    None
+                }
+            },
+            _ => None,
+        };
         Ok(Accepted {
             links,
             body,
             api,
             user,
             provisioner,
+            lks,
         })
     }
 }
@@ -531,6 +595,30 @@ mod tests {
         let mut moved = c.user.clone();
         moved.tail = Some((6, [9; 32]));
         assert!(p.accept(moved, &root(), &cs).is_err());
+    }
+
+    #[test]
+    fn passphrase_stream_keeps_only_the_lks_half() {
+        let ours = DhKey::generate();
+        let seal = |stream: Vec<u8>, generation: i64| {
+            let packed = msgpack::encode(&msgpack::map([
+                ("passphraseStream", Value::Binary(stream)),
+                ("generation", Value::from(generation)),
+            ]));
+            NaclEncryptionInfo::seal(&packed, &DhKey::generate(), &ours.kid())
+                .unwrap()
+                .to_armored()
+        };
+        // An LKS-only stream, as Go sends from the secret store.
+        let mut stream = vec![0u8; PPS_LEN];
+        stream[LKS_INDEX..].copy_from_slice(&[7; 32]);
+        let l = open_pps(&seal(stream.clone(), 3), &ours).unwrap();
+        assert_eq!((*l.client_half, l.generation), ([7; 32], 3));
+        // Sealed to another key, short, zero or without a generation: refused.
+        assert!(open_pps(&seal(stream.clone(), 3), &DhKey::generate()).is_err());
+        assert!(open_pps(&seal(stream[..96].to_vec(), 3), &ours).is_err());
+        assert!(open_pps(&seal(vec![0; PPS_LEN], 3), &ours).is_err());
+        assert!(open_pps(&seal(stream, 0), &ours).is_err());
     }
 
     #[test]

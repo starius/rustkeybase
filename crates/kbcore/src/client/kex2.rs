@@ -5,12 +5,17 @@
 use super::*;
 use crate::kex2::provisionee::Provisionee;
 use crate::kex2::{self as k, ApiRouter, Channel, Secret, SecretType};
+use crate::merkle::FRESHNESS;
+use crate::vault::{Kex2Staged, StoredLks};
 use tokio::time::Instant as TokioInstant;
 
 /// How long we wait for the other device to connect (Go waits up to an hour).
 const CONNECT_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How long we wait for its counter signature once it said hello.
 const COUNTERSIGN_WAIT: Duration = Duration::from_secs(5 * 60);
+/// A `key/multi` request not on the chain this long after it was sent never will be (requests
+/// time out within a minute or two, and roots are published within seconds of a commit).
+const SETTLE_SECS: i64 = 10 * 60;
 
 /// What the other device is: it decides which kind of phrase we make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +32,9 @@ pub enum OtherDevice {
 pub struct DeviceLogin(Arc<Pending>);
 
 struct Pending {
+    /// The unlocked vault and lifecycle epoch the login was started in: it runs only there.
+    store: Weak<Store>,
+    epoch: u64,
     username: String,
     uid: String,
     device: provision::NewDevice,
@@ -90,8 +98,8 @@ impl Client {
         name: &str,
         other: OtherDevice,
     ) -> Result<DeviceLogin> {
-        let (store, _, _) = self.current().await?;
-        if store.read(|d| d.device.is_some() || !d.paper_phrase.expose().is_empty()) {
+        let (store, _, epoch) = self.current().await?;
+        if !store.read(empty) {
             return Err(client_err("this vault is already logged in; log out first"));
         }
         let f = async {
@@ -125,6 +133,8 @@ impl Client {
         let (user, name, phrase, own) = store.guard(timed("login", f)).await?;
         let (typed, rx) = mpsc::channel(1);
         Ok(DeviceLogin(Arc::new(Pending {
+            store: Arc::downgrade(&store),
+            epoch,
             username: user.username.clone(),
             uid: user.uid.clone(),
             device: provision::NewDevice::generate(&name),
@@ -140,8 +150,21 @@ impl Client {
     /// (or it fails, times out or is cancelled), then start the session.
     pub async fn finish_device_login(&self, dl: &DeviceLogin) -> Result<Account> {
         let (store, _, epoch) = self.current().await?;
+        let origin = || {
+            let same = dl.0.store.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &store));
+            if !same || epoch != dl.0.epoch {
+                return Err(client_err(
+                    "this device login was started before a lock or another login; start again",
+                ));
+            }
+            Ok(())
+        };
+        origin()?;
         let one = store.provisioning().await?;
         self.still_current(epoch)?;
+        if !store.read(empty) {
+            return Err(client_err("this vault is already logged in; log out first"));
+        }
         let rx = dl
             .0
             .rx
@@ -151,16 +174,52 @@ impl Client {
             .ok_or_else(|| client_err("this device login already ran"))?;
         let mut cancel = dl.0.cancel.subscribe();
         let f = run(self.events.clone(), store.clone(), &one, dl.clone(), rx);
-        let o = store
+        let r = store
             .guard(async {
                 tokio::select! {
                     r = f => r,
                     _ = cancel.wait_for(|c| *c) => Err(client_err("cancelled")),
                 }
             })
-            .await?;
+            .await;
+        let o = match r {
+            Ok(o) => o,
+            Err(e) => {
+                crate::log::failed(module_path!(), "device login", &e);
+                return Err(self.abandoned(&store, &one, &dl.0.device.id, e).await);
+            }
+        };
         self.install(&store, epoch, &one, o, |_, _| Ok(())).await
     }
+
+    /// A device login failed or was cancelled: a device it staged but never sent is discarded
+    /// at once; one that may have been sent stays pending and is settled on the next start.
+    async fn abandoned(&self, store: &Arc<Store>, one: &Provisioning, id: &str, e: Error) -> Error {
+        let staged = store.read(|d| {
+            d.device
+                .as_ref()
+                .filter(|x| x.id == id && x.pending)
+                .and_then(|x| x.kex2.clone())
+        });
+        match staged {
+            None => e,
+            Some(Kex2Staged { posted: None, .. }) => {
+                if let Err(e2) = unstage(store, one, id, Account0::empty()).await {
+                    crate::log::failed(module_path!(), "discarding an unsent device", &e2);
+                }
+                e
+            }
+            Some(_) if e.to_string().contains("next start") => e,
+            Some(_) => client_err(format!(
+                "{e}; this computer may have been added: it is finished on the next start"
+            )),
+        }
+    }
+}
+
+/// No account, device or paper key in the vault: a device login may start.
+fn empty(d: &VaultState) -> bool {
+    d.username.is_empty() && d.device.is_none() && d.paper_phrase.expose().is_empty()
 }
 
 fn device_bytes(id: &str) -> Result<[u8; 16]> {
@@ -177,8 +236,8 @@ async fn run(
     dl: DeviceLogin,
     mut rx: mpsc::Receiver<Secret>,
 ) -> Result<Arc<Online>> {
-    if store.read(|d| d.device.is_some()) {
-        return Err(client_err("this vault already has its own device"));
+    if !store.read(empty) {
+        return Err(client_err("this vault is already logged in; log out first"));
     }
     let p = &dl.0;
     let api = Api::new()?;
@@ -219,26 +278,30 @@ async fn run(
     let dev = &p.device;
     store.update(|d| pin_user(d, &acc.user)).await?;
     let (username, uid) = (acc.user.username.clone(), acc.user.uid.clone());
-    let mut before = None;
+    let mut stored = StoredDevice::new(&dev.id, &dev.name, &dev.keys);
+    stored.kex2 = Some(Kex2Staged {
+        seqno: acc.links[0].seqno,
+        posted: None,
+    });
+    stored.lks = acc.lks.as_ref().map(|l| StoredLks {
+        client_half: SecretString::new(hex::encode(l.client_half.as_ref())),
+        generation: l.generation,
+    });
     let staged = store
         .update_holding(one.clone(), |d| {
-            if d.device.is_some() {
-                return Err(client_err(
-                    "another provisioning of this vault is in progress",
-                ));
+            if !empty(d) {
+                return Err(client_err("this vault was logged in meanwhile"));
             }
-            before = Some(Account0::of(d));
             d.username = username;
             d.uid = uid;
             d.device_id = dev.id.clone();
-            d.paper_phrase = SecretString::default();
-            d.device = Some(StoredDevice::new(&dev.id, &dev.name, &dev.keys));
+            d.device = Some(stored);
             Ok(true)
         })
         .await;
     let posted = async {
         staged?;
-        still_pending(&store, one, &dev.id).await?;
+        mark_posted(&store, one, &dev.id).await?;
         Ok::<_, Error>(
             acc.api
                 .post_json("key/multi", &acc.body, Auth::Required, &[SC_OK])
@@ -255,18 +318,21 @@ async fn run(
     ch.close().await;
     // Not staged, or not ours any more: nothing was sent.
     let sent = posted?;
-    let before = before.expect("staged");
     if let Err(e) = sent {
+        crate::log::failed(module_path!(), "posting the new device", &e);
         // As for paper-key provisioning: the request may have been committed.
         return match finish_provisioning(&acc.user, dev, store.merkle(), RECONCILE_POLLS).await {
             Ok(li) => installed(events, store, one, li, &acc).await,
             Err(_) if provision::is_rejection(&e) => {
-                unstage(&store, one, &dev.id, before).await?;
+                unstage(&store, one, &dev.id, Account0::empty()).await?;
                 Err(e)
             }
-            Err(_) => Err(client_err(format!(
+            Err(e2) => {
+                crate::log::failed(module_path!(), "device login reconciliation", &e2);
+                Err(client_err(format!(
                 "provisioning may not have completed ({e}); the device keys are kept and it is finished on the next start"
-            ))),
+            )))
+            }
         };
     }
     let li = finish_provisioning(&acc.user, dev, store.merkle(), PROVISION_POLLS).await?;
@@ -302,4 +368,224 @@ async fn installed(
     check_account(&store, &li.user)?;
     provisioned(&store, one, &li).await?;
     open_session(events, store, li).await
+}
+
+/// Right before `key/multi`: our staged device is still the vault's pending one; record that
+/// it is being sent (from here on it may be on the chain).
+async fn mark_posted(store: &Arc<Store>, one: &Provisioning, id: &str) -> Result<()> {
+    store
+        .update_holding(one.clone(), |d| {
+            match d.device.as_mut().filter(|x| x.id == id && x.pending) {
+                Some(x) => {
+                    let k = x.kex2.get_or_insert_with(Default::default);
+                    k.posted = Some(provision::unix_now());
+                    Ok(true)
+                }
+                None => Err(client_err("the vault's pending device changed")),
+            }
+        })
+        .await
+}
+
+/// What became of a device staged by an interrupted device login.
+enum Settled {
+    /// It is on our Merkle-anchored chain.
+    Added(Box<LoggedIn>),
+    /// It never was sent, or can no longer be added: the vault is empty again.
+    Discarded,
+}
+
+/// Finish a device staged by an interrupted device login (caller holds the provisioning lock):
+/// log in as it if the other device's link made it to our sigchain; discard it (the vault is
+/// left without an account) if it never was sent or can no longer be added; else keep it
+/// pending. Its keys are reused, never posted again: only the other device's session could.
+pub(super) async fn resume(
+    events: broadcast::Sender<Event>,
+    store: Arc<Store>,
+    one: &Provisioning,
+    dev: StoredDevice,
+    staged: Kex2Staged,
+) -> Result<Arc<Online>> {
+    match settle(&store, one, &dev, &staged).await? {
+        Settled::Added(li) => {
+            let li = *li;
+            check_account(&store, &li.user)?;
+            provisioned(&store, one, &li).await?;
+            open_session(events, store, li).await
+        }
+        Settled::Discarded => Err(client_err(
+            "the device login was interrupted before this computer was added; log in again",
+        )),
+    }
+}
+
+async fn settle(
+    store: &Arc<Store>,
+    one: &Provisioning,
+    dev: &StoredDevice,
+    staged: &Kex2Staged,
+) -> Result<Settled> {
+    let Some(posted) = staged.posted else {
+        unstage(store, one, &dev.id, Account0::empty()).await?;
+        return Ok(Settled::Discarded);
+    };
+    let new = provision::NewDevice {
+        id: dev.id.clone(),
+        name: dev.name.clone(),
+        keys: dev.keys()?,
+    };
+    let uid = store.read(|d| d.uid.clone());
+    let pin = pinned_eldest(store, &uid)?;
+    let (api, merkle) = (Api::new()?, store.merkle());
+    // A root at least this new anchors the chain loaded next.
+    let root = merkle.root(&api, FRESHNESS).await?;
+    let user = user::load_user(&api, &merkle, UserRef::Uid(&uid), pin.as_ref()).await?;
+    if user.keys.contains_key(&new.keys.sig.kid()) {
+        let li = finish_provisioning(&user, &new, merkle, PROVISION_POLLS).await?;
+        return Ok(Settled::Added(Box::new(li)));
+    }
+    // The other device signed our link for one seqno: once another link holds it, ours can
+    // never be added. Nor can a request that a root long after it does not show.
+    let taken = user.link_ids.len() as u64 >= staged.seqno;
+    if taken || root.ctime >= posted + SETTLE_SECS {
+        unstage(store, one, &dev.id, Account0::empty()).await?;
+        return Ok(Settled::Discarded);
+    }
+    Err(client_err(
+        "the device login may not have completed; it is checked again on the next start",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fast_vault(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kbcore-kex2-{tag}-{}", std::process::id()));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        drop(Vault::create_with(&path, "password1", &VaultState::default(), fast).unwrap());
+        (dir, path)
+    }
+
+    fn store_of(c: &Client) -> Arc<Store> {
+        match &*c.shared.state.try_lock().unwrap() {
+            Lock::Unlocked { store, .. } => store.clone(),
+            Lock::Locked => panic!("locked"),
+        }
+    }
+
+    fn login_in(store: &Arc<Store>, epoch: u64) -> DeviceLogin {
+        let (typed, rx) = mpsc::channel(1);
+        DeviceLogin(Arc::new(Pending {
+            store: Arc::downgrade(store),
+            epoch,
+            username: "alice".into(),
+            uid: "f2eddf4cd8f2c3c4b2d8a7c8fac3d519".into(),
+            device: provision::NewDevice::generate("laptop"),
+            phrase: Zeroizing::new("abandon ability able about above absent absorb abstract".into()),
+            own: Zeroizing::new([1; 32]),
+            typed,
+            rx: Mutex::new(Some(rx)),
+            cancel: watch::channel(false).0,
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_device_login_runs_only_where_it_started() {
+        let (dir, path) = fast_vault("origin");
+        let c = Client::new(path);
+        c.unlock("password1").await.unwrap();
+        let first = store_of(&c);
+        let dl = login_in(&first, c.epoch());
+        // A paper-only login (or a lock and unlock) in between: refused before touching the vault.
+        c.shared.epoch.fetch_add(1, SeqCst);
+        let e = c.finish_device_login(&dl).await.unwrap_err();
+        assert!(e.to_string().contains("start again"), "{e}");
+        // Same epoch, but the vault was logged in meanwhile: refused too.
+        let dl = login_in(&first, c.epoch());
+        first
+            .update(|d| {
+                d.username = "bob".into();
+                d.paper_phrase = SecretString::new("paper words".into());
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        let e = c.finish_device_login(&dl).await.unwrap_err();
+        assert!(e.to_string().contains("already logged in"), "{e}");
+        assert_eq!(first.read(|d| d.paper_phrase.expose().to_string()), "paper words");
+        c.lock().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_unsent_staged_device_is_discarded() {
+        let (dir, path) = fast_vault("discard");
+        let c = Client::new(path);
+        c.unlock("password1").await.unwrap();
+        let store = store_of(&c);
+        let dev = provision::NewDevice::generate("laptop");
+        let mut stored = StoredDevice::new(&dev.id, &dev.name, &dev.keys);
+        stored.kex2 = Some(Kex2Staged {
+            seqno: 9,
+            posted: None,
+        });
+        let staged = stored.clone();
+        store
+            .update(|d| {
+                d.username = "alice".into();
+                d.uid = "f2eddf4cd8f2c3c4b2d8a7c8fac3d519".into();
+                d.device_id = dev.id.clone();
+                d.device = Some(staged);
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        // A failed or cancelled login discards it at once.
+        let one = store.provisioning().await.unwrap();
+        let e = c.abandoned(&store, &one, &dev.id, client_err("cancelled")).await;
+        assert_eq!(e.to_string(), client_err("cancelled").to_string());
+        assert!(store.read(empty));
+        // On the next start, too (no network needed).
+        let staged = stored.clone();
+        store
+            .update(|d| {
+                d.username = "alice".into();
+                d.device = Some(staged);
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        let k = stored.kex2.clone().unwrap();
+        let ev = broadcast::channel(4).0;
+        let e = resume(ev, store.clone(), &one, stored.clone(), k).await.err().unwrap();
+        assert!(e.to_string().contains("log in again"), "{e}");
+        assert!(store.read(empty));
+        // A device that may have been sent is kept.
+        let mut sent = stored;
+        sent.kex2 = Some(Kex2Staged {
+            seqno: 9,
+            posted: Some(1),
+        });
+        let keep = sent.clone();
+        store
+            .update(|d| {
+                d.username = "alice".into();
+                d.device = Some(keep);
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        let e = c.abandoned(&store, &one, &dev.id, client_err("cancelled")).await;
+        assert!(e.to_string().contains("next start"), "{e}");
+        assert_eq!(store.read(|d| d.device.clone()), Some(sent));
+        drop(one);
+        c.lock().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

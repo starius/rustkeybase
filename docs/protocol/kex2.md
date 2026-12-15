@@ -150,13 +150,26 @@ and `X-CSRF-Token`. Go does *not* call `MerkleCheckPostedUserSig` here.
 - The PUK box must be for our encryption key, come from an encryption subkey of the user, open,
   and derive the public keys of the sigchain's latest generation (as any PUK box). A user with
   per-user keys must send one.
-- The pps (passphrase stream) is not opened or kept: it only feeds Go's local key storage (LKS),
-  which we do not use (our keys live in the vault, as with paper-key provisioning). Like F2, we
-  post no LKS server half and no device EK (`deviceEkKID` is empty; our ephemeral-key machinery
-  makes the device EK after login, as after paper-key provisioning).
-- The new device is staged in the vault (pending) before `key/multi`, exactly like paper-key
-  provisioning; a clear server rejection unstages it, an unclear failure is reconciled against
-  our sigchain.
+- The pps (passphrase stream) does not protect our keys: those live in the vault, as with
+  paper-key provisioning, and like F2 we post no LKS server half and no device EK (`deviceEkKID`
+  is empty; our ephemeral-key machinery makes the device EK after login). We do open it and keep
+  only its LKS part (`stream[96..128]`, the LKS client half, which is all an LKS-only stream from
+  Go's secret store holds) and its generation, in the vault with the device keys, for a future
+  provisioner role (§6). A pps that does not open or is malformed (not 128 bytes, generation < 1,
+  all-zero LKS part) is not kept; the login goes on. It is never logged.
+- The login is bound to the unlocked vault and lifecycle epoch it was started in, and runs only
+  on a vault without an account; this is checked again after the provisioning lock is taken and
+  in the staging write itself.
+- The new device is staged in the vault (pending, with our sibkey link's seqno) before
+  `key/multi`, like paper-key provisioning, and the time of the post is recorded right before it
+  is sent. A clear server rejection unstages it; an unclear failure is reconciled against our
+  sigchain. As only X's session can post it, an interrupted login is settled from the sigchain
+  alone (on failure, cancel, or the next start), reusing the staged keys:
+  - never posted: discarded (the vault is left without an account);
+  - our signing key on our Merkle-anchored chain: finished as usual;
+  - another link holds our seqno (our link can never be added), or a Merkle root at least 10
+    minutes newer than the post does not show our keys: discarded;
+  - otherwise kept pending and checked again on the next start.
 - After posting we poll our **Merkle-anchored** sigchain until it contains our sibkey link (by
   link id) at the expected seqno and shows the new device's signing and encryption keys as active
   (`MerkleCheckPostedUserSig`, which Go skips here), then log in as the new device as usual.
@@ -165,11 +178,27 @@ and `X-CSRF-Token`. Go does *not* call `MerkleCheckPostedUserSig` here.
 
 X must send its user's passphrase stream (`DeviceAdd` → `GetPassphraseStreamStored`): the official
 provisionee derives its local key storage from it and posts an LKS server half and client-half
-recovery for it. rustkeybase devices never know the user's passphrase stream (they are signed in
-by a paper key or by kex2, without the passphrase, and post no LKS), so a rustkeybase provisioner
-could only send a made-up one, and the new official device's local key storage would then not
-match the account's passphrase. Asking for the account password would need the full passphrase
-login (`login` with pdpka) to check it first. So "Add a device" is left to an official client.
+recovery for it. The full stream is not needed: Go itself sends an LKS-only stream (zeros except
+`stream[96..128]` = the LKS client half, plus its generation) when it reads the stream from its
+secret store (`NewPassphraseStreamLKSecOnly`, `libkb/passphrase_stream.go:77`;
+`getStoredPassphraseStream`, `libkb/passphrase_login.go:324`), and the provisionee only uses that
+part (`pushLKSServerHalf`).
+
+What we have: a device signed in by kex2 keeps the LKS client half and generation that X sent
+(`StoredDevice.lks` in the vault, zeroized in memory, never logged).
+
+What is left for "Add a device" from rustkeybase:
+- the provisioner state machine: `hello2` with a skeleton sibkey link and our session token,
+  check Y's reverse signature, counter-sign, box our latest PUK seed to Y, seal the LKS-only
+  stream to Y's encryption key (`ppsEncrypted`), and the user EK box if we have one;
+- keeping the LKS material current: a passphrase change bumps the generation, after which the
+  stored half is stale (Go: `ClearPassphraseStreamCacheIfOutdated`); refuse to provision with a
+  generation older than the account's current one;
+- devices without LKS material (paper-key-provisioned ones, or kex2 ones whose X sent none)
+  first need it, e.g. by asking for the Keybase password once and running the passphrase login
+  (pdpka) to check it, then deriving the stream.
+
+Until then "Add a device" is left to an official client.
 
 ## 7. Timeouts
 
