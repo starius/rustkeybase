@@ -746,6 +746,10 @@ impl App {
         if self.people.broken_in(c, &self.me).next().is_some() {
             top = top.push(icon(Icon::Exclamation, 12.0, if selected { Color::WHITE } else { p.red }));
         }
+        if !c.reset.is_empty() {
+            // The official red "reset" meta.
+            top = top.push(container(t("reset", 10.0, style::BOLD, Color::WHITE)).padding([0, 4]).style(style::rounded(p.red, 3.0, None)));
+        }
         if c.unread && !selected {
             top = top.push(container(space()).width(8).height(8).style(style::rounded(p.orange, 4.0, None)));
         }
@@ -875,6 +879,9 @@ impl App {
         if conv.is_some_and(|c| c.hidden) {
             title_row = title_row.push(t("hidden", 11.0, style::SEMIBOLD, p.black_50));
         }
+        if conv.is_some_and(|c| c.public) {
+            title_row = title_row.push(t("public", 11.0, style::SEMIBOLD, p.black_50));
+        }
         let info_open = self.info.is_some();
         let info_btn = button(icon(Icon::Info, 18.0, if info_open { p.blue } else { p.black_50 }))
             .padding([4, 6])
@@ -930,7 +937,12 @@ impl App {
                         .padding([4, 16]),
                     );
                 }
-                col.push(self.thread_view(id, msgs, outbox, *new_after)).push(self.composer(id, conv)).into()
+                let bottom = match conv.and_then(|c| c.reset.first()) {
+                    // As the official client: no composer while someone waits to be let back in.
+                    Some(who) => reset_banner(p, who),
+                    None => self.composer(id, conv),
+                };
+                col.push(self.thread_view(id, msgs, outbox, *new_after)).push(bottom).into()
             }
             (None, Some(Thread { msgs: Loadable { error: Some(e), .. }, .. })) if !thread.is_some_and(|t| t.msgs.loading()) => {
                 error_panel(p, "This conversation couldn't be loaded.", e, Msg::RetryThread(id.clone()))
@@ -1915,4 +1927,31 @@ impl App {
         )
         .into()
     }
+}
+
+/// The official reset-user notice (`chat/conversation/messages/reset-user.tsx`) in place of the
+/// composer. Letting them back in (re-adding their new keys) is not done here.
+fn reset_banner<'a>(p: Pal, who: &'a str) -> El<'a> {
+    let w = |s: &'a str| t(s, 13.0, style::SEMIBOLD, Color::WHITE);
+    container(
+        column![
+            row![
+                t(who, 13.0, style::BOLD, Color::WHITE),
+                w(" lost all their devices and this account has new keys."),
+            ]
+            .wrap(),
+            w("If you want to let them into this chat and folder's history, you should either:"),
+            w("1. Be satisfied with their new proofs, or"),
+            w("2. Know them outside Keybase and have gotten a thumbs up from them."),
+            w("Don't let them in until one of the above is true."),
+            t("Letting them back in is not supported in this app yet: use the official client.", 12.0, style::REGULAR, Color::WHITE),
+        ]
+        .spacing(6)
+        .align_x(Alignment::Center),
+    )
+    .padding(16)
+    .width(Fill)
+    .center_x(Fill)
+    .style(style::rounded(p.red, 0.0, None))
+    .into()
 }

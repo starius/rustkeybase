@@ -584,6 +584,8 @@ mod tests {
             channel: None,
             headline: None,
             participants: vec!["you".into(), "bob".into(), "carol".into()],
+            reset: vec![],
+            public: false,
             error: None,
         };
         assert_eq!(

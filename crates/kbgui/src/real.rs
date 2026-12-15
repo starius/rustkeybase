@@ -57,6 +57,8 @@ fn summary(s: kc::ConvSummary) -> ConvSummary {
         channel: s.channel,
         headline: s.headline,
         participants: s.participants,
+        reset: s.reset,
+        public: s.public,
         error: s.error,
     }
 }

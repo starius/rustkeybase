@@ -472,6 +472,8 @@ mod tests {
                 channel: channel.map(Into::into),
                 headline: None,
                 participants: parts.iter().map(|s| s.to_string()).collect(),
+                reset: vec![],
+                public: false,
                 error: None,
             };
         a.inbox.data = Some(vec![

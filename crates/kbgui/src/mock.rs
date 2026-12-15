@@ -96,6 +96,8 @@ impl State {
             channel: Some(name.into()),
             headline: (!headline.is_empty()).then(|| headline.into()),
             participants: vec![],
+            reset: vec![],
+            public: false,
             error: None,
         };
         self.convs.insert(id, Conv { summary: summary.clone(), msgs: Vec::new() });
@@ -578,6 +580,8 @@ impl Backend for MockBackend {
                 channel: None,
                 headline: None,
                 participants: parts,
+                reset: vec![],
+                public: false,
                 error: None,
             };
             st.convs.insert(id, Conv { summary: summary.clone(), msgs: Vec::new() });
@@ -973,6 +977,8 @@ fn seed(st: &mut State) {
             channel: channel.map(Into::into),
             headline: None,
             participants: parts.iter().map(|s| s.to_string()).collect(),
+            reset: vec![],
+            public: false,
             error: None,
         };
         st.convs.insert(id.into(), Conv { summary, msgs });
@@ -988,6 +994,9 @@ fn seed(st: &mut State) {
     add("c7", "mallory", false, None, &[&me, "mallory"], 0, mallory);
     let ops = vec![m("max", t - 8 * day, "ops talk goes here")];
     add("c8", "keybasefriends", true, Some("ops"), &[], 0, ops);
+    if let Some(c) = st.convs.get_mut("c6") {
+        c.summary.reset = vec!["dave".into()];
+    }
     if let Some(c) = st.convs.get_mut("c7") {
         c.summary.error = Some("user mallory: sigchain verification failed (bad signature at seqno 12)".into());
     }

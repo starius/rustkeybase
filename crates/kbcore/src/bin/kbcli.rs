@@ -530,6 +530,11 @@ fn print_conv(s: &kbcore::client::ConvSummary) {
     if s.unread {
         flags.push("unread");
     }
+    if s.public {
+        flags.push("public");
+    }
+    let reset = s.reset.iter().map(|r| format!("reset:{r}")).collect::<Vec<_>>();
+    flags.extend(reset.iter().map(String::as_str));
     println!(
         "{}  {name}  [{}]{}{}",
         &s.id[..16],

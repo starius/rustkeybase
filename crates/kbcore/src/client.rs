@@ -272,6 +272,12 @@ pub struct ConvSummary {
     pub headline: Option<String>,
     /// Everyone (including us) in an implicit-team conversation.
     pub participants: Vec<String>,
+    /// Participants of an implicit-team conversation who reset their accounts since they were
+    /// added and wait to be let back in (from the verified team chain and their
+    /// Merkle-anchored sigchains).
+    pub reset: Vec<String>,
+    /// A public conversation (anyone can read it).
+    pub public: bool,
     /// Set when this conversation could not be verified; it is still listed.
     pub error: Option<String>,
 }
@@ -1233,6 +1239,8 @@ impl Online {
             channel: None,
             headline: None,
             participants: vec![],
+            reset: vec![],
+            public: conv.public(),
             error: None,
         };
         match tokio::time::timeout(CONV_TIMEOUT, self.fill_summary(conv, &mut s)).await {
@@ -1241,6 +1249,29 @@ impl Online {
             Err(_) => s.error = Some("timed out".into()),
         }
         s
+    }
+
+    /// Members of an implicit team whose user version in the chain is not their current
+    /// incarnation (they reset since being added; Go's `resetList`), by verified username.
+    /// Members that cannot be loaded are left out.
+    async fn reset_members(&self, team: &Team) -> Vec<String> {
+        let me = self.me().user.uid.clone();
+        let mut out = Vec::new();
+        for (uv, role) in &team.members {
+            let Some((uid, seqno)) = uv.split_once('%') else {
+                continue;
+            };
+            if uid == me || !matches!(role, crate::team::Role::Owner | crate::team::Role::Reader) {
+                continue;
+            }
+            if let Ok(u) = self.user(uid).await
+                && (u.eldest.is_none() || u.subchain_start.to_string() != seqno)
+            {
+                out.push(u.username.clone());
+            }
+        }
+        out.sort();
+        out
     }
 
     /// Verified name, participants, channel name and snippet.
@@ -1261,6 +1292,7 @@ impl Online {
             } else {
                 others.join(",")
             };
+            s.reset = self.reset_members(&team).await;
         } else {
             s.name = team.name.clone();
         }

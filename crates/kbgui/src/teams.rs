@@ -470,6 +470,8 @@ mod tests {
             channel: Some(channel.into()),
             headline: None,
             participants: vec![],
+            reset: vec![],
+            public: false,
             error: None,
         }
     }

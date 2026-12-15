@@ -96,6 +96,10 @@ pub struct ConvSummary {
     pub headline: Option<String>,
     /// Participants (including self) for 1:1 / group chats.
     pub participants: Vec<String>,
+    /// Participants who reset their accounts and wait to be let back in.
+    pub reset: Vec<String>,
+    /// A public conversation.
+    pub public: bool,
     /// Set when the conversation could not be verified/loaded; it is still listed.
     pub error: Option<String>,
 }
