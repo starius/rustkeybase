@@ -1,0 +1,166 @@
+//! The Keybase password's local key security (LKS) material, as Go's passphrase login gets it
+//! (`libkb/passphrase_login.go`, `pdpka.go`, `passphrase_stream.go`; docs/protocol/kex2.md
+//! §6.2): `getsalt`, the triplesec v3 scrypt stretch into a passphrase stream, and a PDPKA
+//! `login` that the server accepts only for the right password and that tells the current
+//! passphrase generation. Only the LKS client half (`stream[96..128]`) and that generation are
+//! kept; the password, the rest of the stream and the session the login made are dropped.
+//! Nothing here is logged.
+
+use crate::api::{Api, Auth, SC_OK};
+use crate::crypto::{SigningKey, b64_decode, b64_encode, random_bytes, secret32};
+use crate::error::{Error, Result};
+use crate::kex2::provisionee::Lks;
+use serde_json::json;
+use zeroize::Zeroizing;
+
+/// `SCBadLoginUserNotFound`, `SCBadLoginPassword`.
+const SC_BAD_LOGIN_USER_NOT_FOUND: i64 = 203;
+const SC_BAD_LOGIN_PASSWORD: i64 = 204;
+/// What Go says about a wrong password (`pplPost`).
+pub const BAD_PASSWORD: &str = "Invalid password. Server rejected login attempt.";
+/// triplesec v3 `DkLen` (2 MAC keys of 48 and 3 cipher keys of 32 bytes): the passphrase
+/// stream follows it in the scrypt output (`StretchPassphrase`, `DeriveKey(extraLen)`).
+const TRIPLESEC_V3_DKLEN: usize = 2 * 48 + 3 * 32;
+/// `extraLen`: pwh, eddsa, dh, lks (32 bytes each).
+const STREAM_LEN: usize = 128;
+const PWH: usize = 0;
+const EDDSA: usize = 32;
+const DH: usize = 64;
+const LKS: usize = 96;
+
+fn err(m: impl std::fmt::Display) -> Error {
+    Error::Device(m.to_string())
+}
+
+/// `StretchPassphrase`: scrypt(password, salt, N=2^15, r=8, p=1) past triplesec v3's keys.
+/// Blocking (32 MiB, a fraction of a second).
+pub fn stretch(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; STREAM_LEN]>> {
+    if salt.len() != 16 {
+        return Err(err("the server sent a bad password salt"));
+    }
+    // `len` only matters to the password-hash API; the output length is the buffer's.
+    let params = scrypt::Params::new(15, 8, 1, 32).map_err(err)?;
+    let mut out = Zeroizing::new(vec![0u8; TRIPLESEC_V3_DKLEN + STREAM_LEN]);
+    scrypt::scrypt(password.as_bytes(), salt, &params, &mut out).map_err(err)?;
+    let mut s = Zeroizing::new([0u8; STREAM_LEN]);
+    s.copy_from_slice(&out[TRIPLESEC_V3_DKLEN..]);
+    Ok(s)
+}
+
+/// `computePDPKA`: an `auth` statement over the login session, signed by the Ed25519 key
+/// whose seed is `seed` (armored NaclSigInfo).
+fn pdpka(seed: &[u8], username: &str, login_session: &[u8], ctime: i64) -> Result<String> {
+    let seed = secret32(seed).ok_or_else(|| err("bad passphrase stream"))?;
+    let key = SigningKey::from_seed(&seed);
+    let nonce: [u8; 16] = random_bytes();
+    // `authPayload` (encoding/json in struct order, which is sorted here too).
+    let payload = json!({
+        "body": {
+            "auth": {"nonce": hex::encode(nonce), "session": b64_encode(login_session)},
+            "key": {"host": "keybase.io", "kid": key.kid().to_hex(), "username": username},
+            "type": "auth",
+            "version": 1,
+        },
+        "ctime": ctime,
+        "expire_in": 24 * 60 * 60,
+        "tag": "signature",
+    });
+    let payload = crate::provision::go_json(&payload)?;
+    Ok(key.sign_info_v0(payload.as_bytes()).to_armored())
+}
+
+/// Whether the account has a random password nobody knows (`user/has_random_pw`): it was made
+/// on a phone or with a paper key, and no password was ever set.
+pub async fn has_random_password(api: &Api) -> Result<bool> {
+    let r = api
+        .get_json("user/has_random_pw", &[], Auth::Required, &[SC_OK])
+        .await?;
+    r["random_pw"]
+        .as_bool()
+        .ok_or_else(|| err("the server did not say whether the password is set"))
+}
+
+/// Check `password` for `username` (uid `uid`) with the server, as Go's passphrase login does,
+/// and return its LKS client half and the current passphrase generation. A wrong password fails
+/// with [`BAD_PASSWORD`].
+pub async fn lks_from_password(username: &str, uid: &str, password: &str) -> Result<Lks> {
+    let api = Api::new()?;
+    let r = api
+        .get_json(
+            "getsalt",
+            &[("email_or_username", username), ("pdpka_login", "1")],
+            Auth::None,
+            &[SC_OK],
+        )
+        .await?;
+    let salt = r["salt"]
+        .as_str()
+        .and_then(|s| hex::decode(s).ok())
+        .ok_or_else(|| err("the server sent no password salt"))?;
+    let session = r["login_session"]
+        .as_str()
+        .and_then(|s| b64_decode(s).ok())
+        .ok_or_else(|| err("the server sent no login session"))?;
+    let pw = Zeroizing::new(password.to_string());
+    let stream = tokio::task::spawn_blocking(move || stretch(&pw, &salt))
+        .await
+        .map_err(|e| err(format!("key derivation task: {e}")))??;
+    let now = crate::provision::unix_now();
+    let p5 = pdpka(&stream[EDDSA..DH], username, &session, now)?;
+    let p4 = pdpka(&stream[PWH..EDDSA], username, &session, now)?;
+    let r = api
+        .post_form(
+            "login",
+            &[("email_or_username", username), ("pdpka4", &p4), ("pdpka5", &p5)],
+            Auth::None,
+            &[SC_OK, SC_BAD_LOGIN_PASSWORD, SC_BAD_LOGIN_USER_NOT_FOUND],
+        )
+        .await?;
+    match r["status"]["code"].as_i64() {
+        Some(SC_OK) => {}
+        Some(SC_BAD_LOGIN_PASSWORD) => return Err(err(BAD_PASSWORD)),
+        _ => return Err(err("the server does not know this user")),
+    }
+    // The session the login made is not used (Go keeps it; we have our own).
+    if r["uid"].as_str() != Some(uid) {
+        return Err(err("the server logged in another user"));
+    }
+    let generation = r["me"]["basics"]["passphrase_generation"]
+        .as_i64()
+        .filter(|g| *g >= 1)
+        .ok_or_else(|| err("the server sent no passphrase generation"))?;
+    let client_half = secret32(&stream[LKS..]).ok_or_else(|| err("bad passphrase stream"))?;
+    Ok(Lks {
+        client_half,
+        generation,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The passphrase stream of `StretchPassphrase` (Go: `NewSecureTriplesec(pw, salt)` then
+    /// `DeriveKey(extraLen)`), checked against Python's hashlib.scrypt with the same inputs.
+    #[test]
+    fn stream_is_the_tail_of_triplesec_v3_scrypt() {
+        let s = stretch("testpassword123", &[0x11; 16]).unwrap();
+        assert_eq!(hex::encode(&s[..]), STREAM);
+        assert!(stretch("x", &[1; 15]).is_err());
+    }
+    const STREAM: &str =
+        "398284d2b9535d84e9d4ce8b41797d8caca3a2d159a357a2d79486f91f1b222dd82d3606db3405817c14e77f93f8f36e739888ff0e0c6711b652131c7b70c5ccaca63e91936a2494555fdf69ead9e3c82a6758337057cb4ee8b9c529f45d588e37b4c34a5737ac0d05b5407193fa8ebc996d7ed6c2f63e890bc55ebf8fdc574e";
+
+    #[test]
+    fn pdpka_is_a_signed_auth_statement() {
+        let seed = [3u8; 32];
+        let a = pdpka(&seed, "alice", b"session!", 1234).unwrap();
+        let s = crate::crypto::NaclSigInfo::from_armored(&a).unwrap();
+        assert_eq!(s.kid, SigningKey::from_seed(&seed).kid());
+        let j: serde_json::Value = serde_json::from_slice(s.verify().unwrap()).unwrap();
+        assert_eq!(j["body"]["auth"]["session"], b64_encode(b"session!"));
+        assert_eq!(j["body"]["key"]["username"], "alice");
+        assert_eq!(j["body"]["type"], "auth");
+        assert_eq!(j["ctime"], 1234);
+    }
+}

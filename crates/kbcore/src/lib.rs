@@ -19,6 +19,7 @@ pub mod kex2;
 pub mod log;
 pub mod merkle;
 pub mod msgpack;
+pub mod passphrase;
 pub mod pgp;
 pub mod provision;
 pub mod puk;

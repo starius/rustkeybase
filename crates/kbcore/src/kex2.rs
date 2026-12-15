@@ -1,8 +1,9 @@
 //! Device-to-device provisioning (kex2, docs/protocol/kex2.md): the secret phrase, the encrypted
 //! message channel bounced off the API server, and the framed msgpack-rpc spoken over it.
-//! The new-device side is in [`provisionee`].
+//! The new-device side is in [`provisionee`], the existing device's side in [`provisioner`].
 
 pub mod provisionee;
+pub mod provisioner;
 
 use crate::api::{Api, Auth, SC_OK};
 use crate::crypto::{random_bytes, secretbox_open, secretbox_seal};
@@ -392,6 +393,61 @@ pub struct Call {
     pub arg: Value,
 }
 
+/// One RPC message from the other device.
+#[derive(Debug)]
+enum Msg {
+    Call(Call),
+    /// The answer to our call `seqid`: its result, or the other side's error text.
+    Response(u64, std::result::Result<Value, String>),
+    Notify(String),
+}
+
+/// The text of an RPC error: a string, or a status map with `desc` (`libkb.WrapError`).
+fn error_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.as_str().unwrap_or("error").to_string(),
+        v => msgpack::get(v, "desc")
+            .and_then(Value::as_str)
+            .unwrap_or("the other device reported an error")
+            .to_string(),
+    }
+}
+
+fn parse_msg(v: Value) -> Result<Option<Msg>> {
+    let a = v.as_array().ok_or_else(|| decode_err("kex2 rpc message"))?;
+    Ok(match a.first().and_then(Value::as_u64) {
+        Some(0) if a.len() >= 4 => {
+            let arg = match a[3].as_array() {
+                Some(args) if args.len() == 1 => args[0].clone(),
+                _ => return Err(decode_err("kex2 rpc call args")),
+            };
+            Some(Msg::Call(Call {
+                seqid: a[1].as_u64().ok_or_else(|| decode_err("kex2 rpc seqid"))?,
+                method: a[2]
+                    .as_str()
+                    .ok_or_else(|| decode_err("kex2 rpc method"))?
+                    .to_string(),
+                arg,
+            }))
+        }
+        Some(1) if a.len() >= 4 => {
+            let seqid = a[1].as_u64().ok_or_else(|| decode_err("kex2 rpc seqid"))?;
+            let r = if a[2].is_nil() {
+                Ok(a[3].clone())
+            } else {
+                Err(error_text(&a[2]))
+            };
+            Some(Msg::Response(seqid, r))
+        }
+        Some(2) if a.len() >= 2 => Some(Msg::Notify(
+            a[1].as_str()
+                .ok_or_else(|| decode_err("kex2 rpc method"))?
+                .to_string(),
+        )),
+        _ => None,
+    })
+}
+
 /// `msgpack(len) || body`.
 fn frame(body: &Value) -> Vec<u8> {
     let b = msgpack::encode(body);
@@ -421,35 +477,70 @@ fn take_frame(buf: &mut VecDeque<u8>) -> Result<Option<Value>> {
     Ok(Some(body))
 }
 
-/// A kex2 connection carrying RPC frames, on the provisionee's side: it serves calls and sends
-/// the `kexStart` notification.
+/// A kex2 connection carrying RPC frames. The provisionee serves calls and sends the
+/// `kexStart` notification; the provisioner serves `kexStart` and makes the calls.
 pub struct Channel {
     conn: Conn,
+    /// The seqid of our last call.
+    seqid: u64,
 }
 
 impl Channel {
-    /// Wait for the next call (responses and notifications from the other side are ignored).
-    pub async fn next_call(&mut self, deadline: Instant) -> Result<Call> {
+    fn new(router: Arc<dyn Router>, secret: Secret, device: [u8; 16]) -> Channel {
+        Channel {
+            conn: Conn::new(router, secret, device),
+            seqid: 0,
+        }
+    }
+
+    /// The next RPC message, waiting until `deadline`.
+    async fn next_msg(&mut self, deadline: Instant) -> Result<Msg> {
         loop {
             while let Some(v) = take_frame(&mut self.conn.buf)? {
-                let a = v.as_array().ok_or_else(|| decode_err("kex2 rpc message"))?;
-                if a.first().and_then(Value::as_u64) == Some(0) && a.len() >= 4 {
-                    let arg = match a[3].as_array() {
-                        Some(args) if args.len() == 1 => args[0].clone(),
-                        _ => return Err(decode_err("kex2 rpc call args")),
-                    };
-                    return Ok(Call {
-                        seqid: a[1].as_u64().ok_or_else(|| decode_err("kex2 rpc seqid"))?,
-                        method: a[2]
-                            .as_str()
-                            .ok_or_else(|| decode_err("kex2 rpc method"))?
-                            .to_string(),
-                        arg,
-                    });
+                if let Some(m) = parse_msg(v)? {
+                    return Ok(m);
                 }
             }
             if !self.conn.fill(deadline).await? {
                 return Err(kex_err("timed out waiting for the other device"));
+            }
+        }
+    }
+
+    /// Wait for the next call (responses and notifications from the other side are ignored).
+    pub async fn next_call(&mut self, deadline: Instant) -> Result<Call> {
+        loop {
+            if let Msg::Call(c) = self.next_msg(deadline).await? {
+                return Ok(c);
+            }
+        }
+    }
+
+    /// Call `method` on the other device and wait (until `deadline`) for its answer: `Ok(Err)`
+    /// carries the error it reported. Calls from it meanwhile are refused.
+    pub async fn call(
+        &mut self,
+        method: &str,
+        arg: Value,
+        deadline: Instant,
+    ) -> Result<std::result::Result<Value, String>> {
+        self.seqid += 1;
+        let seqid = self.seqid;
+        let body = Value::Array(vec![
+            Value::from(0),
+            Value::from(seqid),
+            Value::from(method),
+            Value::Array(vec![arg]),
+        ]);
+        self.conn.write(&frame(&body)).await?;
+        loop {
+            match self.next_msg(deadline).await? {
+                Msg::Response(id, r) if id == seqid => return Ok(r),
+                Msg::Call(c) => {
+                    let e = format!("unexpected call {}", c.method);
+                    self.reply(c.seqid, Err(e)).await?;
+                }
+                _ => {}
             }
         }
     }
@@ -488,9 +579,7 @@ impl Channel {
         typed: &mut mpsc::Receiver<Secret>,
         deadline: Instant,
     ) -> Result<(Channel, Call)> {
-        let mut ch = Channel {
-            conn: Conn::new(router.clone(), own, device),
-        };
+        let mut ch = Channel::new(router.clone(), own, device);
         let mut typed_open = true;
         loop {
             tokio::select! {
@@ -498,10 +587,46 @@ impl Channel {
                 s = typed.recv(), if typed_open => match s {
                     Some(s) => {
                         ch.close().await;
-                        let mut theirs = Channel { conn: Conn::new(router, s, device) };
+                        let mut theirs = Channel::new(router, s, device);
                         theirs.notify(KEX_START, Value::Map(vec![])).await?;
                         let c = theirs.next_call(deadline).await?;
                         return Ok((theirs, c));
+                    }
+                    None => typed_open = false,
+                },
+            }
+        }
+    }
+}
+
+impl Channel {
+    /// `pickFirstConnection` (the provisioner's set-up): serve `kexStart` on our own secret
+    /// until the other device sends it there (it typed our phrase), or until the other device's
+    /// phrase typed here arrives on `typed`: then use a connection on that secret (the other
+    /// device listens there). Returns the channel to call `hello2` on.
+    pub async fn connect(
+        router: Arc<dyn Router>,
+        device: [u8; 16],
+        own: Secret,
+        typed: &mut mpsc::Receiver<Secret>,
+        deadline: Instant,
+    ) -> Result<Channel> {
+        let mut ch = Channel::new(router.clone(), own, device);
+        let mut typed_open = true;
+        loop {
+            tokio::select! {
+                m = ch.next_msg(deadline) => match m? {
+                    Msg::Notify(n) if n == KEX_START => return Ok(ch),
+                    Msg::Call(c) => {
+                        let e = format!("unexpected call {}", c.method);
+                        ch.reply(c.seqid, Err(e)).await?;
+                    }
+                    _ => {}
+                },
+                s = typed.recv(), if typed_open => match s {
+                    Some(s) => {
+                        ch.close().await;
+                        return Ok(Channel::new(router, s, device));
                     }
                     None => typed_open = false,
                 },

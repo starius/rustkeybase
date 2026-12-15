@@ -373,6 +373,24 @@ pub fn puk_box(
     paper: &DeviceKeys,
     dev: &NewDevice,
 ) -> Result<Option<Json>> {
+    let receiver = dev.keys.dh.kid();
+    Ok(new_device_puk_box(user, puks, &paper.dh, &receiver)?.map(|(generation, b)| {
+        json!({
+            "boxes": [{"box": b, "generation": generation, "receiver_kid": receiver.to_hex()}],
+            "generation": generation,
+        })
+    }))
+}
+
+/// `PrepareBoxForNewDevice`: our latest per-user key seed (which must be the sigchain's latest
+/// generation) boxed by `sender` for the encryption key `receiver`, with its generation.
+/// `None` if the user has no per-user keys.
+pub(crate) fn new_device_puk_box(
+    user: &User,
+    puks: &PukRing,
+    sender: &crate::crypto::DhKey,
+    receiver: &Kid,
+) -> Result<Option<(u32, String)>> {
     if user.puks.is_empty() {
         return Ok(None);
     }
@@ -389,12 +407,8 @@ pub fn puk_box(
             "our per-user key secrets are not the sigchain's latest generation",
         ));
     }
-    let receiver = dev.keys.dh.kid();
-    let b = NaclEncryptionInfo::seal(keys.seed.as_ref(), &paper.dh, &receiver)?;
-    Ok(Some(json!({
-        "boxes": [{"box": b.to_armored(), "generation": generation, "receiver_kid": receiver.to_hex()}],
-        "generation": generation,
-    })))
+    let b = NaclEncryptionInfo::seal(keys.seed.as_ref(), sender, receiver)?;
+    Ok(Some((generation, b.to_armored())))
 }
 
 /// The `key/multi` body (`DelegatorAggregator`).
