@@ -400,23 +400,28 @@ impl Team {
     /// Who a new key generation must be boxed for after removing `removing` (`rotateBoxes`,
     /// `teams/teams.go:1992-2030`): every remaining member except restricted bots, each with the
     /// per-user key of a fresh, Merkle-anchored load of their current incarnation
-    /// ([`crate::user::box_recipient`]). `users` maps uid -> such a load. This is the check the
+    /// ([`crate::user::box_recipient`]); members that load shows verifiably reset are left out
+    /// (Go's `AddRemainingRecipients`). `users` maps uid -> such a load. This is the check the
     /// PTK rotation write path runs before boxing anything (docs/protocol/merkle.md §4.4).
     pub fn box_recipients(
         &self,
         removing: &BTreeSet<String>,
         users: &HashMap<String, User>,
     ) -> Result<BTreeMap<String, crate::user::PukPublic>> {
-        self.members
-            .iter()
-            .filter(|(uv, role)| **role >= Role::Bot && !removing.contains(*uv))
-            .map(|(uv, _)| {
-                let u = users
-                    .get(uv_uid(uv))
-                    .ok_or_else(|| team_err(format!("recipient {uv} not loaded")))?;
-                Ok((uv.clone(), crate::user::box_recipient(u, uv)?.clone()))
-            })
-            .collect()
+        let mut out = BTreeMap::new();
+        for (uv, role) in &self.members {
+            if *role < Role::Bot || removing.contains(uv) {
+                continue;
+            }
+            let u = users
+                .get(uv_uid(uv))
+                .ok_or_else(|| team_err(format!("recipient {uv} not loaded")))?;
+            // A member whose account was verifiably reset gets no box (Go skips them).
+            if let Some(k) = crate::user::box_recipient_unless_reset(u, uv)? {
+                out.insert(uv.clone(), k.clone());
+            }
+        }
+        Ok(out)
     }
 
     /// Display name of an implicit team computed from the chain (teams.md §4.2): owners (and owner

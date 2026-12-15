@@ -642,9 +642,20 @@ pub fn build_change(
             .into_iter()
             .map(|(uv, k)| (uv.split('%').next().unwrap_or(&uv).to_string(), k))
             .collect();
-        for uv in added.iter().copied().chain(&implicit_admin_uvs(t)) {
+        for uv in added.iter().copied() {
             let (uid, k) = recipient(uv)?;
             recipients.insert(uid, k);
+        }
+        // Ancestor admins whose accounts were verifiably reset get no box (Go's `loadGroup`).
+        for uv in implicit_admin_uvs(t) {
+            let uid = uv.split('%').next().unwrap_or(&uv).to_string();
+            let u = p
+                .users
+                .get(&uid)
+                .ok_or_else(|| team_err(format!("recipient {uv} not loaded")))?;
+            if let Some(k) = crate::user::box_recipient_unless_reset(u, &uv)? {
+                recipients.insert(uid, k.clone());
+            }
         }
         let key = NewKey::generate(generation + 1);
         let b = seal_boxes(s.dh, &key.seed, key.generation, &recipients, Some(current))?;
@@ -762,7 +773,9 @@ pub fn build_rotate(s: &Signer, t: &Team, root: &Root, ctime: i64, p: &Prepared)
             .users
             .get(&uid)
             .ok_or_else(|| team_err(format!("recipient {uv} not loaded")))?;
-        recipients.insert(uid, box_recipient(u, &uv)?.clone());
+        if let Some(k) = crate::user::box_recipient_unless_reset(u, &uv)? {
+            recipients.insert(uid, k.clone());
+        }
     }
     let key = NewKey::generate(generation + 1);
     let boxes = seal_boxes(s.dh, &key.seed, key.generation, &recipients, Some(current))?;

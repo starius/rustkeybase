@@ -453,9 +453,45 @@ fn set_reset_times(user: &mut User, resets: &[crate::merkle::Reset]) {
 /// `uv` (`uid%eldest_seqno`), and return the per-user key to box for (`memberFromUPAK`,
 /// `teams/member_set.go:216-231`): the account must not be reset since `uv`, and must have a PUK.
 pub fn box_recipient<'a>(u: &'a User, uv: &str) -> Result<&'a PukPublic> {
+    box_recipient_unless_reset(u, uv)?.ok_or_else(|| {
+        chain_err(format!(
+            "{} was reset since {uv}; not boxing keys for them",
+            u.username
+        ))
+    })
+}
+
+/// Whether the verified, Merkle-anchored load `u` shows that incarnation `uv`
+/// (`uid%eldest_seqno`) was reset away: the account has a later subchain, or was reset with
+/// no links since (the leaf has no eldest key) after `uv`'s start. Go's `memberFromUPAK`
+/// (`AccountResetError`) compares only the eldest seqno.
+pub fn reset_away(u: &User, uv: &str) -> bool {
+    let Some((uid, seqno)) = uv.split_once('%') else {
+        return false;
+    };
+    let Ok(seqno) = seqno.parse::<u64>() else {
+        return false;
+    };
+    if uid != u.uid || seqno == 0 {
+        return false;
+    }
+    match &u.eldest {
+        Some(_) => seqno < u.subchain_start,
+        None => u.tail.as_ref().is_some_and(|(t, _)| seqno <= *t),
+    }
+}
+
+/// [`box_recipient`], except that a verified reset of `uv` gives `None`: rotations and
+/// membership changes leave such members out (Go's `AddRemainingRecipients` and
+/// `loadGroup` skip `AccountResetError`). Anything else that is not the current
+/// incarnation's usable key fails.
+pub fn box_recipient_unless_reset<'a>(u: &'a User, uv: &str) -> Result<Option<&'a PukPublic>> {
+    if reset_away(u, uv) {
+        return Ok(None);
+    }
     if u.eldest.is_none() || format!("{}%{}", u.uid, u.subchain_start) != uv {
         return Err(chain_err(format!(
-            "{} was reset since {uv}; not boxing keys for them",
+            "{}'s account does not match {uv}; not boxing keys for them",
             u.username
         )));
     }
@@ -465,7 +501,7 @@ pub fn box_recipient<'a>(u: &'a User, uv: &str) -> Result<&'a PukPublic> {
     if p.seqno < u.subchain_start || p.enc_kid.nacl_public(crate::crypto::KID_TYPE_DH).is_none() {
         return Err(chain_err(format!("bad per-user key for {}", u.username)));
     }
-    Ok(p)
+    Ok(Some(p))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1336,6 +1372,31 @@ pub(crate) fn verify_reverse_sig(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_members_are_left_out_of_boxes() {
+        let kid = Kid::from_hex("0120f6104b74f8be7921096f97bf7d793a9afbaf60b2649226a5b2bf2b3aedde1fa80a").unwrap();
+        let mut u = User {
+            uid: "u".into(),
+            eldest: Some(kid),
+            subchain_start: 10,
+            tail: Some((12, [0; 32])),
+            ..Default::default()
+        };
+        // An earlier incarnation: verifiably reset, no box and no error.
+        assert!(matches!(box_recipient_unless_reset(&u, "u%1"), Ok(None)));
+        assert!(box_recipient(&u, "u%1").is_err());
+        // The current one without a usable key, a later or a malformed one: errors.
+        assert!(box_recipient_unless_reset(&u, "u%10").is_err());
+        assert!(box_recipient_unless_reset(&u, "u%11").is_err());
+        assert!(box_recipient_unless_reset(&u, "u%0").is_err());
+        assert!(box_recipient_unless_reset(&u, "v%1").is_err());
+        // Reset with no links since (the leaf has no eldest key).
+        u.eldest = None;
+        u.subchain_start = 0;
+        assert!(matches!(box_recipient_unless_reset(&u, "u%10"), Ok(None)));
+        assert!(box_recipient_unless_reset(&u, "u%13").is_err());
+    }
 
     #[test]
     fn search_results() {
