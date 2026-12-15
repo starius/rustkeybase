@@ -22,7 +22,7 @@ pub const BOLD: Font = kb(font::Weight::Bold);
 pub const ITALIC: Font = Font { style: font::Style::Italic, ..REGULAR };
 /// Code, as the official client's fontTerminal.
 pub const MONO: Font = Font::with_name("Source Code Pro");
-/// Color emoji (from RUSTKEYBASE_EXTRA_FONTS); falls back like any font.
+/// Color emoji (see `extra_fonts` in main.rs); falls back like any font.
 pub const EMOJI: Font = Font::with_name("Noto Color Emoji");
 const ICON_FONT: Font = Font::with_name("kb");
 

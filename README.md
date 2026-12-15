@@ -16,7 +16,15 @@ nix build .            # → ./result/bin/rustkeybase
 nix run .
 nix develop            # cargo, clippy, rust-analyzer; sets LD_LIBRARY_PATH for winit
 cargo run -p kbgui     # inside nix develop
+nix build .#portable           # → ./result/bin/{rustkeybase,kbcli} for any glibc ≥ 2.28 distro
+nix build .#portable-tarball   # → ./result/rustkeybase-0.1.0-x86_64-linux.tar.gz
 ```
+
+`nix build .` gives a plain ELF executable, not a wrapper script. The libraries the GUI opens at run time (X11, xcb, xkbcommon, Wayland) are found through its `RUNPATH`, which points into the nix store; the color emoji font directory is compiled in as the default for `RUSTKEYBASE_EXTRA_FONTS`.
+
+**Portable build** (`.#portable`, for distributions without nix): built with `cargo zigbuild --target x86_64-unknown-linux-gnu.2.28`, so it needs no glibc symbol newer than 2.28 (Debian 10+, Ubuntu 18.10+, RHEL 8+, Fedora 29+). All Rust code, `ring`'s C and assembly, and the unwinder (zig's libunwind, so no `libgcc_s`) are linked in; the binary links only to glibc (`libc`, `libm`, `libdl`, `libpthread`), uses the standard `/lib64/ld-linux-x86-64.so.2` and has no `RUNPATH`. It is built without pkg-config, so `x11-dl` and `tiny-xlib` don't bake nix store directories into their `dlopen` paths: the libraries are opened by soname from the system. The tarball adds the licenses and `README-portable.txt` with the runtime packages to install. Outside nix the app loads `NotoColorEmoji.ttf` from the usual font directories (`~/.local/share/fonts`, `/usr/share/fonts`, …) unless `RUSTKEYBASE_EXTRA_FONTS` is set.
+
+The GUI can't be fully static: winit, softbuffer and xkbcommon `dlopen` the display libraries (`libX11`, `libX11-xcb`, `libxcb`, `libXcursor`, `libXi`, `libxkbcommon(-x11)`, `libwayland-client`), and `dlopen` is unavailable in a static musl binary and can't load the host's glibc-linked libraries from one. So the portable build targets an old glibc instead. Notifications, the portal check and *Show in folder* speak D-Bus in Rust (zbus); only rfd's portal file dialog `dlopen`s `libdbus-1.so.3`, and without it the app uses its built-in file browser.
 
 Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|provision|provision-device|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|mark-unread|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `revoke`) run through the app's client and need `KB_VAULT`.
 
@@ -24,7 +32,7 @@ Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|provision|
 
 ### Files
 
-Attaching and *Save as…* use the desktop's file dialog through the xdg-desktop-portal when one is running (or can be started) on the session bus. Without a portal (QubesOS AppVMs, bare window managers) the app has its own file browser: folders first, hidden files on request, symlinks marked, a path box (`~` works), and a question before replacing a file. `RUSTKEYBASE_FILE_DIALOG=builtin` or `=portal` forces one. Downloaded files are never opened by the app (they are untrusted). *Show in folder* asks the file manager over D-Bus (`org.freedesktop.FileManager1`), else starts the default folder application (`xdg-mime query default inode/directory`), else `xdg-open`. Programs the app starts get `LD_LIBRARY_PATH` without the libraries the nix wrapper adds (it records them in `RUSTKEYBASE_WRAPPER_LD_LIBRARY_PATH`); host programs fail to load with them.
+Attaching and *Save as…* use the desktop's file dialog through the xdg-desktop-portal when one is running (or can be started) on the session bus. Without a portal (QubesOS AppVMs, bare window managers) the app has its own file browser: folders first, hidden files on request, symlinks marked, a path box (`~` works), and a question before replacing a file. `RUSTKEYBASE_FILE_DIALOG=builtin` or `=portal` forces one. Downloaded files are never opened by the app (they are untrusted). *Show in folder* asks the file manager over D-Bus (`org.freedesktop.FileManager1`), else starts the default folder application (`xdg-mime query default inode/directory`), else `xdg-open`. Programs the app starts get `LD_LIBRARY_PATH` without the entries listed in `RUSTKEYBASE_WRAPPER_LD_LIBRARY_PATH` (`nix develop` sets both for `cargo run`); host programs fail to load with nix's libraries.
 
 ### Logging
 
@@ -171,6 +179,7 @@ Known gaps, also shown in the app under *About security*:
   - `RUSTSEC-2023-0071` (rsa, Marvin timing attack) and `RUSTSEC-2026-0387` (crypto-bigint 0.5, timing): both come only through `pgp`. `kbcore` uses `pgp` only to parse public keys and verify signatures (`src/pgp.rs`). Nothing decrypts or signs, and no secret key exists outside a test, so these operations never handle secret data. pgp has no feature that drops RSA, X448 or the ECDSA curves.
   - `RUSTSEC-2026-0370`/`0371`/`0372` (zvariant, zbus_names, zvariant_derive "unmaintained"): zbus 6 absorbed them. We stay on zbus 5 on purpose (see above). They only encode and decode D-Bus messages on the local session bus.
   - `RUSTSEC-2026-0192` (ttf-parser unmaintained): comes in through iced 0.14 → cosmic-text and only parses system and bundled fonts.
+- **Build tools:** the portable build adds `zig` and `cargo-zigbuild` from nixpkgs as build tools only; it adds no crates.
 - When adding or upgrading a dependency, run both checks. Prefer crates that are already in the tree, and look at the diff of `Cargo.lock` (`cargo tree -d` lists duplicate versions).
 
 ## Layout

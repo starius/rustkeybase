@@ -1,17 +1,18 @@
 //! Handing things to the desktop: web links and "Show in folder". Downloaded files are never
 //! opened (they are untrusted).
 //!
-//! Helpers run with the environment we were started with: the nix wrapper prefixes
-//! `LD_LIBRARY_PATH` with our runtime libraries (and records them in
-//! `RUSTKEYBASE_WRAPPER_LD_LIBRARY_PATH`). Host programs such as `xdg-open` and the file
-//! manager it starts must not load those, or they fail on a glibc mismatch.
+//! Helpers run with the environment we were started with, minus the library directories
+//! listed in `RUSTKEYBASE_WRAPPER_LD_LIBRARY_PATH`: `nix develop` prefixes `LD_LIBRARY_PATH`
+//! with nix's runtime libraries for `cargo run` and records them there (the nix package uses
+//! a RUNPATH instead). Host programs such as `xdg-open` and the file manager it starts must
+//! not load those, or they fail on a glibc mismatch.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Set by the nix wrapper: the library directories it prepended to `LD_LIBRARY_PATH`.
+/// Set by `nix develop`: the library directories it prepended to `LD_LIBRARY_PATH`.
 const WRAPPER_LIBS: &str = "RUSTKEYBASE_WRAPPER_LD_LIBRARY_PATH";
 /// A launcher still running after this is assumed to have handed off successfully.
 const HANDOFF: Duration = Duration::from_secs(3);

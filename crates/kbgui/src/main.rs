@@ -35,12 +35,25 @@ fn main() -> iced::Result {
     a.run()
 }
 
-/// Fonts from the directories in RUSTKEYBASE_EXTRA_FONTS (colon-separated),
-/// e.g. a color emoji font set by the nix wrapper.
+/// Extra fonts (the color emoji font): every `.ttf`/`.otf` in the directories of
+/// `RUSTKEYBASE_EXTRA_FONTS` (colon-separated) when it is set; else in those baked in at build
+/// time (`RUSTKEYBASE_DEFAULT_EXTRA_FONTS`, set by the nix build) that exist; else a
+/// Noto Color Emoji found in the usual system font directories.
 fn extra_fonts() -> Vec<Vec<u8>> {
-    let Some(dirs) = std::env::var_os("RUSTKEYBASE_EXTRA_FONTS") else { return Vec::new() };
-    std::env::split_paths(&dirs)
-        .filter_map(|d| std::fs::read_dir(d).ok())
+    if let Some(dirs) = std::env::var_os("RUSTKEYBASE_EXTRA_FONTS") {
+        return fonts_in(std::env::split_paths(&dirs));
+    }
+    if let Some(dirs) = option_env!("RUSTKEYBASE_DEFAULT_EXTRA_FONTS") {
+        let fonts = fonts_in(std::env::split_paths(dirs));
+        if !fonts.is_empty() {
+            return fonts;
+        }
+    }
+    system_emoji_font().into_iter().collect()
+}
+
+fn fonts_in(dirs: impl Iterator<Item = std::path::PathBuf>) -> Vec<Vec<u8>> {
+    dirs.filter_map(|d| std::fs::read_dir(d).ok())
         .flatten()
         .filter_map(|e| {
             let path = e.ok()?.path();
@@ -48,4 +61,41 @@ fn extra_fonts() -> Vec<Vec<u8>> {
             matches!(ext.as_str(), "ttf" | "otf").then(|| std::fs::read(path).ok())?
         })
         .collect()
+}
+
+/// `NotoColorEmoji.ttf` under the XDG font directories (`$XDG_DATA_HOME/fonts`, `~/.fonts`,
+/// `$XDG_DATA_DIRS/fonts`, defaulting to /usr/local/share and /usr/share), a few levels deep:
+/// Debian has it in /usr/share/fonts/truetype/noto, Arch in /usr/share/fonts/noto.
+fn system_emoji_font() -> Option<Vec<u8>> {
+    use std::path::PathBuf;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    match std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+        Some(d) => roots.push(PathBuf::from(d).join("fonts")),
+        None => roots.extend(dirs::home_dir().map(|h| h.join(".local/share/fonts"))),
+    }
+    roots.extend(dirs::home_dir().map(|h| h.join(".fonts")));
+    let sys = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    roots.extend(
+        std::env::split_paths(&sys)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("fonts")),
+    );
+    fn find(dir: &std::path::Path, depth: u32) -> Option<PathBuf> {
+        let mut subdirs = Vec::new();
+        for e in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = e.path();
+            if e.file_name() == "NotoColorEmoji.ttf" {
+                return Some(path);
+            }
+            if depth > 0 && path.is_dir() {
+                subdirs.push(path);
+            }
+        }
+        subdirs.sort();
+        subdirs.iter().find_map(|d| find(d, depth - 1))
+    }
+    let path = roots.iter().find_map(|r| find(r, 3))?;
+    std::fs::read(path).ok()
 }
