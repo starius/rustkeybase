@@ -7,7 +7,9 @@ client: `go/kex2/` (transport and protocol driver), `go/libkb/kex2_secret.go`,
 `go/engine/login_provision.go` (`deviceWithType`), `go/engine/device_add.go`, the protocol
 files `protocol/keybase1/kex2provisionee{,2}.go`, `kex2provisioner.go`, and the GUI in
 `shared/provision/code-page/`. Implemented in `crates/kbcore/src/kex2.rs` (transport, phrase,
-RPC) and `crates/kbcore/src/kex2/provisionee.rs` (the new-device side).
+RPC) and `crates/kbcore/src/kex2/provisionee.rs` (the new-device side), `kex2/provisioner.rs` and
+`client/add_device.rs` (the existing-device side), `passphrase.rs` (the LKS secret from the
+Keybase password).
 
 Terms: the **provisioner** (X) is an existing, active device of the user; the **provisionee**
 (Y) is the new device. Both generate a secret; the session runs on whichever secret is entered
@@ -154,8 +156,8 @@ and `X-CSRF-Token`. Go does *not* call `MerkleCheckPostedUserSig` here.
   paper-key provisioning, and like F2 we post no LKS server half and no device EK (`deviceEkKID`
   is empty; our ephemeral-key machinery makes the device EK after login). We do open it and keep
   only its LKS part (`stream[96..128]`, the LKS client half, which is all an LKS-only stream from
-  Go's secret store holds) and its generation, in the vault with the device keys, for a future
-  provisioner role (§6). A pps that does not open or is malformed (not 128 bytes, generation < 1,
+  Go's secret store holds) and its generation, in the vault with the device keys, for adding
+  devices later (§6). A pps that does not open or is malformed (not 128 bytes, generation < 1,
   all-zero LKS part) is not kept; the login goes on. It is never logged.
 - The login is bound to the unlocked vault and lifecycle epoch it was started in, and runs only
   on a vault without an account; this is checked again after the provisioning lock is taken and
@@ -177,34 +179,112 @@ and `X-CSRF-Token`. Go does *not* call `MerkleCheckPostedUserSig` here.
   link id) at the expected seqno and shows the new device's signing and encryption keys as active
   (`MerkleCheckPostedUserSig`, which Go skips here), then log in as the new device as usual.
 
-## 6. The provisioner (not implemented)
+## 6. The provisioner ("Add a device")
 
-X must send its user's passphrase stream (`DeviceAdd` → `GetPassphraseStreamStored`): the official
-provisionee derives its local key storage from it and posts an LKS server half and client-half
-recovery for it. The full stream is not needed: Go itself sends an LKS-only stream (zeros except
-`stream[96..128]` = the LKS client half, plus its generation) when it reads the stream from its
-secret store (`NewPassphraseStreamLKSecOnly`, `libkb/passphrase_stream.go:77`;
-`getStoredPassphraseStream`, `libkb/passphrase_login.go:324`), and the provisionee only uses that
-part (`pushLKSServerHalf`).
+### 6.1 Go (`engine/device_add.go`, `engine/kex2_provisioner.go`, `kex2/provisioner.go`)
 
-What we have: a device signed in by kex2 keeps the LKS client half and generation that X sent
-(`StoredDevice.lks` in the vault, zeroized in memory, never logged).
+`DeviceAdd` asks for the new device's type (`ChooseDeviceType`: computer or phone), makes our
+secret (V1Mobile if either device is a phone, else V1Desktop), gets the passphrase stream
+(`GetPassphraseStreamStored`) **before** showing the phrase, then runs `Kex2Provisioner`
+while showing our phrase and accepting the new device's (`DisplayAndPromptSecret`, up to 10
+tries; a typed phrase is checked as in §1 and salted with our uid for V2). The official GUI
+(`shared/devices/add-device.tsx`, `provision/code-page`) offers "Add a computer", "Add a
+phone or tablet" and "Create a paper key"; on an existing device the code page opens on
+"Type the 8-word (phone: 9-word) secret code" for a computer and on the QR code for a phone,
+and says "Ready to authorize using <this device>". The new device picks its own name.
 
-What is left for "Add a device" from rustkeybase:
-- the provisioner state machine: `hello2` with a skeleton sibkey link and our session token,
-  check Y's reverse signature, counter-sign, box our latest PUK seed to Y, seal the LKS-only
-  stream to Y's encryption key (`ppsEncrypted`), and the user EK box if we have one;
-- keeping the LKS material current: a passphrase change bumps the generation, after which the
-  stored half is stale (Go: `ClearPassphraseStreamCacheIfOutdated`); refuse to provision with a
-  generation older than the account's current one;
-- devices without LKS material (paper-key-provisioned ones, or kex2 ones whose X sent none)
-  first need it, e.g. by asking for the Keybase password once and running the passphrase login
-  (pdpka) to check it, then deriving the stream.
+`Kex2Provisioner.Run`: load self, `ClearPassphraseStreamCacheIfOutdated`, our signing and
+encryption keys, then `RunProvisioner` (§4: serve `kexStart` on our secret, or connect on the
+typed one). On `kexStart` (or right away on a typed secret) it calls `hello2` with:
+- `uid`; `token`/`csrf` from `POST new_session` (our session: the new device posts with it);
+- `sigBody`: the skeleton (`KeyProof` with `ExistingKey` = our signing key, sibkey, no new key):
+  `LocalSigchainGuard` set, self reloaded, the next link of our chain (§5 item 3).
 
-Until then "Add a device" is left to an official client.
+`CounterSign2(Hello2Res)`: rebuild the link from our skeleton plus `body.device` (parsed and
+re-exported: `id`, `kid`, `name`, `status`, `type`; anything else dropped) and
+`body.sibkey.kid`, with `body.sibkey.reverse_sig = null`; the reverse signature
+(`body.sibkey.reverse_sig`, by `body.sibkey.kid`) must verify over exactly that JSON; put it
+back and sign the whole with our device signing key (`SignJSON`, armored). Then
+`didCounterSign2{sig: []byte(armored), ppsEncrypted: EncryptToString(msgpack(pps), nil) to
+encryptionKey, pukBox: PrepareBoxForNewDevice(latest seed, receiver = encryptionKey, sender =
+our encryption key), userEkBox if deviceEkKID is set}`. The new device posts `key/multi`
+inside `didCounterSign2`; when it returns, the provisioner shows `ProvisionerSuccess(name,
+type)`. Go never asks the user to confirm, and does not check the result on its chain. A
+provisionee answering "protocol not found: keybase.1.Kex2Provisionee2" gets the V1 calls.
+
+### 6.2 rustkeybase
+
+Entry: Devices → *Add a device* → *Add a computer* / *Add a phone or tablet* (paper keys are
+not made here), and `kbcli add-device [computer|phone]`. Only a device of our own (not
+paper-only mode) can add one.
+
+**Key-storage secret (LKS).** Go's provisionee needs `ppsEncrypted` (it derives its local key
+storage from it and posts an LKS server half). Like Go's provisioner reading its secret store
+(`NewPassphraseStreamLKSecOnly`, `passphrase_stream.go:77`; `getStoredPassphraseStream`,
+`passphrase_login.go:324`), we send an **LKS-only** stream: 128 bytes, zero except
+`stream[96..128]` = the LKS client half, with its generation. We keep that half and its
+generation in the vault (`StoredDevice.lks`, zeroized in memory, never logged), from:
+- the device that signed this one in by kex2 (§5.1), or
+- the Keybase password, entered once (*Enter your Keybase password*), as Go's passphrase
+  login (`PassphraseLoginNoPrompt`): `GET getsalt {email_or_username, pdpka_login}` → `salt`
+  (16 bytes hex), `login_session` (base64); `scrypt(password, salt, N=2^15, r=8, p=1,
+  192 + 128 bytes)` (triplesec v3's `DeriveKey(extraLen)`), the stream being the last 128;
+  `POST login {email_or_username, pdpka4, pdpka5}` where pdpka5/pdpka4 are `auth`
+  statements (`computePDPKA`: `{body: {auth: {nonce: 16 random bytes hex, session:
+  login_session}, key: {host, kid, username}, type: "auth", version: 1}, ctime, expire_in:
+  86400, tag: "signature"}`) signed (NaclSigInfo, armored) by the Ed25519 keys whose seeds
+  are `stream[32..64]` and `stream[0..32]`. Status 204 (`SCBadLoginPassword`) means a wrong
+  password ("Invalid password. Server rejected login attempt."). On success the reply's `uid`
+  must be ours and `me.basics.passphrase_generation` is the generation. Only the LKS half and
+  that generation are stored; the password, the rest of the stream and the session the login
+  made are dropped.
+
+  Accounts with a random password (`GET user/has_random_pw` → `random_pw: true`; made on a
+  phone or with a paper key, password never set) cannot do this: we say so and point to adding
+  the device from another device, setting a password in the official app, or signing
+  rustkeybase in by kex2.
+
+The stored generation is current if no device of the account has its LKS at a newer one: the
+newest `passphrase_generation` of `key/fetch_private`'s devices (Go:
+`SyncAndCheckIfOutdated` compares its own device's). A password change makes it stale; then the
+password is asked again. We never provision with a stale one.
+
+**Barriers.** Adding a device publishes keys (our per-user key, for a new device): it is
+refused while a revocation of ours is unsettled (`revoke_barrier`), and from the counter
+signature until the new device is on our chain it holds the key-publication read lock (the
+same `publish_fence` as other publishers), so no revocation runs meanwhile. Our own device
+must still be an active device of our Merkle-anchored chain.
+
+**Flow.**
+1. Start: check the above, make our phrase (V1Mobile for a phone, else V1Desktop), show it and
+   its QR code, and accept the new device's phrase (checked as in §1).
+2. `Channel::connect` (§4) up to 30 minutes. Then reload our chain, take a fresh Merkle root,
+   `POST new_session`, build the skeleton (our `LinkArgs`: the same v1 link as paper-key
+   provisioning, with no `device` and no `sibkey` section) and call `hello2` (2 minutes).
+3. Check the answer (stricter than Go): `encryptionKey` a Curve25519 KID; `body.sibkey.kid` an
+   Ed25519 KID; `body.device.id` a device id (16 bytes, last 0x18), `kid` = the sibkey,
+   `name` a valid device name unused on the account (`CheckDeviceName`, no transform needed),
+   `status` 1, `type` desktop or mobile; neither key nor the id already on the account. The
+   link is rebuilt from our skeleton exactly as Go does and the reverse signature, by the
+   sibkey, must be over it.
+4. Ask the user: "Add <name> (computer/phone)?". No: close the channel. Yes: take the
+   publication lock, reload our chain and require the tail to be the one the skeleton extends
+   (else "start again"), then counter-sign (our device signing key), seal the LKS-only stream to
+   the new encryption key from a throwaway key, box our latest per-user key seed (which must be
+   the chain's latest generation) with our encryption key, and call `didCounterSign2` (no
+   user EK box: rustkeybase keeps no user EK to share; the new device makes one). The new
+   device posts with our session within 5 minutes.
+5. Wait for our link (by id, at its seqno) on our **Merkle-anchored** chain, with the new
+   sibkey and encryption subkey active for that device. If `didCounterSign2` failed or timed
+   out, the chain is still checked a few times (it may have posted). Then pin and reload self.
+
+Secrets (phrases, the password, the LKS half, session tokens) are never logged and are
+zeroized after use. V1 provisionees (no `Kex2Provisionee2`) are refused as too old.
 
 ## 7. Timeouts
 
-Go: 60 minutes for the whole exchange on both sides; each receive long-polls up to 5 s. We wait
-up to 30 minutes for the other device, then up to the usual provisioning bound for posting and
-the Merkle check.
+Go: 60 minutes for the whole exchange on both sides; each receive long-polls up to 5 s. As the
+provisionee we wait up to 30 minutes for the other device, then up to the usual provisioning
+bound for posting and the Merkle check. As the provisioner: 30 minutes to connect, 2 minutes
+for `hello2`, then the user's confirmation (a rustkeybase provisionee waits 5 minutes for it),
+5 minutes for `didCounterSign2`, then the Merkle check.
