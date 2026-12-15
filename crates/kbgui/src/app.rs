@@ -12,6 +12,7 @@ use iced::{Subscription, Task};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::*;
+use crate::teams::{Info, TeamData, TeamDialog, TeamMsg};
 
 mod attach;
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, Files, Preview};
@@ -168,7 +169,15 @@ impl<T: Merge + Clone> Loadable<T> {
         self.pending.clear();
     }
 
-    fn push(&mut self, item: T) {
+    /// Drop the items matching `gone` (also from the pushes kept for the fetch in flight).
+    pub(crate) fn remove(&mut self, gone: impl Fn(&T) -> bool) {
+        self.pending.retain(|x| !gone(x));
+        if let Some(d) = &mut self.data {
+            d.retain(|x| !gone(x));
+        }
+    }
+
+    pub(crate) fn push(&mut self, item: T) {
         if self.in_flight.is_some() {
             T::merge(&mut self.pending, item.clone());
         }
@@ -248,7 +257,7 @@ const STICK_PX: f32 = 4.0;
 
 /// One unlocked session. Dropping it cancels all of its in-flight requests,
 /// and results tagged with an older generation are ignored.
-struct Session {
+pub(crate) struct Session {
     generation: u64,
     _cancel: oneshot::Sender<()>,
     cancelled: Shared<oneshot::Receiver<()>>,
@@ -300,6 +309,10 @@ pub struct App {
     pub picker_query: String,
     pub confirm_delete: Option<(ConvId, MsgId)>,
     pub new_chat: Option<NewChat>,
+    /// The info panel of the open conversation (members, channels, settings).
+    pub info: Option<Info>,
+    /// "Create a team" / "Create a channel".
+    pub dialog: Option<TeamDialog>,
     /// Who is typing where (expiring).
     pub typing: HashMap<ConvId, Vec<(String, Instant)>>,
     /// When we last told the server we are typing, and where.
@@ -307,7 +320,7 @@ pub struct App {
     pub focused: bool,
     /// Attachment previews, downloads, uploads and the attach dialog.
     pub files: Files,
-    session: Option<Session>,
+    pub(crate) session: Option<Session>,
     generation: u64,
     next_req: u64,
 }
@@ -333,6 +346,8 @@ pub enum Data {
     Searched(u64, Res<Vec<UserHit>>),
     /// The conversation opened from the "New chat" dialog.
     Started(Res<ConvSummary>),
+    /// Teams and channels.
+    Team(TeamData),
     Event(Event),
     Attach(attach::AttachData),
     Done,
@@ -409,6 +424,8 @@ pub enum Msg {
     /// Tab pressed (true with Shift).
     Tab(bool),
     Attach(AttachMsg),
+    /// Teams, channels and conversation settings.
+    Team(TeamMsg),
     Ignore,
 }
 
@@ -448,6 +465,8 @@ impl App {
             picker_query: String::new(),
             confirm_delete: None,
             new_chat: None,
+            info: None,
+            dialog: None,
             typing: HashMap::new(),
             typing_sent: None,
             focused: true,
@@ -512,7 +531,7 @@ impl App {
 
     /// Run a session-scoped backend call: cancelled on lock, and its result
     /// tagged with the current generation.
-    fn spawn<T: Send + 'static>(
+    pub(crate) fn spawn<T: Send + 'static>(
         &self,
         fut: impl Future<Output = T> + Send + 'static,
         wrap: impl FnOnce(T) -> Data + Send + 'static,
@@ -527,7 +546,7 @@ impl App {
         })
     }
 
-    fn req(&mut self) -> u64 {
+    pub(crate) fn req(&mut self) -> u64 {
         self.next_req += 1;
         self.next_req
     }
@@ -806,15 +825,20 @@ impl App {
                 }
                 self.selected = Some(id.clone());
                 self.drafts.entry(id.clone()).or_default();
+                // The info panel follows the selection.
+                let info = match self.info.as_ref().map(|i| (i.conv != id, i.tab)) {
+                    Some((true, tab)) => self.open_info(id.clone(), tab),
+                    _ => Task::none(),
+                };
                 if self.conv(&id).is_some_and(|c| c.error.is_some()) {
-                    return Task::none(); // shown as an error; Retry resyncs
+                    return info; // shown as an error; Retry resyncs
                 }
                 if let Some(t) = self.threads.get_mut(&id) {
                     (t.from_bottom, t.content_h, t.hold) = (0.0, 0.0, false);
                 }
                 self.hovered = None;
                 self.picker = None;
-                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom()]);
+                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom(), info]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
                     Some(t) if t.msgs.loading() => focus,
@@ -1120,6 +1144,7 @@ impl App {
             Msg::DismissBanner => self.banner = None,
             Msg::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
             Msg::Attach(m) => return self.on_attach(m),
+            Msg::Team(m) => return self.team_update(m),
             Msg::Ignore => {}
         }
         Task::none()
@@ -1286,6 +1311,7 @@ impl App {
                 }
             }
             Data::Event(ev) => return self.on_event(ev),
+            Data::Team(d) => return self.team_data(d),
             Data::Device(r) => self.device = r.ok(),
             Data::Provisioned(r) => {
                 self.provision_busy = false;
@@ -1335,6 +1361,8 @@ impl App {
         self.picker = None;
         self.confirm_delete = None;
         self.new_chat = None;
+        self.info = None;
+        self.dialog = None;
         self.typing.clear();
         self.typing_sent = None;
         self.settings = false;
@@ -1445,7 +1473,7 @@ impl App {
                     t.msgs.push(m);
                 }
             }
-            Event::ConvUpdated(s) => self.inbox.push(s),
+            Event::ConvUpdated(s) => self.apply_summary(s),
             // Events were lost: refetch.
             Event::Resync => return self.resync(),
         }

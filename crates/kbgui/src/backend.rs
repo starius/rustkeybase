@@ -82,12 +82,18 @@ pub struct ConvSummary {
     pub unread_count: u32,
     /// Muted: no notifications.
     pub muted: bool,
+    /// Hidden from the inbox (until there is new activity); still found by the filter.
+    pub hidden: bool,
+    /// We left (or were removed from) this channel: it leaves the inbox.
+    pub left: bool,
     /// Last message id the user has read (for the "new messages" line).
     pub read_upto: MsgId,
     pub last_ts: Timestamp,
     pub is_team: bool,
     /// Channel name for big-team conversations.
     pub channel: Option<String>,
+    /// The channel's description (team conversations).
+    pub headline: Option<String>,
     /// Participants (including self) for 1:1 / group chats.
     pub participants: Vec<String>,
     /// Set when the conversation could not be verified/loaded; it is still listed.
@@ -185,6 +191,42 @@ pub enum NotifyLevel {
     Off,
 }
 
+/// Team roles as the official client names them, most powerful first.
+pub const ROLES: [&str; 4] = ["owner", "admin", "writer", "reader"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamMember {
+    pub username: String,
+    /// `owner`, `admin`, `writer`, `reader` (or `bot`, `restricted_bot`).
+    pub role: String,
+}
+
+/// A team's members and description, as its info panel shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamInfo {
+    pub name: String,
+    pub description: String,
+    /// Our role (`none` if we are not a member).
+    pub my_role: String,
+    pub members: Vec<TeamMember>,
+}
+
+impl TeamInfo {
+    /// We may add, remove and change members.
+    pub fn can_admin(&self) -> bool {
+        matches!(self.my_role.as_str(), "owner" | "admin")
+    }
+}
+
+/// A channel in the channel browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelInfo {
+    pub conv: ConvId,
+    pub name: String,
+    pub headline: String,
+    pub joined: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connection {
     Connecting,
@@ -269,6 +311,24 @@ pub trait Backend: Send + Sync + 'static {
     fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf, replace: bool) -> TransferStream<std::path::PathBuf>;
     /// Upload `path` with caption `title` and post it (the same `outbox_id` is a retry).
     fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String) -> TransferStream<ChatMessage>;
+    /// Members, roles and description of named team `team`.
+    fn team_info(&self, team: String) -> BoxFuture<TeamInfo>;
+    /// Create team `name` (we own it); returns its #general.
+    fn create_team(&self, name: String) -> BoxFuture<ConvSummary>;
+    fn add_member(&self, team: String, username: String, role: String) -> BoxFuture<()>;
+    /// Remove a member (the team key is rotated).
+    fn remove_member(&self, team: String, username: String) -> BoxFuture<()>;
+    fn set_role(&self, team: String, username: String, role: String) -> BoxFuture<()>;
+    fn leave_team(&self, team: String) -> BoxFuture<()>;
+    fn set_team_description(&self, team: String, text: String) -> BoxFuture<()>;
+    /// All channels of the team, joined or not.
+    fn channels(&self, team: String) -> BoxFuture<Vec<ChannelInfo>>;
+    fn create_channel(&self, team: String, name: String, description: String) -> BoxFuture<ConvSummary>;
+    fn join_channel(&self, conv: ConvId) -> BoxFuture<ConvSummary>;
+    fn leave_channel(&self, conv: ConvId) -> BoxFuture<()>;
+    fn set_headline(&self, conv: ConvId, text: String) -> BoxFuture<ConvSummary>;
+    fn set_muted(&self, conv: ConvId, muted: bool) -> BoxFuture<ConvSummary>;
+    fn set_hidden(&self, conv: ConvId, hidden: bool) -> BoxFuture<ConvSummary>;
     /// Push events. Called once after login; the stream should live forever.
     fn events(&self) -> EventStream;
 }

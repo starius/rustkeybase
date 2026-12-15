@@ -5,8 +5,8 @@ use chrono::{DateTime, Datelike, Local, TimeZone};
 use iced::widget::text::Wrapping;
 use iced::widget::text::Span;
 use iced::widget::{
-    Column, button, column, container, mouse_area, radio, rich_text, row, scrollable, space, span, stack, text,
-    text_editor, text_input,
+    Column, button, checkbox, column, container, mouse_area, pick_list, radio, rich_text, row, scrollable, space,
+    span, stack, text, text_editor, text_input,
 };
 use iced::{Alignment, Color, Element, Fill, Length, Padding};
 
@@ -14,6 +14,7 @@ use crate::app::*;
 use crate::backend::*;
 use crate::markdown::{self, Block, Inline};
 use crate::style::{self, Btn, Icon, Pal, icon};
+use crate::teams::{ADD_MEMBER_ID, Confirm, DIALOG_NAME_ID, DialogKind, Info, InfoTab, TeamDialog, TeamMsg};
 
 mod attach;
 
@@ -21,6 +22,7 @@ type El<'a> = Element<'a, Msg>;
 
 const TAB_WIDTH: f32 = 160.0;
 const INBOX_WIDTH: f32 = 260.0;
+const INFO_WIDTH: f32 = 320.0;
 
 fn t<'a>(s: impl text::IntoFragment<'a>, size: f32, font: iced::Font, c: Color) -> text::Text<'a> {
     text(s).size(size).font(font).color(c)
@@ -550,7 +552,14 @@ impl App {
 
     fn main_view(&self) -> El<'_> {
         let p = self.pal();
-        let main: El<'_> = row![self.tab_bar(), self.inbox_view(), vline(p.black_10), self.conversation_view()].into();
+        let mut main = row![self.tab_bar(), self.inbox_view(), vline(p.black_10), self.conversation_view()];
+        if let Some(info) = &self.info {
+            main = main.push(vline(p.black_10)).push(self.info_panel(info));
+        }
+        let main: El<'_> = main.into();
+        if let Some(d) = &self.dialog {
+            return self.modal(main, self.dialog_view(d), Msg::Team(TeamMsg::Dialog(None)));
+        }
         if let Some((_, target)) = &self.picker {
             return self.modal(main, self.picker_view(*target), Msg::ClosePicker);
         }
@@ -642,6 +651,7 @@ impl App {
             header,
             selected_tab,
             space::vertical(),
+            tab(Icon::Compose, "New team", false, Msg::Team(TeamMsg::Dialog(Some(DialogKind::Team))), 0),
             tab(Icon::Info, "About security", false, Msg::ToggleAbout, 0),
             tab(Icon::Settings, "Settings", false, Msg::ToggleSettings, 0),
             tab(Icon::Settings, theme, false, Msg::ToggleTheme, 0),
@@ -707,8 +717,11 @@ impl App {
     fn inbox_rows<'a>(&'a self, convs: &'a [ConvSummary]) -> El<'a> {
         let p = self.pal();
         let needle = self.filter.to_lowercase();
-        let mut visible: Vec<&ConvSummary> =
-            convs.iter().filter(|c| display_name(c).to_lowercase().contains(&needle)).collect();
+        // Hidden conversations are only found by the filter (as the official inbox search).
+        let mut visible: Vec<&ConvSummary> = convs
+            .iter()
+            .filter(|c| (!c.hidden || !needle.is_empty()) && display_name(c).to_lowercase().contains(&needle))
+            .collect();
         visible.sort_by_key(|c| std::cmp::Reverse(c.last_ts));
         let (big, small): (Vec<&ConvSummary>, Vec<&ConvSummary>) = visible.into_iter().partition(|c| c.channel.is_some());
 
@@ -725,12 +738,19 @@ impl App {
                     .padding([12, 12]),
             );
             for team in teams {
+                // The team heading opens the team's channels (the official channel browser).
                 col = col.push(
-                    row![avatar(p, team, 24.0, true), t(team, 14.0, style::SEMIBOLD, p.black)]
-                        .spacing(10)
-                        .align_y(Alignment::Center)
-                        .height(32)
-                        .padding([0, 12]),
+                    button(
+                        row![avatar(p, team, 24.0, true), t(team, 14.0, style::SEMIBOLD, p.black)]
+                            .spacing(10)
+                            .align_y(Alignment::Center)
+                            .height(32)
+                            .padding([0, 12]),
+                    )
+                    .padding(0)
+                    .width(Fill)
+                    .on_press(Msg::Team(TeamMsg::OpenTeam(team.to_string())))
+                    .style(style::plain(Some(p.blue_grey_dark))),
                 );
                 let mut chans: Vec<&&ConvSummary> = big.iter().filter(|c| c.name == team).collect();
                 chans.sort_by(|a, b| a.channel.cmp(&b.channel));
@@ -869,13 +889,35 @@ impl App {
         };
         let conv = self.conv(id);
         let title = conv.map(display_name).unwrap_or_default();
+        // Team channels show their description, as the official header does.
         let subtitle = match conv {
-            Some(c) if c.is_team => "Team conversation".to_string(),
+            Some(c) if c.is_team => c.headline.clone().unwrap_or_default(),
             Some(c) => c.participants.iter().filter(|u| **u != self.me).cloned().collect::<Vec<_>>().join(", "),
             None => String::new(),
         };
+        let mut title_row = row![t(title, 15.0, style::BOLD, p.black)].spacing(8).align_y(Alignment::Center);
+        if conv.is_some_and(|c| c.muted) {
+            title_row = title_row.push(t("muted", 11.0, style::SEMIBOLD, p.black_50));
+        }
+        if conv.is_some_and(|c| c.hidden) {
+            title_row = title_row.push(t("hidden", 11.0, style::SEMIBOLD, p.black_50));
+        }
+        let info_open = self.info.is_some();
+        let info_btn = button(icon(Icon::Info, 18.0, if info_open { p.blue } else { p.black_50 }))
+            .padding([4, 6])
+            .on_press(Msg::Team(TeamMsg::ToggleInfo))
+            .style(style::plain(Some(p.black_05)));
         let header = container(
-            column![t(title, 15.0, style::BOLD, p.black), t(subtitle, 12.0, style::REGULAR, p.black_50)].spacing(0),
+            row![
+                column![
+                    title_row,
+                    container(t(truncate(&subtitle, 120), 12.0, style::REGULAR, p.black_50).wrapping(Wrapping::None)).clip(true),
+                ]
+                .spacing(0)
+                .width(Fill),
+                info_btn,
+            ]
+            .align_y(Alignment::Center),
         )
         .padding([8, 16])
         .height(52)
@@ -1320,5 +1362,390 @@ impl App {
             .spacing(4)
             .padding(Padding { left: 16.0, right: 16.0, top: 4.0, bottom: 6.0 })
             .into()
+    }
+}
+
+// ---------- teams and channels ----------
+
+/// Member rows sort by role as the official list (owners first).
+fn role_label(r: &str) -> String {
+    match r {
+        "restricted_bot" => "Restricted bot".into(),
+        r => {
+            let mut c = r.chars();
+            c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+        }
+    }
+}
+
+impl App {
+    fn small_btn<'a>(&self, label: &'a str, kind: Btn, msg: Option<Msg>) -> El<'a> {
+        let p = self.pal();
+        let fg = match kind {
+            Btn::Secondary => p.blue_dark,
+            _ => Color::WHITE,
+        };
+        button(t(label, 13.0, style::SEMIBOLD, fg)).padding([5, 14]).on_press_maybe(msg).style(style::btn(p, kind)).into()
+    }
+
+    /// The panel on the right of a conversation: members, channels and settings.
+    fn info_panel<'a>(&'a self, info: &'a Info) -> El<'a> {
+        let p = self.pal();
+        let tab = |label: &'static str, which: InfoTab| -> El<'a> {
+            let on = info.tab == which;
+            let bar = container(space()).width(Fill).height(2).style(style::bg(if on { p.blue } else { Color::TRANSPARENT }));
+            button(column![t(label, 14.0, style::SEMIBOLD, if on { p.black } else { p.black_50 }), bar].spacing(6).align_x(Alignment::Center))
+                .padding([8, 4])
+                .width(Fill)
+                .on_press(Msg::Team(TeamMsg::Tab(which)))
+                .style(style::plain(None))
+                .into()
+        };
+        let mut tabs = row![tab("Members", InfoTab::Members)];
+        if info.team.is_some() {
+            tabs = tabs.push(tab("Channels", InfoTab::Channels));
+        }
+        tabs = tabs.push(tab("Settings", InfoTab::Settings)).push(
+            button(icon(Icon::Close, 12.0, p.black_50)).padding([8, 8]).on_press(Msg::Team(TeamMsg::ToggleInfo)).style(style::plain(None)),
+        );
+        let conv = self.conv(&info.conv);
+        let heading: El<'a> = match (&info.team, conv) {
+            (Some(team), _) => row![avatar(p, team, 32.0, true), t(team, 16.0, style::BOLD, p.black)]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+            (None, Some(c)) => t(display_name(c), 16.0, style::BOLD, p.black).into(),
+            (None, None) => space().into(),
+        };
+        let mut col = column![container(heading).padding([12, 16]), tabs.align_y(Alignment::Center), hline(p.black_10)];
+        if let Some(e) = &info.error {
+            col = col.push(container(t(e, 12.0, style::SEMIBOLD, p.red_dark)).padding([8, 16]));
+        }
+        if info.busy {
+            col = col.push(container(t("Working…", 12.0, style::REGULAR, p.black_50)).padding([8, 16]));
+        }
+        let body = match info.tab {
+            InfoTab::Members => self.members_tab(info, conv),
+            InfoTab::Channels => self.channels_tab(info),
+            InfoTab::Settings => self.settings_tab(info, conv),
+        };
+        col = col.push(thin_scroll(scrollable(container(body).padding([12, 16])).height(Fill), p));
+        container(col).width(INFO_WIDTH).height(Fill).style(style::bg(p.white)).into()
+    }
+
+    fn members_tab<'a>(&'a self, info: &'a Info, conv: Option<&'a ConvSummary>) -> El<'a> {
+        let p = self.pal();
+        let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
+        let member = |name: &'a str, role: El<'a>| -> El<'a> {
+            row![avatar(p, name, 32.0, false), t(name, 14.0, style::SEMIBOLD, p.black).width(Fill), role]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        if info.team.is_none() {
+            let mut col = Column::new().spacing(8);
+            for u in conv.map_or(&[][..], |c| c.participants.as_slice()) {
+                col = col.push(member(u, space().into()));
+            }
+            return col.into();
+        }
+        let ti = match &info.team_info {
+            None => return small("Loading members…".into()).into(),
+            Some(Err(e)) => return t(format!("Couldn't load the team: {e}"), 13.0, style::SEMIBOLD, p.red_dark).into(),
+            Some(Ok(ti)) => ti,
+        };
+        let admin = ti.can_admin();
+        let idle = !info.busy;
+        let mut col = Column::new().spacing(10);
+        // The team description, editable by admins.
+        match &info.desc_edit {
+            Some(d) => {
+                col = col.push(
+                    text_input("Team description", d)
+                        .on_input(|s| Msg::Team(TeamMsg::EditDesc(Some(s))))
+                        .on_submit(Msg::Team(TeamMsg::SaveDesc))
+                        .size(13)
+                        .padding([6, 8])
+                        .style(style::input(p)),
+                );
+                col = col.push(
+                    row![
+                        self.small_btn("Save", Btn::Primary, idle.then_some(Msg::Team(TeamMsg::SaveDesc))),
+                        self.small_btn("Cancel", Btn::Secondary, Some(Msg::Team(TeamMsg::EditDesc(None)))),
+                    ]
+                    .spacing(8),
+                );
+            }
+            None => {
+                let desc = if ti.description.is_empty() { "No description.".to_string() } else { ti.description.clone() };
+                let mut r = row![t(desc, 13.0, style::REGULAR, p.black).width(Fill)].spacing(8);
+                if admin {
+                    r = r.push(
+                        button(icon(Icon::Edit, 12.0, p.black_50))
+                            .padding(4)
+                            .on_press(Msg::Team(TeamMsg::EditDesc(Some(ti.description.clone()))))
+                            .style(style::plain(Some(p.black_05))),
+                    );
+                }
+                col = col.push(r);
+            }
+        }
+        col = col.push(small(format!("{} members · you are {}", ti.members.len(), ti.my_role)));
+        // Only owners make or change owners (as the team player enforces).
+        let owner = ti.my_role == "owner";
+        let roles: Vec<String> = ROLES.iter().filter(|r| owner || **r != "owner").map(|r| r.to_string()).collect();
+        if admin {
+            col = col.push(
+                row![
+                    text_input("Add a member", &info.add_user)
+                        .id(ADD_MEMBER_ID)
+                        .on_input(|s| Msg::Team(TeamMsg::AddUser(s)))
+                        .on_submit(Msg::Team(TeamMsg::AddMember))
+                        .size(13)
+                        .padding([6, 8])
+                        .style(style::input(p)),
+                    pick_list(roles.clone(), Some(info.add_role.clone()), |r| Msg::Team(TeamMsg::AddRole(r))).text_size(13).padding([5, 6]),
+                    self.small_btn(
+                        "Add",
+                        Btn::Primary,
+                        (idle && !info.add_user.trim().is_empty()).then_some(Msg::Team(TeamMsg::AddMember)),
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        col = col.push(hline(p.black_10));
+        for m in &ti.members {
+            let editable = admin && (owner || m.role != "owner") && ROLES.contains(&m.role.as_str());
+            let role: El<'a> = if editable && m.username != self.me {
+                let u = m.username.clone();
+                let r2 = m.username.clone();
+                row![
+                    pick_list(roles.clone(), Some(m.role.clone()), move |r| Msg::Team(TeamMsg::SetRole(u.clone(), r)))
+                        .text_size(12)
+                        .padding([3, 6]),
+                    button(icon(Icon::Trash, 13.0, p.black_50))
+                        .padding(4)
+                        .on_press_maybe(idle.then_some(Msg::Team(TeamMsg::Ask(Some(Confirm::Remove(r2))))))
+                        .style(style::plain(Some(p.black_05))),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                t(role_label(&m.role), 12.0, style::SEMIBOLD, p.black_50).into()
+            };
+            col = col.push(member(&m.username, role));
+            if info.confirm.as_ref() == Some(&Confirm::Remove(m.username.clone())) {
+                col = col.push(self.confirm_box(
+                    format!("Remove {} from {}? The team key is rotated so they can't read new messages.", m.username, ti.name),
+                    "Remove",
+                ));
+            }
+        }
+        col.into()
+    }
+
+    fn confirm_box<'a>(&self, question: String, action: &'a str) -> El<'a> {
+        let p = self.pal();
+        container(
+            column![
+                t(question, 13.0, style::REGULAR, p.black),
+                row![
+                    self.small_btn(action, Btn::Danger, Some(Msg::Team(TeamMsg::Confirmed))),
+                    self.small_btn("Cancel", Btn::Secondary, Some(Msg::Team(TeamMsg::Ask(None)))),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8),
+        )
+        .padding(10)
+        .width(Fill)
+        .style(style::rounded(p.blue_grey, 6.0, Some(p.black_10)))
+        .into()
+    }
+
+    fn channels_tab<'a>(&'a self, info: &'a Info) -> El<'a> {
+        let p = self.pal();
+        let Some(team) = &info.team else { return space().into() };
+        let idle = !info.busy;
+        let mut col = Column::new().spacing(10).push(self.small_btn(
+            "Create channel…",
+            Btn::Secondary,
+            Some(Msg::Team(TeamMsg::Dialog(Some(DialogKind::Channel(team.clone()))))),
+        ));
+        let chans = match &info.channels {
+            None => return col.push(t("Loading channels…", 13.0, style::REGULAR, p.black_50)).into(),
+            Some(Err(e)) => return col.push(t(format!("Couldn't load the channels: {e}"), 13.0, style::SEMIBOLD, p.red_dark)).into(),
+            Some(Ok(c)) => c,
+        };
+        for ch in chans {
+            let selected = self.selected.as_ref() == Some(&ch.conv);
+            let mut who = column![t(format!("#{}", ch.name), 14.0, style::SEMIBOLD, if selected { p.blue_dark } else { p.black })];
+            if !ch.headline.is_empty() {
+                who = who.push(t(truncate(&ch.headline, 80), 12.0, style::REGULAR, p.black_50));
+            }
+            let name: El<'a> = if ch.joined {
+                button(who).padding(0).width(Fill).on_press(Msg::Team(TeamMsg::Open(ch.conv.clone()))).style(style::plain(None)).into()
+            } else {
+                container(who).width(Fill).into()
+            };
+            let action: El<'a> = if !ch.joined {
+                self.small_btn("Join", Btn::Primary, idle.then(|| Msg::Team(TeamMsg::Join(ch.conv.clone()))))
+            } else if ch.name != "general" {
+                self.small_btn(
+                    "Leave",
+                    Btn::Secondary,
+                    idle.then(|| Msg::Team(TeamMsg::Ask(Some(Confirm::LeaveChannel(ch.conv.clone()))))),
+                )
+            } else {
+                t("Joined", 12.0, style::SEMIBOLD, p.black_50).into()
+            };
+            col = col.push(row![name, action].spacing(8).align_y(Alignment::Center));
+            if info.confirm.as_ref() == Some(&Confirm::LeaveChannel(ch.conv.clone())) {
+                col = col.push(self.confirm_box(format!("Leave #{}?", ch.name), "Leave"));
+            }
+        }
+        col.into()
+    }
+
+    fn settings_tab<'a>(&'a self, info: &'a Info, conv: Option<&'a ConvSummary>) -> El<'a> {
+        let p = self.pal();
+        let Some(c) = conv else {
+            return t("Pick a conversation.", 13.0, style::REGULAR, p.black_50).into();
+        };
+        let idle = !info.busy;
+        let small = |s: &'static str| t(s, 12.0, style::REGULAR, p.black_50);
+        let mut col = Column::new().spacing(10);
+        col = col.push(
+            checkbox(c.muted)
+                .label("Mute all notifications")
+                .on_toggle_maybe(idle.then_some(|on| Msg::Team(TeamMsg::Mute(on))))
+                .size(16)
+                .text_size(14),
+        );
+        col = col.push(
+            self.small_btn(
+                if c.hidden { "Unhide this conversation" } else { "Hide this conversation" },
+                Btn::Secondary,
+                idle.then_some(Msg::Team(TeamMsg::Hide(!c.hidden))),
+            ),
+        );
+        col = col.push(small("Hidden conversations come back when there is new activity."));
+        if info.team.is_some() {
+            col = col.push(hline(p.black_10)).push(t("Channel description", 14.0, style::SEMIBOLD, p.black));
+            match &info.headline_edit {
+                Some(h) => {
+                    col = col
+                        .push(
+                            text_input("What is this channel about?", h)
+                                .on_input(|s| Msg::Team(TeamMsg::EditHeadline(Some(s))))
+                                .on_submit(Msg::Team(TeamMsg::SaveHeadline))
+                                .size(13)
+                                .padding([6, 8])
+                                .style(style::input(p)),
+                        )
+                        .push(
+                            row![
+                                self.small_btn("Save", Btn::Primary, idle.then_some(Msg::Team(TeamMsg::SaveHeadline))),
+                                self.small_btn("Cancel", Btn::Secondary, Some(Msg::Team(TeamMsg::EditHeadline(None)))),
+                            ]
+                            .spacing(8),
+                        );
+                }
+                None => {
+                    let h = c.headline.clone().unwrap_or_default();
+                    col = col.push(
+                        row![
+                            t(if h.is_empty() { "No description.".to_string() } else { h.clone() }, 13.0, style::REGULAR, p.black)
+                                .width(Fill),
+                            button(icon(Icon::Edit, 12.0, p.black_50))
+                                .padding(4)
+                                .on_press(Msg::Team(TeamMsg::EditHeadline(Some(h))))
+                                .style(style::plain(Some(p.black_05))),
+                        ]
+                        .spacing(8),
+                    );
+                }
+            }
+            col = col.push(hline(p.black_10));
+            if c.channel.as_deref() != Some("general") {
+                col = col.push(self.small_btn(
+                    "Leave channel",
+                    Btn::Danger,
+                    idle.then(|| Msg::Team(TeamMsg::Ask(Some(Confirm::LeaveChannel(c.id.clone()))))),
+                ));
+                if info.confirm.as_ref() == Some(&Confirm::LeaveChannel(c.id.clone())) {
+                    col = col.push(self.confirm_box(format!("Leave #{}?", c.channel.as_deref().unwrap_or("")), "Leave"));
+                }
+            }
+            col = col.push(self.small_btn("Leave team", Btn::Danger, idle.then_some(Msg::Team(TeamMsg::Ask(Some(Confirm::LeaveTeam))))));
+            if info.confirm == Some(Confirm::LeaveTeam) {
+                col = col.push(self.confirm_box(
+                    format!("Leave {}? You lose access to all of its channels until someone adds you back.", c.name),
+                    "Leave team",
+                ));
+            }
+        }
+        col.into()
+    }
+
+    /// "Create a team" / "Create a channel" (teams/new-team, chat/create-channel).
+    fn dialog_view<'a>(&'a self, d: &'a TeamDialog) -> El<'a> {
+        let p = self.pal();
+        let (title, placeholder, hint) = match &d.kind {
+            DialogKind::Team => (
+                "Create a team".to_string(),
+                "Name your team",
+                "2 to 16 letters, digits or underscores. The name is public and can't be changed.",
+            ),
+            DialogKind::Channel(team) => (
+                format!("Create a channel in {team}"),
+                "Channel name",
+                "Letters, digits, dashes and underscores (up to 20).",
+            ),
+        };
+        let field = |ph: &str, v: &str, id: Option<&'static str>, on: fn(String) -> TeamMsg| {
+            let mut i = text_input(ph, v)
+                .on_input_maybe((!d.busy).then_some(move |s| Msg::Team(on(s))))
+                .on_submit(Msg::Team(TeamMsg::DialogSubmit))
+                .size(14)
+                .padding([8, 10])
+                .style(style::input(p));
+            if let Some(id) = id {
+                i = i.id(id);
+            }
+            i
+        };
+        let mut col = column![
+            t(title, 20.0, style::BOLD, p.black),
+            field(placeholder, &d.name, Some(DIALOG_NAME_ID), TeamMsg::DialogName),
+            t(hint, 12.0, style::REGULAR, p.black_50),
+        ]
+        .spacing(12)
+        .width(420);
+        if matches!(d.kind, DialogKind::Channel(_)) {
+            col = col.push(field("Description (optional)", &d.description, None, TeamMsg::DialogDesc));
+        }
+        if let Some(e) = &d.error {
+            col = col.push(t(e, 13.0, style::SEMIBOLD, p.red_dark));
+        }
+        let label = if d.busy { "Creating…" } else { "Create" };
+        col.push(
+            row![
+                space::horizontal(),
+                button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark))
+                    .padding([8, 20])
+                    .on_press_maybe((!d.busy).then_some(Msg::Team(TeamMsg::Dialog(None))))
+                    .style(style::btn(p, Btn::Secondary)),
+                button(t(label, 14.0, style::SEMIBOLD, Color::WHITE))
+                    .padding([8, 24])
+                    .on_press_maybe((!d.busy && !d.name.trim().is_empty()).then_some(Msg::Team(TeamMsg::DialogSubmit)))
+                    .style(style::btn(p, Btn::Primary)),
+            ]
+            .spacing(8),
+        )
+        .into()
     }
 }

@@ -4,6 +4,7 @@ mod markdown;
 mod mock;
 mod real;
 mod style;
+mod teams;
 mod view;
 
 use std::sync::Arc;

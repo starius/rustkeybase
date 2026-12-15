@@ -29,6 +29,13 @@ struct Conv {
 }
 
 #[derive(Default)]
+struct MockTeam {
+    description: String,
+    /// (username, role)
+    members: Vec<(String, String)>,
+}
+
+#[derive(Default)]
 struct State {
     password: Option<String>,
     account: Option<Account>,
@@ -40,6 +47,56 @@ struct State {
     failed_once: HashSet<OutboxId>,
     next_id: MsgId,
     notify: NotifyLevel,
+    teams: BTreeMap<String, MockTeam>,
+}
+
+impl State {
+    fn me(&self) -> String {
+        self.account.as_ref().map(|a| a.username.clone()).unwrap_or_default()
+    }
+
+    fn team(&mut self, name: &str) -> Result<&mut MockTeam, BackendError> {
+        self.teams.get_mut(name).ok_or_else(|| BackendError(format!("team {name} not found")))
+    }
+
+    /// The team, if we may administer it.
+    fn admin_team(&mut self, name: &str) -> Result<&mut MockTeam, BackendError> {
+        let me = self.me();
+        let t = self.team(name)?;
+        match t.members.iter().find(|m| m.0 == me) {
+            Some((_, r)) if r == "owner" || r == "admin" => Ok(t),
+            _ => fail("only admins and owners can change the members of a team"),
+        }
+    }
+
+    fn conv(&mut self, id: &ConvId) -> Result<&mut Conv, BackendError> {
+        self.convs.get_mut(&id.0).ok_or_else(|| BackendError("no such conversation".into()))
+    }
+
+    /// A new channel of `team` (joined by us).
+    fn add_channel(&mut self, team: &str, name: &str, headline: &str) -> ConvSummary {
+        self.next_id += 1;
+        let id = format!("ch{}", self.next_id);
+        let summary = ConvSummary {
+            id: ConvId(id.clone()),
+            name: team.into(),
+            snippet: String::new(),
+            unread: false,
+            unread_count: 0,
+            muted: false,
+            hidden: false,
+            left: false,
+            read_upto: 0,
+            last_ts: now(),
+            is_team: true,
+            channel: Some(name.into()),
+            headline: (!headline.is_empty()).then(|| headline.into()),
+            participants: vec![],
+            error: None,
+        };
+        self.convs.insert(id, Conv { summary: summary.clone(), msgs: Vec::new() });
+        summary
+    }
 }
 
 /// Messages shown per page in the mock.
@@ -175,8 +232,162 @@ impl Backend for MockBackend {
         Box::pin(async { Ok(()) })
     }
 
+    fn team_info(&self, team: String) -> BoxFuture<TeamInfo> {
+        self.call(move |st| {
+            let me = st.me();
+            let t = st.team(&team)?;
+            let my_role = t.members.iter().find(|m| m.0 == me).map_or("none".into(), |m| m.1.clone());
+            let mut members: Vec<TeamMember> =
+                t.members.iter().map(|(u, r)| TeamMember { username: u.clone(), role: r.clone() }).collect();
+            let rank = |r: &str| ROLES.iter().position(|x| *x == r).unwrap_or(9);
+            members.sort_by(|a, b| rank(&a.role).cmp(&rank(&b.role)).then(a.username.cmp(&b.username)));
+            Ok(TeamInfo { name: team, description: t.description.clone(), my_role, members })
+        })
+    }
+
+    fn create_team(&self, name: String) -> BoxFuture<ConvSummary> {
+        self.call(move |st| {
+            let name = name.trim().to_lowercase();
+            if name.len() < 2 || name.len() > 16 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return fail("team names are 2 to 16 letters, digits or underscores");
+            }
+            if st.teams.contains_key(&name) {
+                return fail("a team with this name already exists");
+            }
+            let me = st.me();
+            st.teams.insert(name.clone(), MockTeam { description: String::new(), members: vec![(me, "owner".into())] });
+            Ok(st.add_channel(&name, "general", ""))
+        })
+    }
+
+    fn add_member(&self, team: String, username: String, role: String) -> BoxFuture<()> {
+        self.call(move |st| {
+            let t = st.admin_team(&team)?;
+            if !MOCK_USERS.iter().any(|(u, _)| *u == username) {
+                return fail(&format!("user {username} not found"));
+            }
+            if t.members.iter().any(|m| m.0 == username) {
+                return fail(&format!("{username} is already a member of {team}"));
+            }
+            t.members.push((username, role));
+            Ok(())
+        })
+    }
+
+    fn remove_member(&self, team: String, username: String) -> BoxFuture<()> {
+        self.call(move |st| {
+            let t = st.admin_team(&team)?;
+            t.members.retain(|m| m.0 != username);
+            Ok(())
+        })
+    }
+
+    fn set_role(&self, team: String, username: String, role: String) -> BoxFuture<()> {
+        self.call(move |st| {
+            let t = st.admin_team(&team)?;
+            if let Some(m) = t.members.iter_mut().find(|m| m.0 == username) {
+                m.1 = role;
+            }
+            Ok(())
+        })
+    }
+
+    fn leave_team(&self, team: String) -> BoxFuture<()> {
+        self.call(move |st| {
+            let me = st.me();
+            st.team(&team)?.members.retain(|m| m.0 != me);
+            st.convs.retain(|_, c| c.summary.name != team || !c.summary.is_team);
+            Ok(())
+        })
+    }
+
+    fn set_team_description(&self, team: String, text: String) -> BoxFuture<()> {
+        self.call(move |st| {
+            st.admin_team(&team)?.description = text;
+            Ok(())
+        })
+    }
+
+    fn channels(&self, team: String) -> BoxFuture<Vec<ChannelInfo>> {
+        self.call(move |st| {
+            st.team(&team)?;
+            let mut v: Vec<ChannelInfo> = st
+                .convs
+                .values()
+                .filter(|c| c.summary.is_team && c.summary.name == team)
+                .filter_map(|c| {
+                    Some(ChannelInfo {
+                        conv: c.summary.id.clone(),
+                        name: c.summary.channel.clone()?,
+                        headline: c.summary.headline.clone().unwrap_or_default(),
+                        joined: !c.summary.left,
+                    })
+                })
+                .collect();
+            v.sort_by(|a, b| (a.name != "general", &a.name).cmp(&(b.name != "general", &b.name)));
+            Ok(v)
+        })
+    }
+
+    fn create_channel(&self, team: String, name: String, description: String) -> BoxFuture<ConvSummary> {
+        self.call(move |st| {
+            st.team(&team)?;
+            let name = name.trim().trim_start_matches('#').to_string();
+            if name.is_empty() || name.len() > 20 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                return fail("channel names are 1 to 20 letters, digits, dashes or underscores");
+            }
+            if st.convs.values().any(|c| c.summary.name == team && c.summary.channel.as_deref() == Some(&name)) {
+                return fail(&format!("#{name} already exists"));
+            }
+            Ok(st.add_channel(&team, &name, description.trim()))
+        })
+    }
+
+    fn join_channel(&self, conv: ConvId) -> BoxFuture<ConvSummary> {
+        self.call(move |st| {
+            let c = st.conv(&conv)?;
+            c.summary.left = false;
+            Ok(c.summary.clone())
+        })
+    }
+
+    fn leave_channel(&self, conv: ConvId) -> BoxFuture<()> {
+        self.call(move |st| {
+            let c = st.conv(&conv)?;
+            if c.summary.channel.as_deref() == Some("general") {
+                return fail("you can't leave #general; leave the team instead");
+            }
+            c.summary.left = true;
+            Ok(())
+        })
+    }
+
+    fn set_headline(&self, conv: ConvId, text: String) -> BoxFuture<ConvSummary> {
+        self.call(move |st| {
+            let c = st.conv(&conv)?;
+            c.summary.headline = Some(text);
+            Ok(c.summary.clone())
+        })
+    }
+
+    fn set_muted(&self, conv: ConvId, muted: bool) -> BoxFuture<ConvSummary> {
+        self.call(move |st| {
+            let c = st.conv(&conv)?;
+            c.summary.muted = muted;
+            Ok(c.summary.clone())
+        })
+    }
+
+    fn set_hidden(&self, conv: ConvId, hidden: bool) -> BoxFuture<ConvSummary> {
+        self.call(move |st| {
+            let c = st.conv(&conv)?;
+            c.summary.hidden = hidden;
+            Ok(c.summary.clone())
+        })
+    }
+
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>> {
-        self.call(|st| Ok(st.convs.values().map(|c| c.summary.clone()).collect()))
+        self.call(|st| Ok(st.convs.values().filter(|c| !c.summary.left).map(|c| c.summary.clone()).collect()))
     }
 
     fn thread(&self, conv: ConvId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {
@@ -345,10 +556,13 @@ impl Backend for MockBackend {
                 unread: false,
                 unread_count: 0,
                 muted: false,
+                hidden: false,
+                left: false,
                 read_upto: 0,
                 last_ts: now(),
                 is_team: false,
                 channel: None,
+                headline: None,
                 participants: parts,
                 error: None,
             };
@@ -593,10 +807,13 @@ fn seed(st: &mut State) {
             unread: unread > 0,
             unread_count: unread as u32,
             muted: false,
+            hidden: false,
+            left: false,
             read_upto: msgs.len().checked_sub(unread + 1).map_or(0, |i| msgs[i].id),
             last_ts: last.ts,
             is_team: team,
             channel: channel.map(Into::into),
+            headline: None,
             participants: parts.iter().map(|s| s.to_string()).collect(),
             error: None,
         };
@@ -611,8 +828,28 @@ fn seed(st: &mut State) {
     add("c6", "dave", false, None, &[&me, "dave"], 0, dave);
     let mallory = vec![m("mallory", t - 3 * day, "hi")];
     add("c7", "mallory", false, None, &[&me, "mallory"], 0, mallory);
+    let ops = vec![m("max", t - 8 * day, "ops talk goes here")];
+    add("c8", "keybasefriends", true, Some("ops"), &[], 0, ops);
     if let Some(c) = st.convs.get_mut("c7") {
         c.summary.error = Some("user mallory: sigchain verification failed (bad signature at seqno 12)".into());
     }
+    if let Some(c) = st.convs.get_mut("c3") {
+        c.summary.headline = Some("Company-wide announcements and chatter".into());
+    }
+    if let Some(c) = st.convs.get_mut("c8") {
+        c.summary.left = true;
+    }
+    st.teams.insert(
+        "keybasefriends".into(),
+        MockTeam {
+            description: "Friends of Keybase".into(),
+            members: vec![
+                ("max".into(), "owner".into()),
+                (me.clone(), "admin".into()),
+                ("chris".into(), "writer".into()),
+                ("alice".into(), "reader".into()),
+            ],
+        },
+    );
     st.next_id = 1000;
 }

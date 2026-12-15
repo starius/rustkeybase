@@ -49,10 +49,13 @@ fn summary(s: kc::ConvSummary) -> ConvSummary {
         unread: s.unread,
         unread_count: s.unread_count,
         muted: s.muted,
+        hidden: s.hidden,
+        left: s.left,
         read_upto: s.read_upto,
         last_ts: s.last_ts,
         is_team: s.is_team,
         channel: s.channel,
+        headline: s.headline,
         participants: s.participants,
         error: s.error,
     }
@@ -276,6 +279,76 @@ impl Backend for RealBackend {
         transfer(self.client.clone(), move |c, progress| async move {
             Ok(message(c.upload_attachment(&conv.0, outbox_id.0, &path, &title, &*progress).await?))
         })
+    }
+
+    fn team_info(&self, team: String) -> BoxFuture<TeamInfo> {
+        self.with(move |c| async move {
+            let t = c.team_info(&team).await?;
+            Ok(TeamInfo {
+                name: t.name,
+                description: t.description,
+                my_role: t.my_role,
+                members: t.members.into_iter().map(|m| TeamMember { username: m.username, role: m.role }).collect(),
+            })
+        })
+    }
+
+    fn create_team(&self, name: String) -> BoxFuture<ConvSummary> {
+        self.with(move |c| async move { Ok(summary(c.create_team(&name).await?)) })
+    }
+
+    fn add_member(&self, team: String, username: String, role: String) -> BoxFuture<()> {
+        self.with(move |c| async move { c.add_member(&team, &username, &role).await })
+    }
+
+    fn remove_member(&self, team: String, username: String) -> BoxFuture<()> {
+        self.with(move |c| async move { c.remove_member(&team, &username).await })
+    }
+
+    fn set_role(&self, team: String, username: String, role: String) -> BoxFuture<()> {
+        self.with(move |c| async move { c.set_role(&team, &username, &role).await })
+    }
+
+    fn leave_team(&self, team: String) -> BoxFuture<()> {
+        self.with(move |c| async move { c.leave_team(&team).await })
+    }
+
+    fn set_team_description(&self, team: String, text: String) -> BoxFuture<()> {
+        self.with(move |c| async move { c.set_team_description(&team, &text).await })
+    }
+
+    fn channels(&self, team: String) -> BoxFuture<Vec<ChannelInfo>> {
+        self.with(move |c| async move {
+            Ok(c.channels(&team)
+                .await?
+                .into_iter()
+                .map(|ch| ChannelInfo { conv: ConvId(ch.conv), name: ch.name, headline: ch.headline, joined: ch.joined })
+                .collect())
+        })
+    }
+
+    fn create_channel(&self, team: String, name: String, description: String) -> BoxFuture<ConvSummary> {
+        self.with(move |c| async move { Ok(summary(c.create_channel(&team, &name, &description).await?)) })
+    }
+
+    fn join_channel(&self, conv: ConvId) -> BoxFuture<ConvSummary> {
+        self.with(move |c| async move { Ok(summary(c.join_channel(&conv.0).await?)) })
+    }
+
+    fn leave_channel(&self, conv: ConvId) -> BoxFuture<()> {
+        self.with(move |c| async move { c.leave_conversation(&conv.0).await })
+    }
+
+    fn set_headline(&self, conv: ConvId, text: String) -> BoxFuture<ConvSummary> {
+        self.with(move |c| async move { Ok(summary(c.set_headline(&conv.0, &text).await?)) })
+    }
+
+    fn set_muted(&self, conv: ConvId, muted: bool) -> BoxFuture<ConvSummary> {
+        self.with(move |c| async move { Ok(summary(c.set_muted(&conv.0, muted).await?)) })
+    }
+
+    fn set_hidden(&self, conv: ConvId, hidden: bool) -> BoxFuture<ConvSummary> {
+        self.with(move |c| async move { Ok(summary(c.set_hidden(&conv.0, hidden).await?)) })
     }
 
     fn events(&self) -> EventStream {
