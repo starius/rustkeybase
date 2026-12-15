@@ -2489,14 +2489,25 @@ impl Client {
     }
 
     /// Unlock the vault; returns the stored account, if any. The session starts on first use.
+    /// Refused while already unlocked (lock first): a snapshot taken while the current state
+    /// can still write would lose its later writes.
     pub async fn unlock(&self, password: &str) -> Result<Option<Account>> {
-        let epoch = self.epoch();
-        let held = held_lock(&*self.shared.state.lock().await);
+        let already = || client_err("the vault is already unlocked; lock it first");
+        let epoch = {
+            let st = self.shared.state.lock().await;
+            if matches!(*st, Lock::Unlocked { .. }) {
+                return Err(already());
+            }
+            self.epoch()
+        };
         let (path, pw) = (self.path.clone(), Zeroizing::new(password.to_string()));
-        let (vault, data) = blocking(move || Vault::open_with(&path, &pw, held)).await?;
+        let (vault, data) = blocking(move || Vault::open(&path, &pw)).await?;
         let mut st = self.shared.state.lock().await;
         if self.epoch() != epoch {
             return Err(client_err("unlock superseded by a later lock or unlock"));
+        }
+        if matches!(*st, Lock::Unlocked { .. }) {
+            return Err(already());
         }
         let account = (!data.username.is_empty()).then(|| Account {
             username: data.username.clone(),
@@ -3156,6 +3167,47 @@ mod tests {
         );
         let (_, data) = Vault::open(&path, "password1").unwrap();
         assert_eq!(data.username, "c");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn no_second_unlock_while_unlocked() {
+        let dir = std::env::temp_dir().join(format!("kbcore-reunlock-{}", std::process::id()));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        drop(Vault::create_with(&path, "password1", &VaultState::default(), fast).unwrap());
+        let c = Client::new(path.clone());
+        c.unlock("password1").await.unwrap();
+        let store = || match &*c.shared.state.try_lock().unwrap() {
+            Lock::Unlocked { store, .. } => store.clone(),
+            Lock::Locked => panic!("locked"),
+        };
+        let first = store();
+        let err = c.unlock("password1").await.unwrap_err();
+        assert!(err.to_string().contains("already unlocked"), "{err}");
+        // The state in use stays, and keeps writing.
+        assert!(Arc::ptr_eq(&first, &store()));
+        first
+            .update(|d| {
+                d.username = "kept".into();
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        // Another client of the same vault in this process is refused too.
+        let other = Client::new(path.clone());
+        assert!(matches!(
+            other.unlock("password1").await,
+            Err(Error::VaultInUse)
+        ));
+        c.lock().await;
+        let acct = c.unlock("password1").await.unwrap();
+        assert_eq!(acct.map(|a| a.username).as_deref(), Some("kept"));
+        drop(first);
         let _ = std::fs::remove_dir_all(dir);
     }
 
