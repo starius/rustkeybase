@@ -30,6 +30,10 @@ pub struct TeamInfo {
     pub my_role: String,
     /// Members by role (owners first), then name.
     pub members: Vec<TeamMember>,
+    /// Subteams named in the team's chain as we see it (full names; `team.sub`).
+    pub subteams: Vec<String>,
+    /// An admin of an ancestor of this subteam: we may manage it, without being a member.
+    pub implicit_admin: bool,
     /// A membership change of ours did not apply (another change landed first); sending to
     /// the team is paused until it is redone or dismissed.
     pub failed_change: bool,
@@ -41,7 +45,7 @@ pub struct TeamInfo {
 impl TeamInfo {
     /// We may add, remove and change members.
     pub fn can_admin(&self) -> bool {
-        matches!(self.my_role.as_str(), "owner" | "admin")
+        self.implicit_admin || matches!(self.my_role.as_str(), "owner" | "admin")
     }
 }
 
@@ -175,7 +179,7 @@ impl Online {
     /// lease. Both attempts stay recorded; sends stay blocked until the chain shows which one
     /// won. A refusal of the rebuilt one keeps the original barrier.
     async fn retry_change(&self, name: &str) -> Result<()> {
-        let lock = self.named_team_lock(name)?;
+        let lock = self.named_team_lock(name).await?;
         let _fence = lock.write().await;
         // Team changes box keys for our per-user key: not while a revocation is unsettled
         // (and none starts until this change is posted).
@@ -254,14 +258,13 @@ impl Online {
 
     /// A named team by name: from the cache, or loaded fresh (`fresh`, before writing to it).
     async fn named_team(&self, name: &str, fresh: bool) -> Result<Arc<Team>> {
-        let name = teamops::check_team_name(name)?;
-        let id = root_team_id(&name, false);
+        let (name, id) = self.team_id_of(name).await?;
         if fresh {
             self.invalidate_team(&id);
             self.merkle.expire();
         }
         let t = self.team(&id).await?;
-        if t.implicit || !t.name.eq_ignore_ascii_case(&name) {
+        if t.implicit || t.name != name {
             return Err(Error::Team(format!("team {id} is not named {name:?}")));
         }
         Ok(t)
@@ -301,6 +304,8 @@ impl Online {
             name: t.name.clone(),
             description,
             my_role: role_str(t.role(&my_uv)),
+            subteams: t.subteams().into_iter().map(|(_, n)| n).collect(),
+            implicit_admin: t.implicit_admins().iter().any(|(uv, _, _)| *uv == my_uv),
             failed_change: self
                 .store
                 .read(|d| d.pending_links.get(&t.id).is_some_and(|p| p.failed)),
@@ -335,7 +340,7 @@ impl Online {
     async fn change_members(&self, name: &str, change: Change) -> Result<()> {
         // No send to this team boxes or posts (and no other change starts) while we load,
         // check, record and post our link.
-        let lock = self.named_team_lock(name)?;
+        let lock = self.named_team_lock(name).await?;
         let _fence = lock.write().await;
         // Team changes box keys for our per-user key: not while a revocation is unsettled
         // (and none starts until this change is posted).
@@ -471,15 +476,39 @@ impl Online {
     }
 
     /// The team's write lock, by name.
-    fn named_team_lock(&self, name: &str) -> Result<Arc<tokio::sync::RwLock<()>>> {
-        let name = teamops::check_team_name(name)?;
-        Ok(self.team_lock(&root_team_id(&name, false)))
+    async fn named_team_lock(&self, name: &str) -> Result<Arc<tokio::sync::RwLock<()>>> {
+        Ok(self.team_lock(&self.team_id_of(name).await?.1))
+    }
+
+    /// A named team's (normalized) name and id: a root team's id derives from its name, a
+    /// subteam's comes from the server, remembered for the session (the loaded team must carry
+    /// the name, see [`Self::named_team`]).
+    async fn team_id_of(&self, name: &str) -> Result<(String, String)> {
+        let parts = crate::team::parse_team_name(name.trim())?;
+        let name = parts.join(".");
+        if parts.len() == 1 {
+            let id = root_team_id(&name, false);
+            return Ok((name, id));
+        }
+        let known = self.subteam_ids.lock().unwrap().get(&name).cloned();
+        let id = match known {
+            Some(id) => id,
+            None => {
+                let id = crate::team::subteam_id_of(&self.api, &name).await?;
+                self.subteam_ids
+                    .lock()
+                    .unwrap()
+                    .insert(name.clone(), id.clone());
+                id
+            }
+        };
+        Ok((name, id))
     }
 
     /// Forget a change of ours that the chain proves did not apply (another link holds its
     /// seqno), so the team can be used again. An unresolved change cannot be dismissed.
     async fn dismiss_failed_change(&self, name: &str) -> Result<()> {
-        let lock = self.named_team_lock(name)?;
+        let lock = self.named_team_lock(name).await?;
         let _fence = lock.write().await;
         let t = self.named_team(name, true).await?;
         let id = t.id.clone();
@@ -547,13 +576,19 @@ impl Online {
     async fn leave_team(&self, name: &str) -> Result<()> {
         let me = self.me();
         let my_uv = format!("{}%{}", me.user.uid, me.user.subchain_start);
-        let lock = self.named_team_lock(name)?;
+        let lock = self.named_team_lock(name).await?;
         let _fence = lock.write().await;
         // Team changes box keys for our per-user key: not while a revocation is unsettled
         // (and none starts until this change is posted).
         let _keys = self.publish_fence().await?;
         let t = self.team_for_write(name).await?;
         let t = self.settle_pending(t).await?;
+        if t.role(&my_uv) == Role::None {
+            return Err(Error::Team(format!(
+                "you are not a member of {} (implicit admins cannot leave a subteam)",
+                t.name
+            )));
+        }
         // Admins and owners step down to writer first (`downgradeIfOwnerOrAdmin`).
         let t = if t.role(&my_uv) >= Role::Admin {
             self.change_members_locked(

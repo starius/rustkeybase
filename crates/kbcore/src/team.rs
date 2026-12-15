@@ -549,7 +549,9 @@ impl Team {
             k.iter_mut().zip(mask).for_each(|(a, b)| *a ^= b);
             chat_keys.insert(g, k);
         }
-        if !chat_keys.contains_key(&latest) {
+        // Implicit admins of a subteam get its seeds (to manage it) but no reader key masks
+        // (`checkReaderKeyMaskCoverage`): they cannot read its chats.
+        if !chat_keys.contains_key(&latest) && self.members.contains_key(&format!("{}%{}", me.uid, me.subchain_start)) {
             return Err(team_err(format!(
                 "no chat reader key mask for generation {latest}"
             )));
@@ -872,15 +874,17 @@ where
             check_happens_before(api, merkle, &team, &p).await?;
         }
         // A public team may have no secrets for us (Go's `addSecrets` condition); its chat uses
-        // the zero key anyway. A subteam's implicit admins are not members: no chat keys.
+        // the zero key anyway. A subteam's implicit admins get its seeds, not its chat keys.
         if read_subteam.is_none()
             && let Some((u, puks)) = me
-            && team
-                .members
-                .contains_key(&format!("{}%{}", u.uid, u.subchain_start))
-            && !(team.public && raw["box"].is_null())
         {
-            team.open_keys(&raw, u, puks)?;
+            let uv = format!("{}%{}", u.uid, u.subchain_start);
+            let implicit_admin = team.implicit_admins().iter().any(|(a, _, _)| *a == uv);
+            if (team.members.contains_key(&uv) || (implicit_admin && !raw["box"].is_null()))
+                && !(team.public && raw["box"].is_null())
+            {
+                team.open_keys(&raw, u, puks)?;
+            }
         }
         Ok(team)
     })

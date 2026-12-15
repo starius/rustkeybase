@@ -465,12 +465,15 @@ pub fn downgraded(t: &Team, c: &Change) -> Vec<String> {
 pub fn check_change(t: &Team, me: &User, c: &Change) -> Result<String> {
     let my_uv = format!("{}%{}", me.uid, me.subchain_start);
     let mine = t.role(&my_uv);
-    if mine < Role::Admin {
+    if admin_location(t, &my_uv).is_none() {
         return Err(team_err(format!(
             "only admins and owners can change {}'s members (you are {})",
             t.name,
             role_name(mine)
         )));
+    }
+    if t.is_subteam() && c.set.values().any(|r| *r == Role::Owner) {
+        return Err(team_err("subteams have no owners (make them admins)"));
     }
     if c.set.is_empty() {
         return Err(team_err("nothing to change"));
@@ -525,10 +528,34 @@ pub fn check_change(t: &Team, me: &User, c: &Change) -> Result<String> {
             .iter()
             .filter(|(uv, r)| **r == Role::Owner && !t.members.contains_key(*uv))
             .count();
-    if owners_left == 0 {
+    if owners_left == 0 && !t.is_subteam() {
         return Err(team_err("a team must keep at least one owner"));
     }
     Ok(my_uv)
+}
+
+/// Where our admin power over `t` comes from, for a link's `body.team.admin`: our own latest
+/// promotion to admin or owner in `t`, else (an implicit admin of a subteam) the latest in the
+/// nearest ancestor where we are an admin (`getAdminPermission`).
+pub fn admin_location(t: &Team, my_uv: &str) -> Option<(String, u64)> {
+    if let Some((s, r)) = t.last_role_change(my_uv)
+        && r >= Role::Admin
+    {
+        return Some((t.id.clone(), s));
+    }
+    t.implicit_admins()
+        .into_iter()
+        .find(|(uv, _, _)| uv == my_uv)
+        .map(|(_, a, at)| (a.id.clone(), at))
+}
+
+/// A subteam's implicit admins (admins and owners of its ancestors), who must get every new
+/// key generation (`rotateBoxes`: "rotate needs to be keyed for all admins above it").
+pub fn implicit_admin_uvs(t: &Team) -> Vec<String> {
+    t.implicit_admins()
+        .into_iter()
+        .map(|(uv, _, _)| uv)
+        .collect()
 }
 
 pub fn role_name(r: Role) -> &'static str {
@@ -554,10 +581,8 @@ pub fn build_change(
     p: &Prepared,
 ) -> Result<Built> {
     let my_uv = check_change(t, s.me, c)?;
-    let (admin_seqno, _) = t
-        .last_role_change(&my_uv)
-        .filter(|(_, r)| *r >= Role::Admin)
-        .ok_or_else(|| team_err("we are not an admin of this team"))?;
+    let (admin_team, admin_seqno) =
+        admin_location(t, &my_uv).ok_or_else(|| team_err("we are not an admin of this team"))?;
     let mut members = serde_json::Map::new();
     for role in [
         Role::Owner,
@@ -577,7 +602,7 @@ pub fn build_change(
         }
     }
     let mut section = json!({
-        "admin": {"seq_type": SEQTYPE_SEMIPRIVATE, "seqno": admin_seqno, "team_id": t.id},
+        "admin": {"seq_type": SEQTYPE_SEMIPRIVATE, "seqno": admin_seqno, "team_id": admin_team},
         "id": t.id,
         "members": members,
     });
@@ -616,7 +641,7 @@ pub fn build_change(
             .into_iter()
             .map(|(uv, k)| (uv.split('%').next().unwrap_or(&uv).to_string(), k))
             .collect();
-        for uv in &added {
+        for uv in added.iter().copied().chain(&implicit_admin_uvs(t)) {
             let (uid, k) = recipient(uv)?;
             recipients.insert(uid, k);
         }
@@ -935,6 +960,11 @@ pub async fn change(
                 .iter()
                 .filter(|(uv, r)| **r >= Role::Bot && c.set.get(*uv) != Some(&Role::None))
                 .map(|(uv, _)| uv.split('%').next().unwrap_or(uv).to_string()),
+        );
+        uids.extend(
+            implicit_admin_uvs(t)
+                .iter()
+                .map(|uv| uv.split('%').next().unwrap_or(uv).to_string()),
         );
     }
     let load = async || -> Result<HashMap<String, User>> {
@@ -1379,6 +1409,34 @@ mod tests {
         assert!(check_change(&t, &a.user, &set(Role::Admin)).is_err());
         assert!(check_change(&t, &a.user, &set(Role::Owner)).is_err());
         assert!(check_change(&t, &a.user, &set(Role::Writer)).is_ok());
+    }
+
+    /// In a subteam, an admin of the parent acts as an implicit admin (its `admin` location is
+    /// in the parent), and nobody can be made an owner.
+    #[test]
+    fn subteam_changes_by_implicit_admins() {
+        let a = fixture("alice", 10);
+        let b = fixture("bob", 20);
+        let (id, payload) = build_root_team(&signer(&a), &root(), "acme", 1_800_000_100).unwrap();
+        let mut served = Served {
+            chain: vec![],
+            posts: vec![],
+        };
+        served.push(&payload, &a.user);
+        let parent = std::sync::Arc::new(load(&served, &id, &a, &[&a, &b]));
+        let mut sub = Team::default();
+        sub.id = format!("{}25", "ab".repeat(15));
+        sub.parent_id = Some(parent.id.clone());
+        sub.ancestors = vec![parent.clone()];
+        assert_eq!(admin_location(&sub, &uv(&a)), Some((parent.id.clone(), 1)));
+        assert_eq!(implicit_admin_uvs(&sub), vec![uv(&a)]);
+        let set = |r: Role| Change {
+            set: [(uv(&b), r)].into(),
+        };
+        assert!(check_change(&sub, &a.user, &set(Role::Writer)).is_ok());
+        assert!(check_change(&sub, &a.user, &set(Role::Owner)).is_err());
+        // Not an admin of any ancestor.
+        assert!(check_change(&sub, &b.user, &set(Role::Writer)).is_err());
     }
 
     #[test]

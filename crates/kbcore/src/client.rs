@@ -783,6 +783,9 @@ struct Online {
     users: Cache<User>,
     teams: Cache<Arc<Team>>,
     convs: Mutex<HashMap<Vec<u8>, Conversation>>,
+    /// Subteam ids by name (`team/get lookup_only`; server data, checked against the loaded
+    /// team's computed name).
+    subteam_ids: Mutex<HashMap<String, String>>,
     /// Team ids of KBFS TLFs (`team/id`; server data, checked against the loaded team's chain).
     tlf_teams: Mutex<HashMap<Vec<u8>, String>>,
     /// Per conversation: hashes claimed by the messages verified so far (prev/replay checks
@@ -2293,6 +2296,7 @@ async fn open_session(
         teams: Cache::new(),
         convs: Default::default(),
         tlf_teams: Default::default(),
+        subteam_ids: Default::default(),
         team_locks: Default::default(),
         bot_commands: Default::default(),
         teambot_keys: Default::default(),

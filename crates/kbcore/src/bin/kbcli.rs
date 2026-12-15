@@ -586,6 +586,12 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
             for m in &t.members {
                 println!("  {:<16} {}", m.username, m.role);
             }
+            if t.implicit_admin {
+                println!("you are an implicit admin (an admin of a parent team)");
+            }
+            for sub in &t.subteams {
+                println!("subteam: {sub}");
+            }
         }
         "team-create" => {
             let s = c
