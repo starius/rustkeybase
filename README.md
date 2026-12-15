@@ -82,8 +82,8 @@ What is verified:
   links with this device's key as Go does. Removing a member rotates the team key in the same
   link, boxed only for the remaining members' fresh, Merkle-anchored per-user keys; the new chain
   is replayed by our own verifier before it is used. When someone leaves, the server asks the
-  remaining admins' clients to rotate the key; we do not do that rotation ourselves yet (the
-  official clients do).
+  remaining admins' clients to rotate the key (CLKR); as an admin we do that rotation, as the
+  official clients do.
 - Messages: signencrypt signature by the sender's device key, valid at the message time (Go's revocation cutoff). Header/body hash checks, conversation binding, prev/replay checks, and author-only edits.
 - Bots: bot members get the bot label; bot commands are read from the bots' advertisement conversations named by the chat server (`getBotInfo`), and each advertisement must be signed by the bot the server named. Messages for a restricted bot (one the team's signed `bot_settings` say should hear them: its commands, mentions or triggers) are encrypted with the teambot key derived from the team key, as Go does; when needed this device publishes the bot's key for the current generation, signed with the team's signing key and boxed for the bot's per-user key. Restricted-bot settings and roles come from the verified team chain.
 - Search in a conversation runs over decrypted, verified messages in memory, paging back through history; nothing is indexed on disk.
