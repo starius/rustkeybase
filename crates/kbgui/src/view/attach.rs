@@ -12,7 +12,7 @@ use crate::backend::*;
 use crate::style::{self, Btn, Icon, icon};
 
 /// Inline image previews fit in this box (the official client uses up to 320 px).
-const MAX_PREVIEW: f32 = 320.0;
+pub(crate) const MAX_PREVIEW: f32 = 320.0;
 
 /// "1.5 MB" like the official client's humanize-style sizes.
 pub fn human_size(n: u64) -> String {
@@ -31,7 +31,7 @@ pub fn human_size(n: u64) -> String {
 }
 
 /// Fit `(w, h)` into the preview box, never upscaling.
-fn fit(w: u32, h: u32) -> (f32, f32) {
+pub(crate) fn fit(w: u32, h: u32) -> (f32, f32) {
     let (w, h) = (w.max(1) as f32, h.max(1) as f32);
     let s = (MAX_PREVIEW / w).min(MAX_PREVIEW / h).min(1.0);
     (w * s, h * s)

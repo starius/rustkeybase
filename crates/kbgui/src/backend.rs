@@ -210,6 +210,38 @@ pub struct ChatMessage {
     pub bot: Option<String>,
 }
 
+pub use kbcore::search::Query;
+
+/// One page of a history search.
+#[derive(Debug, Clone)]
+pub struct SearchPage {
+    /// The page's matching messages, oldest first.
+    pub hits: Vec<ChatMessage>,
+    /// Messages scanned in this page.
+    pub scanned: usize,
+    /// Time of the page's oldest message.
+    pub oldest: Option<Timestamp>,
+    /// Where the next page starts (`None`: the beginning was reached).
+    pub next: Option<MsgId>,
+}
+
+pub type SearchStream = Pin<Box<dyn Stream<Item = Result<SearchPage, BackendError>> + Send>>;
+
+/// The search's matching on shown messages: a text, or an attachment's caption or filename.
+/// Exploding messages are never results (their text must not outlive them in a result list).
+pub fn search_matches(q: &Query, m: &ChatMessage) -> bool {
+    if m.explode.is_some() {
+        return false;
+    }
+    let text = match &m.body {
+        Body::Text(t) => t.as_str(),
+        Body::Attachment(a) if a.title.is_empty() => a.filename.as_str(),
+        Body::Attachment(a) => a.title.as_str(),
+        _ => return false,
+    };
+    q.matches_text(&m.sender, m.ts, text)
+}
+
 /// A bot command advertised into a conversation (suggested after `!`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotCommand {
@@ -521,6 +553,19 @@ pub trait Backend: Send + Sync + 'static {
     /// Messages older than `before` (a message id or a cursor returned here), oldest first,
     /// and the cursor of the next page (`None`: the beginning was reached).
     fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)>;
+    /// Messages newer than `after`, oldest first, and the cursor of the next newer page
+    /// (`None`: the newest message was reached).
+    fn newer(&self, conv: ConvId, after: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)>;
+    /// The messages around message `id`, oldest first, with the cursors for `older` (`None`:
+    /// the beginning) and `newer` (`None`: this reaches the newest message). It replaces what the
+    /// backend holds of the conversation.
+    fn around(&self, conv: ConvId, id: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>, Option<MsgId>)>;
+    /// Keep in memory only the messages with ids in `keep` (inclusive; `None`: forget the
+    /// conversation's history). Pages load them again.
+    fn trim(&self, conv: ConvId, keep: Option<(MsgId, MsgId)>) -> BoxFuture<()>;
+    /// Search `conv`'s history back from `before` (`None`: from the newest message), a page at
+    /// a time; the stream ends at the beginning. Dropping it stops the search at once.
+    fn search(&self, conv: ConvId, query: Query, before: Option<MsgId>) -> SearchStream;
     /// Send `text` (a reply if `reply_to`); calling again with the same
     /// `outbox_id` is a retry and must not produce a second message.
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage>;

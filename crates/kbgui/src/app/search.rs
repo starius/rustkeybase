@@ -1,14 +1,14 @@
 //! Search in the open conversation (Ctrl+F, the official thread search).
 //!
 //! The official client searches its local message index; we keep no messages on disk, so a
-//! search scans the verified messages loaded in memory and then pages back through the
-//! conversation's history (the thread's own older pages, verified like any other) until it has
-//! [`MAX_HITS`] hits or reaches the beginning. It can be stopped at any time. Hits are newest
-//! first; selecting one scrolls the thread to it.
+//! search looks at the messages the open thread holds and then scans the conversation's history
+//! back, a page at a time (each verified like any other), apart from the thread: the scanned
+//! pages are not kept, only the hits (newest first, [`MAX_HITS`] at a time). Stopping drops the
+//! page in flight at once; a stopped (or capped) search can be continued from where it stopped.
+//! Selecting a hit scrolls the thread to it, loading the history around it if needed.
 
-use iced::Rectangle;
-use iced::advanced::widget::{Id, Operation, operation::Outcome};
-use iced::widget::operation;
+use std::collections::HashSet;
+
 use kbcore::search::Query;
 
 use super::*;
@@ -16,20 +16,22 @@ use super::*;
 pub const SEARCH_ID: &str = "thread-search";
 /// The scrollable list of hits.
 pub const RESULTS_ID: &str = "thread-search-results";
-/// Stop paging back once there are this many hits.
+/// A search pauses after this many (more) hits; it can be continued.
 pub const MAX_HITS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchStatus {
     /// Nothing searched yet (or the query was edited since).
     Idle,
-    /// Paging back through history.
+    /// Scanning back through history.
     Running,
-    /// Searched everything loaded, back to the beginning or up to [`MAX_HITS`].
+    /// The beginning (or the `after:` date) was reached.
     Done,
-    /// Stopped by the user before the beginning was reached.
+    /// Paused after [`MAX_HITS`] more hits.
+    Limit,
+    /// Stopped by the user.
     Stopped,
-    /// Loading an older page failed.
+    /// Loading a page failed.
     Failed(String),
 }
 
@@ -42,24 +44,63 @@ pub struct Search {
     pub query: Option<Query>,
     /// The input `query` came from (Enter on the same text moves to the next hit).
     submitted: String,
-    /// Matching message ids, newest first.
-    pub hits: Vec<MsgId>,
+    /// Matching messages, newest first (copies: the thread need not hold them).
+    pub hits: Vec<ChatMessage>,
+    hit_ids: HashSet<MsgId>,
     pub selected: Option<usize>,
     pub status: SearchStatus,
     /// Messages scanned and the oldest time reached (progress).
     pub scanned: usize,
     pub oldest: Option<Timestamp>,
+    /// Where the scan goes on (`None`: from the newest message).
+    resume: Option<MsgId>,
+    /// Hits when the scan was (re)started, for pausing after [`MAX_HITS`] more.
+    hits_at_start: usize,
+    /// The running scan: dropping it stops it at once.
+    run: Option<iced::task::Handle>,
+    /// Scan generation: pages of an earlier scan are dropped.
+    scan: u64,
+    /// When the scan was (re)started (for the timing log).
+    started: Option<std::time::Instant>,
 }
 
 impl Search {
     /// Lowercase text to highlight in hit `id`, if it is a hit.
     pub fn highlight(&self, id: MsgId) -> Option<&str> {
         let q = self.query.as_ref()?;
-        self.hits.contains(&id).then_some(q.text.as_str())
+        self.hit_ids.contains(&id).then_some(q.text.as_str())
+    }
+
+    /// The text the current query came from.
+    pub fn submitted(&self) -> &str {
+        &self.submitted
     }
 
     pub fn selected_id(&self) -> Option<MsgId> {
-        self.selected.and_then(|i| self.hits.get(i)).copied()
+        self.selected.and_then(|i| self.hits.get(i)).map(|m| m.id)
+    }
+
+    /// A stopped, paused or failed search can go on from where it stopped.
+    pub fn can_continue(&self) -> bool {
+        matches!(self.status, SearchStatus::Stopped | SearchStatus::Limit | SearchStatus::Failed(_))
+    }
+
+    fn add_hit(&mut self, m: ChatMessage) {
+        if self.hit_ids.insert(m.id) {
+            let at = self.hits.partition_point(|h| h.id > m.id);
+            self.hits.insert(at, m);
+        }
+    }
+
+    fn log(&self, what: &str) {
+        let ms = self.started.map_or(0, |t| t.elapsed().as_millis());
+        kbcore::log_debug!("thread search {what}: {} messages scanned, {} hits, {ms} ms", self.scanned, self.hits.len());
+    }
+
+    /// Stop the scan (the page in flight is dropped).
+    fn halt(&mut self) {
+        self.run = None;
+        self.scan += 1;
     }
 }
 
@@ -71,18 +112,13 @@ pub enum SearchMsg {
     Input(String),
     /// Enter / the Search button: search, or (same text) move to the next older hit.
     Submit,
-    /// Stop paging back.
+    /// Stop scanning.
     Stop,
+    /// Go on with a stopped or paused search.
+    Continue,
     Select(usize),
     /// The next older (`true`) or newer hit, wrapping around.
     Step(bool),
-    /// Where the selected message is: (message, viewport, content) bounds.
-    Located(MsgId, Rectangle, Rectangle, Rectangle),
-}
-
-/// The widget id of a message row (for scrolling to it).
-pub fn msg_widget_id(id: MsgId) -> Id {
-    Id::from(format!("msg-{id}"))
 }
 
 impl App {
@@ -102,10 +138,16 @@ impl App {
                     query: None,
                     submitted: String::new(),
                     hits: vec![],
+                    hit_ids: HashSet::new(),
                     selected: None,
                     status: SearchStatus::Idle,
                     scanned: 0,
                     oldest: None,
+                    resume: None,
+                    hits_at_start: 0,
+                    run: None,
+                    scan: 0,
+                    started: None,
                 });
                 return operation::focus(SEARCH_ID);
             }
@@ -129,20 +171,25 @@ impl App {
                 if q.is_empty() {
                     return Task::none();
                 }
+                s.halt();
                 s.submitted = s.input.trim().to_string();
                 s.query = Some(q);
                 s.hits.clear();
+                s.hit_ids.clear();
                 s.selected = None;
-                s.status = SearchStatus::Running;
-                return self.search_scan();
+                (s.scanned, s.oldest, s.resume) = (0, None, None);
+                return self.search_start();
             }
             SearchMsg::Stop => {
-                if let Some(s) = self
-                    .search
-                    .as_mut()
-                    .filter(|s| s.status == SearchStatus::Running)
-                {
+                if let Some(s) = self.search.as_mut().filter(|s| s.status == SearchStatus::Running) {
+                    s.halt();
                     s.status = SearchStatus::Stopped;
+                    s.log("stopped");
+                }
+            }
+            SearchMsg::Continue => {
+                if self.search.as_ref().is_some_and(Search::can_continue) {
+                    return self.search_scan();
                 }
             }
             SearchMsg::Select(i) => return self.search_select(i),
@@ -161,21 +208,6 @@ impl App {
                 };
                 return self.search_select(i);
             }
-            SearchMsg::Located(id, msg, view, content) => {
-                if self.search.as_ref().and_then(Search::selected_id) != Some(id) {
-                    return Task::none();
-                }
-                // Bottom-anchored: the offset is the distance from the bottom. Center the
-                // message in the viewport.
-                let top = (msg.y - content.y) + msg.height / 2.0 - view.height / 2.0;
-                let max = (content.height - view.height).max(0.0);
-                let from_bottom = (content.height - view.height - top).clamp(0.0, max);
-                let to = scrollable::AbsoluteOffset {
-                    x: None,
-                    y: Some(from_bottom),
-                };
-                return operation::scroll_to(THREAD_ID, to);
-            }
         }
         Task::none()
     }
@@ -184,138 +216,117 @@ impl App {
         let Some(s) = &mut self.search else {
             return Task::none();
         };
-        let Some(&id) = s.hits.get(i) else {
+        let Some(id) = s.hits.get(i).map(|m| m.id) else {
             return Task::none();
         };
         s.selected = Some(i);
         // Keep the chosen row of the hit list in view.
         let y = if s.hits.len() > 1 { i as f32 / (s.hits.len() - 1) as f32 } else { 0.0 };
         let follow = operation::snap_to(RESULTS_ID, scrollable::RelativeOffset { x: None, y: Some(y) });
-        Task::batch([locate(id), follow])
+        let conv = s.conv.clone();
+        Task::batch([self.jump_to(conv, id, None), follow])
     }
 
-    /// Rescan the loaded thread for the running search; page back if more hits may exist.
-    fn search_scan(&mut self) -> Task<Msg> {
+    /// A new search: the messages the thread holds first (when it holds the newest ones), then
+    /// the history before them.
+    fn search_start(&mut self) -> Task<Msg> {
         let Some(s) = &mut self.search else {
             return Task::none();
         };
         let (Some(q), Some(t)) = (&s.query, self.threads.get(&s.conv)) else {
             return Task::none();
         };
-        let msgs = t.msgs.data.as_deref().unwrap_or_default();
-        let before = s.selected_id();
-        s.hits = msgs
-            .iter()
-            .rev()
-            .filter(|m| matches(q, m))
-            .map(|m| m.id)
-            .collect();
-        s.scanned = msgs.len();
-        s.oldest = msgs.first().map(|m| m.ts);
-        s.selected = before.and_then(|b| s.hits.iter().position(|h| *h == b));
-        let first_hit = s.selected.is_none() && !s.hits.is_empty();
-        if s.status == SearchStatus::Running {
+        let held = t.msgs.data.as_deref().filter(|_| !t.newer && !t.msgs.loading());
+        if let Some(msgs) = held {
+            for m in msgs.iter().rev().filter(|m| search_matches(q, m)) {
+                if s.hit_ids.insert(m.id) {
+                    s.hits.push(m.clone());
+                }
+            }
+            s.scanned = msgs.len();
+            s.oldest = msgs.first().map(|m| m.ts);
+            s.resume = t.cursor.or(msgs.first().map(|m| m.id));
             let reached = s.oldest.is_some_and(|o| !q.reaches(o));
-            if s.hits.len() >= MAX_HITS || !t.more || reached {
+            if !t.more || reached {
                 s.status = SearchStatus::Done;
+                return self.search_first();
             }
         }
-        let running = s.status == SearchStatus::Running;
-        let conv = s.conv.clone();
-        // The first hit is selected as soon as there is one (as the official client does).
-        let jump = if first_hit {
-            self.search_select(0)
-        } else {
-            Task::none()
-        };
-        let more = if running {
-            self.load_older(conv)
-        } else {
-            Task::none()
-        };
-        Task::batch([jump, more])
+        let scan = self.search_scan();
+        Task::batch([self.search_first(), scan])
     }
 
-    /// The thread of `conv` changed (an older page or a reload): continue a running search.
-    pub(crate) fn search_thread_changed(&mut self, conv: &ConvId) -> Task<Msg> {
+    /// The first hit is selected as soon as there is one (as the official client does).
+    fn search_first(&mut self) -> Task<Msg> {
+        match &self.search {
+            Some(s) if s.selected.is_none() && !s.hits.is_empty() => self.search_select(0),
+            _ => Task::none(),
+        }
+    }
+
+    /// Scan history back from where the search stands.
+    fn search_scan(&mut self) -> Task<Msg> {
+        let Some(sess) = &self.session else { return Task::none() };
+        let g = sess.generation;
         let Some(s) = &mut self.search else {
             return Task::none();
         };
-        if &s.conv != conv || s.query.is_none() {
-            return Task::none();
-        }
-        if let Some(e) = self.threads.get(conv).and_then(|t| t.older_error.clone())
-            && s.status == SearchStatus::Running
-        {
-            s.status = SearchStatus::Failed(e);
-            return Task::none();
-        }
-        self.search_scan()
+        let Some(q) = s.query.clone() else { return Task::none() };
+        s.halt();
+        s.status = SearchStatus::Running;
+        s.hits_at_start = s.hits.len();
+        s.started = Some(std::time::Instant::now());
+        let scan = s.scan;
+        let stream = self.backend.search(s.conv.clone(), q, s.resume);
+        let pages = stream
+            .map(move |p| Msg::Data(g, Box::new(Data::Search(scan, Some(p)))))
+            .chain(iced::futures::stream::once(async move { Msg::Data(g, Box::new(Data::Search(scan, None))) }));
+        let (task, handle) = Task::stream(pages).abortable();
+        s.run = Some(handle.abort_on_drop());
+        task
     }
-}
 
-/// The search's matching on GUI messages (a text, or an attachment's caption or filename).
-fn matches(q: &Query, m: &ChatMessage) -> bool {
-    // Exploding messages are never results (their text must not outlive them in the list).
-    if m.explode.is_some() {
-        return false;
-    }
-    let text = match &m.body {
-        Body::Text(t) => t.as_str(),
-        Body::Attachment(a) if a.title.is_empty() => a.filename.as_str(),
-        Body::Attachment(a) => a.title.as_str(),
-        _ => return false,
-    };
-    q.matches_text(&m.sender, m.ts, text)
-}
-
-/// Find message `id`'s row in the thread and report where it is.
-fn locate(id: MsgId) -> Task<Msg> {
-    struct Locate {
-        target: Id,
-        scroll: Id,
-        msg: Option<Rectangle>,
-        view: Option<(Rectangle, Rectangle)>,
-    }
-    impl Operation<(Rectangle, Rectangle, Rectangle)> for Locate {
-        fn traverse(
-            &mut self,
-            operate: &mut dyn FnMut(&mut dyn Operation<(Rectangle, Rectangle, Rectangle)>),
-        ) {
-            operate(self);
-        }
-        fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
-            if id == Some(&self.target) {
-                self.msg = Some(bounds);
+    /// A scanned page (of scan generation `scan`), or the end of the scan (`None`).
+    pub(super) fn search_page(&mut self, scan: u64, page: Option<Result<SearchPage, BackendError>>) -> Task<Msg> {
+        let Some(s) = self.search.as_mut().filter(|s| s.scan == scan && s.status == SearchStatus::Running) else {
+            return Task::none();
+        };
+        let Some(q) = s.query.clone() else { return Task::none() };
+        match page {
+            None => {
+                s.run = None;
+                s.status = SearchStatus::Done;
+                s.log("done");
+            }
+            Some(Err(e)) => {
+                s.halt();
+                s.status = SearchStatus::Failed(e.0);
+            }
+            Some(Ok(p)) => {
+                s.scanned += p.scanned;
+                if let Some(o) = p.oldest {
+                    s.oldest = Some(s.oldest.map_or(o, |x| x.min(o)));
+                }
+                // The scan comes back from the server: the thread's own state of a message
+                // wins (it follows pushes).
+                for m in p.hits {
+                    s.add_hit(m);
+                }
+                s.resume = p.next;
+                let reached = s.oldest.is_some_and(|o| !q.reaches(o));
+                if p.next.is_none() || reached {
+                    s.halt();
+                    s.status = SearchStatus::Done;
+                    s.log("done");
+                } else if s.hits.len() >= s.hits_at_start + MAX_HITS {
+                    s.halt();
+                    s.status = SearchStatus::Limit;
+                    s.log("paused");
+                }
             }
         }
-        fn scrollable(
-            &mut self,
-            id: Option<&Id>,
-            bounds: Rectangle,
-            content: Rectangle,
-            _translation: iced::Vector,
-            _state: &mut dyn iced::advanced::widget::operation::Scrollable,
-        ) {
-            if id == Some(&self.scroll) {
-                self.view = Some((bounds, content));
-            }
-        }
-        fn finish(&self) -> Outcome<(Rectangle, Rectangle, Rectangle)> {
-            match (self.msg, self.view) {
-                (Some(m), Some((v, c))) => Outcome::Some((m, v, c)),
-                _ => Outcome::None,
-            }
-        }
+        self.search_first()
     }
-    let op = Locate {
-        target: msg_widget_id(id),
-        scroll: Id::new(THREAD_ID),
-        msg: None,
-        view: None,
-    };
-    iced::advanced::widget::operate(op)
-        .map(move |(m, v, c)| Msg::Search(SearchMsg::Located(id, m, v, c)))
 }
 
 #[cfg(test)]
@@ -341,7 +352,7 @@ mod tests {
 
     fn app_with_thread(more: bool) -> (App, ConvId) {
         let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
-        a.me = "me".into();
+        let _ = a.enter_main(Account { username: "me".into() });
         let conv = ConvId("c".into());
         let mut t = Thread::default();
         t.msgs.data = Some(vec![
@@ -356,33 +367,41 @@ mod tests {
         (a, conv)
     }
 
+    fn ids(a: &App) -> Vec<MsgId> {
+        a.search.as_ref().unwrap().hits.iter().map(|m| m.id).collect()
+    }
+
+    fn page(a: &mut App, hits: Vec<ChatMessage>, scanned: usize, next: Option<MsgId>) {
+        let scan = a.search.as_ref().unwrap().scan;
+        let oldest = hits.first().map(|m| m.ts);
+        let p = SearchPage { hits, scanned, oldest, next };
+        let _ = a.on_data(Data::Search(scan, Some(Ok(p))));
+    }
+
     #[test]
-    fn searches_loaded_messages_then_pages_back_until_done() {
+    fn searches_held_messages_then_history_apart_from_the_thread() {
         let (mut a, conv) = app_with_thread(true);
         let _ = a.search_update(SearchMsg::Toggle);
         let _ = a.search_update(SearchMsg::Input("HELLO".into()));
         let _ = a.search_update(SearchMsg::Submit);
         let s = a.search.as_ref().unwrap();
-        assert_eq!(s.hits, vec![7, 5]);
+        assert_eq!(ids(&a), [7, 5]);
         assert_eq!(s.selected, Some(0));
-        // Older history may hold more: still running (an older page is requested by the
-        // thread pager when there is a session).
+        assert_eq!(s.resume, Some(5));
+        // Older history may hold more: the scan runs.
         assert_eq!(s.status, SearchStatus::Running);
-        // An older page arrives with another hit and the beginning.
-        let t = a.threads.get_mut(&conv).unwrap();
-        t.msgs
-            .data
-            .as_mut()
-            .unwrap()
-            .insert(0, msg(2, "hello from the start"));
-        t.more = false;
-        let _ = a.search_thread_changed(&conv);
+        // A scanned page with another hit; the next one is the beginning.
+        page(&mut a, vec![msg(2, "hello from the start")], 100, Some(1));
+        assert_eq!(ids(&a), [7, 5, 2]);
+        assert_eq!(a.search.as_ref().unwrap().scanned, 103);
+        let _ = a.on_data(Data::Search(a.search.as_ref().unwrap().scan, None));
         let s = a.search.as_ref().unwrap();
-        assert_eq!(s.hits, vec![7, 5, 2]);
         assert_eq!(s.status, SearchStatus::Done);
         assert_eq!(s.selected, Some(0));
-        assert_eq!(s.highlight(5), Some("hello"));
+        assert_eq!(s.highlight(2), Some("hello"));
         assert_eq!(s.highlight(6), None);
+        // The thread holds only what it held.
+        assert_eq!(a.threads[&conv].msgs.data.as_ref().unwrap().len(), 3);
         // Enter on the same text moves to older hits, wrapping around; Step(false) goes back.
         let _ = a.search_update(SearchMsg::Submit);
         assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(5));
@@ -391,29 +410,47 @@ mod tests {
         assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(7));
         let _ = a.search_update(SearchMsg::Step(false));
         assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(2));
+        // Without older history, what is held is all.
+        let (mut a, _) = app_with_thread(false);
+        let _ = a.search_update(SearchMsg::Toggle);
+        let _ = a.search_update(SearchMsg::Input("hello".into()));
+        let _ = a.search_update(SearchMsg::Submit);
+        assert_eq!(a.search.as_ref().unwrap().status, SearchStatus::Done);
     }
 
     #[test]
-    fn stop_and_failures_end_paging() {
-        let (mut a, conv) = app_with_thread(true);
+    fn stop_drops_the_page_in_flight_and_continue_goes_on() {
+        let (mut a, _) = app_with_thread(true);
         let _ = a.search_update(SearchMsg::Toggle);
         let _ = a.search_update(SearchMsg::Input("from:alice".into()));
         let _ = a.search_update(SearchMsg::Submit);
-        assert_eq!(a.search.as_ref().unwrap().hits.len(), 3);
+        assert_eq!(ids(&a).len(), 3);
+        let stale = a.search.as_ref().unwrap().scan;
         let _ = a.search_update(SearchMsg::Stop);
-        assert_eq!(a.search.as_ref().unwrap().status, SearchStatus::Stopped);
-        // A page that still arrives is scanned, but paging does not go on.
-        let _ = a.search_thread_changed(&conv);
-        assert_eq!(a.search.as_ref().unwrap().status, SearchStatus::Stopped);
-        // A new search that fails to page back reports it.
-        let _ = a.search_update(SearchMsg::Input("again".into()));
-        let _ = a.search_update(SearchMsg::Submit);
-        a.threads.get_mut(&conv).unwrap().older_error = Some("offline".into());
-        let _ = a.search_thread_changed(&conv);
-        assert_eq!(
-            a.search.as_ref().unwrap().status,
-            SearchStatus::Failed("offline".into())
-        );
+        let s = a.search.as_ref().unwrap();
+        assert_eq!(s.status, SearchStatus::Stopped);
+        assert!(s.run.is_none() && s.can_continue());
+        // A page of the stopped scan that still arrives is dropped.
+        let p = SearchPage { hits: vec![msg(3, "x")], scanned: 100, oldest: None, next: Some(2) };
+        let _ = a.on_data(Data::Search(stale, Some(Ok(p))));
+        assert_eq!(ids(&a).len(), 3);
+        // Continue: from where it stopped.
+        let _ = a.search_update(SearchMsg::Continue);
+        let s = a.search.as_ref().unwrap();
+        assert_eq!((s.status.clone(), s.resume), (SearchStatus::Running, Some(5)));
+        page(&mut a, vec![msg(3, "x")], 100, Some(2));
+        assert_eq!(ids(&a), [7, 6, 5, 3]);
+        // A failure ends the scan; it can be continued.
+        let scan = a.search.as_ref().unwrap().scan;
+        let _ = a.on_data(Data::Search(scan, Some(Err(BackendError("offline".into())))));
+        let s = a.search.as_ref().unwrap();
+        assert_eq!(s.status, SearchStatus::Failed("offline".into()));
+        assert!(s.can_continue());
+        // Many hits pause the scan.
+        let _ = a.search_update(SearchMsg::Continue);
+        let many: Vec<ChatMessage> = (1000..1000 + MAX_HITS as u64).map(|i| msg(i, "x")).collect();
+        page(&mut a, many, 300, Some(1));
+        assert_eq!(a.search.as_ref().unwrap().status, SearchStatus::Limit);
         // Toggle closes it.
         let _ = a.search_update(SearchMsg::Toggle);
         assert!(a.search.is_none());

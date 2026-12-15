@@ -297,6 +297,50 @@ impl Backend for RealBackend {
         })
     }
 
+    fn newer(&self, conv: ConvId, after: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {
+        self.with(move |c| async move {
+            let (v, next) = c.newer(&conv.0, after).await?;
+            Ok((messages(v), next))
+        })
+    }
+
+    fn around(&self, conv: ConvId, id: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>, Option<MsgId>)> {
+        self.with(move |c| async move {
+            let (v, older, newer) = c.around(&conv.0, id).await?;
+            Ok((messages(v), older, newer))
+        })
+    }
+
+    fn trim(&self, conv: ConvId, keep: Option<(MsgId, MsgId)>) -> BoxFuture<()> {
+        self.with(move |c| async move { c.trim(&conv.0, keep.map(|(a, b)| a..=b)).await })
+    }
+
+    fn search(&self, conv: ConvId, query: Query, before: Option<MsgId>) -> SearchStream {
+        let client = self.client.clone();
+        let start = client.map_err(BackendError).and_then(|c| {
+            let scan = c.scan(&conv.0, before).map_err(|e| backend_err(std::panic::Location::caller(), e))?;
+            Ok((c, scan))
+        });
+        Box::pin(stream::unfold(Some(start), move |st| {
+            let query = query.clone();
+            async move {
+                let (c, mut scan) = match st? {
+                    Ok(x) => x,
+                    Err(e) => return Some((Err(e), None)),
+                };
+                match c.scan_page(&mut scan).await {
+                    Ok(None) => None,
+                    Ok(Some(p)) => {
+                        let hits = p.messages.into_iter().filter(|m| query.matches(m)).collect();
+                        let page = SearchPage { hits: messages(hits), scanned: p.raw, oldest: p.oldest, next: p.next };
+                        Some((Ok(page), Some(Ok((c, scan)))))
+                    }
+                    Err(e) => Some((Err(backend_err(std::panic::Location::caller(), e)), None)),
+                }
+            }
+        }))
+    }
+
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
         self.with(move |c| async move { Ok(message(c.send(&conv.0, outbox_id.0, &text, reply_to).await?)) })
     }

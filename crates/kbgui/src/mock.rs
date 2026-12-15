@@ -133,8 +133,9 @@ impl State {
     }
 }
 
-/// Messages shown per page in the mock.
-const PAGE: usize = 30;
+/// Messages of the newest page, and of older/newer pages, as the real backend.
+const FIRST_PAGE: usize = 50;
+const PAGE: usize = 100;
 
 #[derive(Clone)]
 pub struct MockBackend {
@@ -469,7 +470,7 @@ impl Backend for MockBackend {
             tokio::time::sleep(latency()).await;
             let st = st.lock().unwrap();
             let c = st.convs.get(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
-            let start = c.msgs.len().saturating_sub(PAGE);
+            let start = c.msgs.len().saturating_sub(FIRST_PAGE);
             let page = c.msgs[start..].to_vec();
             let cursor = page.first().map(|m| m.id).filter(|_| start > 0);
             Ok((page, cursor))
@@ -485,6 +486,63 @@ impl Backend for MockBackend {
             let next = page.first().map(|m| m.id).filter(|_| start > 0);
             Ok((page, next))
         })
+    }
+
+    fn newer(&self, conv: ConvId, after: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {
+        self.call(move |st| {
+            let c = st.convs.get(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
+            let start = c.msgs.partition_point(|m| m.id <= after);
+            let end = (start + PAGE).min(c.msgs.len());
+            let page = c.msgs[start..end].to_vec();
+            let next = page.last().map(|m| m.id).filter(|_| end < c.msgs.len());
+            Ok((page, next))
+        })
+    }
+
+    fn around(&self, conv: ConvId, id: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>, Option<MsgId>)> {
+        self.call(move |st| {
+            let c = st.convs.get(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
+            let at = c.msgs.partition_point(|m| m.id < id);
+            let start = at.saturating_sub(PAGE / 2);
+            let end = (start + PAGE).min(c.msgs.len());
+            let page = c.msgs[start..end].to_vec();
+            let older = page.first().map(|m| m.id).filter(|_| start > 0);
+            let newer = page.last().map(|m| m.id).filter(|_| end < c.msgs.len());
+            Ok((page, older, newer))
+        })
+    }
+
+    fn trim(&self, _conv: ConvId, _keep: Option<(MsgId, MsgId)>) -> BoxFuture<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn search(&self, conv: ConvId, query: Query, before: Option<MsgId>) -> SearchStream {
+        let st = self.st.clone();
+        Box::pin(stream::unfold(Some(before), move |cursor| {
+            let (st, conv, query) = (st.clone(), conv.clone(), query.clone());
+            async move {
+                let cursor = cursor?;
+                tokio::time::sleep(latency()).await;
+                let st = st.lock().unwrap();
+                let Some(c) = st.convs.get(&conv.0) else {
+                    return Some((Err(BackendError("unknown conversation".into())), None));
+                };
+                let end = cursor.map_or(c.msgs.len(), |b| c.msgs.partition_point(|m| m.id < b));
+                let start = end.saturating_sub(PAGE);
+                let page = &c.msgs[start..end];
+                if page.is_empty() {
+                    return None;
+                }
+                let next = page.first().map(|m| m.id).filter(|_| start > 0);
+                let out = SearchPage {
+                    hits: page.iter().filter(|m| search_matches(&query, m)).cloned().collect(),
+                    scanned: page.len(),
+                    oldest: page.first().map(|m| m.ts),
+                    next,
+                };
+                Some((Ok(out), next.map(Some)))
+            }
+        }))
     }
 
     fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>> {

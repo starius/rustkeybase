@@ -1,8 +1,6 @@
 //! The thread search bar and its results (official chat/conversation/search.tsx), and the
 //! composer's command suggestions (official chat/conversation/input-area/suggestors/commands).
 
-use std::collections::HashMap;
-
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, button, column, container, row, scrollable, text_input};
 use iced::{Alignment, Fill, Padding};
@@ -50,8 +48,12 @@ impl App {
                 .into()
         };
         let running = s.status == SearchStatus::Running;
+        // The same text again: go on where the search stopped.
+        let same = s.input.trim() == s.submitted() && s.query.is_some();
         let (label, msg, kind) = if running {
             ("Cancel", Msg::Search(SearchMsg::Stop), Btn::Secondary)
+        } else if same && s.can_continue() {
+            ("Continue", Msg::Search(SearchMsg::Continue), Btn::Primary)
         } else {
             ("Search", Msg::Search(SearchMsg::Submit), Btn::Primary)
         };
@@ -85,18 +87,18 @@ impl App {
                 )
                 .into(),
             ),
-            SearchStatus::Done if thread.is_some_and(|t| !t.more) => Some(
+            SearchStatus::Done => Some(
                 t(
-                    format!("Searched all {} messages.", s.scanned),
+                    format!("Searched {} messages{back_to}.", s.scanned),
                     12.0,
                     style::REGULAR,
                     p.black_35,
                 )
                 .into(),
             ),
-            SearchStatus::Done => Some(
+            SearchStatus::Limit => Some(
                 t(
-                    format!("Showing the newest {n} results{back_to}."),
+                    format!("{n} results in {} messages{back_to}. Continue to search further back.", s.scanned),
                     12.0,
                     style::REGULAR,
                     p.black_35,
@@ -105,7 +107,7 @@ impl App {
             ),
             SearchStatus::Stopped => Some(
                 t(
-                    format!("Stopped after {} messages{back_to}.", s.scanned),
+                    format!("Stopped after {} messages{back_to}. Continue to search further back.", s.scanned),
                     12.0,
                     style::REGULAR,
                     p.black_35,
@@ -137,15 +139,17 @@ impl App {
     /// One row per hit, newest first: avatar, author, the text (matches highlighted) and time.
     fn search_results<'a>(&'a self, s: &'a Search, thread: Option<&'a Thread>) -> El<'a> {
         let p = self.pal();
-        let msgs: HashMap<MsgId, &ChatMessage> = thread
-            .and_then(|t| t.msgs.data.as_deref())
-            .unwrap_or_default()
-            .iter()
-            .map(|m| (m.id, m))
-            .collect();
+        // The thread's own state of a hit, when it holds it (it follows edits and deletes).
+        let held = |id: MsgId| -> Option<&'a ChatMessage> {
+            let d = thread?.msgs.data.as_ref()?;
+            d.binary_search_by_key(&id, |m| m.id).ok().map(|k| &d[k])
+        };
         let today = jiff::Zoned::now().date();
-        let rows = s.hits.iter().enumerate().filter_map(|(i, id)| {
-            let m = msgs.get(id)?;
+        let rows = s.hits.iter().enumerate().filter_map(|(i, hit)| {
+            let m = held(hit.id).unwrap_or(hit);
+            if !search_matches(s.query.as_ref()?, m) {
+                return None;
+            }
             let summary = match &m.body {
                 Body::Text(x) => x.replace('\n', " "),
                 Body::Attachment(a) if a.title.is_empty() => a.filename.clone(),
@@ -163,7 +167,7 @@ impl App {
                 false,
                 p.black,
                 false,
-                s.highlight(*id),
+                s.highlight(m.id),
             );
             // A warned message keeps its warning here too (icon, and the warning as tooltip).
             let mut author = row![t(&m.sender, 12.0, style::BOLD, p.black)]

@@ -247,7 +247,7 @@ impl App {
         let Some(conv) = self.selected.clone() else {
             return Task::none();
         };
-        let Some(msgs) = self.threads.get(&conv).and_then(|t| t.msgs.data.as_ref()) else {
+        let Some(t) = self.threads.get(&conv) else {
             return Task::none();
         };
         let in_flight = self
@@ -256,10 +256,11 @@ impl App {
             .values()
             .filter(|p| matches!(p, Preview::Loading))
             .count();
-        // Newest first: those are on screen.
-        let want: Vec<MsgId> = msgs
-            .iter()
+        // The rows laid out (on screen or about to be), newest first.
+        let want: Vec<MsgId> = t
+            .render_range()
             .rev()
+            .filter_map(|i| t.row_msg(i))
             .filter(|m| matches!(&m.body, Body::Attachment(a) if a.ready && a.preview.is_some()))
             .map(|m| m.id)
             .filter(|id| !self.files.previews.contains_key(&(conv.clone(), *id)))

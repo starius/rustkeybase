@@ -18,6 +18,7 @@ use crate::teams::{ADD_MEMBER_ID, Confirm, DIALOG_NAME_ID, DialogKind, Info, Inf
 
 mod add_device;
 mod attach;
+pub(crate) use attach::{MAX_PREVIEW, fit};
 mod device_login;
 mod people;
 mod picker;
@@ -57,6 +58,11 @@ fn local(ts: Timestamp) -> Zoned {
     jiff::Timestamp::from_millisecond(ts)
         .unwrap_or_default()
         .to_zoned(jiff::tz::TimeZone::system())
+}
+
+/// The local calendar date of `ts` in time zone `tz`.
+pub(crate) fn local_date(tz: &jiff::tz::TimeZone, ts: Timestamp) -> jiff::civil::Date {
+    tz.to_datetime(jiff::Timestamp::from_millisecond(ts).unwrap_or_default()).date()
 }
 
 /// Whole calendar days from `d` to `now` (local dates).
@@ -957,7 +963,7 @@ impl App {
         let outbox = self.outboxes.get(id).map_or(&[][..], |v| v.as_slice());
         let body: El<'_> = match (conv.and_then(|c| c.error.as_ref()), thread) {
             (Some(e), _) => error_panel(p, "This conversation couldn't be verified.", e, Msg::Resync),
-            (None, Some(Thread { msgs: Loadable { data: Some(msgs), error, .. }, new_after, .. })) => {
+            (None, Some(Thread { msgs: Loadable { data: Some(_), error, .. }, .. })) => {
                 let mut col = Column::new();
                 if let Some(e) = error {
                     col = col.push(
@@ -981,7 +987,7 @@ impl App {
                     (None, Some(who)) => finalized_notice(p, who, conv.and_then(|c| c.superseded_by.clone())),
                     (None, None) => self.composer(id, conv),
                 };
-                col.push(self.thread_view(id, msgs, outbox, *new_after)).push(bottom).into()
+                col.push(self.thread_view(id, outbox)).push(bottom).into()
             }
             (None, Some(Thread { msgs: Loadable { error: Some(e), .. }, .. })) if !thread.is_some_and(|t| t.msgs.loading()) => {
                 error_panel(p, "This conversation couldn't be loaded.", e, Msg::RetryThread(id.clone()))
@@ -994,13 +1000,7 @@ impl App {
         column![header, hline(p.black_10), search].push(banners).push(ids).push(body).into()
     }
 
-    fn thread_view<'a>(
-        &'a self,
-        id: &'a ConvId,
-        msgs: &'a [ChatMessage],
-        outbox: &'a [Outgoing],
-        new_after: Option<MsgId>,
-    ) -> El<'a> {
+    fn thread_view<'a>(&'a self, id: &'a ConvId, outbox: &'a [Outgoing]) -> El<'a> {
         let p = self.pal();
         let mut col = Column::new().padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO });
         if let Some(th) = self.threads.get(id) {
@@ -1063,34 +1063,43 @@ impl App {
                 );
             }
         }
-        let mut prev: Option<&ChatMessage> = None;
-        let mut orange_done = false;
-        // Marked unread by hand: the line goes right above that message, whoever sent it.
-        let marked = self.threads.get(id).is_some_and(|t| t.marked_unread);
-        // Deleted messages disappear, as in the official client.
-        for m in msgs.iter().filter(|m| m.body != Body::Deleted) {
-            let new_day = prev.is_none_or(|q| local(q.ts).date() != local(m.ts).date());
-            if new_day {
-                col = col.push(
-                    container(t(day_label(m.ts), 12.0, style::SEMIBOLD, p.black_50)).center_x(Fill).padding([8, 0]),
-                );
+        // Only the rows in and near the viewport are laid out; spacers stand for the others
+        // (see `app::window`). Deleted messages have no rows, as in the official client.
+        let mut first = true;
+        let mut tail = Column::new();
+        if let Some(th) = self.threads.get(id) {
+            let pos = th.positions();
+            let n = th.rows.len();
+            let range = th.render_range();
+            let (top_gap, bottom_gap) = (pos.span(0..range.start), pos.span(range.end..n));
+            if top_gap > 0.0 {
+                col = col.push(space().height(top_gap));
             }
-            let orange = !orange_done && new_after.is_some_and(|n| m.id > n) && (marked || m.sender != self.me);
-            if orange {
-                orange_done = true;
-                col = col.push(
-                    row![container(hline(p.orange)).width(Fill), t("NEW", 10.0, style::BOLD, p.orange)]
-                        .spacing(6)
-                        .align_y(Alignment::Center)
-                        .padding([2, 16]),
-                );
+            for i in range {
+                let (Some(r), Some(m)) = (th.rows.get(i), th.row_msg(i)) else { continue };
+                col = col.push(self.row_view(id, r, m));
             }
-            let show_author =
-                new_day || orange || prev.is_none_or(|q| q.sender != m.sender || m.ts - q.ts > 10 * 60_000);
-            col = col.push(self.message_row(m, show_author));
-            prev = Some(m);
+            if bottom_gap > 0.0 {
+                col = col.push(space().height(bottom_gap));
+            }
+            first = n.checked_sub(1).and_then(|i| th.row_msg(i)).is_none_or(|m| m.sender != self.me);
+            // A window that stops short of the newest messages pages down.
+            let note: Option<El<'a>> = if th.newer_loading {
+                Some(t("Loading newer messages…", 12.0, style::REGULAR, p.black_50).into())
+            } else {
+                th.newer_error.as_ref().map(|e| {
+                    row![
+                        t(format!("Couldn't load newer messages: {e}"), 12.0, style::SEMIBOLD, p.red_dark),
+                        button(t("Retry", 12.0, style::BOLD, p.blue_dark)).padding(0).on_press(Msg::LoadNewer(id.clone())).style(style::plain(None)),
+                    ]
+                    .spacing(8)
+                    .into()
+                })
+            };
+            if let Some(n) = note.filter(|_| th.newer) {
+                tail = tail.push(container(n).center_x(Fill).padding([4, 0]));
+            }
         }
-        let mut first = prev.is_none_or(|q| q.sender != self.me);
         for o in outbox {
             let mut c = Column::new();
             if let Some(r) = o.reply_to {
@@ -1116,21 +1125,77 @@ impl App {
                     .spacing(8),
                 );
             }
-            col = col.push(if std::mem::take(&mut first) {
+            tail = tail.push(if std::mem::take(&mut first) {
                 self.with_author(&self.me, false, now_ms(), c.into())
             } else {
                 container(c).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).into()
             });
         }
         if let Some(u) = self.uploads_view(id) {
-            col = col.push(u);
+            tail = tail.push(u);
         }
+        // What is below the rows reports its height too (the rows' positions start above it).
+        let conv = id.clone();
+        col = col.push(
+            iced::widget::sensor(tail)
+                .anticipate(f32::INFINITY)
+                .on_show(move |sz| Msg::Measured(conv.clone(), TAIL_ID, 0, sz.height))
+                .on_resize({
+                    let conv = id.clone();
+                    move |sz| Msg::Measured(conv.clone(), TAIL_ID, 0, sz.height)
+                }),
+        );
         // Bottom-anchored: offset 0 is the newest message, and older pages
         // prepended at the top do not move the view.
         let conv = id.clone();
-        thin_scroll(scrollable(col).id(THREAD_ID).height(Fill).width(Fill), p)
+        let list: El<'a> = thin_scroll(scrollable(col).id(THREAD_ID).height(Fill).width(Fill), p)
             .anchor_bottom()
             .on_scroll(move |vp| Msg::Scrolled(conv.clone(), vp))
+            .into();
+        // Far from the newest messages (or not holding them): a way back.
+        let away = self.threads.get(id).is_some_and(|th| th.newer || th.from_bottom > 3.0 * th.viewport_h());
+        if !away {
+            return list;
+        }
+        let back = button(
+            row![t("Jump to recent messages", 12.0, style::SEMIBOLD, p.white), icon(Icon::ArrowDown, 11.0, p.white)]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .padding([6, 12])
+        .on_press(Msg::JumpRecent(id.clone()))
+        .style(style::plain(None));
+        let float = container(container(back).style(style::rounded(p.blue, 14.0, None)))
+            .align_bottom(Fill)
+            .align_right(Fill)
+            .padding(Padding { bottom: 12.0, right: 24.0, ..Padding::ZERO });
+        stack![list, float].into()
+    }
+
+    /// One row of the thread: its day separator and "NEW" line if any, and the message; it
+    /// reports its laid out height (keyed by the message and its look).
+    fn row_view<'a>(&'a self, conv: &ConvId, r: &Row, m: &'a ChatMessage) -> El<'a> {
+        let p = self.pal();
+        let mut c = Column::new();
+        if r.new_day {
+            c = c.push(container(t(day_label(m.ts), 12.0, style::SEMIBOLD, p.black_50)).center_x(Fill).padding([8, 0]));
+        }
+        if r.orange {
+            c = c.push(
+                row![container(hline(p.orange)).width(Fill), t("NEW", 10.0, style::BOLD, p.orange)]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .padding([2, 16]),
+            );
+        }
+        c = c.push(self.message_row(m, r.show_author));
+        let (id, key) = (m.id, r.key());
+        let (show, resize) = (conv.clone(), conv.clone());
+        iced::widget::sensor(c)
+            .key(id)
+            .anticipate(f32::INFINITY)
+            .on_show(move |sz| Msg::Measured(show.clone(), id, key, sz.height))
+            .on_resize(move |sz| Msg::Measured(resize.clone(), id, key, sz.height))
             .into()
     }
 
@@ -1280,7 +1345,9 @@ impl App {
         let p = self.pal();
         let mut body = Column::new();
         if let Some(r) = &m.reply_to {
-            body = body.push(container(self.reply_quote(r)).padding(Padding { bottom: 4.0, ..Padding::ZERO }));
+            // Clicking the quote scrolls to the parent (loading it if needed).
+            let quote = button(self.reply_quote(r)).padding(0).on_press(Msg::JumpTo(r.id)).style(style::plain(None));
+            body = body.push(container(quote).padding(Padding { bottom: 4.0, ..Padding::ZERO }));
         }
         let content: El<'a> = match &m.body {
             Body::Text(s) => self.markdown(s, self.channels(), p.black, m.edited, self.search.as_ref().and_then(|x| x.highlight(m.id))),
@@ -1339,7 +1406,7 @@ impl App {
         let line = row![container(main).width(Fill), self.explode_badge(m), bot, actions].align_y(Alignment::Start);
         let found = self.search.as_ref().and_then(Search::selected_id) == Some(m.id);
         let bgc = if found { p.yellow_alt } else if hovered { p.blue_grey } else { Color::TRANSPARENT };
-        mouse_area(container(line).id(msg_widget_id(m.id)).width(Fill).style(style::bg(bgc)))
+        mouse_area(container(line).width(Fill).style(style::bg(bgc)))
             .on_enter(Msg::Hover(m.id))
             .on_exit(Msg::Unhover(m.id))
             .into()

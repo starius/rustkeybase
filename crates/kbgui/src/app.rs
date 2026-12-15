@@ -22,12 +22,14 @@ mod people;
 mod picker;
 mod read;
 mod search;
+mod window;
+pub use window::{Row, TAIL_ID};
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, Files, Preview};
 pub use picker::{FILENAME_ID, FilePicker, Kind, LOCATION_ID, PickMode, PickerMsg};
 pub use commands::{CommandDone, SuggestMsg, Suggestion};
 pub use add_device::{ADD_PASSWORD_ID, ADD_PHRASE_ID, AddFlow, AddMsg, AddStage, kind as add_kind};
 pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
-pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus, msg_widget_id};
+pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use read::ReadMarker;
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
 
@@ -177,6 +179,8 @@ impl Merge for ConvSummary {
 #[derive(Debug)]
 pub struct Loadable<T> {
     pub data: Option<Vec<T>>,
+    /// Bumped on every change of `data` (for what is derived from it).
+    pub version: u64,
     /// Error of the last fetch (data, if any, is from an earlier fetch).
     pub error: Option<String>,
     in_flight: Option<u64>,
@@ -185,7 +189,7 @@ pub struct Loadable<T> {
 
 impl<T> Default for Loadable<T> {
     fn default() -> Self {
-        Self { data: None, error: None, in_flight: None, pending: Vec::new() }
+        Self { data: None, version: 0, error: None, in_flight: None, pending: Vec::new() }
     }
 }
 
@@ -197,6 +201,7 @@ impl<T: Merge + Clone> Loadable<T> {
 
     /// Drop the items matching `gone` (also from the pushes kept for the fetch in flight).
     pub(crate) fn remove(&mut self, gone: impl Fn(&T) -> bool) {
+        self.version += 1;
         self.pending.retain(|x| !gone(x));
         if let Some(d) = &mut self.data {
             d.retain(|x| !gone(x));
@@ -204,6 +209,7 @@ impl<T: Merge + Clone> Loadable<T> {
     }
 
     pub(crate) fn push(&mut self, item: T) {
+        self.version += 1;
         if self.in_flight.is_some() {
             T::merge(&mut self.pending, item.clone());
         }
@@ -212,11 +218,24 @@ impl<T: Merge + Clone> Loadable<T> {
         }
     }
 
+    /// Keep `item` only for the fetch in flight (not in the data shown now).
+    pub(crate) fn push_pending(&mut self, item: T) {
+        if self.in_flight.is_some() {
+            T::merge(&mut self.pending, item);
+        }
+    }
+
+    /// `data` was changed in place.
+    pub(crate) fn touch(&mut self) {
+        self.version += 1;
+    }
+
     /// Accept the result of request `req`; false if it is stale.
     fn finish(&mut self, req: u64, r: Res<Vec<T>>) -> bool {
         if self.in_flight != Some(req) {
             return false;
         }
+        self.version += 1;
         self.in_flight = None;
         match r {
             Ok(mut v) => {
@@ -247,13 +266,32 @@ pub struct Thread {
     /// `new_after` is from "Mark as unread": the line goes above the next message even if it
     /// is ours.
     pub marked_unread: bool,
-    /// Scroll position from the last viewport notification: distance from
-    /// the bottom (the scrollable is bottom-anchored) and content height.
+    /// Scroll position from the last viewport notification (or the one asked for since):
+    /// distance from the bottom (the scrollable is bottom-anchored); the viewport's size and
+    /// the content's height.
     pub from_bottom: f32,
+    pub view_h: f32,
+    pub view_w: f32,
     content_h: f32,
-    /// Messages were appended while scrolled up: on the next layout, move the
-    /// offset by the growth so the visible messages stay put.
-    hold: bool,
+    /// The list's rows (see [`window`]), derived from `msgs`, `new_after` and the width.
+    pub rows: Vec<Row>,
+    rows_key: Option<(u64, Option<MsgId>, bool, u32)>,
+    /// Measured row heights, and the height of what is below the rows (unsent messages,
+    /// uploads).
+    pub heights: window::Heights,
+    pub tail_h: f32,
+    /// A message being scrolled to (re-aimed as the rows around it are measured).
+    jump: Option<window::Jump>,
+    /// Newer history exists past the loaded window (dropped while reading far back, or not
+    /// loaded after a jump): it pages in when scrolled down.
+    pub newer: bool,
+    pub newer_loading: bool,
+    pub newer_error: Option<String>,
+    /// Where the next newer page starts (after this id).
+    newer_cursor: Option<MsgId>,
+    newer_req: u64,
+    /// A jump to this message waits for the page around it.
+    around: Option<(u64, MsgId)>,
     /// Older history may exist on the server.
     pub more: bool,
     pub older_loading: bool,
@@ -269,13 +307,16 @@ pub struct Thread {
 }
 
 impl Thread {
-    /// A pushed change of a message: applied, or kept for when its page is loaded.
+    /// A pushed change of a message: applied, or kept for when its page is loaded (a newer
+    /// page brings its current state anyway).
     fn change(&mut self, m: ChatMessage) {
         let first = self.msgs.data.as_ref().and_then(|d| d.first()).map(|f| f.id);
-        match first {
-            Some(f) if m.id < f && !self.msgs.loading() => {
+        let last = self.msgs.data.as_ref().and_then(|d| d.last()).map(|f| f.id);
+        match (first, last) {
+            (Some(f), _) if m.id < f && !self.msgs.loading() => {
                 self.below.insert(m.id, m);
             }
+            (_, Some(l)) if self.newer && m.id > l => self.msgs.push_pending(m),
             _ => self.msgs.push(m),
         }
     }
@@ -390,6 +431,9 @@ pub enum Data {
     Thread(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
     Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
+    Newer(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
+    /// The page around a message jumped to, with the older and newer cursors.
+    Around(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>, Option<MsgId>)>),
     /// Result of an edit, delete or reaction.
     Changed(ConvId, Res<Vec<ChatMessage>>),
     /// An edit's result: on failure its text goes back into the composer.
@@ -417,6 +461,8 @@ pub enum Data {
     Add(AddMsg),
     Done,
     ReadMarker(ConvId, ReadMarker, Res<()>),
+    /// A page of the running thread search (of scan generation `scan`), or its end.
+    Search(u64, Option<Res<SearchPage>>),
 }
 
 #[derive(Debug, Clone)]
@@ -445,7 +491,15 @@ pub enum Msg {
     RetryThread(ConvId),
     /// The thread scrollable moved or its content changed size.
     Scrolled(ConvId, scrollable::Viewport),
+    /// A row of the thread was laid out this tall (`TAIL_ID`: what is below the rows), for the
+    /// row look `key`.
+    Measured(ConvId, MsgId, u8, f32),
     LoadOlder(ConvId),
+    LoadNewer(ConvId),
+    /// Scroll the open thread to a message (loading the history around it if needed).
+    JumpTo(MsgId),
+    /// Back to the newest messages.
+    JumpRecent(ConvId),
     Edit(text_editor::Action),
     Send,
     Hover(MsgId),
@@ -518,6 +572,7 @@ impl Msg {
     pub fn kind(&self) -> &'static str {
         match self {
             Msg::Scrolled(..) => "scrolled",
+            Msg::Measured(..) => "measured",
             Msg::Select(_) => "select",
             Msg::Tick => "tick",
             Msg::Hover(_) | Msg::Unhover(_) => "hover",
@@ -525,6 +580,9 @@ impl Msg {
             Msg::Data(_, d) => match **d {
                 Data::Thread(..) => "data thread",
                 Data::Older(..) => "data older",
+                Data::Newer(..) => "data newer",
+                Data::Around(..) => "data around",
+                Data::Search(..) => "data search",
                 Data::Event(_) => "data event",
                 Data::Attach(_) => "data attach",
                 _ => "data",
@@ -800,6 +858,13 @@ impl App {
         t.older_loading = false;
         t.cursor = None;
         t.below.clear();
+        // The newest page replaces a detached window (pushes meanwhile go into it).
+        t.newer = false;
+        t.newer_loading = false;
+        t.newer_error = None;
+        t.newer_cursor = None;
+        t.newer_req = req;
+        t.around = None;
         self.spawn(self.backend.thread(id.clone()), move |r| Data::Thread(id, req, r))
     }
 
@@ -866,7 +931,8 @@ impl App {
         let out = OutboxId::random();
         let explode = self.composer_lifetime(&id);
         self.outboxes.entry(id.clone()).or_default().push(Outgoing { id: out, text: text.clone(), reply_to, explode, error: None });
-        Task::batch([self.send(id, out, text, reply_to, explode), to_bottom()])
+        let recent = self.go_recent(id.clone());
+        Task::batch([self.send(id, out, text, reply_to, explode), recent])
     }
 
     /// Run an edit/delete/reaction; the result updates the thread.
@@ -965,6 +1031,11 @@ impl App {
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
         let task = self.update_inner(msg);
+        // The open thread's rows follow its messages.
+        let me = self.me.clone();
+        if let Some(t) = self.selected.as_ref().and_then(|id| self.threads.get_mut(id)) {
+            t.sync_rows(&me);
+        }
         // Previews of newly shown image attachments.
         let previews = self.fetch_previews();
         Task::batch([task, previews])
@@ -1055,7 +1126,8 @@ impl App {
                 if self.selected.as_ref() == Some(&id) {
                     return Task::none();
                 }
-                self.selected = Some(id.clone());
+                // The thread left keeps only its newest messages.
+                let left = self.selected.replace(id.clone()).map(|old| self.background(old)).unwrap_or_else(Task::none);
                 self.kept_unread = None;
                 self.drafts.entry(id.clone()).or_default();
                 self.search.take_if(|s| s.conv != id);
@@ -1067,17 +1139,17 @@ impl App {
                     _ => Task::none(),
                 };
                 if self.conv(&id).is_some_and(|c| c.error.is_some()) {
-                    return Task::batch([info, bots]); // shown as an error; Retry resyncs
+                    return Task::batch([info, bots, left]); // shown as an error; Retry resyncs
                 }
                 if let Some(t) = self.threads.get_mut(&id) {
-                    (t.from_bottom, t.content_h, t.hold) = (0.0, 0.0, false);
+                    (t.from_bottom, t.content_h, t.jump) = (0.0, 0.0, None);
                 }
                 self.hovered = None;
                 self.picker = None;
                 self.people.tab = Tab::Chat;
                 // In the background: never delays the thread.
                 let ids = self.identify_members(&id);
-                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom(), info, bots, ids]);
+                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom(), info, bots, ids, left]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
                     Some(t) if t.msgs.loading() => focus,
@@ -1086,12 +1158,24 @@ impl App {
             }
             Msg::RetryThread(id) => return self.load_thread(id),
             Msg::Scrolled(id, vp) => return self.scrolled(id, vp),
+            Msg::Measured(id, msg, key, h) => return self.measured(id, msg, key, h),
             Msg::LoadOlder(id) => {
                 if let Some(t) = self.threads.get_mut(&id) {
                     t.older_error = None;
                 }
                 return self.load_older(id);
             }
+            Msg::LoadNewer(id) => {
+                if let Some(t) = self.threads.get_mut(&id) {
+                    t.newer_error = None;
+                }
+                return self.load_newer(id);
+            }
+            Msg::JumpTo(msg) => {
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                return self.jump_to(id, msg, None);
+            }
+            Msg::JumpRecent(id) => return self.go_recent(id),
             Msg::Edit(action) => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 let is_edit = action.is_edit();
@@ -1446,6 +1530,7 @@ impl App {
 
     fn on_data(&mut self, d: Data) -> Task<Msg> {
         match d {
+            Data::Search(scan, page) => return self.search_page(scan, page),
             Data::SearchDue(req) => {
                 let Some(n) = &self.new_chat else { return Task::none() };
                 if n.search_req != req {
@@ -1516,15 +1601,13 @@ impl App {
                     t.cursor = cursor;
                     t.more = cursor.is_some();
                 }
-                let search = self.search_thread_changed(&id);
                 if self.selected.as_ref() == Some(&id) {
-                    let mut tasks = vec![self.mark_read(), search];
+                    let mut tasks = vec![self.mark_read()];
                     if first {
-                        tasks.extend([to_bottom(), operation::focus(COMPOSER_ID)]);
+                        tasks.extend([self.show_unread(&id), operation::focus(COMPOSER_ID)]);
                     }
                     return Task::batch(tasks);
                 }
-                return search;
             }
             Data::Sent(id, out, r) => match r {
                 Ok(m) => {
@@ -1585,11 +1668,14 @@ impl App {
                                 }
                             }
                         }
+                        t.msgs.touch();
+                        return self.cap_window(&id, false);
                     }
                     Err(e) => t.older_error = Some(e.0),
                 }
-                return self.search_thread_changed(&id);
             }
+            Data::Newer(id, req, r) => return self.newer_page(id, req, r),
+            Data::Around(id, req, r) => return self.around_page(id, req, r),
             Data::Changed(id, r) => match r {
                 Ok(msgs) => {
                     let gone: Vec<MsgId> =
@@ -1671,25 +1757,6 @@ impl App {
             Data::Add(m) => return self.add_update(m),
             Data::Done => {}
             Data::ReadMarker(id, op, r) => return self.read_marker_done(id, op, r),
-        }
-        Task::none()
-    }
-
-    fn scrolled(&mut self, id: ConvId, vp: scrollable::Viewport) -> Task<Msg> {
-        let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
-        let (h, from_bottom) = (vp.content_bounds().height, vp.absolute_offset().y);
-        let grown = h - t.content_h;
-        t.content_h = h;
-        let hold = std::mem::take(&mut t.hold);
-        if hold && grown > 0.0 && from_bottom > STICK_PX {
-            t.from_bottom = from_bottom + grown;
-            let to = scrollable::AbsoluteOffset { x: None, y: Some(t.from_bottom) };
-            return operation::scroll_to(THREAD_ID, to);
-        }
-        t.from_bottom = from_bottom;
-        let to_top = h - vp.bounds().height - from_bottom;
-        if to_top < PAGE_AT_PX && t.more && !t.older_loading && t.older_error.is_none() {
-            return self.load_older(id);
         }
         Task::none()
     }
@@ -1826,17 +1893,24 @@ impl App {
                 // A newer message ends "Mark as unread": the open conversation is read again
                 // (not a late or repeated push of one that was loaded then).
                 self.kept_unread.take_if(|(k, tail)| *k == id && m.id > *tail);
+                let new = m.id;
+                let mut task = Task::none();
                 if let Some(t) = self.threads.get_mut(&id) {
-                    let appended = t.msgs.data.as_ref().is_some_and(|d| d.last().is_none_or(|l| l.id < m.id));
-                    // Reading history: don't move the view (at the bottom,
-                    // the anchor follows the new message by itself).
-                    if open && appended && t.from_bottom > STICK_PX {
-                        t.hold = true;
+                    if t.newer {
+                        // Not after the loaded window: it comes with the newer pages.
+                        t.msgs.push_pending(m);
+                    } else {
+                        let appended = t.msgs.data.as_ref().is_some_and(|d| d.last().is_none_or(|l| l.id < m.id));
+                        t.msgs.push(m);
+                        // Reading history: the view stays put (at the bottom, the anchor
+                        // follows the new message by itself).
+                        if open && appended && t.from_bottom > STICK_PX {
+                            task = self.keep_view_below(&id, new);
+                        }
                     }
-                    let new = m.id;
-                    t.msgs.push(m);
                     self.read_server_update(&id, Some(new));
                 }
+                return Task::batch([task, self.mark_read()]);
             }
             Event::ConvUpdated(s) => self.apply_summary(s),
             // Events were lost: refetch.
