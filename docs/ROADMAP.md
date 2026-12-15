@@ -24,6 +24,8 @@ Order: F1 → S1 → F2 → F3 → F4 → F5 → F6 → F7 → F8 → F9 → S2 
 - **S1: Merkle tree verification and team-key safety.** Check the root signature against Keybase's pinned key, verify paths for users and teams (including the hidden-chain tail), and apply freshness rules. The team-key items pulled forward from S4 are hidden-chain ratchets, recipient checks before boxing keys to anyone, and PTK rotation when a member is removed. This replaces pin-on-first-use as the primary anchor; the pins remain as defence in depth.
 - **S2: Identify** (done). Remote proof checking (as in pvl) with caching and tracking statements, matching the official guarantees. It runs off the critical path.
 - **S3: Legacy and edge cases.** V1 messages, KBFS-keyed (pre-team) conversations, public chats, subteams, conflicted implicit teams, reset users (older incarnations).
+  - Done: V1 messages (byte-exact go-codec header re-encoding, checked against Go's canned vectors); KBFS-upgraded conversations (`IMPTEAMUPGRADE`, the team's `legacy_tlf_upgrade` keysets checked against the chain's hash); public chats (read and post); messages from earlier incarnations (accepted, with a warning); reset members (inbox "reset" meta, the official notice in place of the composer) and conversations closed by a reset; exploding messages without a key show their authenticated sender; all `MessageSystem` variants with the official wording.
+  - Left: pure KBFS conversations, public KBFS-upgraded conversations, "Let them in" (re-adding a reset member to the implicit team), subteams, conflicted implicit teams.
 - **S4: Audits.** Team box audits and hidden-chain ratchets, as Go does.
 
 ## Out of scope (user decision, 2026-12-15)

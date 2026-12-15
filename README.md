@@ -112,7 +112,13 @@ Known gaps, also shown in the app under *About security*:
   device EKs: exploding messages can be neither sent nor read there. Bots' ephemeral keys
   (teambot EKs: exploding messages are not keyed for restricted bots), sending exploding attachments and conversation-forced exploding retention are not
   supported yet; new team members get the current team EK only when someone next makes one.
-- Not supported yet: subteams, team invites (email/phone/seitan), performing server-requested key rotations (CLKR), video/audio playback of attachments, public chats, legacy (V1/KBFS-keyed) messages, and provisioning from another device (QR/secret phrase).
+- Not supported yet: subteams, team invites (email/phone/seitan), performing server-requested key rotations (CLKR), video/audio playback of attachments, and provisioning from another device (QR/secret phrase).
+- Legacy and edge cases (S3): V1 messages are verified byte-exactly (Go's canned vectors);
+  KBFS-upgraded conversations read their pre-upgrade messages with the team's stored KBFS keys;
+  public chats can be read and posted to; messages signed by a user's earlier incarnation are
+  accepted with a warning; reset members are shown with the official notices. Not supported:
+  pure KBFS conversations (never upgraded to an implicit team), public KBFS-upgraded
+  conversations, and letting reset members back in ("Let them in").
 
 ## Layout
 
