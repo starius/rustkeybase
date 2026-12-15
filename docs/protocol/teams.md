@@ -783,7 +783,11 @@ against the official CLI (team show/list-members, chat read, `audit box --attemp
   is_implicit?, admin?, per_team_key, box_summary_hash, ratchets?}` (no `members`); a new
   generation, prev seed sealed under it, boxed for every current member except restricted bots
   plus a subteam's implicit admins (`rotateBoxes`), from fresh loads. Writers and up; admins add
-  their `admin` location. Recorded as a pending link like membership changes.
+  their `admin` location. Members or ancestor admins whose fresh, Merkle-anchored load shows
+  the boxed incarnation reset are left out (Go skips `AccountResetError`); any other recipient
+  that can't be verified fails the rotation. A failed self refresh (e.g. our device revoked)
+  stops it. Recorded as a pending link like membership changes; one whose boxes went stale is
+  rebuilt at the same seqno by the next rotation (retry by team id, also for implicit teams).
 - **CLKR** (`service/team_handler.go rotateTeam`, `teams/handler.go HandleRotateRequest`): gregor
   items of category `team.clkr`, body JSON `{team_id, generation, score, reset_users}`
   (untrusted). Load the team fresh; if its generation is still <= `generation`, rotate; then
