@@ -13,6 +13,7 @@ pub mod error;
 pub mod impteam;
 pub mod merkle;
 pub mod msgpack;
+pub mod pgp;
 pub mod provision;
 pub mod puk;
 pub mod rpc;

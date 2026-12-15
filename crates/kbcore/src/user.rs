@@ -1,8 +1,8 @@
 //! Users: `user/lookup`, `sig/get` and sigchain replay/verification (auth-keys.md §4).
 //!
 //! Policy (stricter than Go where cheap): every unstubbed NaCl link's signature is verified, and its signer
-//! must be an active sibkey at that point of the replay. PGP-signed links are accepted only when Go would
-//! not verify them either (no key changes, no revocations, not the last link); otherwise we fail closed.
+//! must be an active sibkey at that point of the replay. PGP-signed links (old accounts, identify.md §1)
+//! are verified with the user's PGP key when Go verifies them (key changes, revocations, the last link).
 //! [`load_user`] anchors the chain in the Merkle tree (docs/protocol/merkle.md §4.1): the replayed tail
 //! is the leaf's, and the eldest KID and reset state are the leaf's. TOFU pins stay as defence in depth.
 
@@ -11,6 +11,7 @@ use crate::crypto::{Kid, NaclSigInfo, b64_decode, sha256};
 use crate::error::{Error, Result, chain_err, decode_err};
 use crate::merkle::{Merkle, UserLeaf};
 use crate::msgpack;
+use crate::pgp::PgpKey;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -70,6 +71,8 @@ pub struct User {
     pub link_ids: Vec<LinkId>,
     /// Seqno of the first link of the current subchain.
     pub subchain_start: u64,
+    /// Lowercase hex fingerprints of the active PGP sibkeys (by KID).
+    pub pgp_fingerprints: BTreeMap<Kid, String>,
 }
 
 impl User {
@@ -116,8 +119,10 @@ impl User {
 pub struct Lookup {
     pub uid: String,
     pub username: String,
-    /// NaCl KIDs from `public_keys.all_bundles` (PGP bundles are skipped).
+    /// KIDs of `public_keys.all_bundles` (NaCl KIDs as served, PGP KIDs computed by us).
     pub bundles: HashSet<Kid>,
+    /// The PGP key bundles (every served version), for PGP-signed links.
+    pub pgp: Vec<PgpKey>,
 }
 
 pub enum UserRef<'a> {
@@ -175,18 +180,29 @@ pub async fn lookup(api: &Api, who: UserRef<'_>) -> Result<Lookup> {
             "uid {uid} does not match username {username}"
         )));
     }
-    let bundles = them["public_keys"]["all_bundles"]
+    let mut bundles = HashSet::new();
+    let mut pgp = Vec::new();
+    for b in them["public_keys"]["all_bundles"]
         .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|b| b.as_str().and_then(|s| Kid::from_hex(s).ok()))
-                .collect()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_str)
+    {
+        if b.contains("BEGIN PGP") {
+            // Unparseable PGP bundles are skipped: links needing them then fail to verify.
+            if let Ok(k) = PgpKey::parse(b) {
+                bundles.insert(k.kid.clone());
+                pgp.push(k);
+            }
+        } else if let Ok(k) = Kid::from_hex(b) {
+            bundles.insert(k);
+        }
+    }
     Ok(Lookup {
         uid,
         username: username.to_string(),
         bundles,
+        pgp,
     })
 }
 
@@ -342,7 +358,14 @@ pub fn verify_anchored(
         }
         return Ok(user);
     }
-    let user = verify_chain(&lk.uid, &lk.username, raw_links, &lk.bundles, pinned_eldest)?;
+    let user = verify_chain_with_pgp(
+        &lk.uid,
+        &lk.username,
+        raw_links,
+        &lk.bundles,
+        &lk.pgp,
+        pinned_eldest,
+    )?;
     if user.tail != tail {
         return Err(merkle_err(format!(
             "chain tail of {} is not the Merkle leaf's",
@@ -408,10 +431,17 @@ struct Body {
     kid: Kid,
     eldest: Kid,
     ctime: i64,
-    /// `None` for PGP-signed links (we cannot verify those).
-    sig: Option<([u8; 64], Vec<u8>)>,
+    sig: LinkSig,
     /// SigID bases this link may be referenced by in `revoke.sig_ids`.
     sig_ids: Vec<[u8; 32]>,
+}
+
+#[derive(Debug)]
+enum LinkSig {
+    /// Ed25519 signature and the signed bytes.
+    Nacl([u8; 64], Vec<u8>),
+    /// An armored PGP message whose literal data must be the payload.
+    Pgp(String, Vec<u8>),
 }
 
 pub(crate) fn jstr<'a>(j: &'a Json, path: &[&str]) -> Option<&'a str> {
@@ -526,9 +556,25 @@ fn parse_link(raw: &Json, uid: &str, username: &str) -> Result<Link> {
     let typ = jstr(&j, &["body", "type"])
         .ok_or_else(|| chain_err("no body.type"))?
         .to_string();
-    let kid = Kid::from_hex(
-        jstr(&j, &["body", "key", "kid"]).ok_or_else(|| chain_err("no body.key.kid"))?,
-    )?;
+    // The signing KID: the payload's, else the server's (old PGP-signed links have only a
+    // fingerprint); both must agree when present (`unpackPayloadJSON`).
+    let payload_kid = jstr(&j, &["body", "key", "kid"])
+        .map(Kid::from_hex)
+        .transpose()?;
+    let server_kid = raw["kid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(Kid::from_hex)
+        .transpose()?;
+    let kid = match (payload_kid, server_kid) {
+        (Some(p), Some(s)) if p != s => {
+            return Err(chain_err(format!(
+                "seqno {seqno}: payload KID {p} does not match server KID {s}"
+            )));
+        }
+        (Some(k), _) | (None, Some(k)) => k,
+        (None, None) => return Err(chain_err(format!("seqno {seqno}: no signing KID"))),
+    };
     let eldest = match jstr(&j, &["body", "key", "eldest_kid"]) {
         Some(e) => Kid::from_hex(e)?,
         None => kid.clone(),
@@ -553,20 +599,34 @@ fn parse_link(raw: &Json, uid: &str, username: &str) -> Result<Link> {
     let ignore = j["ignore_if_unsupported"].as_bool().unwrap_or(false);
 
     let (id, sig, sig_ids, outer_type) = match (sig_version, pgp) {
-        (1, true) => (sha256(&payload), None, Vec::new(), None),
+        (1, true) => {
+            let armored = raw["sig"].as_str().unwrap_or_default();
+            let body = crate::pgp::dearmor(armored)?;
+            (
+                sha256(&payload),
+                LinkSig::Pgp(armored.to_string(), payload.clone()),
+                vec![sha256(&body)],
+                None,
+            )
+        }
         (1, false) => {
             let sig = b64_decode(raw["si1"].as_str().ok_or_else(|| chain_err("no si1"))?)?;
             let sig: [u8; 64] = sig
                 .try_into()
                 .map_err(|_| chain_err("si1 is not 64 bytes"))?;
             let ids = sig_id_bases(&kid, &payload, sig);
-            (sha256(&payload), Some((sig, payload.clone())), ids, None)
+            (
+                sha256(&payload),
+                LinkSig::Nacl(sig, payload.clone()),
+                ids,
+                None,
+            )
         }
         (2, false) => {
             let (sig, outer, t) =
                 reconstruct_outer_v2(raw, &j, seqno, prev, &payload, &typ, ignore)?;
             let ids = sig_id_bases(&kid, &outer, sig);
-            (sha256(&outer), Some((sig, outer)), ids, Some(t))
+            (sha256(&outer), LinkSig::Nacl(sig, outer), ids, Some(t))
         }
         _ => {
             return Err(chain_err(format!(
@@ -741,12 +801,28 @@ fn chain_links(uid: &str, username: &str, raw_links: &[Json]) -> Result<(User, V
 }
 
 /// Verify a full chain (as returned by `sig/get` from seqno 1) and compute the current key state.
-/// `bundles` are the user's NaCl KIDs from `user/lookup`; every delegated key must be among them.
+/// `bundles` are the user's KIDs from `user/lookup`; every delegated key must be among them.
 pub fn verify_chain(
     uid: &str,
     username: &str,
     raw_links: &[Json],
     bundles: &HashSet<Kid>,
+    pinned_eldest: Option<&Kid>,
+) -> Result<User> {
+    verify_chain_with_pgp(uid, username, raw_links, bundles, &[], pinned_eldest)
+}
+
+fn pgp_keys_for<'a>(pgp: &'a [PgpKey], kid: &Kid) -> Vec<&'a PgpKey> {
+    pgp.iter().filter(|k| &k.kid == kid).collect()
+}
+
+/// [`verify_chain`] with the user's PGP key bundles, for chains with PGP-signed links.
+pub fn verify_chain_with_pgp(
+    uid: &str,
+    username: &str,
+    raw_links: &[Json],
+    bundles: &HashSet<Kid>,
+    pgp: &[PgpKey],
     pinned_eldest: Option<&Kid>,
 ) -> Result<User> {
     let (mut user, links) = chain_links(uid, username, raw_links)?;
@@ -848,26 +924,42 @@ pub fn verify_chain(
             )));
         }
 
-        // Signature by an active sibkey.
+        // Signature by an active sibkey. PGP signatures are checked where Go checks them
+        // (`verifySubchain`): key changes, revocations, the last link.
+        let must_verify_pgp = key_link || revokes || is_last;
+        if (matches!(b.sig, LinkSig::Nacl(..)) || must_verify_pgp) && !user.is_active_sibkey(&b.kid)
+        {
+            return Err(chain_err(format!(
+                "seqno {}: signer {} is not an active sibkey",
+                link.seqno, b.kid
+            )));
+        }
         match &b.sig {
-            Some((sig, msg)) => {
-                if !user.is_active_sibkey(&b.kid) {
-                    return Err(chain_err(format!(
-                        "seqno {}: signer {} is not an active sibkey",
-                        link.seqno, b.kid
-                    )));
-                }
+            LinkSig::Nacl(sig, msg) => {
                 b.kid
                     .verify(msg, sig)
                     .map_err(|e| chain_err(format!("seqno {}: {e}", link.seqno)))?;
             }
-            None if key_link || revokes || is_last => {
-                return Err(chain_err(format!(
-                    "seqno {}: PGP-signed {} link is not supported",
-                    link.seqno, b.typ
-                )));
+            LinkSig::Pgp(armored, payload) if must_verify_pgp => {
+                let keys = pgp_keys_for(pgp, &b.kid);
+                if let Some(fp) = jstr(j, &["body", "key", "fingerprint"])
+                    && !keys.iter().any(|k| k.fingerprint.eq_ignore_ascii_case(fp))
+                {
+                    return Err(chain_err(format!(
+                        "seqno {}: no PGP key with fingerprint {fp} for {}",
+                        link.seqno, b.kid
+                    )));
+                }
+                let data = crate::pgp::verify(armored, &keys)
+                    .map_err(|e| chain_err(format!("seqno {}: {e}", link.seqno)))?;
+                if &data != payload {
+                    return Err(chain_err(format!(
+                        "seqno {}: PGP-signed data is not the payload",
+                        link.seqno
+                    )));
+                }
             }
-            None => {}
+            LinkSig::Pgp(..) => {}
         }
 
         // Delegations.
@@ -891,7 +983,7 @@ pub fn verify_chain(
             if b.typ == "sibkey" {
                 let rs = jstr(j, &["body", "sibkey", "reverse_sig"])
                     .ok_or_else(|| chain_err("sibkey without reverse_sig"))?;
-                verify_reverse_sig(j, &["sibkey"], rs, &kid)
+                verify_reverse_sig_any(j, &["sibkey"], rs, &kid, pgp)
                     .map_err(|e| chain_err(format!("seqno {}: {e}", link.seqno)))?;
             }
             for id in &b.sig_ids {
@@ -1001,6 +1093,16 @@ pub fn verify_chain(
             }
         }
     }
+    for k in user.keys.values() {
+        if k.sibkey
+            && k.status == KeyStatus::Active
+            && !k.kid.is_nacl()
+            && let Some(p) = pgp.iter().find(|p| p.kid == k.kid)
+        {
+            user.pgp_fingerprints
+                .insert(k.kid.clone(), p.fingerprint.clone());
+        }
+    }
     Ok(user)
 }
 
@@ -1009,6 +1111,37 @@ fn kid_at(j: &Json, section: &str, field: &str) -> Result<Kid> {
         jstr(j, &["body", section, field])
             .ok_or_else(|| chain_err(format!("missing body.{section}.{field}")))?,
     )
+}
+
+/// [`verify_reverse_sig`], also accepting a PGP reverse signature by a delegated PGP key.
+fn verify_reverse_sig_any(
+    link: &Json,
+    section: &[&str],
+    sig: &str,
+    kid: &Kid,
+    pgp: &[PgpKey],
+) -> Result<(), String> {
+    if !sig.contains("BEGIN PGP") {
+        return verify_reverse_sig(link, section, sig, kid);
+    }
+    let data = crate::pgp::verify(sig, &pgp_keys_for(pgp, kid))
+        .map_err(|e| format!("reverse sig: {e}"))?;
+    let signed: Json =
+        serde_json::from_slice(&data).map_err(|_| "reverse sig payload is not JSON")?;
+    reverse_payload_matches(link, section, &signed)
+}
+
+fn reverse_payload_matches(link: &Json, section: &[&str], signed: &Json) -> Result<(), String> {
+    let mut expect = link.clone();
+    let mut at = &mut expect["body"];
+    for k in section {
+        at = &mut at[*k];
+    }
+    at["reverse_sig"] = Json::Null;
+    if signed != &expect {
+        return Err("reverse sig payload does not match the link".into());
+    }
+    Ok(())
 }
 
 /// Check a reverse signature: `sig` (armored v0 NaclSigInfo by `kid`) must sign the link JSON with
@@ -1026,16 +1159,7 @@ pub(crate) fn verify_reverse_sig(
     let signed: Json =
         serde_json::from_slice(si.verify().map_err(|_| "reverse sig does not verify")?)
             .map_err(|_| "reverse sig payload is not JSON")?;
-    let mut expect = link.clone();
-    let mut at = &mut expect["body"];
-    for k in section {
-        at = &mut at[*k];
-    }
-    at["reverse_sig"] = Json::Null;
-    if signed != expect {
-        return Err("reverse sig payload does not match the link".into());
-    }
-    Ok(())
+    reverse_payload_matches(link, section, &signed)
 }
 
 #[cfg(test)]

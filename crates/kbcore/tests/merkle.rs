@@ -45,6 +45,7 @@ fn lookup(file: &str) -> Lookup {
             .iter()
             .filter_map(|k| Kid::from_hex(k.as_str().unwrap()).ok())
             .collect(),
+        pgp: Vec::new(),
     }
 }
 
