@@ -18,7 +18,7 @@ nix develop            # cargo, clippy, rust-analyzer; sets LD_LIBRARY_PATH for 
 cargo run -p kbgui     # inside nix develop
 ```
 
-Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|search|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`) run through the app's client and need `KB_VAULT`.
+Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`) run through the app's client and need `KB_VAULT`.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
@@ -67,6 +67,8 @@ What is verified:
   remaining admins' clients to rotate the key; we do not do that rotation ourselves yet (the
   official clients do).
 - Messages: signencrypt signature by the sender's device key, valid at the message time (Go's revocation cutoff). Header/body hash checks, conversation binding, prev/replay checks, and author-only edits.
+- Bots: bot members get the bot label; bot commands are read from the bots' advertisement conversations named by the chat server (`getBotInfo`), and each advertisement must be signed by the bot the server named. Messages for a restricted bot (one the team's signed `bot_settings` say should hear them: its commands, mentions or triggers) are encrypted with the teambot key derived from the team key, as Go does; when needed this device publishes the bot's key for the current generation, signed with the team's signing key and boxed for the bot's per-user key. Restricted-bot settings and roles come from the verified team chain.
+- Search in a conversation runs over decrypted, verified messages in memory, paging back through history; nothing is indexed on disk.
 - Attachments: each asset is signencrypted in 1 MiB chunks with its own key and one-time signing key (as Go); downloads check the chunk signatures, the terminal chunk and the ciphertext/plaintext hashes, and a failed or cancelled download removes the partial file. Plaintext is written only to the file you choose (previews stay in memory); S3 endpoints are limited to `https://*.amazonaws.com`.
 - Exploding messages (docs/protocol/ephemeral.md), as the official client:
   - This device's ephemeral key (device EK) is signed by its device key; its secret lives only in
@@ -90,9 +92,9 @@ Known gaps, also shown in the app under *About security*:
 - Exploding messages: the vault file is rewritten in place, so deleted key secrets may linger in
   old disk blocks until overwritten (as with any file deletion). Paper-key-only mode has no
   device EKs: exploding messages can be neither sent nor read there. Bots' ephemeral keys
-  (teambot EKs), sending exploding attachments and conversation-forced exploding retention are not
+  (teambot EKs: exploding messages are not keyed for restricted bots), sending exploding attachments and conversation-forced exploding retention are not
   supported yet; new team members get the current team EK only when someone next makes one.
-- Not supported yet: subteams, team invites (email/phone/seitan), performing server-requested key rotations (CLKR), video/audio playback of attachments, public chats, legacy (V1/KBFS-keyed) messages, search, and provisioning from another device (QR/secret phrase).
+- Not supported yet: subteams, team invites (email/phone/seitan), performing server-requested key rotations (CLKR), video/audio playback of attachments, public chats, legacy (V1/KBFS-keyed) messages, and provisioning from another device (QR/secret phrase).
 
 ## Layout
 

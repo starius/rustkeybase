@@ -353,7 +353,7 @@ NewConversationRemoteRes { convID: bin, createdComplexTeam: bool, rateLimit? }
     ```
     Getting the PTK seed for a generation (team sigchain, key boxes to the user's per-user key/device) is the Teams subsystem (not specified here) and is the main external dependency of chat.
   - PUBLIC conversations (`tlfPublic == true`): `K` = 32 zero bytes, generation 1 (`publicCryptKey`, `chat/boxer.go:46-54`, `chat/teams.go:23-26`). Everyone, including the server, can read AND forge; sender-key verification (4.5) is the only authenticity.
-  - Bots (`botUID` set): teambot keys; out of scope (reject/skip such messages).
+  - Bots (`botUID` set, client header key `b`, present in V2 boxes too and covered by the signed-header comparison): the message keys come from the teambot key `HMAC-SHA256(team CHAT app key of the generation, botUID || [2] || "Keybase-Teambot-Key-1")` (Go `teambot.deriveTeambotKeyFromAppKey`) instead of the app key. Implemented (see `kbcore::bots`).
   - Legacy KBFS conversations (`membersType == 0` KBFS, or `kbfsCryptKeysUsed` nil/true): keys come from KBFS TLF crypt keys (`chat/tlf.go:114-165`); **out of scope**, mark message "undecryptable (legacy KBFS)".
 - **V1**: secretbox key = `K` directly for header and body.
 - **V2/V3/V4**: `headerKey = DeriveSymmetricKey(K, "Keybase-Chat-Message-1")` where
@@ -525,7 +525,7 @@ Deferrable items and security consequences of skipping:
 | Merkle root | Sending requires it (non-nil). Receiving: only required non-nil; Go does not verify the root against the merkle tree for chat. |
 | Attachments (S3, signencrypt of asset chunks with `Keybase-Chat-Attachment-1`) | Show as "[attachment]" with filename/size from the signed body; the object bytes are fetched/decrypted separately (chunked signencrypt, key in `asset.key`, verifying key in `asset.verifyKey`, nonce `asset.nonce`; `encHash`/`ptHash` hash checks). Nothing unsafe by not rendering. |
 | Exploding messages / teamEK / pairwise MAC | Cannot read or send them; show placeholder. If instead you **send** a normal message in a conversation whose retention policy is EPHEMERAL (`RetentionPolicyType 4`) the server rejects with 2519. Never try to display exploded content past etime. |
-| Bots/teambot keys (`botUID`), KBFS legacy keys (membersType KBFS / `kbfsCryptKeysUsed` != false), V1 messages | Show as undecryptable/legacy; no security downgrade (they are simply unreadable). |
+| KBFS legacy keys (membersType KBFS / `kbfsCryptKeysUsed` != false), V1 messages | Show as undecryptable/legacy; no security downgrade (they are simply unreadable). |
 | Search, unfurls, flips, payments, emoji, typing, notification settings, retention, journeycards | Not required. |
 | TLS CA pinning | Do not skip: chat transport confidentiality/ordering relies on it (the app-layer crypto protects content, but a MITM could still drop/replay at transport level and see metadata). |
 
