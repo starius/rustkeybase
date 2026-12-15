@@ -1,0 +1,783 @@
+//! Profile panel, Devices and Settings, after the official client (shared/profile/user,
+//! shared/tracker, shared/devices, shared/settings).
+
+use iced::widget::{
+    Column, button, column, container, mouse_area, radio, row, scrollable, space, text_input,
+};
+use iced::{Alignment, Color, Fill, Length, Padding};
+
+use super::{El, avatar, hline, local, t, thin_scroll, vline};
+use crate::app::*;
+use crate::backend::*;
+use crate::style::{self, Btn, Icon, Pal, icon};
+
+/// The service's icon in the official proof list.
+fn service_icon(service: &str) -> Icon {
+    match service {
+        "twitter" => Icon::IdTwitter,
+        "github" => Icon::IdGithub,
+        "reddit" => Icon::IdReddit,
+        "hackernews" => Icon::IdHackernews,
+        "facebook" => Icon::IdFacebook,
+        s if s.contains("mastodon") => Icon::IdMastodon,
+        "dns" | "http" | "https" | "web" => Icon::IdWebsite,
+        _ => Icon::Person,
+    }
+}
+
+fn crypto_icon(kind: &str) -> Icon {
+    match kind {
+        "stellar" => Icon::IdStellar,
+        k if k.starts_with("zcash") => Icon::IdZcash,
+        _ => Icon::IdBitcoin,
+    }
+}
+
+fn date(ts: Timestamp) -> String {
+    local(ts).format("%b %-d, %Y").to_string()
+}
+
+/// A clickable username/avatar (opens the profile).
+pub fn to_profile<'a>(content: impl Into<El<'a>>, username: &str) -> El<'a> {
+    mouse_area(content)
+        .on_press(Msg::People(PeopleMsg::OpenProfile(username.to_string())))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .into()
+}
+
+impl App {
+    // ---------- profile ----------
+
+    fn proof_row<'a>(&self, r: &'a ProofRow) -> El<'a> {
+        let p = self.pal();
+        // Status icon colors as the official tracker: green, red when it fails or breaks the
+        // follow, grey when unchecked.
+        let (status, color) = match &r.status {
+            _ if r.breaks => (Icon::ProofBroken, p.red),
+            ProofStatus::Ok => (
+                Icon::ProofGood,
+                if r.note.as_deref() == Some("new") {
+                    p.blue
+                } else {
+                    p.green_dark
+                },
+            ),
+            ProofStatus::Failed(_) => (Icon::ProofBroken, p.red),
+            ProofStatus::Unchecked(_) => (Icon::ProofPending, p.black_35),
+        };
+        let mut name = row![
+            t(
+                r.value.clone(),
+                14.0,
+                style::SEMIBOLD,
+                if matches!(r.status, ProofStatus::Failed(_)) {
+                    p.black_50
+                } else {
+                    p.black
+                }
+            ),
+            t(format!("@{}", r.service), 14.0, style::REGULAR, p.black_50),
+        ]
+        .spacing(2);
+        if let Some(n) = &r.note {
+            name = name.push(space().width(6)).push(t(
+                n.clone(),
+                12.0,
+                style::SEMIBOLD,
+                if r.breaks { p.red_dark } else { p.blue_dark },
+            ));
+        }
+        let mut col = column![name];
+        match &r.status {
+            ProofStatus::Failed(e) => {
+                col = col.push(t(e.clone(), 12.0, style::REGULAR, p.red_dark))
+            }
+            ProofStatus::Unchecked(e) => {
+                col = col.push(t(e.clone(), 12.0, style::REGULAR, p.black_50))
+            }
+            ProofStatus::Ok => {}
+        }
+        let main: El<'a> = if r.url.starts_with("https://") || r.url.starts_with("http://") {
+            button(col)
+                .padding(0)
+                .on_press(Msg::OpenUrl(r.url.clone()))
+                .style(style::plain(None))
+                .into()
+        } else {
+            col.into()
+        };
+        row![
+            icon(service_icon(&r.service), 16.0, p.black_50),
+            container(main).width(Fill),
+            icon(status, 16.0, color)
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    pub(super) fn profile_view<'a>(&'a self, pp: &'a ProfilePanel) -> El<'a> {
+        let p = self.pal();
+        let u = pp.username.as_str();
+        let data = self.people.ids.get(u);
+        let is_me = u == self.me;
+        let mut header = column![
+            to_profile(avatar(p, u, 96.0, false), u),
+            t(u, 20.0, style::BOLD, p.black),
+        ]
+        .spacing(6)
+        .align_x(Alignment::Center)
+        .width(Fill);
+        if let Some(d) = data {
+            if !d.full_name.is_empty() {
+                header = header.push(t(d.full_name.clone(), 14.0, style::SEMIBOLD, p.black));
+            }
+            if !d.bio.is_empty() {
+                header = header.push(
+                    t(d.bio.clone(), 13.0, style::REGULAR, p.black_50).align_x(Alignment::Center),
+                );
+            }
+            if !d.location.is_empty() {
+                header = header.push(t(d.location.clone(), 12.0, style::REGULAR, p.black_50));
+            }
+            if d.following {
+                let since = d
+                    .following_since
+                    .map(|t| format!(" since {}", date(t)))
+                    .unwrap_or_default();
+                header = header.push(t(
+                    format!("You follow {u}{since}"),
+                    12.0,
+                    style::SEMIBOLD,
+                    p.green_dark,
+                ));
+            }
+        }
+
+        let mut body = Column::new().spacing(10);
+        if let Some(d) = data.filter(|d| d.broken()) {
+            let mut warn = column![t(
+                format!("Some of {u}'s proofs have changed since you last followed them."),
+                13.0,
+                style::SEMIBOLD,
+                Color::WHITE
+            )]
+            .spacing(2);
+            for prob in &d.problems {
+                warn = warn.push(t(format!("• {prob}"), 12.0, style::REGULAR, Color::WHITE));
+            }
+            body = body.push(
+                container(warn)
+                    .padding([8, 12])
+                    .width(Fill)
+                    .style(style::rounded(p.red, 4.0, None)),
+            );
+        }
+        match (data, &pp.error) {
+            (_, Some(e)) if !pp.loading => {
+                body = body.push(
+                    row![
+                        icon(Icon::Exclamation, 14.0, p.red_dark),
+                        t(
+                            format!("Couldn't verify {u}: {e}"),
+                            13.0,
+                            style::SEMIBOLD,
+                            p.red_dark
+                        )
+                        .width(Fill),
+                        button(t("Retry", 13.0, style::SEMIBOLD, p.blue_dark))
+                            .on_press(Msg::People(PeopleMsg::ReloadProfile))
+                            .style(style::btn(p, Btn::Secondary)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+            _ => {}
+        }
+        if pp.loading {
+            body = body.push(t("Checking proofs…", 12.0, style::REGULAR, p.black_50));
+        }
+        if let Some(d) = data {
+            for r in &d.proofs {
+                body = body.push(self.proof_row(r));
+            }
+            for fp in &d.pgp {
+                body = body.push(
+                    row![
+                        icon(Icon::IdPgp, 16.0, p.black_50),
+                        t(fp.clone(), 13.0, style::MONO, p.black).width(Fill),
+                        t("PGP key", 12.0, style::REGULAR, p.black_50)
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+            }
+            for (kind, addr) in &d.crypto {
+                body = body.push(
+                    row![
+                        icon(crypto_icon(kind), 16.0, p.black_50),
+                        t(addr.clone(), 12.0, style::MONO, p.black).width(Fill),
+                        t(kind.clone(), 12.0, style::REGULAR, p.black_50)
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+            }
+            if d.proofs.is_empty() && d.pgp.is_empty() && d.crypto.is_empty() && !pp.loading {
+                body = body.push(t(
+                    format!("{u} hasn't proven any identities yet."),
+                    13.0,
+                    style::REGULAR,
+                    p.black_50,
+                ));
+            }
+            if !d.devices.is_empty() {
+                body = body.push(hline(p.black_10));
+                body = body.push(t("Devices", 13.0, style::BOLD, p.black_50));
+                for (name, typ) in &d.devices {
+                    body = body.push(
+                        row![
+                            icon(Icon::IdDevices, 16.0, p.black_50),
+                            t(name.clone(), 13.0, style::SEMIBOLD, p.black).width(Fill),
+                            t(typ.clone(), 12.0, style::REGULAR, p.black_50)
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    );
+                }
+            }
+        }
+
+        let action_btn = |label: &'a str, kind: Btn, msg: Option<Msg>| -> El<'a> {
+            let fg = if matches!(kind, Btn::Secondary) {
+                p.blue_dark
+            } else {
+                Color::WHITE
+            };
+            button(t(label, 14.0, style::SEMIBOLD, fg))
+                .padding([8, 20])
+                .on_press_maybe(msg)
+                .style(style::btn(p, kind))
+                .into()
+        };
+        let busy = pp.busy;
+        let following = data.is_some_and(|d| d.following);
+        let mut actions = row![].spacing(8).align_y(Alignment::Center);
+        match pp.confirm {
+            Some(follow) => {
+                let q = if follow {
+                    format!(
+                        "Follow {u}? This signs a statement of their proofs, as they are now, into your sigchain (public)."
+                    )
+                } else {
+                    format!(
+                        "Unfollow {u}? This signs an unfollow statement into your sigchain (public)."
+                    )
+                };
+                actions = actions
+                    .push(t(q, 13.0, style::SEMIBOLD, p.black).width(Fill))
+                    .push(action_btn(
+                        "Cancel",
+                        Btn::Secondary,
+                        Some(Msg::People(PeopleMsg::AskFollow(None))),
+                    ))
+                    .push(action_btn(
+                        if follow {
+                            "Yes, follow"
+                        } else {
+                            "Yes, unfollow"
+                        },
+                        if follow { Btn::Primary } else { Btn::Danger },
+                        Some(Msg::People(PeopleMsg::ConfirmFollow)),
+                    ));
+            }
+            None => {
+                actions = actions.push(space::horizontal());
+                if !is_me {
+                    actions = actions.push(action_btn(
+                        "Chat",
+                        Btn::Secondary,
+                        (!busy).then(|| Msg::People(PeopleMsg::ChatWith(u.to_string()))),
+                    ));
+                    let ready = data.is_some() && !pp.loading && !busy;
+                    let label = if busy {
+                        "…"
+                    } else if following {
+                        "Unfollow"
+                    } else {
+                        "Follow"
+                    };
+                    actions = actions.push(action_btn(
+                        label,
+                        if following {
+                            Btn::Secondary
+                        } else {
+                            Btn::Primary
+                        },
+                        ready.then_some(Msg::People(PeopleMsg::AskFollow(Some(!following)))),
+                    ));
+                }
+                actions = actions.push(action_btn(
+                    "Close",
+                    Btn::Secondary,
+                    (!busy).then_some(Msg::People(PeopleMsg::CloseProfile)),
+                ));
+            }
+        }
+        let mut col = column![
+            header,
+            thin_scroll(scrollable(body), p).height(Length::Shrink)
+        ]
+        .spacing(16)
+        .width(480);
+        if let Some(e) = &pp.action_error {
+            col = col.push(t(e.clone(), 13.0, style::SEMIBOLD, p.red_dark));
+        }
+        col.push(actions).into()
+    }
+
+    // ---------- devices ----------
+
+    fn device_row<'a>(&self, d: &'a DeviceRow) -> El<'a> {
+        let p = self.pal();
+        let fg = if d.active { p.black } else { p.black_35 };
+        let mut name = row![t(d.name.clone(), 14.0, style::SEMIBOLD, fg)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if d.current {
+            name = name.push(
+                container(t("Current device", 11.0, style::BOLD, Color::WHITE))
+                    .padding([1, 6])
+                    .style(style::rounded(p.blue, 3.0, None)),
+            );
+        }
+        let typ = match d.typ.as_str() {
+            "backup" => "Paper key",
+            "mobile" => "Phone",
+            _ => "Computer",
+        };
+        let mut detail = format!("{typ} · added {}", date(d.added));
+        match (d.revoked, d.last_used) {
+            (Some(r), _) => detail.push_str(&format!(" · revoked {}", date(r))),
+            (None, Some(l)) => detail.push_str(&format!(" · last used {}", date(l))),
+            _ => {}
+        }
+        let mut r = row![
+            icon(Icon::IdDevices, 20.0, fg),
+            column![name, t(detail, 12.0, style::REGULAR, p.black_50)]
+                .spacing(2)
+                .width(Fill),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .padding([10, 16]);
+        if d.active {
+            r = r.push(
+                button(t("Revoke…", 13.0, style::SEMIBOLD, p.red_dark))
+                    .padding([6, 12])
+                    .on_press_maybe(
+                        (!self.people.devices.busy)
+                            .then(|| Msg::People(PeopleMsg::AskRevoke(Some(d.id.clone())))),
+                    )
+                    .style(style::btn(p, Btn::Secondary)),
+            );
+        }
+        r.into()
+    }
+
+    pub(super) fn devices_page(&self) -> El<'_> {
+        let p = self.pal();
+        let dv = &self.people.devices;
+        let mut head = row![t("Devices", 20.0, style::BOLD, p.black).width(Fill)]
+            .align_y(Alignment::Center)
+            .padding([16, 16]);
+        head = head.push(
+            button(
+                row![
+                    icon(Icon::Refresh, 12.0, p.blue_dark),
+                    t("Refresh", 13.0, style::SEMIBOLD, p.blue_dark)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .on_press_maybe((!dv.loading).then_some(Msg::People(PeopleMsg::ReloadDevices)))
+            .style(style::btn(p, Btn::Secondary)),
+        );
+        let mut col = Column::new();
+        if let Some(n) = &dv.revoked {
+            col = col.push(
+                container(t(format!("Revoked \u{201c}{n}\u{201d}. Your per-user key was rotated for your other devices."), 13.0, style::SEMIBOLD, Color::WHITE))
+                    .padding([6, 16])
+                    .width(Fill)
+                    .style(style::bg(p.green_dark)),
+            );
+        }
+        if let Some(e) = &dv.error {
+            col = col.push(
+                container(t(
+                    format!("Couldn't load your devices: {e}"),
+                    13.0,
+                    style::SEMIBOLD,
+                    p.red_dark,
+                ))
+                .padding([6, 16]),
+            );
+        }
+        match &dv.list {
+            Some(list) => {
+                let (active, revoked): (Vec<&DeviceRow>, Vec<&DeviceRow>) =
+                    list.iter().partition(|d| d.active);
+                for d in active {
+                    col = col.push(self.device_row(d)).push(hline(p.black_05));
+                }
+                if !revoked.is_empty() {
+                    col = col.push(
+                        container(t("Revoked devices", 12.0, style::SEMIBOLD, p.black_50)).padding(
+                            Padding {
+                                top: 16.0,
+                                bottom: 4.0,
+                                left: 16.0,
+                                right: 16.0,
+                            },
+                        ),
+                    );
+                    for d in revoked {
+                        col = col.push(self.device_row(d)).push(hline(p.black_05));
+                    }
+                }
+            }
+            None if dv.loading => {
+                col = col.push(
+                    container(t("Loading devices…", 13.0, style::REGULAR, p.black_50)).padding(16),
+                )
+            }
+            None => {}
+        }
+        column![
+            head,
+            hline(p.black_10),
+            thin_scroll(scrollable(col).height(Fill), p)
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    pub(super) fn revoke_view<'a>(&'a self, d: &'a DeviceRow) -> El<'a> {
+        let p = self.pal();
+        let dv = &self.people.devices;
+        // The official dialog: "Are you sure you want to revoke {device|your current device}?"
+        let title = if d.current {
+            "Are you sure you want to revoke your current device?".to_string()
+        } else {
+            format!(
+                "Are you sure you want to revoke \u{201c}{}\u{201d}?",
+                d.name
+            )
+        };
+        let mut col = column![t(title, 18.0, style::BOLD, p.black)].spacing(12);
+        let explain = if d.current {
+            "This app will be logged out and its vault deleted. Its keys stop working for good: you will need another device or your paper key to use Keybase here again."
+        } else if d.typ == "backup" {
+            "The paper key will stop working: it can no longer sign in or provision devices."
+        } else {
+            "The device's keys stop working and your per-user key is rotated, so it cannot read anything new."
+        };
+        col = col.push(t(explain, 14.0, style::REGULAR, p.black_50));
+        if d.current {
+            col = col.push(
+                container(t(
+                    "Warning: you are revoking the device you are using right now.",
+                    13.0,
+                    style::SEMIBOLD,
+                    Color::WHITE,
+                ))
+                .padding([6, 10])
+                .style(style::rounded(p.red, 4.0, None)),
+            );
+        }
+        if let Some(e) = &dv.revoke_error {
+            col = col.push(t(e.clone(), 13.0, style::SEMIBOLD, p.red_dark));
+        }
+        col.push(
+            row![
+                space::horizontal(),
+                button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark))
+                    .padding([8, 24])
+                    .on_press_maybe((!dv.busy).then_some(Msg::People(PeopleMsg::AskRevoke(None))))
+                    .style(style::btn(p, Btn::Secondary)),
+                button(t(
+                    if dv.busy {
+                        "Revoking…"
+                    } else {
+                        "Yes, delete it"
+                    },
+                    14.0,
+                    style::SEMIBOLD,
+                    Color::WHITE
+                ))
+                .padding([8, 24])
+                .on_press_maybe((!dv.busy).then_some(Msg::People(PeopleMsg::ConfirmRevoke)))
+                .style(style::btn(p, Btn::Danger)),
+            ]
+            .spacing(8),
+        )
+        .into()
+    }
+
+    // ---------- settings ----------
+
+    fn settings_account<'a>(&'a self, p: Pal) -> Column<'a, Msg> {
+        let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
+        let mut col = column![
+            t("Your account", 17.0, style::BOLD, p.black),
+            row![
+                to_profile(avatar(p, &self.me, 32.0, false), &self.me),
+                t(&self.me, 15.0, style::SEMIBOLD, p.black)
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12);
+        match &self.device {
+            Some(d) if d.paper_only => {
+                col = col
+                    .push(small("This app acts as your paper key; this computer has no device of its own. Provision it to stop keeping the paper key here.".into()))
+                    .push(
+                        row![
+                            text_input("Device name", &self.provision_name)
+                                .on_input(Msg::ProvisionName)
+                                .on_submit(Msg::Provision)
+                                .padding([8, 10])
+                                .size(14)
+                                .font(style::REGULAR)
+                                .style(style::input(p)),
+                            button(t(if self.provision_busy { "…" } else { "Provision this computer" }, 14.0, style::SEMIBOLD, Color::WHITE))
+                                .padding([8, 16])
+                                .on_press_maybe((!self.provision_busy).then_some(Msg::Provision))
+                                .style(style::btn(p, Btn::Primary)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                if let Some(e) = &self.provision_error {
+                    col = col.push(t(e, 13.0, style::SEMIBOLD, p.red_dark));
+                }
+            }
+            Some(d) => {
+                col = col.push(small(format!(
+                    "This computer is the device \u{201c}{}\u{201d} of {}.",
+                    d.name, self.me
+                )))
+            }
+            None => {}
+        }
+        let pw = &self.people.password;
+        let field = |ph: &'static str, v: &str, f: fn(String) -> PeopleMsg| -> El<'a> {
+            text_input(ph, v)
+                .secure(true)
+                .on_input(move |s| Msg::People(f(s)))
+                .on_submit(Msg::People(PeopleMsg::PwSubmit))
+                .padding([8, 10])
+                .size(14)
+                .font(style::REGULAR)
+                .style(style::input(p))
+                .into()
+        };
+        col = col
+            .push(hline(p.black_10))
+            .push(t("Vault password", 15.0, style::SEMIBOLD, p.black))
+            .push(small("The password that unlocks this app's encrypted vault on this computer (your Keybase account has no password here).".into()))
+            .push(field("Current password", &pw.current, PeopleMsg::PwCurrent))
+            .push(field("New password", &pw.new, PeopleMsg::PwNew))
+            .push(field("Confirm new password", &pw.confirm, PeopleMsg::PwConfirm));
+        if let Some(e) = &pw.error {
+            col = col.push(t(e.clone(), 13.0, style::SEMIBOLD, p.red_dark));
+        }
+        if pw.done {
+            col = col.push(t("Password changed.", 13.0, style::SEMIBOLD, p.green_dark));
+        }
+        col.push(
+            button(t(
+                if pw.busy {
+                    "Changing…"
+                } else {
+                    "Change password"
+                },
+                14.0,
+                style::SEMIBOLD,
+                Color::WHITE,
+            ))
+            .padding([8, 16])
+            .on_press_maybe(
+                (!pw.busy && !pw.current.is_empty() && !pw.new.is_empty())
+                    .then_some(Msg::People(PeopleMsg::PwSubmit)),
+            )
+            .style(style::btn(p, Btn::Primary)),
+        )
+    }
+
+    pub(super) fn settings_page(&self) -> El<'_> {
+        let p = self.pal();
+        let sec = self.people.section;
+        let item = |label: &'static str, s: Section| -> El<'_> {
+            let selected = sec == s;
+            let fg = if s == Section::SignOut {
+                p.red_dark
+            } else if selected {
+                p.black
+            } else {
+                p.black_50
+            };
+            button(
+                t(
+                    label,
+                    14.0,
+                    if selected {
+                        style::BOLD
+                    } else {
+                        style::SEMIBOLD
+                    },
+                    fg,
+                )
+                .width(Fill),
+            )
+            .padding([8, 16])
+            .width(Fill)
+            .on_press(Msg::People(PeopleMsg::Section(s)))
+            .style(move |th, st| {
+                let mut b = style::plain(Some(p.blue_grey_dark))(th, st);
+                if selected {
+                    b.background = Some(p.blue_grey_dark.into());
+                }
+                b
+            })
+            .into()
+        };
+        let nav = container(
+            column![
+                item("Your account", Section::Account),
+                item("Notifications", Section::Notifications),
+                item("Display", Section::Display),
+                space::vertical(),
+                item("Sign out", Section::SignOut),
+            ]
+            .padding(Padding {
+                top: 16.0,
+                bottom: 16.0,
+                left: 0.0,
+                right: 0.0,
+            }),
+        )
+        .width(220)
+        .height(Fill)
+        .style(style::bg(p.blue_grey));
+        let small = |s: &'static str| t(s, 13.0, style::REGULAR, p.black_50);
+        let content: Column<'_, Msg> = match sec {
+            Section::Account => self.settings_account(p),
+            Section::Notifications => {
+                let opt = |label: &'static str, l: NotifyLevel| -> El<'_> {
+                    radio(label, l, self.notify, Msg::SetNotify)
+                        .size(16)
+                        .text_size(14)
+                        .font(style::REGULAR)
+                        .into()
+                };
+                column![
+                    t("Desktop notifications", 17.0, style::BOLD, p.black),
+                    small("Notifications are shown by your desktop, outside this app's encrypted storage. Nothing is notified while the app is locked."),
+                    opt("Show sender and message text", NotifyLevel::Full),
+                    opt("Show only the sender", NotifyLevel::SenderOnly),
+                    opt("No notifications", NotifyLevel::Off),
+                ]
+                .spacing(12)
+            }
+            Section::Display => column![
+                t("Display", 17.0, style::BOLD, p.black),
+                radio("Light", false, Some(self.dark), |d| if d {
+                    Msg::Ignore
+                } else {
+                    Msg::ToggleTheme
+                })
+                .size(16)
+                .text_size(14),
+                radio("Dark", true, Some(self.dark), |d| if d {
+                    Msg::ToggleTheme
+                } else {
+                    Msg::Ignore
+                })
+                .size(16)
+                .text_size(14),
+            ]
+            .spacing(12),
+            Section::SignOut => {
+                let mut c = column![
+                    t("Sign out", 17.0, style::BOLD, p.black),
+                    small("Signing out deletes this app's vault, including its device keys. The device is not revoked: it stays on your account until you revoke it (Devices)."),
+                ]
+                .spacing(12);
+                c = c.push(if self.confirm_logout {
+                    row![
+                        button(t("Yes, sign out", 14.0, style::SEMIBOLD, Color::WHITE))
+                            .padding([8, 16])
+                            .on_press(Msg::Logout)
+                            .style(style::btn(p, Btn::Danger)),
+                        button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark))
+                            .padding([8, 16])
+                            .on_press(Msg::AskLogout(false))
+                            .style(style::btn(p, Btn::Secondary)),
+                    ]
+                    .spacing(8)
+                } else {
+                    row![
+                        button(t("Sign out…", 14.0, style::SEMIBOLD, p.red_dark))
+                            .padding([8, 16])
+                            .on_press(Msg::AskLogout(true))
+                            .style(style::btn(p, Btn::Secondary))
+                    ]
+                });
+                c
+            }
+        };
+        row![
+            nav,
+            vline(p.black_10),
+            thin_scroll(scrollable(container(content.max_width(560)).padding(24)), p)
+                .height(Fill)
+                .width(Fill)
+        ]
+        .height(Fill)
+        .into()
+    }
+
+    /// Warnings for members of the open conversation whose identity broke since we followed
+    /// them (the official "broken tracker" banner); clicking opens the profile.
+    pub(super) fn identity_banners(&self, conv: &ConvSummary) -> El<'_> {
+        let p = self.pal();
+        let mut col = Column::new();
+        for prof in self.people.broken_in(conv, &self.me) {
+            let msg = format!(
+                "Some of {}'s proofs have changed since you last followed them.",
+                prof.username
+            );
+            col = col.push(to_profile(
+                container(
+                    row![
+                        icon(Icon::Exclamation, 12.0, Color::WHITE),
+                        t(msg, 13.0, style::SEMIBOLD, Color::WHITE).width(Fill),
+                        t("View profile", 12.0, style::BOLD, Color::WHITE),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 16])
+                .width(Fill)
+                .style(style::bg(p.red)),
+                &prof.username,
+            ));
+        }
+        col.into()
+    }
+}

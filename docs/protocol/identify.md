@@ -50,7 +50,9 @@ Built from the **current subchain** only (`populate`, `:1485-1522`), skipping st
 - `cryptocurrency` (`body.cryptocurrency.{type,address}`) and `wallet.stellar` are displayed, not checked.
 - Coinbase proofs (type 5) are defunct and skipped (`isProofTypeDefunct`).
 - Active proofs (`RemoteProofLinks.active`, `libkb/remote_proof_links.go:133-165`): per table key from newest to
-  oldest, skip revoked, dedupe by lowercased display string, stop at the first for last-writer-wins services.
+  oldest, dedupe by lowercased display string, stop at the first for last-writer-wins services. A revoked link is
+  not active but still counts: for a last-writer-wins service the newest link decides even when revoked (then the
+  service has no proof; chris's facebook), and a revoked web/DNS proof hides older links to the same place.
 
 Proof type numbers (`keybase1.ProofType`): keybase 1, twitter 2, github 3, reddit 4, coinbase 5, hackernews 6,
 facebook 8, generic_social 9, generic_web_site 1000 (http/https), dns 1001, rooter 100001.
@@ -209,3 +211,19 @@ security decisions. Follower counts: `user/list_followers_for_display` / `user/l
 - Every PGP-signed proof link is verified (Go does not verify middle links); PGP key expiry is not enforced
   (Go's openpgp check doesn't either for old sigs). Facebook/coinbase proofs run their PVL (they fail as in Go).
 - Reddit and some sites block non-browser clients; they fail as they do for the Go client.
+- Coinbase links are dropped from the table like Go's `isProofTypeDefunct`.
+- Live check (2026-12-15): `kbcli id chris` and `kbcli id max` list exactly the proofs, PGP fingerprints and
+  addresses of the official `keybase id`, with the same results (reddit 403 code 240, all others OK).
+- The GUI starts background (passive) identifies of the other members of a 1:1 or small group conversation when it
+  is opened; results are reused for an hour (10 minutes when broken). A followed user whose identity broke gets a
+  red banner in the conversation, a mark in the inbox and the problems listed on the profile. Opening the profile
+  runs an active identify (web/DNS proofs fetched too).
+- Follow refuses without a fresh checked identify (made just before signing); unfollow requires an active track.
+- Revoke (Client and `kbcli revoke`): refuses the last device; the current device only with an explicit choice
+  (GUI dialog), after which the app logs out and deletes its vault (the official client deprovisions).
+  No user EK is published (no EKs). Official devices pick up the new PUK generation lazily: Go's
+  `keybase decrypt` uses the local keyring without syncing, so a PUK-only message to oneself fails on another
+  official device until something syncs its keyring (any team load boxed for the new generation does); this is
+  the same after a revoke made by an official client on another device. Verified live: after such a sync the
+  official device of A decrypts with generation 7 made by rustkeybase.
+- Follower/following counts are not shown (one more request per profile; left out).

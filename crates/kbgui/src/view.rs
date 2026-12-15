@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, Local, TimeZone};
 use iced::widget::text::Wrapping;
 use iced::widget::text::Span;
 use iced::widget::{
-    Column, button, checkbox, column, container, mouse_area, pick_list, radio, rich_text, row, scrollable, space,
+    Column, button, checkbox, column, container, mouse_area, pick_list, rich_text, row, scrollable, space,
     span, stack, text, text_editor, text_input, tooltip,
 };
 use iced::{Alignment, Color, Element, Fill, Length, Padding};
@@ -17,7 +17,9 @@ use crate::style::{self, Btn, Icon, Pal, icon};
 use crate::teams::{ADD_MEMBER_ID, Confirm, DIALOG_NAME_ID, DialogKind, Info, InfoTab, TeamDialog, TeamMsg};
 
 mod attach;
+mod people;
 mod search;
+use people::to_profile;
 
 type El<'a> = Element<'a, Msg>;
 
@@ -89,7 +91,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 const ABOUT: [&str; 7] = [
     "At login this computer becomes a new device of your account, signed in by your paper key (its keys never leave the encrypted vault, and the paper key is not kept). Only if you choose so, the app acts as the paper key itself.",
-    "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Not yet done: team and box audits, and identity-proof checks. The hidden team chain's length is stated by the server, as in the official client.",
+    "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Identity proofs are checked in the background as the official client does (PVL), and followed users whose proofs broke are flagged. Not yet done: team and box audits. The hidden team chain's length is stated by the server, as in the official client.",
     "Chat messages are kept in memory only and never written to disk. The vault holds only your account, device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root and settings, encrypted with your password.",
     "Signatures of every message are verified; messages from later-revoked keys are flagged.",
     "Attachments are verified and decrypted like the official client (signed, hash-checked chunks); previews are kept in memory only, and plaintext is written only to the file you choose.",
@@ -345,78 +347,6 @@ impl App {
         .into()
     }
 
-    fn settings_view<'a>(&'a self) -> El<'a> {
-        let p = self.pal();
-        let opt = |label: &'static str, l: NotifyLevel| -> El<'a> {
-            radio(label, l, self.notify, Msg::SetNotify).size(16).text_size(14).font(style::REGULAR).into()
-        };
-        let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
-        let mut device = Column::new().spacing(8).push(t("Device", 15.0, style::SEMIBOLD, p.black));
-        match &self.device {
-            Some(d) if d.paper_only => {
-                device = device
-                    .push(small("This app acts as your paper key; this computer has no device of its own. Provision it to stop keeping the paper key here.".into()))
-                    .push(
-                        row![
-                            text_input("Device name", &self.provision_name)
-                                .on_input(Msg::ProvisionName)
-                                .on_submit(Msg::Provision)
-                                .padding([8, 10])
-                                .size(14)
-                                .font(style::REGULAR)
-                                .style(style::input(p)),
-                            button(t(if self.provision_busy { "…" } else { "Provision this computer" }, 14.0, style::SEMIBOLD, Color::WHITE))
-                                .padding([8, 16])
-                                .on_press_maybe((!self.provision_busy).then_some(Msg::Provision))
-                                .style(style::btn(p, Btn::Primary)),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    );
-                if let Some(e) = &self.provision_error {
-                    device = device.push(t(e, 13.0, style::SEMIBOLD, p.red_dark));
-                }
-            }
-            Some(d) => device = device.push(small(format!("This computer is the device \u{201c}{}\u{201d} of {}.", d.name, self.me))),
-            None => {}
-        }
-        let logout: El<'a> = if self.confirm_logout {
-            column![
-                small("Logging out deletes this app's vault, including its device keys. The device is not revoked: it stays on your account until you revoke it from another device.".into()),
-                row![
-                    button(t("Log out", 14.0, style::SEMIBOLD, Color::WHITE)).padding([8, 16]).on_press(Msg::Logout).style(style::btn(p, Btn::Danger)),
-                    button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark)).padding([8, 16]).on_press(Msg::AskLogout(false)).style(style::btn(p, Btn::Secondary)),
-                ]
-                .spacing(8),
-            ]
-            .spacing(8)
-            .into()
-        } else {
-            button(t("Log out…", 14.0, style::SEMIBOLD, p.blue_dark)).padding([8, 16]).on_press(Msg::AskLogout(true)).style(style::btn(p, Btn::Secondary)).into()
-        };
-        column![
-            t("Settings", 20.0, style::BOLD, p.black),
-            t("Desktop notifications", 15.0, style::SEMIBOLD, p.black),
-            t(
-                "Notifications are shown by your desktop, outside this app's encrypted storage. Nothing is notified while the app is locked.",
-                13.0,
-                style::REGULAR,
-                p.black_50,
-            ),
-            opt("Show sender and message text", NotifyLevel::Full),
-            opt("Show only the sender", NotifyLevel::SenderOnly),
-            opt("No notifications", NotifyLevel::Off),
-            device,
-            logout,
-            row![
-                space::horizontal(),
-                button(t("Close", 14.0, style::SEMIBOLD, Color::WHITE)).padding([8, 24]).on_press(Msg::ToggleSettings).style(style::btn(p, Btn::Primary)),
-            ],
-        ]
-        .spacing(12)
-        .into()
-    }
-
     /// "New chat": search Keybase users, pick one or more, Start (shared/team-building).
     fn new_chat_view<'a>(&'a self, n: &'a NewChat) -> El<'a> {
         let p = self.pal();
@@ -568,11 +498,22 @@ impl App {
 
     fn main_view(&self) -> El<'_> {
         let p = self.pal();
-        let mut main = row![self.tab_bar(), self.inbox_view(), vline(p.black_10), self.conversation_view()];
+        let mut chat = row![self.inbox_view(), vline(p.black_10), self.conversation_view()];
         if let Some(info) = &self.info {
-            main = main.push(vline(p.black_10)).push(self.info_panel(info));
+            chat = chat.push(vline(p.black_10)).push(self.info_panel(info));
         }
-        let main: El<'_> = main.into();
+        let page: El<'_> = match self.people.tab {
+            Tab::Chat => chat.into(),
+            Tab::Devices => self.devices_page(),
+            Tab::Settings => self.settings_page(),
+        };
+        let main: El<'_> = row![self.tab_bar(), page].into();
+        if let Some(d) = &self.people.devices.confirm {
+            return self.modal(main, self.revoke_view(d), Msg::People(PeopleMsg::AskRevoke(None)));
+        }
+        if let Some(pp) = &self.people.profile {
+            return self.modal(main, self.profile_view(pp), Msg::People(PeopleMsg::CloseProfile));
+        }
         if let Some(d) = &self.dialog {
             return self.modal(main, self.dialog_view(d), Msg::Team(TeamMsg::Dialog(None)));
         }
@@ -581,9 +522,6 @@ impl App {
         }
         if self.confirm_delete.is_some() {
             return self.modal(main, self.delete_view(), Msg::CancelDelete);
-        }
-        if self.settings {
-            return self.modal(main, self.settings_view(), Msg::ToggleSettings);
         }
         if let Some(n) = &self.new_chat {
             return self.modal(main, self.new_chat_view(n), Msg::NewChat(false));
@@ -652,25 +590,31 @@ impl App {
         };
         // Badge: the server's count of unread messages that notify on desktop (as the official badger).
         let unread: u32 = self.inbox.data.iter().flatten().map(|c| c.unread_count).sum();
-        let selected_tab = container(tab(Icon::Chat, "Chat", true, Msg::Ignore, unread))
-            .style(style::bg(p.tab_selected))
-            .width(Fill);
-        let header = row![
-            avatar(p, &self.me, 32.0, false),
-            t(&self.me, 14.0, style::BOLD, if self.dark { p.black } else { Color::WHITE }),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .padding(Padding { top: 24.0, bottom: 20.0, left: 14.0, right: 8.0 });
-        let theme = if self.dark { "Light mode" } else { "Dark mode" };
+        let cur = self.people.tab;
+        let nav = |ic: Icon, label: &'static str, which: Tab, badge: u32| -> El<'_> {
+            let selected = cur == which;
+            let msg = Msg::People(PeopleMsg::SetTab(which));
+            let el = tab(ic, label, selected, msg, badge);
+            if selected { container(el).style(style::bg(p.tab_selected)).width(Fill).into() } else { el }
+        };
+        let header = to_profile(
+            row![
+                avatar(p, &self.me, 32.0, false),
+                t(&self.me, 14.0, style::BOLD, if self.dark { p.black } else { Color::WHITE }),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .padding(Padding { top: 24.0, bottom: 20.0, left: 14.0, right: 8.0 }),
+            &self.me,
+        );
         container(column![
             header,
-            selected_tab,
+            nav(Icon::Chat, "Chat", Tab::Chat, unread),
+            nav(Icon::Devices, "Devices", Tab::Devices, 0),
+            nav(Icon::Settings, "Settings", Tab::Settings, 0),
             space::vertical(),
             tab(Icon::Compose, "New team", false, Msg::Team(TeamMsg::Dialog(Some(DialogKind::Team))), 0),
             tab(Icon::Info, "About security", false, Msg::ToggleAbout, 0),
-            tab(Icon::Settings, "Settings", false, Msg::ToggleSettings, 0),
-            tab(Icon::Settings, theme, false, Msg::ToggleTheme, 0),
             tab(Icon::Lock, "Lock", false, Msg::Lock, 0),
             space().height(8),
         ])
@@ -799,6 +743,9 @@ impl App {
         ]
         .spacing(4)
         .align_y(Alignment::Center);
+        if self.people.broken_in(c, &self.me).next().is_some() {
+            top = top.push(icon(Icon::Exclamation, 12.0, if selected { Color::WHITE } else { p.red }));
+        }
         if c.unread && !selected {
             top = top.push(container(space()).width(8).height(8).style(style::rounded(p.orange, 4.0, None)));
         }
@@ -911,6 +858,16 @@ impl App {
             Some(c) => c.participants.iter().filter(|u| **u != self.me).cloned().collect::<Vec<_>>().join(", "),
             None => String::new(),
         };
+        let subtitle: El<'_> = match conv {
+            Some(c) if !c.is_team => row(c
+                .participants
+                .iter()
+                .filter(|u| **u != self.me)
+                .map(|u| to_profile(t(u.clone(), 12.0, style::SEMIBOLD, p.blue_dark), u)))
+            .spacing(8)
+            .into(),
+            _ => t(truncate(&subtitle, 120), 12.0, style::REGULAR, p.black_50).wrapping(Wrapping::None).into(),
+        };
         let mut title_row = row![t(title, 15.0, style::BOLD, p.black)].spacing(8).align_y(Alignment::Center);
         if conv.is_some_and(|c| c.muted) {
             title_row = title_row.push(t("muted", 11.0, style::SEMIBOLD, p.black_50));
@@ -937,7 +894,7 @@ impl App {
             row![
                 column![
                     title_row,
-                    container(t(truncate(&subtitle, 120), 12.0, style::REGULAR, p.black_50).wrapping(Wrapping::None)).clip(true),
+                    container(subtitle).clip(true),
                 ]
                 .spacing(0)
                 .width(Fill),
@@ -982,7 +939,8 @@ impl App {
         };
         // Always a (same-typed) child, so the thread and composer below keep their widget state.
         let search = Column::new().push(self.search.as_ref().filter(|s| &s.conv == id).map(|s| self.search_bar(s, thread)));
-        column![header, hline(p.black_10), search].push(banners).push(body).into()
+        let ids: Option<El<'_>> = conv.map(|c| self.identity_banners(c));
+        column![header, hline(p.black_10), search].push(banners).push(ids).push(body).into()
     }
 
     fn thread_view<'a>(
@@ -1099,7 +1057,8 @@ impl App {
             name = name.push(tip(p, icon(Icon::Bot, 12.0, p.black_50), "Bot".into()));
         }
         let name = name.push(t(clock(ts), 11.0, style::REGULAR, p.black_35));
-        row![avatar(p, sender, 32.0, false), column![name, body].width(Fill)]
+        let name = to_profile(name, sender);
+        row![to_profile(avatar(p, sender, 32.0, false), sender), column![name, body].width(Fill)]
             .spacing(8)
             .padding(Padding { left: 16.0, right: 16.0, top: 8.0, bottom: 2.0 })
             .into()

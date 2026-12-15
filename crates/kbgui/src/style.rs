@@ -53,6 +53,25 @@ pub enum Icon {
     Bot = 0xe9b2,
     ArrowUp = 0xe906,
     ArrowDown = 0xe901,
+    /// `iconfont-nav-2-devices`.
+    Devices = 0xe982,
+    ProofGood = 0xe94c,
+    ProofBroken = 0xe94b,
+    ProofPending = 0xe94d,
+    Refresh = 0xe956,
+    IdTwitter = 0xe933,
+    IdGithub = 0xe92f,
+    IdReddit = 0xe932,
+    IdHackernews = 0xe930,
+    IdFacebook = 0xe92e,
+    IdMastodon = 0xe970,
+    IdWebsite = 0xe934,
+    IdPgp = 0xe931,
+    IdBitcoin = 0xe92c,
+    IdZcash = 0xe935,
+    IdStellar = 0xe96f,
+    IdDevices = 0xe92d,
+    Person = 0xe9a7,
 }
 
 pub fn icon<'a, M>(i: Icon, size: f32, c: Color) -> Element<'a, M> {

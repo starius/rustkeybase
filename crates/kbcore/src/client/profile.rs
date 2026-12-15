@@ -203,6 +203,13 @@ impl Client {
         o.guard(timed("unfollow", o.follow(username, false))).await
     }
 
+    /// [`Client::change_password`] after checking that `current` opens the vault.
+    pub async fn change_password_checked(&self, current: &str, new: &str) -> Result<()> {
+        let (path, pw) = (self.path.clone(), Zeroizing::new(current.to_string()));
+        blocking(move || Vault::open(&path, &pw).map(drop)).await?;
+        self.change_password(new).await
+    }
+
     /// Our devices (active first), from our freshly verified sigchain.
     pub async fn devices(&self) -> Result<Vec<DeviceEntry>> {
         let o = self.online().await?;

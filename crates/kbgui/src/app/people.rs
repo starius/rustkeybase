@@ -1,0 +1,550 @@
+//! Profiles (identify, follow), our devices (revoke) and the Settings screen.
+//!
+//! Identify never blocks chat: opening a conversation starts background identifies of its
+//! other members, and a member we follow whose identity broke gets a warning banner there and a
+//! mark in the inbox. The profile panel runs a full identify when opened.
+
+use std::collections::{HashMap, HashSet};
+
+use iced::Task;
+use zeroize::Zeroize;
+
+use super::*;
+
+/// Background identifies run only for conversations this small (others than us).
+const IDENTIFY_MEMBERS: usize = 6;
+
+/// The left tab bar's screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Chat,
+    Devices,
+    Settings,
+}
+
+/// Settings sections (the official settings list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Section {
+    #[default]
+    Account,
+    Notifications,
+    Display,
+    SignOut,
+}
+
+#[derive(Debug, Default)]
+pub struct ProfilePanel {
+    pub username: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Asking to follow (true) or unfollow (false).
+    pub confirm: Option<bool>,
+    pub busy: bool,
+    pub action_error: Option<String>,
+    req: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct Devices {
+    pub list: Option<Vec<DeviceRow>>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// The device asked to be revoked.
+    pub confirm: Option<DeviceRow>,
+    pub busy: bool,
+    pub revoke_error: Option<String>,
+    /// The last revocation that went through (device name).
+    pub revoked: Option<String>,
+}
+
+/// Change the vault password: current, new, confirm. Wiped on drop.
+#[derive(Debug, Default)]
+pub struct Password {
+    pub current: String,
+    pub new: String,
+    pub confirm: String,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub done: bool,
+}
+
+impl Password {
+    fn clear(&mut self) {
+        self.current.zeroize();
+        self.new.zeroize();
+        self.confirm.zeroize();
+    }
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct People {
+    pub tab: Tab,
+    pub section: Section,
+    pub profile: Option<ProfilePanel>,
+    /// The latest identify of each user (profile or background).
+    pub ids: HashMap<String, Profile>,
+    /// Background identifies in flight.
+    pending: HashSet<String>,
+    /// Users whose entry in `ids` is from a full (profile) identify: a background result does
+    /// not replace it (it would not show self-hosted proofs as checked).
+    full: HashSet<String>,
+    pub devices: Devices,
+    pub password: Password,
+}
+
+impl People {
+    /// Users of `conv` we follow whose identity broke since.
+    pub fn broken_in<'a>(
+        &'a self,
+        conv: &'a ConvSummary,
+        me: &'a str,
+    ) -> impl Iterator<Item = &'a Profile> + 'a {
+        conv.participants
+            .iter()
+            .filter(move |u| *u != me && !conv.is_team)
+            .filter_map(|u| self.ids.get(u))
+            .filter(|p| p.broken())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PeopleMsg {
+    OpenProfile(String),
+    CloseProfile,
+    ReloadProfile,
+    /// Ask to follow (`Some(true)`), unfollow (`Some(false)`), or cancel.
+    AskFollow(Option<bool>),
+    ConfirmFollow,
+    /// Open (or start) the 1:1 chat with a user.
+    ChatWith(String),
+    SetTab(Tab),
+    Section(Section),
+    ReloadDevices,
+    /// Ask to revoke a device (by id), or cancel.
+    AskRevoke(Option<String>),
+    ConfirmRevoke,
+    PwCurrent(String),
+    PwNew(String),
+    PwConfirm(String),
+    PwSubmit,
+}
+
+#[derive(Debug, Clone)]
+pub enum PeopleData {
+    /// An identify of a user: request id (0 for background) and result.
+    Profile(String, u64, Res<Profile>),
+    Followed(String, Res<Profile>),
+    Devices(Res<Vec<DeviceRow>>),
+    Revoked(String, bool, Res<()>),
+    Password(Res<()>),
+}
+
+fn set(field: &mut String, new: String) {
+    field.zeroize();
+    *field = new;
+}
+
+impl App {
+    /// Background identifies of the other members of a small conversation.
+    pub(super) fn identify_members(&mut self, id: &ConvId) -> Task<Msg> {
+        let Some(c) = self.conv(id) else {
+            return Task::none();
+        };
+        if c.is_team || c.error.is_some() {
+            return Task::none();
+        }
+        let others: Vec<String> = c
+            .participants
+            .iter()
+            .filter(|u| **u != self.me)
+            .cloned()
+            .collect();
+        if others.len() > IDENTIFY_MEMBERS {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for u in others {
+            if !self.people.pending.insert(u.clone()) {
+                continue;
+            }
+            let fut = self.backend.profile(u.clone(), true);
+            tasks.push(self.spawn(fut, move |r| Data::People(PeopleData::Profile(u, 0, r))));
+        }
+        Task::batch(tasks)
+    }
+
+    fn load_profile(&mut self) -> Task<Msg> {
+        let req = self.req();
+        let Some(pp) = &mut self.people.profile else {
+            return Task::none();
+        };
+        pp.loading = true;
+        pp.error = None;
+        pp.req = req;
+        let u = pp.username.clone();
+        let fut = self.backend.profile(u.clone(), false);
+        self.spawn(fut, move |r| Data::People(PeopleData::Profile(u, req, r)))
+    }
+
+    fn load_devices(&mut self) -> Task<Msg> {
+        self.people.devices.loading = true;
+        self.people.devices.error = None;
+        let fut = self.backend.devices();
+        self.spawn(fut, |r| Data::People(PeopleData::Devices(r)))
+    }
+
+    pub(super) fn on_people(&mut self, m: PeopleMsg) -> Task<Msg> {
+        match m {
+            PeopleMsg::OpenProfile(u) => {
+                if self.session.is_none() || u.is_empty() {
+                    return Task::none();
+                }
+                self.people.profile = Some(ProfilePanel {
+                    username: u,
+                    ..Default::default()
+                });
+                return self.load_profile();
+            }
+            PeopleMsg::CloseProfile => {
+                self.people.profile.take_if(|p| !p.busy);
+            }
+            PeopleMsg::ReloadProfile => return self.load_profile(),
+            PeopleMsg::AskFollow(ask) => {
+                if let Some(p) = &mut self.people.profile
+                    && !p.busy
+                {
+                    p.confirm = ask;
+                    p.action_error = None;
+                }
+            }
+            PeopleMsg::ConfirmFollow => {
+                let Some(p) = &mut self.people.profile else {
+                    return Task::none();
+                };
+                let Some(follow) = p.confirm.take() else {
+                    return Task::none();
+                };
+                if p.busy {
+                    return Task::none();
+                }
+                p.busy = true;
+                p.action_error = None;
+                let u = p.username.clone();
+                let fut = self.backend.follow(u.clone(), follow);
+                return self.spawn(fut, move |r| Data::People(PeopleData::Followed(u, r)));
+            }
+            PeopleMsg::ChatWith(u) => {
+                self.people.profile.take_if(|p| !p.busy);
+                self.people.tab = Tab::Chat;
+                if u == self.me {
+                    return Task::none();
+                }
+                let existing = self.inbox.data.iter().flatten().find(|c| {
+                    !c.is_team
+                        && c.participants.len() == 2
+                        && c.participants.contains(&u)
+                        && c.participants.contains(&self.me)
+                });
+                if let Some(c) = existing {
+                    let id = c.id.clone();
+                    return self.update(Msg::Select(id));
+                }
+                // As "New chat" with this one user picked.
+                self.new_chat = Some(NewChat {
+                    picked: vec![u.clone()],
+                    starting: true,
+                    ..Default::default()
+                });
+                let fut = self.backend.new_conversation(vec![u]);
+                return self.spawn(fut, Data::Started);
+            }
+            PeopleMsg::SetTab(t) => {
+                self.people.tab = t;
+                self.confirm_logout = false;
+                if t == Tab::Devices && !self.people.devices.loading {
+                    return self.load_devices();
+                }
+                if t == Tab::Chat {
+                    return operation::focus(COMPOSER_ID);
+                }
+            }
+            PeopleMsg::Section(s) => {
+                self.people.section = s;
+                self.confirm_logout = false;
+            }
+            PeopleMsg::ReloadDevices => return self.load_devices(),
+            PeopleMsg::AskRevoke(id) => {
+                let d = &mut self.people.devices;
+                if d.busy {
+                    return Task::none();
+                }
+                d.revoke_error = None;
+                d.confirm = id.and_then(|id| {
+                    d.list
+                        .iter()
+                        .flatten()
+                        .find(|r| r.id == id && r.active)
+                        .cloned()
+                });
+            }
+            PeopleMsg::ConfirmRevoke => {
+                let d = &mut self.people.devices;
+                let Some(dev) = d.confirm.clone() else {
+                    return Task::none();
+                };
+                if d.busy {
+                    return Task::none();
+                }
+                d.busy = true;
+                d.revoke_error = None;
+                let fut = self.backend.revoke_device(dev.id.clone(), dev.current);
+                let (name, current) = (dev.name, dev.current);
+                return self.spawn(fut, move |r| {
+                    Data::People(PeopleData::Revoked(name, current, r))
+                });
+            }
+            PeopleMsg::PwCurrent(s) => {
+                set(&mut self.people.password.current, s);
+                self.people.password.error = None;
+                self.people.password.done = false;
+            }
+            PeopleMsg::PwNew(s) => {
+                set(&mut self.people.password.new, s);
+                self.people.password.error = None;
+                self.people.password.done = false;
+            }
+            PeopleMsg::PwConfirm(s) => {
+                set(&mut self.people.password.confirm, s);
+                self.people.password.error = None;
+                self.people.password.done = false;
+            }
+            PeopleMsg::PwSubmit => {
+                let pw = &mut self.people.password;
+                if pw.busy {
+                    return Task::none();
+                }
+                if pw.new.chars().count() < MIN_PASSWORD {
+                    pw.error = Some(format!(
+                        "The new password must be at least {MIN_PASSWORD} characters."
+                    ));
+                    return Task::none();
+                }
+                if pw.new != pw.confirm {
+                    pw.error = Some("The new passwords don't match.".into());
+                    return Task::none();
+                }
+                pw.busy = true;
+                pw.error = None;
+                let (cur, new) = (Secret::new(pw.current.clone()), Secret::new(pw.new.clone()));
+                let fut = self.backend.change_password(cur, new);
+                return self.spawn(fut, |r| Data::People(PeopleData::Password(r)));
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn on_people_data(&mut self, d: PeopleData) -> Task<Msg> {
+        match d {
+            PeopleData::Profile(u, req, r) => {
+                if req == 0 {
+                    self.people.pending.remove(&u);
+                }
+                let current = self
+                    .people
+                    .profile
+                    .as_mut()
+                    .filter(|p| p.username == u && (req == 0 || p.req == req));
+                match r {
+                    Ok(p) => {
+                        if let Some(pp) = current
+                            && req != 0
+                        {
+                            pp.loading = false;
+                        }
+                        if req != 0 {
+                            self.people.full.insert(u.clone());
+                        } else if self.people.full.contains(&u) {
+                            return Task::none();
+                        }
+                        self.people.ids.insert(u, p);
+                    }
+                    Err(e) => {
+                        if let Some(pp) = current
+                            && req != 0
+                        {
+                            pp.loading = false;
+                            pp.error = Some(e.0);
+                        }
+                    }
+                }
+            }
+            PeopleData::Followed(u, r) => {
+                if let Some(pp) = self.people.profile.as_mut().filter(|p| p.username == u) {
+                    pp.busy = false;
+                    if let Err(e) = &r {
+                        pp.action_error = Some(e.0.clone());
+                    }
+                }
+                if let Ok(p) = r {
+                    self.people.full.insert(u.clone());
+                    self.people.ids.insert(u, p);
+                }
+            }
+            PeopleData::Devices(r) => {
+                let d = &mut self.people.devices;
+                d.loading = false;
+                match r {
+                    Ok(list) => d.list = Some(list),
+                    Err(e) => d.error = Some(e.0),
+                }
+            }
+            PeopleData::Revoked(name, current, r) => {
+                let d = &mut self.people.devices;
+                d.busy = false;
+                match r {
+                    Ok(()) if current => {
+                        // The backend logged out (the vault is gone).
+                        self.end_session();
+                        self.screen = Screen::Setup(Form::default());
+                        return operation::focus(FIRST_FIELD);
+                    }
+                    Ok(()) => {
+                        d.confirm = None;
+                        d.revoked = Some(name);
+                        return self.load_devices();
+                    }
+                    Err(e) => d.revoke_error = Some(e.0),
+                }
+            }
+            PeopleData::Password(r) => {
+                let pw = &mut self.people.password;
+                pw.busy = false;
+                match r {
+                    Ok(()) => {
+                        pw.clear();
+                        pw.done = true;
+                    }
+                    Err(e) => pw.error = Some(e.0),
+                }
+            }
+        }
+        Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0
+    }
+
+    fn prof(u: &str, following: bool, problems: &[&str]) -> Profile {
+        Profile {
+            username: u.into(),
+            following,
+            problems: problems.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn background_results_do_not_replace_a_profile_identify() {
+        let mut a = app();
+        a.people.profile = Some(ProfilePanel {
+            username: "bob".into(),
+            req: 7,
+            loading: true,
+            ..Default::default()
+        });
+        let _ = a.on_people_data(PeopleData::Profile(
+            "bob".into(),
+            7,
+            Ok(prof("bob", true, &["twitter: remote failed"])),
+        ));
+        assert!(!a.people.profile.as_ref().unwrap().loading);
+        // A passive result arriving later keeps the full one.
+        let _ = a.on_people_data(PeopleData::Profile(
+            "bob".into(),
+            0,
+            Ok(prof("bob", true, &[])),
+        ));
+        assert!(a.people.ids["bob"].broken());
+        // A stale profile request is ignored for the panel state.
+        let _ = a.on_people_data(PeopleData::Profile(
+            "bob".into(),
+            3,
+            Err(BackendError("old".into())),
+        ));
+        assert!(a.people.profile.as_ref().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn broken_follows_flag_small_conversations_only() {
+        let mut a = app();
+        a.me = "you".into();
+        a.people.ids.insert("bob".into(), prof("bob", true, &["x"]));
+        a.people
+            .ids
+            .insert("carol".into(), prof("carol", false, &[]));
+        let mut c = ConvSummary {
+            id: ConvId("c".into()),
+            name: "bob,carol".into(),
+            snippet: String::new(),
+            unread: false,
+            unread_count: 0,
+            muted: false,
+            hidden: false,
+            left: false,
+            read_upto: 0,
+            last_ts: 0,
+            is_team: false,
+            channel: None,
+            headline: None,
+            participants: vec!["you".into(), "bob".into(), "carol".into()],
+            error: None,
+        };
+        assert_eq!(
+            a.people
+                .broken_in(&c, "you")
+                .map(|p| p.username.as_str())
+                .collect::<Vec<_>>(),
+            ["bob"]
+        );
+        c.is_team = true;
+        assert_eq!(a.people.broken_in(&c, "you").count(), 0);
+    }
+
+    #[test]
+    fn revoke_needs_an_active_listed_device() {
+        let mut a = app();
+        let row = |id: &str, active: bool| DeviceRow {
+            id: id.into(),
+            name: id.into(),
+            typ: "desktop".into(),
+            active,
+            added: 0,
+            revoked: None,
+            last_used: None,
+            current: false,
+        };
+        a.people.devices.list = Some(vec![row("a", true), row("b", false)]);
+        let _ = a.on_people(PeopleMsg::AskRevoke(Some("b".into())));
+        assert!(a.people.devices.confirm.is_none());
+        let _ = a.on_people(PeopleMsg::AskRevoke(Some("a".into())));
+        assert_eq!(
+            a.people.devices.confirm.as_ref().map(|d| d.id.as_str()),
+            Some("a")
+        );
+        let _ = a.on_people(PeopleMsg::AskRevoke(None));
+        assert!(a.people.devices.confirm.is_none());
+    }
+}

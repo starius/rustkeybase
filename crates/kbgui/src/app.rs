@@ -16,10 +16,12 @@ use crate::teams::{Info, TeamData, TeamDialog, TeamMsg};
 
 mod attach;
 mod commands;
+mod people;
 mod search;
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, Files, Preview};
 pub use commands::{CommandDone, SuggestMsg, Suggestion};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus, msg_widget_id};
+pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
 
 pub const MIN_PASSWORD: usize = 8;
 pub const COMPOSER_ID: &str = "composer";
@@ -286,7 +288,8 @@ pub struct App {
     was_connected: bool,
     pub banner: Option<String>,
     pub about: bool,
-    pub settings: bool,
+    /// Tabs, profiles, devices and settings.
+    pub people: People,
     /// The device we act as (loaded with the session).
     pub device: Option<DeviceInfo>,
     /// Settings: provisioning this computer from paper-key-only mode.
@@ -381,6 +384,7 @@ pub enum Data {
     BotCommands(ConvId, Res<BotCommands>),
     /// A built-in `/command` finished.
     Command(Res<CommandDone>),
+    People(PeopleData),
     Done,
 }
 
@@ -442,7 +446,6 @@ pub enum Msg {
     Pick(String),
     Unpick(String),
     StartChat,
-    ToggleSettings,
     /// Settings (paper-key-only mode): the name of the device to provision.
     ProvisionName(String),
     Provision,
@@ -465,6 +468,7 @@ pub enum Msg {
     Search(SearchMsg),
     /// The composer's command suggestions.
     Suggest(SuggestMsg),
+    People(PeopleMsg),
     Ignore,
 }
 
@@ -487,7 +491,7 @@ impl App {
             was_connected: false,
             banner: None,
             about: false,
-            settings: false,
+            people: People::default(),
             device: None,
             provision_name: kbcore::provision::default_device_name().into(),
             provision_busy: false,
@@ -1008,7 +1012,10 @@ impl App {
                 }
                 self.hovered = None;
                 self.picker = None;
-                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom(), info, bots]);
+                self.people.tab = Tab::Chat;
+                // In the background: never delays the thread.
+                let ids = self.identify_members(&id);
+                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom(), info, bots, ids]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
                     Some(t) if t.msgs.loading() => focus,
@@ -1112,6 +1119,8 @@ impl App {
                     || self.confirm_delete.take().is_some()
                     || self.new_chat.take_if(|n| !n.starting).is_some()
                     || self.files.dialog.take().is_some()
+                    || (!self.people.devices.busy && self.people.devices.confirm.take().is_some())
+                    || self.people.profile.take_if(|p| !p.busy).is_some()
                 {
                     return Task::none();
                 }
@@ -1197,10 +1206,7 @@ impl App {
                 }
                 return operation::focus(COMPOSER_ID);
             }
-            Msg::ToggleSettings => {
-                self.settings = !self.settings;
-                self.confirm_logout = false;
-            }
+            Msg::People(m) => return self.on_people(m),
             Msg::ProvisionName(s) => {
                 self.provision_name = s;
                 self.provision_error = None;
@@ -1557,6 +1563,7 @@ impl App {
                 }
             },
             Data::Command(r) => return self.on_command_done(r),
+            Data::People(d) => return self.on_people_data(d),
             Data::Done => {}
         }
         Task::none()
@@ -1599,7 +1606,7 @@ impl App {
         self.dialog = None;
         self.typing.clear();
         self.typing_sent = None;
-        self.settings = false;
+        self.people = People::default();
         self.hovered = None;
         self.inbox = Loadable::default();
         self.threads.clear();

@@ -1095,6 +1095,8 @@ mod tests {
             root_hash: [2; 64],
             legacy_uid_root: None,
             skips: Default::default(),
+            pvl_hash: None,
+            proof_services_hash: None,
         }
     }
 

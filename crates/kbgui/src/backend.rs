@@ -288,6 +288,75 @@ pub struct DeviceInfo {
     pub paper_only: bool,
 }
 
+/// A proof's state as the profile shows it (the official tracker's icons).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofStatus {
+    Ok,
+    /// Checked and failed (the reason).
+    Failed(String),
+    /// Not checked (why), e.g. a self-hosted proof in a background identify.
+    Unchecked(String),
+}
+
+/// An identity proof of a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofRow {
+    /// `twitter`, `github`, `dns`, `https`, `mastodon.social`, ...
+    pub service: String,
+    /// Name on the service, or the domain.
+    pub value: String,
+    /// Where the proof can be seen.
+    pub url: String,
+    pub status: ProofStatus,
+    /// How it differs from what we followed (e.g. "new", "CHANGED from ...").
+    pub note: Option<String>,
+    /// The difference breaks the follow (shown as a warning).
+    pub breaks: bool,
+}
+
+/// A user's profile with their verified identity (sigchain, proofs, follow state).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Profile {
+    pub username: String,
+    /// Self-reported profile fields (not verified).
+    pub full_name: String,
+    pub bio: String,
+    pub location: String,
+    pub proofs: Vec<ProofRow>,
+    /// Fingerprints of their PGP keys, formatted for display.
+    pub pgp: Vec<String>,
+    /// Cryptocurrency addresses (kind, address), Stellar included.
+    pub crypto: Vec<(String, String)>,
+    /// Their active devices (name, type).
+    pub devices: Vec<(String, String)>,
+    pub following: bool,
+    pub following_since: Option<Timestamp>,
+    /// We follow them and something changed for the worse since: what.
+    pub problems: Vec<String>,
+}
+
+impl Profile {
+    /// We follow them and their identity changed for the worse (the official warning).
+    pub fn broken(&self) -> bool {
+        self.following && !self.problems.is_empty()
+    }
+}
+
+/// One of our devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRow {
+    pub id: String,
+    pub name: String,
+    /// `desktop`, `mobile` or `backup` (paper key).
+    pub typ: String,
+    pub active: bool,
+    pub added: Timestamp,
+    pub revoked: Option<Timestamp>,
+    pub last_used: Option<Timestamp>,
+    /// The device this app is.
+    pub current: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A new message arrived.
@@ -390,6 +459,19 @@ pub trait Backend: Send + Sync + 'static {
     fn set_headline(&self, conv: ConvId, text: String) -> BoxFuture<ConvSummary>;
     fn set_muted(&self, conv: ConvId, muted: bool) -> BoxFuture<ConvSummary>;
     fn set_hidden(&self, conv: ConvId, hidden: bool) -> BoxFuture<ConvSummary>;
+    /// Identify `username` and load their profile. `background`: a recent result may be reused
+    /// and self-hosted proofs are not fetched unless we follow them. Never blocks chat.
+    fn profile(&self, username: String, background: bool) -> BoxFuture<Profile>;
+    /// Follow (true) or unfollow `username`: sign the statement with our device key. Returns
+    /// the profile afterwards.
+    fn follow(&self, username: String, follow: bool) -> BoxFuture<Profile>;
+    /// Our devices, active first.
+    fn devices(&self) -> BoxFuture<Vec<DeviceRow>>;
+    /// Revoke one of our devices. `this_device` must be set to revoke the device we are (the
+    /// app then logs out).
+    fn revoke_device(&self, id: String, this_device: bool) -> BoxFuture<()>;
+    /// Re-encrypt the vault under `new` after checking `current`.
+    fn change_password(&self, current: Secret, new: Secret) -> BoxFuture<()>;
     /// Push events. Called once after login; the stream should live forever.
     fn events(&self) -> EventStream;
 }

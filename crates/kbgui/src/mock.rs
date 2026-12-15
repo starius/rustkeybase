@@ -48,6 +48,10 @@ struct State {
     next_id: MsgId,
     notify: NotifyLevel,
     teams: BTreeMap<String, MockTeam>,
+    /// Users we follow (`bob` from the start; his twitter proof broke since).
+    following: HashSet<String>,
+    /// Device ids revoked in this session.
+    revoked: HashSet<String>,
 }
 
 impl State {
@@ -661,6 +665,72 @@ impl Backend for MockBackend {
         Box::pin(steps.chain(done))
     }
 
+    fn profile(&self, username: String, _background: bool) -> BoxFuture<Profile> {
+        self.call(move |st| mock_profile(st, &username))
+    }
+
+    fn follow(&self, username: String, follow: bool) -> BoxFuture<Profile> {
+        self.call(move |st| {
+            if follow {
+                st.following.insert(username.clone());
+            } else if !st.following.remove(&username) {
+                return fail("you do not follow this user");
+            }
+            mock_profile(st, &username)
+        })
+    }
+
+    fn devices(&self) -> BoxFuture<Vec<DeviceRow>> {
+        self.call(|st| {
+            let day = 86_400_000;
+            let me = st.device.clone().unwrap_or_else(|| "Paper key".into());
+            let mut v = vec![
+                (st.device.as_deref().map_or("paper", |_| "linux"), me.as_str(), "desktop", 3 * day),
+                ("phone", "Pixel", "mobile", 200 * day),
+                ("laptop", "Old laptop", "desktop", 400 * day),
+                ("paper", "Paper key (visit clever...)", "backup", 500 * day),
+            ];
+            v.dedup_by_key(|d| d.0);
+            Ok(v.into_iter()
+                .enumerate()
+                .map(|(i, (id, name, typ, age))| {
+                    let revoked = st.revoked.contains(id);
+                    DeviceRow {
+                        id: id.into(),
+                        name: name.into(),
+                        typ: typ.into(),
+                        active: !revoked,
+                        added: now() - age,
+                        revoked: revoked.then(now),
+                        last_used: (!revoked).then(|| now() - (i as i64) * day / 3),
+                        current: i == 0,
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn revoke_device(&self, id: String, this_device: bool) -> BoxFuture<()> {
+        self.call(move |st| {
+            let current = st.device.as_deref().map_or("paper", |_| "linux");
+            if (id == current) != this_device {
+                return fail("device mismatch");
+            }
+            st.revoked.insert(id);
+            Ok(())
+        })
+    }
+
+    fn change_password(&self, current: Secret, new: Secret) -> BoxFuture<()> {
+        self.call(move |st| {
+            if st.password.as_deref() != Some(current.as_str()) {
+                return fail("wrong password or corrupted vault");
+            }
+            st.password = Some(new.to_string());
+            Ok(())
+        })
+    }
+
     fn events(&self) -> EventStream {
         let st = self.st.clone();
         let start = stream::iter([Event::Connection(Connection::Connecting)]);
@@ -718,6 +788,56 @@ impl Backend for MockBackend {
     }
 }
 
+fn mock_profile(st: &State, username: &str) -> Result<Profile, BackendError> {
+    let (_, full_name) = MOCK_USERS
+        .iter()
+        .find(|(u, _)| *u == username)
+        .copied()
+        .unwrap_or((username, ""));
+    let following = st.following.contains(username);
+    let proof = |service: &str, value: &str, url: &str, status: ProofStatus| ProofRow {
+        service: service.into(),
+        value: value.into(),
+        url: url.into(),
+        status,
+        note: None,
+        breaks: false,
+    };
+    let mut p = Profile {
+        username: username.into(),
+        full_name: full_name.into(),
+        following,
+        following_since: following.then(|| now() - 90 * 86_400_000),
+        devices: vec![("laptop".into(), "desktop".into()), ("Paper key".into(), "backup".into())],
+        ..Default::default()
+    };
+    match username {
+        "alice" => {
+            p.bio = "Down the rabbit hole.".into();
+            p.location = "Oxford".into();
+            p.proofs = vec![
+                proof("twitter", "alice", "https://twitter.com/alice/status/1", ProofStatus::Ok),
+                proof("github", "alice", "https://gist.github.com/alice/1", ProofStatus::Ok),
+                proof("dns", "wonderland.example", "dns://wonderland.example", ProofStatus::Ok),
+                proof("reddit", "alice", "https://www.reddit.com/r/KeybaseProofs/1", ProofStatus::Failed("403 Forbidden".into())),
+            ];
+            p.pgp = vec!["94AA 3A5B DBD4 0EA5 49CA BAF9 FBC0 7D6A 9701 6CB3".into()];
+            p.crypto = vec![("bitcoin".into(), "1BYzrCvfbn81dfiksmD1Bdgt8pgLi1SD7Z".into())];
+        }
+        "bob" => {
+            let mut tw = proof("twitter", "bob_builds", "https://twitter.com/bob_builds/status/2", ProofStatus::Failed("tweet not found".into()));
+            if following {
+                tw.note = Some("remote failed".into());
+                tw.breaks = true;
+                p.problems = vec!["twitter bob_builds: remote failed".into()];
+            }
+            p.proofs = vec![tw, proof("https", "bob.example", "https://bob.example/keybase.txt", ProofStatus::Unchecked("Proof unchecked due to privacy concerns".into()))];
+        }
+        _ => {}
+    }
+    Ok(p)
+}
+
 fn text_msg(id: MsgId, sender: &str, ts: Timestamp, text: &str) -> ChatMessage {
     ChatMessage {
         id,
@@ -736,6 +856,7 @@ fn text_msg(id: MsgId, sender: &str, ts: Timestamp, text: &str) -> ChatMessage {
 }
 
 fn seed(st: &mut State) {
+    st.following.insert("bob".into());
     let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
     let t = now();
     let (min, hour, day) = (60_000, 3_600_000, 86_400_000);

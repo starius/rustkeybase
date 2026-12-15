@@ -133,6 +133,58 @@ fn messages(v: Vec<kc::ChatMessage>) -> Vec<ChatMessage> {
     v.into_iter().map(message).collect()
 }
 
+/// Group a hex fingerprint as `94AA 3A5B ...`.
+fn fingerprint(hex: &str) -> String {
+    let up = hex.to_uppercase();
+    up.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ")
+}
+
+fn profile(id: &kbcore::identify::Identity) -> Profile {
+    let proofs = id
+        .proofs
+        .iter()
+        .map(|r| {
+            let status = match &r.result {
+                Some(Ok(())) => ProofStatus::Ok,
+                Some(Err(e)) if e.status == kbcore::pvl::ProofStatus::UNCHECKED => ProofStatus::Unchecked(e.desc.clone()),
+                Some(Err(e)) => ProofStatus::Failed(e.desc.clone()),
+                None => ProofStatus::Unchecked("not checked".into()),
+            };
+            // The official tracker: the follow diff, else the remote diff, when it says something.
+            let diff = [&r.diff, &r.remote_diff]
+                .into_iter()
+                .flatten()
+                .find(|d| d.breaks_tracking())
+                .or_else(|| [&r.diff, &r.remote_diff].into_iter().flatten().find(|d| !d.same_as_tracked()));
+            ProofRow {
+                service: r.kind.service().to_string(),
+                value: r.kind.value().to_string(),
+                url: r.human_url.clone(),
+                status,
+                note: id.following_since.and(diff.map(|d| d.text())),
+                breaks: r.breaks(),
+            }
+        })
+        .collect();
+    let mut crypto = id.crypto.clone();
+    if let Some(s) = &id.stellar {
+        crypto.push(("stellar".into(), s.clone()));
+    }
+    Profile {
+        username: id.username.clone(),
+        full_name: id.profile.full_name.clone(),
+        bio: id.profile.bio.clone(),
+        location: id.profile.location.clone(),
+        proofs,
+        pgp: id.pgp_keys.iter().map(|(_, fp)| fingerprint(fp)).collect(),
+        crypto,
+        devices: id.devices.iter().filter(|d| d.active).map(|d| (d.name.clone(), d.typ.clone())).collect(),
+        following: id.following_since.is_some(),
+        following_since: id.following_since.map(|t| t * 1000),
+        problems: if id.broken() { id.problems() } else { Vec::new() },
+    }
+}
+
 impl Backend for RealBackend {
     fn vault_state(&self) -> BoxFuture<VaultState> {
         self.with(|c| async move {
@@ -397,6 +449,47 @@ impl Backend for RealBackend {
 
     fn set_hidden(&self, conv: ConvId, hidden: bool) -> BoxFuture<ConvSummary> {
         self.with(move |c| async move { Ok(summary(c.set_hidden(&conv.0, hidden).await?)) })
+    }
+
+    fn profile(&self, username: String, background: bool) -> BoxFuture<Profile> {
+        self.with(move |c| async move {
+            let mode = if background { kc::IdentifyMode::Background } else { kc::IdentifyMode::Profile };
+            Ok(profile(&*c.identify(&username, mode).await?))
+        })
+    }
+
+    fn follow(&self, username: String, follow: bool) -> BoxFuture<Profile> {
+        self.with(move |c| async move {
+            let id = if follow { c.follow(&username).await? } else { c.unfollow(&username).await? };
+            Ok(profile(&id))
+        })
+    }
+
+    fn devices(&self) -> BoxFuture<Vec<DeviceRow>> {
+        self.with(|c| async move {
+            Ok(c.devices()
+                .await?
+                .into_iter()
+                .map(|d| DeviceRow {
+                    id: d.id,
+                    name: d.name,
+                    typ: d.typ,
+                    active: d.active,
+                    added: d.added * 1000,
+                    revoked: d.revoked.map(|t| t * 1000),
+                    last_used: d.last_used.map(|t| t * 1000),
+                    current: d.current,
+                })
+                .collect())
+        })
+    }
+
+    fn revoke_device(&self, id: String, this_device: bool) -> BoxFuture<()> {
+        self.with(move |c| async move { c.revoke_device(&id, this_device).await })
+    }
+
+    fn change_password(&self, current: Secret, new: Secret) -> BoxFuture<()> {
+        self.with(move |c| async move { c.change_password_checked(&current, &new).await })
     }
 
     fn events(&self) -> EventStream {

@@ -7,7 +7,7 @@ It speaks the Keybase protocol itself. It verifies sigchains, team chains, and m
 - **Mandatory password:** on first start you choose a password. All local state lives in one Argon2id + XChaCha20-Poly1305 vault: account, device keys, identity pins and chain tails. No password, no data.
 - **No plaintext chat on disk:** messages are kept only in memory.
 - **Private notifications:** desktop notifications leave the encrypted vault, so Settings offers full preview, sender only (the default) or none. Nothing is notified while locked.
-- **Nothing slow blocks the UI:** every network operation is async with a timeout. A conversation that fails to load is marked on its own and doesn't block the others. Identity proofs (twitter, github, …) are never fetched.
+- **Nothing slow blocks the UI:** every network operation is async with a timeout. A conversation that fails to load is marked on its own and doesn't block the others. Identity proofs (twitter, github, …) are checked only in the background, each with its own timeout: opening a conversation or a profile never waits for them.
 
 ## Build & run
 
@@ -18,7 +18,7 @@ nix develop            # cargo, clippy, rust-analyzer; sets LD_LIBRARY_PATH for 
 cargo run -p kbgui     # inside nix develop
 ```
 
-Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`) run through the app's client and need `KB_VAULT`.
+Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`) run through the app's client and need `KB_VAULT`.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
@@ -26,7 +26,7 @@ Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|
 
 You log in with your **username + a paper key + a name for this computer**. The paper key signs in this computer as a new desktop device of your account, as the official client's paper-key provisioning does: a fresh signing key (sibkey, with its reverse signature) and encryption key (subkey) are added to your sigchain, and your current per-user key is boxed for the new device. The device keys live only in the vault; the paper phrase is not kept. You can create a paper key with `keybase paperkey` in the official client, or in Settings → Devices.
 
-Device names follow the official rules (3–64 characters, letters, digits, space, `+ _ - '`) and must not repeat a name you have used before. The device shows up in `keybase device list` like any other; revoke it there or in the official app if you lose this computer. Logging out deletes the vault but, as in the official client, does not revoke the device.
+Device names follow the official rules (3–64 characters, letters, digits, space, `+ _ - '`) and must not repeat a name you have used before. The device shows up in `keybase device list` like any other; if you lose this computer, revoke it from another device (the official app, or the Devices tab here). Logging out deletes the vault but, as in the official client, does not revoke the device.
 
 If you explicitly choose *Use the paper key without provisioning a device* on the login screen, the app acts as the paper key itself and keeps the phrase in the vault; nothing is written to your sigchain. Settings can provision such a login later. A revoked device (or paper key) stops working at the next start; there is no silent fallback to the paper key.
 
@@ -50,6 +50,16 @@ What is verified:
     the eldest key and reset state come from the tree, and the username↔uid binding is proved.
   - Full sigchain replay, signature checks, and sibkey/subkey/revocation handling.
 - Per-user keys: the boxes are opened, and the derived public keys are checked against the chain.
+- Identify (profile panel, `kbcli id`; `docs/protocol/identify.md`): the identity table of the
+  verified sigchain (PGP-signed legacy links included), remote proofs checked with the proof
+  validation kit (PVL) named by the signed Merkle root, as Go does, plus the parameterized
+  (generic social) proofs. Results are cached in the vault with Go's freshness rules. Following
+  a user signs a track statement of their identity; later identifies compare against it, and a
+  followed user whose proofs broke is flagged in the inbox, the conversation and the profile.
+  Proof fetches go to the proof sites (twitter, github, DNS, your own web site…) over normal web
+  PKI, not the pinned Keybase CAs, like the official client.
+- Devices: revoking a device posts the revoke link together with a new per-user key boxed for the
+  remaining devices (with the previous key in its prev box), under a downgrade lease, as Go does.
 - Teams: the visible and hidden chains are replayed with role rules and generation continuity.
   - The visible tail must be the team's Merkle leaf.
   - The hidden chain must reach the length the server states, and every ratchet in the visible chain must point at a served, matching hidden link.
@@ -88,7 +98,7 @@ Known gaps, also shown in the app under *About security*:
 - **Not yet as strong as the official client:**
   - The hidden team chain's length is stated by the server, not committed in the tree; Go trusts it as well. The hidden chain is anchored only up to the newest ratchet in the visible chain.
   - Team audits, box audits and happens-before ordering proofs are not done yet (S4).
-  - Identity proofs are not checked (S2).
+  - Follower/following counts are not shown on profiles.
 - Exploding messages: the vault file is rewritten in place, so deleted key secrets may linger in
   old disk blocks until overwritten (as with any file deletion). Paper-key-only mode has no
   device EKs: exploding messages can be neither sent nor read there. Bots' ephemeral keys
@@ -106,4 +116,3 @@ Known gaps, also shown in the app under *About security*:
 
 - Attachments: resuming interrupted uploads, aborting the multipart upload on cancel, and pasting from the clipboard.
 - An opt-in encrypted message cache.
-- A profile panel with lazy, non-blocking identity-proof checks.
