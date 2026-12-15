@@ -903,8 +903,10 @@ impl App {
                 let lock = self.backend.lock();
                 return Task::perform(
                     async move {
-                        fenced.await;
-                        lock.await
+                        // Lock the core concurrently, so a slow notification
+                        // proxy never delays cancellation and key cleanup.
+                        let (_, locked) = tokio::join!(fenced, lock);
+                        locked
                     },
                     Msg::LockDone,
                 );
