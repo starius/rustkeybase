@@ -111,6 +111,14 @@ What is verified:
     decrypted afterwards. Expired key secrets are deleted from the vault on Go's schedule (device
     EKs also offline by the local clock, at unlock), and all of them on an account reset.
   - Exploding content stays out of notifications, conversation snippets and reply quotes.
+  - Retention policies that force exploding messages (a channel's, or the team's it inherits) are
+    followed as Go's sender does: texts and replies explode after the policy's lifetime, or
+    sooner if a shorter timer is chosen; the composer shows the policy's lifetime, offers only
+    shorter ones and no "Never explode". The policy comes from the server unsigned (as in Go), so
+    it can only make messages explode sooner. Attachments (Go makes them exploding) are refused
+    in such conversations, and so are sends in paper-key-only mode. Other policies ("Messages in
+    this channel will auto-delete after …") are shown read-only; changing policies is not
+    supported.
 
 Known gaps, also shown in the app under *About security*:
 - **Not yet as strong as the official client:**
@@ -123,8 +131,10 @@ Known gaps, also shown in the app under *About security*:
 - Exploding messages: the vault file is rewritten in place, so deleted key secrets may linger in
   old disk blocks until overwritten (as with any file deletion). Paper-key-only mode has no
   device EKs: exploding messages can be neither sent nor read there. Bots' ephemeral keys
-  (teambot EKs: exploding messages are not keyed for restricted bots), sending exploding attachments and conversation-forced exploding retention are not
-  supported yet; new team members get the current team EK only when someone next makes one.
+  (teambot EKs: exploding messages are not keyed for restricted bots) and sending exploding
+  attachments (so no attachments in conversations whose retention policy forces exploding
+  messages) are not supported yet; new team members get the current team EK only when someone
+  next makes one.
 - Subteams: chat in them, see them in the team panel, and manage their members as an admin of a
   parent team (implicit admin). Not supported yet: creating, renaming or deleting subteams, and
   granting admin in a team that has subteams. Conflicted copies of implicit teams are shown with

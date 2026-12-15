@@ -85,6 +85,12 @@ B in the official client as the other side:
   file is identical to the sent one: compare `sha256sum`).
 - **Exploding messages:** send one with a 30 s timer; it explodes on both sides. B's exploding
   messages explode on your side too. "Explode now" works.
+- **Exploding retention:** B sets `keybase chat retention-policy <team> --channel '#x' --explode
+  1h` (then the team's with `--explode`, the channel with `--inherit`). Without a restart A's
+  composer shows `1h`, the picker offers "60 minutes (Chat policy)" and shorter lifetimes, and
+  the top of the thread says "Messages in this channel will explode after 60 minutes." A's
+  messages arrive at B exploding after 1 h (or after a shorter chosen timer); attachments are
+  refused. Restore the policies afterwards (`--keep`, `--inherit`).
 - **Teams:** B creates a team and adds A. A reads and writes in #general, and joins and leaves
   another channel. In a team owned by A, add B, change B's role, and remove B; B then can't
   read new messages.

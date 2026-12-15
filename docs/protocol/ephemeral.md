@@ -157,6 +157,39 @@ creation time `deviceCtime` — when no root can be fetched, so deletion also ha
   pointers of non-exploding messages (`CheckPrevPointersAndGetUnpreved`); exploding messages point
   to exploding and regular ones.
 
+### 5.1 Retention policies that force exploding messages
+
+- `RetentionPolicy` (`protocol/chat1/common.go:1798-1840`): `{typ, retain|expire|inherit|
+  ephemeral: {age?}}`, `typ` 0 NONE, 1 RETAIN, 2 EXPIRE, 3 INHERIT, 4 EPHEMERAL; `age` is
+  seconds. The inbox `Conversation` carries `convRetention` and `teamRetention` (server data,
+  unsigned; Go trusts them too). They can only make what we send explode sooner.
+- Policy in effect (`chat/utils/utils.go: EphemeralLifetimeFromConv`): the conversation's unless
+  absent or INHERIT, else the team's. Only EPHEMERAL forces a lifetime, and only in topic types
+  with `EphemeralRequired` (chat; not dev, KBFS edits or emoji).
+- Sender (`chat/sender.go: Prepare` `:895-921`): a TEXT, ATTACHMENT or FLIP
+  (`IsEphemeralNonSupersederType`) without ephemeral metadata gets `{l: policy age}`; one with a
+  timer keeps it (Go does not shorten it; the official GUI only offers shorter ones and sends
+  `min(chosen, policy)`). EDIT, REACTION, ATTACHMENTUPLOADED, UNFURL take the target's remaining
+  lifetime (or none) whatever the policy. A non-exploding send into such a conversation is
+  refused by the server with 2519.
+- Pushes: `chat.convretention` (`SetConvRetentionUpdate {inboxVers, convID, policy}`) and
+  `chat.teamretention` (`SetTeamRetentionUpdate {inboxVers, teamID, policy}`); the setter also
+  posts a CHANGERETENTION system message (into the conversation, or into #general for a team).
+- Official GUI: `getEffectiveRetentionPolicy` (INHERIT → team's); the composer's
+  `explodingModeSeconds = min(explodingMode || ∞, policy)`; the picker lists the policy as
+  "`<title>` (Chat policy)" in place of "Never explode", plus shorter lifetimes
+  (`set-explode-popup/hooks.tsx`); the thread top shows `makeRetentionNotice`
+  (`retention-notice.tsx`): "Messages in this {channel|chat} will explode after X." / "will
+  auto-delete after X." / "… after X, the team default." (inherited; "." in small teams).
+
+rustkeybase (`crates/kbcore/src/chat/retention.rs`): `Retention::effective`/`forced_lifetime`;
+the client's `post` applies `send_lifetime` = min(chosen, forced) to texts and replies (also
+`kbcli send/say` with a vault); `chat::send_with` refuses anything that would outlive the policy;
+attachments are refused before the upload, and paper-key-only mode refuses with an explanation;
+on a server rejection (e.g. 2519 after a policy change we missed) the conversation is refetched
+and the send retried once. Both pushes refetch the affected conversations (for a team, every
+loaded channel of it).
+
 ## 6. Official UI (`shared/chat/conversation/...`)
 
 - Composer: a timer button (`iconfont-timer`) opens the lifetime picker: 30 seconds, 5 minutes,
