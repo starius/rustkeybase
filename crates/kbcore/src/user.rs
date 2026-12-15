@@ -78,6 +78,9 @@ pub struct User {
     /// account's keys are those of the current subchain. Incarnations whose replay fails are
     /// left out.
     pub past: Vec<User>,
+    /// For a past incarnation: when the account was reset after it (seconds), from the
+    /// Merkle-anchored reset chain; `None` if not known.
+    pub reset_ctime: Option<i64>,
 }
 
 impl User {
@@ -386,6 +389,7 @@ pub fn verify_anchored(
         // (`cropToRightmostSubchain` with the leaf's eldest). Old links are only chained.
         let (mut user, links) = chain_links(&lk.uid, &lk.username, raw_links)?;
         user.past = past_incarnations(&lk.uid, &lk.username, raw_links, &links, &lk.bundles, &lk.pgp, None);
+        set_reset_times(&mut user, &leaf.resets);
         if user.tail != tail {
             return Err(merkle_err(format!(
                 "chain tail of {} is not the Merkle leaf's",
@@ -394,7 +398,7 @@ pub fn verify_anchored(
         }
         return Ok(user);
     }
-    let user = verify_chain_with_pgp(
+    let mut user = verify_chain_with_pgp(
         &lk.uid,
         &lk.username,
         raw_links,
@@ -402,6 +406,7 @@ pub fn verify_anchored(
         &lk.pgp,
         pinned_eldest,
     )?;
+    set_reset_times(&mut user, &leaf.resets);
     if user.tail != tail {
         return Err(merkle_err(format!(
             "chain tail of {} is not the Merkle leaf's",
@@ -429,6 +434,17 @@ pub fn verify_anchored(
         )));
     }
     Ok(user)
+}
+
+/// Date each past incarnation's end: the first reset at or after its last link.
+fn set_reset_times(user: &mut User, resets: &[crate::merkle::Reset]) {
+    for p in &mut user.past {
+        let last = p.tail.map_or(0, |(s, _)| s);
+        p.reset_ctime = resets
+            .iter()
+            .find(|r| r.public_seqno >= last)
+            .map(|r| r.ctime);
+    }
 }
 
 /// Check that a freshly loaded (Merkle-anchored) user may receive a key box for user version

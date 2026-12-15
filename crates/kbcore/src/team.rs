@@ -982,25 +982,43 @@ pub fn verify_team(
     Ok(t)
 }
 
-/// Resolve a link signer: `kid` must be a sibkey of the user's current incarnation that was not
-/// revoked before `ctime` (server-asserted time; Merkle ordering proofs are deferred, teams.md §5.3).
+/// Resolve a link signer to the user version (`uid%eldest_seqno`) of the incarnation whose
+/// sibkey `kid` is: the current one, else one from before an account reset (links signed before
+/// the signer reset stay valid, as with Go's past incarnations). The key must not have been
+/// revoked before `ctime` (server-asserted time; Merkle ordering proofs are deferred, teams.md
+/// §5.3), and a past incarnation's key must predate the incarnation's end (the reset).
 fn signer_uv(users: &HashMap<String, User>, uid: &str, kid: &Kid, ctime: i64) -> Result<String> {
     let u = users
         .get(uid)
         .ok_or_else(|| team_err(format!("signer {uid} not loaded")))?;
-    let k = u.keys.get(kid).filter(|k| k.sibkey).ok_or_else(|| {
-        team_err(format!(
-            "{kid} is not a sibkey of {} (current incarnation)",
-            u.username
-        ))
-    })?;
+    // Incarnations newest first, each past one with when it ended: the account reset (Merkle
+    // reset chain), else its successor's eldest key; unknown ends refuse its keys.
+    let started = |i: &User| i.eldest.as_ref().and_then(|e| i.keys.get(e)).map(|k| k.delegated_ctime);
+    let mut incarnations = vec![(u, None)];
+    let mut next = u;
+    for p in u.past.iter().rev() {
+        incarnations.push((p, Some(p.reset_ctime.or_else(|| started(next)))));
+        next = p;
+    }
+    let (inc, k, ended) = incarnations
+        .into_iter()
+        .find_map(|(i, end)| i.keys.get(kid).filter(|k| k.sibkey).map(|k| (i, k, end)))
+        .ok_or_else(|| team_err(format!("{kid} is not a sibkey of {}", u.username)))?;
     if k.status == KeyStatus::Revoked && k.revoked_at.is_none_or(|(_, rc)| rc <= ctime) {
         return Err(team_err(format!(
             "signing key {kid} of {} was revoked",
             u.username
         )));
     }
-    Ok(format!("{uid}%{}", u.subchain_start))
+    if let Some(end) = ended
+        && end.is_none_or(|end| end <= ctime)
+    {
+        return Err(team_err(format!(
+            "signing key {kid} of {} is from before their account reset",
+            u.username
+        )));
+    }
+    Ok(format!("{uid}%{}", inc.subchain_start))
 }
 
 fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<()> {
@@ -1766,6 +1784,63 @@ mod tests {
     use super::*;
     use crate::crypto::PukKeys;
 
+
+    #[test]
+    fn signers_of_past_incarnations() {
+        let key = |b: u8, delegated: i64| {
+            let kid = Kid::from_hex(&format!("0120{}0a", hex::encode([b; 32]))).unwrap();
+            let info = crate::user::KeyInfo {
+                kid: kid.clone(),
+                sibkey: true,
+                status: KeyStatus::Active,
+                parent: None,
+                delegated_ctime: delegated,
+                revoked_at: None,
+            };
+            (kid, info)
+        };
+        let uid = format!("{}19", "22".repeat(15));
+        let (old_kid, old) = key(1, 100);
+        let (new_kid, new) = key(2, 2000);
+        let mut past = User {
+            uid: uid.clone(),
+            username: "signer".into(),
+            subchain_start: 1,
+            eldest: Some(old_kid.clone()),
+            tail: Some((3, [0; 32])),
+            reset_ctime: Some(1000),
+            ..Default::default()
+        };
+        past.keys.insert(old_kid.clone(), old);
+        let mut user = User {
+            uid: uid.clone(),
+            username: "signer".into(),
+            subchain_start: 4,
+            eldest: Some(new_kid.clone()),
+            ..Default::default()
+        };
+        user.keys.insert(new_kid.clone(), new);
+        user.past = vec![past];
+        let users = HashMap::from([(uid.clone(), user)]);
+        // Links signed before the reset resolve to the old user version.
+        assert_eq!(signer_uv(&users, &uid, &old_kid, 500).unwrap(), format!("{uid}%1"));
+        assert_eq!(signer_uv(&users, &uid, &new_kid, 2500).unwrap(), format!("{uid}%4"));
+        // The old key signs nothing after the reset.
+        assert!(signer_uv(&users, &uid, &old_kid, 1000).is_err());
+        // Without a reset time, the next incarnation's eldest key bounds it.
+        let mut users = users;
+        let u = users.get_mut(&uid).unwrap();
+        u.past[0].reset_ctime = None;
+        assert!(signer_uv(&users, &uid, &old_kid, 1500).is_ok());
+        assert!(signer_uv(&users, &uid, &old_kid, 2000).is_err());
+        // Revocations inside the old incarnation still count.
+        let u = users.get_mut(&uid).unwrap();
+        let k = u.past[0].keys.get_mut(&old_kid).unwrap();
+        k.status = KeyStatus::Revoked;
+        k.revoked_at = Some((3, 400));
+        assert!(signer_uv(&users, &uid, &old_kid, 500).is_err());
+        assert!(signer_uv(&users, &uid, &old_kid, 300).is_ok());
+    }
     #[test]
     fn display_names() {
         assert_eq!(normalize_display_name("Bob,alice").unwrap(), "alice,bob");

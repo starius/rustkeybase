@@ -5,6 +5,11 @@
 //!                               its keys in the vault KB_VAULT (created if missing; password from
 //!                               KB_VAULT_PASSWORD or a prompt). The paper phrase is not stored.
 //!
+//! Public conversations are only selected with `--public` (anywhere in the arguments): without
+//! it a name or id prefix matches only private conversations, with it only public ones, so
+//! private text is never posted with the public (all-zero) key by a name collision. A name or
+//! prefix that matches more than one conversation is refused.
+//!
 //! With KB_VAULT set, every command acts as the vault's device (or its paper key in paper-only
 //! mode) instead of reading KB_USER / KB_PAPERKEY.
 //!   kbcli user <name>           load and verify another user's sigchain
@@ -392,12 +397,15 @@ impl Chat {
         let convs = chat::get_inbox(&self.rpc, &[])
             .await
             .map_err(|e| e.to_string())?;
+        let mut found = vec![];
         for conv in convs {
-            if conv.id_hex().starts_with(want) || self.name(&conv).await == want {
-                return Ok(conv);
+            if conv.public() == public_wanted()
+                && (conv.id_hex().starts_with(want) || self.name(&conv).await == want)
+            {
+                found.push(conv);
             }
         }
-        Err("no such conversation".into())
+        single(found, want)
     }
 }
 
@@ -485,16 +493,18 @@ async fn app_conv(
     want: &str,
 ) -> Result<kbcore::client::ConvSummary, String> {
     let convs = c.inbox().await.map_err(|e| e.to_string())?;
-    convs
+    let found = convs
         .into_iter()
-        .find(|s| {
-            s.id.starts_with(want)
-                || match &s.channel {
-                    Some(ch) => format!("{}#{ch}", s.name) == want,
-                    None => s.name == want,
-                }
+        .filter(|s| {
+            s.public == public_wanted()
+                && (s.id.starts_with(want)
+                    || match &s.channel {
+                        Some(ch) => format!("{}#{ch}", s.name) == want,
+                        None => s.name == want,
+                    })
         })
-        .ok_or_else(|| format!("no conversation {want:?}"))
+        .collect();
+    single(found, want)
 }
 
 /// A channel of `team` by name.
@@ -1213,7 +1223,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             // The same resolution as the app: the body plus the sender's latest upload.
             let items = c.history(&conv, id).await?;
             let team = c.teams.get(&hex::encode(&conv.tlfid));
-            let a = chat::resolve_attachment(&items, id, team, &c.users).map_err(|e| e.to_string())?;
+            let a = chat::resolve_attachment(&items, id, team).map_err(|e| e.to_string())?;
             let sender = items
                 .iter()
                 .find(|i| i.id == id)
@@ -1547,9 +1557,34 @@ async fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// `--public` was given: conversation lookups select public conversations (and only those).
+static PUBLIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn public_wanted() -> bool {
+    PUBLIC.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The one conversation matched, refusing none and several.
+fn single<T>(mut found: Vec<T>, want: &str) -> Result<T, String> {
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 if public_wanted() => Err(format!("no public conversation {want:?}")),
+        0 => Err(format!(
+            "no private conversation {want:?} (public ones need --public)"
+        )),
+        n => Err(format!(
+            "{want:?} matches {n} conversations: use a longer id prefix"
+        )),
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--public") {
+        args.remove(i);
+        PUBLIC.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     match run(&args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

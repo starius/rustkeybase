@@ -45,7 +45,7 @@ impl Online {
             }
         }
         let team = self.conv_team(conv, 0).await?;
-        chat::resolve_attachment(&items, msg, Some(&team), &users)
+        chat::resolve_attachment(&items, msg, Some(&team))
     }
 
     async fn preview(&self, conv_id: &[u8], msg: u64) -> Result<Zeroizing<Vec<u8>>> {

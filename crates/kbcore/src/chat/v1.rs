@@ -61,6 +61,7 @@ pub(super) fn unbox(
         device,
         revoked_later,
         past_incarnation,
+        eldest_seqno,
     } = check_sender_key(user, &verify, true, &sender_device, ctime)?;
     let signature: [u8; 64] = bytes(sig, "s")
         .try_into()
@@ -136,6 +137,7 @@ pub(super) fn unbox(
         device_name: device.name.clone(),
         revoked_later,
         past_incarnation,
+        sender_eldest_seqno: eldest_seqno,
         body,
         header_hash,
         body_hash: body_hash.try_into().ok(),

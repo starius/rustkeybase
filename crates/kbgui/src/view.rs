@@ -96,7 +96,7 @@ const ABOUT: [&str; 7] = [
     "Signatures of every message are verified; messages from later-revoked keys are flagged.",
     "Attachments are verified and decrypted like the official client (signed, hash-checked chunks); previews are kept in memory only, and plaintext is written only to the file you choose.",
     "Exploding messages use ephemeral keys as the official client: this device's key secrets are kept only in the vault and deleted on the official schedule (but may linger in old disk blocks until overwritten). Messages explode on time and their text is wiped from memory; they never appear in notifications. Not available in paper-key-only mode.",
-    "Not supported yet: video/audio playback, sending exploding attachments, public chats, chats with users who have no per-user key or with social-network identities.",
+    "Not supported yet: video/audio playback, sending exploding attachments, starting public chats, chats with users who have no per-user key or with social-network identities.",
 ];
 
 /// Reactions arrive as shortcodes; show them as emoji when known.
@@ -1412,6 +1412,8 @@ impl App {
         let exploding = self.explode.get(id).copied();
         let editing = matches!(self.compose.get(id), Some(Compose::Edit(_)));
         let hint = if exploding.is_some() && !editing { "Write an exploding message".to_string() } else { hint };
+        // Anyone can read a public conversation: say so where the message is written.
+        let hint = if conv.is_some_and(|c| c.public) { format!("{hint} (public: anyone can read it)") } else { hint };
         let Some(content) = self.drafts.get(id) else { return space().into() };
         let compose = self.compose.get(id).copied();
         let empty = content.text().trim().is_empty();

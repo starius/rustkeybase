@@ -695,6 +695,9 @@ pub struct Message {
     /// Sent with a key of the sender's account from before it was reset (Go accepts it as
     /// "deleted", revoked since the beginning of time).
     pub past_incarnation: bool,
+    /// First seqno of the sender's incarnation whose key signed the message: with the uid, the
+    /// user version (`uid%seqno`) that team roles are checked against.
+    pub sender_eldest_seqno: u64,
     pub body: Body,
     pub header_hash: [u8; 32],
     pub body_hash: Option<[u8; 32]>,
@@ -916,6 +919,8 @@ struct SenderKey<'a> {
     device: &'a crate::user::Device,
     revoked_later: bool,
     past_incarnation: bool,
+    /// `subchain_start` of the incarnation the key belongs to.
+    eldest_seqno: u64,
 }
 
 /// `ValidSenderKey` plus the device binding: `key` (a sibkey, or with pairwise MACs the device's
@@ -951,6 +956,7 @@ fn check_sender_key<'a>(
         device,
         revoked_later,
         past_incarnation,
+        eldest_seqno: inc.subchain_start,
     })
 }
 
@@ -1100,6 +1106,7 @@ fn unbox_inner(
         device,
         revoked_later,
         past_incarnation,
+        eldest_seqno,
     } = check_sender_key(user, &sender_key, macs.is_empty(), &sender_device, ctime)?;
 
     // Header: signencrypt, then compare with the unsigned copy.
@@ -1164,6 +1171,7 @@ fn unbox_inner(
             device_name: device.name.clone(),
             revoked_later,
             past_incarnation,
+            sender_eldest_seqno: eldest_seqno,
             body,
             header_hash,
             body_hash,
@@ -1408,20 +1416,12 @@ struct Removals {
     deleted_by: BTreeMap<u64, String>,
 }
 
-fn removals(
-    by_id: &HashMap<u64, &Message>,
-    team: Option<&Team>,
-    users: &HashMap<String, User>,
-) -> Removals {
-    // Verified team role of a message's sender (by user version).
+fn removals(by_id: &HashMap<u64, &Message>, team: Option<&Team>) -> Removals {
+    // Verified team role of a message's sender, by the user version of the incarnation that
+    // signed it (an old key never inherits a later incarnation's role).
     let role = |m: &Message| {
         team.map_or(Role::None, |t| {
-            let uv = format!(
-                "{}%{}",
-                m.sender_uid,
-                users.get(&m.sender_uid).map_or(0, |u| u.subchain_start)
-            );
-            t.role(&uv)
+            t.role(&format!("{}%{}", m.sender_uid, m.sender_eldest_seqno))
         })
     };
     // Deleting others' messages: admins of named teams.
@@ -1471,7 +1471,6 @@ fn removals(
 pub fn exploded_ids<'a>(
     items: impl IntoIterator<Item = &'a Item>,
     team: Option<&Team>,
-    users: &HashMap<String, User>,
     now: i64,
 ) -> BTreeSet<u64> {
     let items: Vec<&Item> = items.into_iter().collect();
@@ -1480,7 +1479,7 @@ pub fn exploded_ids<'a>(
         .filter_map(|i| i.msg.as_ref().ok())
         .map(|m| (m.id, m))
         .collect();
-    let deleted = removals(&by_id, team, users).deleted_by;
+    let deleted = removals(&by_id, team).deleted_by;
     let mut out: BTreeSet<u64> = items
         .iter()
         .filter(|i| {
@@ -1525,19 +1524,18 @@ fn uploaded_for<'a>(
 
 /// The attachment of message `target` as shown: its verified body with the assets of the
 /// original sender's latest upload applied. The one resolver for rendering and transfers.
-/// Deletes count as `render` applies them (`team` and `users` give the senders' roles).
+/// Deletes count as `render` applies them (`team` gives the senders' roles).
 pub fn resolve_attachment(
     items: &[Item],
     target: u64,
     team: Option<&Team>,
-    users: &HashMap<String, User>,
 ) -> Result<crate::attachments::Attachment> {
     let by_id: HashMap<u64, &Message> = items
         .iter()
         .filter_map(|i| i.msg.as_ref().ok())
         .map(|m| (m.id, m))
         .collect();
-    let removed = removals(&by_id, team, users).removed;
+    let removed = removals(&by_id, team).removed;
     resolve_with(items, target, &removed)
 }
 
@@ -2757,7 +2755,7 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
         removed,
         mut warnings,
         deleted_by: exploded_by,
-    } = removals(&by_id, team, users);
+    } = removals(&by_id, team);
     let now = now_ms();
     let mut out: Vec<Shown> = Vec::new();
     let mut index = HashMap::new();
@@ -3413,6 +3411,23 @@ mod tests {
             shown[0].warnings,
             ["sent with keys from before alice reset their account"]
         );
+        // Team roles go by the signing incarnation's user version: the new incarnation being an
+        // admin does not authorize a delete signed with the old key.
+        assert_eq!(m.sender_eldest_seqno, f.users.values().next().unwrap().past[0].subchain_start);
+        let mut team = Team::with_test_keys(&"ab".repeat(16), &[], &[], &[]);
+        team.implicit = false;
+        team.members
+            .insert(format!("{}%{}", m.sender_uid, m.sender_eldest_seqno + 10), Role::Admin);
+        let mut target = m.clone();
+        target.sender_uid = "00".repeat(16);
+        let mut del = m.clone();
+        del.id = 2;
+        del.body = Body::Delete { targets: vec![1] };
+        let by_id = HashMap::from([(1, &target), (2, &del)]);
+        assert!(removals(&by_id, Some(&team)).removed.is_empty());
+        team.members
+            .insert(format!("{}%{}", m.sender_uid, m.sender_eldest_seqno), Role::Admin);
+        assert_eq!(removals(&by_id, Some(&team)).removed, BTreeSet::from([1]));
         let u = f.users.values_mut().next().unwrap();
         for k in u.past[0].keys.values_mut() {
             k.status = KeyStatus::Revoked;
@@ -3596,7 +3611,7 @@ mod tests {
         assert_eq!(shown[0].text.as_deref(), Ok("[attachment: a dog]"));
         assert!(shown[0].edited);
         // Transfers resolve the same assets as shown.
-        let r = resolve_attachment(&items, 1, None, &users).unwrap();
+        let r = resolve_attachment(&items, 1, None).unwrap();
         assert_eq!(r.object.path, "obj");
         assert!(r.uploaded);
         // Deleting it also deletes the upload message, and lists every asset for S3.
@@ -3626,7 +3641,7 @@ mod tests {
         check_thread(&mut more);
         let shown = render(&more, None, &users);
         assert!(!shown[0].attachment.as_ref().unwrap().ready);
-        let r = resolve_attachment(&more, 1, None, &users).unwrap();
+        let r = resolve_attachment(&more, 1, None).unwrap();
         assert!(r.object.path.is_empty());
         // The caption is what mentions are parsed from.
         let d = Draft::attachment(attachment_body(&placeholder, None));
@@ -4070,10 +4085,10 @@ mod tests {
         // What must be wiped: the deleted exploding message (not the regular one), and only
         // once the delete is there.
         let live = [first.clone(), fresh(i64::MAX)];
-        assert!(exploded_ids(&live, None, &users, now_ms()).is_empty());
+        assert!(exploded_ids(&live, None, now_ms()).is_empty());
         let all = [first.clone(), fresh(i64::MAX), del];
         assert_eq!(
-            exploded_ids(&all, None, &users, now_ms()),
+            exploded_ids(&all, None, now_ms()),
             BTreeSet::from([2])
         );
         // A message that failed authentication (forged MAC) keeps its error once its

@@ -224,7 +224,7 @@ impl Online {
 /// Wipe the loaded messages that have exploded (by time, or by an authorized delete when
 /// `team` is given) and their superseders; returns the shown ones newly wiped.
 pub(super) fn wipe_exploded(l: &mut Loaded, team: Option<&Team>, now: i64) -> Vec<chat::Item> {
-    let ids = chat::exploded_ids(l.items.values(), team, &l.users, now);
+    let ids = chat::exploded_ids(l.items.values(), team, now);
     let mut out = Vec::new();
     for id in ids {
         let Some(it) = l.items.get_mut(&id) else {
