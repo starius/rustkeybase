@@ -2223,6 +2223,11 @@ mod tests {
                 Select("d"), Select("c"), Select("d"), Expect(false, 0, 5, true),
                 DropThread, NewMsg(6, 4), Push(2, 6, true, 4), Expect(true, 1, 5, true),
             ]),
+            ("a summary's count is not adjusted against its marker", vec![
+                // Marker 5 with a count of 3 taken after an unread: not 3 + 3.
+                MarkUnread(3), Push(5, 5, true, 3), Expect(true, 3, 2, true),
+                Done(Unread(3), true), Push(5, 5, true, 3), Expect(true, 3, 2, true),
+            ]),
             ("pushed counts don't mix with an older marker", vec![
                 MarkUnread(3), Expect(true, 3, 2, true),
                 Count(3), Expect(true, 3, 2, true),

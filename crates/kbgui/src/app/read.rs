@@ -72,30 +72,21 @@ impl ReadState {
 }
 
 /// What to show, as `(read_upto, unread, count)`: the server's view, or with an intent, its
-/// read marker over the server's view. Unread is decided by the server's newest visible message;
-/// `loaded(lo, hi)` (the loaded messages in `lo+1..=hi`, possibly none) only estimates counts.
+/// read marker over the server's view. Unread is decided by the server's newest visible message.
+/// The server's count is shown only as it is: its relation to a marker is unknown (counts and
+/// markers come apart), so with an intent the count is the loaded messages past the marker
+/// (`loaded(lo, hi)`: those in `lo+1..=hi`, possibly none), at least 1 when unread.
 pub fn shown(intent: Option<ReadMarker>, s: ServerRead, loaded: impl Fn(MsgId, MsgId) -> u32) -> (MsgId, bool, u32) {
-    match intent {
-        None => (s.read_upto, s.unread, s.count),
+    let (read, max) = match intent {
+        None => return (s.read_upto, s.unread, s.count),
         // Reads only move the server's marker forward.
-        Some(ReadMarker::Read(upto)) if upto <= s.read_upto => (s.read_upto, s.unread, s.count),
-        Some(ReadMarker::Read(upto)) => {
-            // Messages past it (newer than what was read) stay unread.
-            let unread = s.max_id > upto;
-            let n = if unread { loaded(upto, s.max_id).max(1) } else { 0 };
-            (upto, unread, n)
-        }
-        Some(op @ ReadMarker::Unread(_)) => {
-            let read = op.target();
-            let n = match read.cmp(&s.read_upto) {
-                std::cmp::Ordering::Equal => s.count,
-                std::cmp::Ordering::Less => s.count + loaded(read, s.read_upto),
-                std::cmp::Ordering::Greater => loaded(read, s.max_id),
-            };
-            // At least the message it was marked from.
-            (read, true, n.max(1))
-        }
-    }
+        Some(ReadMarker::Read(upto)) => (upto.max(s.read_upto), s.max_id),
+        // It was marked from a visible message.
+        Some(op @ ReadMarker::Unread(from)) => (op.target(), s.max_id.max(from)),
+    };
+    let unread = max > read;
+    let count = if unread { loaded(read, max).max(1) } else { 0 };
+    (read, unread, count)
 }
 
 impl App {
