@@ -120,15 +120,19 @@ impl Online {
             .filter(|m| ids.contains(&m.id))
             .map(to_chat_message)
             .collect();
-        // Keep only what can still apply to older pages.
+        // Keep only what can still apply to older pages, and no exploding plaintext (search
+        // skips exploding messages, and kept here it would outlive its explosion): only the
+        // deletes of exploding messages, which hold none.
         let floor = ids.first().copied().unwrap_or(0);
         let gone: Vec<u64> = scan
             .supers
             .iter()
             .filter(|(_, it)| {
                 !it.msg.as_ref().is_ok_and(|m| {
-                    matches!(m.body, chat::Body::DeleteHistory { .. })
-                        || chat::targets(m).iter().any(|t| *t < floor)
+                    let delete = matches!(m.body, chat::Body::Delete { .. } | chat::Body::DeleteHistory { .. });
+                    let applies = matches!(m.body, chat::Body::DeleteHistory { .. })
+                        || chat::targets(m).iter().any(|t| *t < floor);
+                    applies && (it.explode.is_none() || delete)
                 })
             })
             .map(|(id, _)| *id)

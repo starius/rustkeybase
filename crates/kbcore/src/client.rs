@@ -1210,6 +1210,9 @@ impl Online {
         // An exploding message deleted ("explode now") loses its plaintext (and its edits')
         // right away, not at its timer.
         ephemeral::wipe_exploded(l, Some(&u.team), chat::now_ms());
+        // Pushes outside what the client holds (it pages them in again when it needs them)
+        // are not kept.
+        l.keep_window();
     }
 
     /// Messages older than `before`, oldest first, rendered with the newer edits, deletes and
@@ -1316,11 +1319,14 @@ impl Online {
     /// returned.
     async fn show_page(&self, conv: &Conversation, page: Unboxed, boxed: &[Value]) -> Result<Vec<ChatMessage>> {
         let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
-        self.loaded
-            .lock()
-            .unwrap()
-            .entry(conv.id.clone())
-            .or_default();
+        {
+            let mut all = self.loaded.lock().unwrap();
+            let l = all.entry(conv.id.clone()).or_default();
+            // The client is about to hold this page.
+            if let (Some(w), Some(&lo), Some(&hi)) = (l.window.clone(), ids.first(), ids.last()) {
+                l.window = Some((*w.start()).min(lo)..=(*w.end()).max(hi));
+            }
+        }
         self.remember(&conv.id, &page, false);
         let missing: Vec<u64> = {
             let all = self.loaded.lock().unwrap();
@@ -1364,14 +1370,8 @@ impl Online {
         };
         let mut all = self.loaded.lock().unwrap();
         if let Some(l) = all.get_mut(conv_id) {
-            let page: BTreeSet<u64> = l.items.keys().copied().filter(|id| keep.contains(id)).collect();
-            let kept: BTreeSet<u64> = chat::related(&l.items, &page).iter().map(|i| i.id).collect();
-            let gone: Vec<u64> = l.items.keys().copied().filter(|id| !kept.contains(id)).collect();
-            for id in gone {
-                if let Some(mut it) = l.items.remove(&id) {
-                    it.wipe();
-                }
-            }
+            l.window = Some(keep);
+            l.keep_window();
         }
     }
 
@@ -2361,6 +2361,25 @@ struct Prefetch {
 struct Loaded {
     items: BTreeMap<u64, Item>,
     users: HashMap<String, User>,
+    /// The ids the client holds (set by [`Online::trim`], widened by the pages it loads): other
+    /// messages are kept only as long as something in it depends on them, pushes included.
+    window: Option<std::ops::RangeInclusive<u64>>,
+}
+
+impl Loaded {
+    /// Keep only the messages in the window and what they depend on (the messages that change
+    /// them, wherever they are, and history deletes), wiping the others.
+    fn keep_window(&mut self) {
+        let Some(w) = self.window.clone() else { return };
+        let page: BTreeSet<u64> = self.items.keys().copied().filter(|id| w.contains(id)).collect();
+        let kept: BTreeSet<u64> = chat::related(&self.items, &page).iter().map(|i| i.id).collect();
+        let gone: Vec<u64> = self.items.keys().copied().filter(|id| !kept.contains(id)).collect();
+        for id in gone {
+            if let Some(mut it) = self.items.remove(&id) {
+                it.wipe();
+            }
+        }
+    }
 }
 
 /// What a snippet or notification shows instead of a warned message's content.
