@@ -620,7 +620,7 @@ Then chat TLF ID = team ID hex (except IMPTEAMUPGRADE which uses an old KBFS TLF
 `"alice,bob#carol"`: carol is READER. In an implicit team, chat posting rights follow from the chat
 layer, not from team roles (owners write; readers read).
 
-### 4.4 Creation when it does not exist (LATER PHASE)
+### 4.4 Creation when it does not exist (implemented: `crates/kbcore/src/impteam.rs`)
 `team/implicit` says "does not exist" -> create (`teams/implicit.go:LookupOrCreateImplicitTeam`,
 `teams/create.go:15-148,150-290`). Only if the requested name carried no conflict suffix; on
 `SCTeamImplicitDuplicate` (409-like race) look up again.
@@ -657,12 +657,22 @@ Steps:
    "type":"team.root","seq_type":3,"sig_inner":"<inner json string>","team_id":"<id>",
    "public_keys":{"encryption":"<ptk enc kid>","signing":"<ptk sig kid>"},"version":2}],
    "per_team_key": {"generation":1,"encrypting_kid":"<device DH kid>","nonce":"<b64 prefix20>",
-   "prev":null,"boxes":{"<uid>":"<b64 box>",...},"public_summary":"<hash hex>"}}` (`create.go:245-285`,
-   `keys.go:PerTeamSharedSecretBoxes`, `kbsig.go:992`). **[UNCLEAR]**: whether `per_team_key.nonce`
-   is the b64 of the 20-byte prefix (yes per `PrefixEncoded`), and whether the server requires
-   `public_summary` to be the hex hash (Go sends `BoxSummaryHash string`= `boxPublicSummary.EncodeToString()` which is
-   the **base64 of the encoded table**, not the hash; the `box_summary_hash` in the sig is the hex hash).
-9. After posting, reload with `AuditMode_JUST_CREATED` (box audit; deferrable).
+   "prev":null,"boxes":{"<uid>":"<b64 box>",...},"public_summary":"<b64 summary table>"}}` (`create.go:245-285`,
+   `keys.go:PerTeamSharedSecretBoxes`, `kbsig.go:992`). Resolved (live, 2026-12): `per_team_key.nonce`
+   is the base64 of the 20-byte prefix (`PrefixEncoded`), and `public_summary` is the **base64 of
+   the encoded table** (`boxPublicSummary.EncodeToString()`), while the link's `box_summary_hash` is
+   the hex SHA-256 of that table. Teams created this way pass the official client's `keybase audit
+   box --attempt` (`OK_VERIFIED`). The inner JSON is Go's `json.Marshal` of a map: keys sorted,
+   compact; with no invites Go still sends `"invites":{}`.
+9. After posting, reload with `AuditMode_JUST_CREATED` (box audit; deferrable). The new team
+   reaches the Merkle tree a few seconds later, so the first loads may fail with "not in the
+   Merkle tree"; rustkeybase retries them.
+
+rustkeybase differences: a user without a PUK is refused instead of being added as a keybase-type
+invite, and social assertions are refused (no SBS invites). Every recipient is loaded fresh
+(Merkle-anchored, TOFU pins checked) and checked with `user::box_recipient()` before the seed is
+boxed for them (`docs/protocol/merkle.md` §4.4).
+
 Later membership fixes for impteams (invite resolution when a SBS user proves identity, reset-user
 replacement) are `change_membership` links signed by existing owners with key rotation + boxes; not
 needed to read or to create fresh teams.

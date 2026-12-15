@@ -18,7 +18,7 @@ nix develop            # cargo, clippy, rust-analyzer; sets LD_LIBRARY_PATH for 
 cargo run -p kbgui     # inside nix develop
 ```
 
-Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt.
+Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|search|newconv>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
@@ -55,6 +55,11 @@ What is verified:
   - The hidden chain must reach the length the server states, and every ratchet in the visible chain must point at a served, matching hidden link.
   - Key seeds are checked against the chain, and the CHAT key is derived with reader key masks.
 - Implicit teams: the name is checked against the chain.
+- New chats: starting a 1:1 or group chat that does not exist yet creates its implicit team as Go
+  does. The team key is boxed only for users who were just loaded fresh and Merkle-anchored, and
+  who pass the recipient checks (not reset, with a per-user key). The new team is then loaded
+  and verified like any other team before its conversation is created. Users without a per-user
+  key (very old accounts) and social assertions (`name@twitter`) are refused.
 - Messages: signencrypt signature by the sender's device key, valid at the message time (Go's revocation cutoff). Header/body hash checks, conversation binding, prev/replay checks, and author-only edits.
 
 Known gaps, also shown in the app under *About security*:
@@ -62,7 +67,7 @@ Known gaps, also shown in the app under *About security*:
   - The hidden team chain's length is stated by the server, not committed in the tree; Go trusts it as well. The hidden chain is anchored only up to the newest ratchet in the visible chain.
   - Team audits, box audits and happens-before ordering proofs are not done yet (S4).
   - Identity proofs are not checked (S2).
-- Not supported yet: creating new conversations or teams, attachment download, exploding messages (including the device ephemeral keys the official client creates for them), public chats, legacy (V1/KBFS-keyed) messages, subteams, search, and provisioning from another device (QR/secret phrase).
+- Not supported yet: creating teams (other than the implicit team of a new 1:1 or group chat), attachment download, exploding messages (including the device ephemeral keys the official client creates for them), public chats, legacy (V1/KBFS-keyed) messages, subteams, search, and provisioning from another device (QR/secret phrase).
 
 ## Layout
 
@@ -72,6 +77,6 @@ Known gaps, also shown in the app under *About security*:
 
 ## Follow-ups
 
-- Starting new conversations (implicit-team creation), attachments, and exploding messages.
+- Attachments and exploding messages.
 - An opt-in encrypted message cache.
 - A profile panel with lazy, non-blocking identity-proof checks.

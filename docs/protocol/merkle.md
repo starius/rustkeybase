@@ -250,8 +250,9 @@ bots, plus any added in the same change. The new PTK is posted in the same `chan
 link (visible), or as a hidden `RotateKey` link with a ratchet in the visible link. A fresh Merkle
 root is forced first (`ForceMerkleRootUpdate`, `teams.go:888`).
 
-**rustkeybase (S1):** only the verification hooks exist so far (§5). The write path is planned
-as follows:
+**rustkeybase:** creating an implicit team (F3, `impteam.rs`) boxes the first seed only for
+fresh, Merkle-anchored loads of every member that pass `user::box_recipient()`. The rotation
+write path is planned as follows:
 1. Load the team fresh (Merkle-anchored).
 2. Compute `Team::box_recipients()`: members with role ≥ Reader, plus Bot, minus RestrictedBot,
    after the change.
