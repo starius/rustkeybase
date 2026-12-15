@@ -190,6 +190,61 @@ pub async fn lookup(api: &Api, who: UserRef<'_>) -> Result<Lookup> {
     })
 }
 
+/// A Keybase user search hit (`user/user_search`, as the official "new chat" screen's Keybase
+/// tab). Server data, unverified: only for display and picking a username, which is verified
+/// when used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub username: String,
+    pub uid: String,
+    pub full_name: Option<String>,
+}
+
+/// Search Keybase users by name (`KeybaseAPISearchProvider.MakeSearchRequest` with service
+/// `keybase`; no social-service or contact searches).
+pub async fn search(api: &Api, query: &str, max: usize) -> Result<Vec<SearchHit>> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max = max.clamp(1, 100).to_string();
+    let args = [
+        ("q", query),
+        ("num_wanted", max.as_str()),
+        ("service", ""),
+        ("include_services_summary", "0"),
+    ];
+    let r = api
+        .get_json("user/user_search", &args, Auth::Optional, &[SC_OK])
+        .await?;
+    Ok(parse_search(&r))
+}
+
+fn parse_search(r: &Json) -> Vec<SearchHit> {
+    let valid = |n: &str| {
+        !n.is_empty() && n.len() <= 16 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    r["list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let k = &e["keybase"];
+            let username = k["username"].as_str().filter(|n| valid(n))?;
+            let uid = k["uid"].as_str().filter(|u| u.len() == 32)?;
+            Some(SearchHit {
+                username: username.to_lowercase(),
+                uid: uid.to_string(),
+                full_name: k["full_name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            })
+        })
+        .collect()
+}
+
 /// `UsernameToUID`: modern uids are `sha256(lowercase(name))[0..15] || 0x19`.
 pub fn uid_from_username(name: &str) -> String {
     let h = sha256(name.to_lowercase().as_bytes());
@@ -986,6 +1041,23 @@ pub(crate) fn verify_reverse_sig(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_results() {
+        let r: Json = serde_json::from_str(
+            r#"{"status":{"code":0},"list":[
+                {"keybase":{"username":"Alice","uid":"0123456789abcdef0123456789abcd19","full_name":" Alice A. "}},
+                {"service":{"service_name":"twitter","username":"x"}},
+                {"keybase":{"username":"bad name","uid":"0123456789abcdef0123456789abcd19"}},
+                {"keybase":{"username":"bob","uid":"0123456789abcdef0123456789abce19","full_name":""}}]}"#,
+        )
+        .unwrap();
+        let hits = parse_search(&r);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].username, "alice");
+        assert_eq!(hits[0].full_name.as_deref(), Some("Alice A."));
+        assert_eq!(hits[1].full_name, None);
+    }
 
     #[test]
     fn uid_derivation() {

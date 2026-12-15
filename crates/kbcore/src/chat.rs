@@ -19,6 +19,7 @@ pub const TOPIC_CHAT: i64 = 1;
 pub const MEMBERS_TEAM: i64 = 1;
 pub const MEMBERS_IMPTEAM: i64 = 2;
 pub const VISIBILITY_PUBLIC: i64 = 1;
+pub const VISIBILITY_PRIVATE: i64 = 2;
 const HEADER_KEY_REASON: &str = "Keybase-Chat-Message-1";
 const SIGNENCRYPT_PREFIX: &[u8] = b"Keybase-Chat-2";
 const CHUNK: usize = 1 << 20;
@@ -30,6 +31,7 @@ pub const MT_ATTACHMENT: i64 = 2;
 pub const MT_EDIT: i64 = 3;
 pub const MT_DELETE: i64 = 4;
 pub const MT_METADATA: i64 = 5;
+pub const MT_TLFNAME: i64 = 6;
 pub const MT_HEADLINE: i64 = 7;
 pub const MT_JOIN: i64 = 9;
 pub const MT_LEAVE: i64 = 10;
@@ -216,6 +218,44 @@ fn derivable(tlfid: &[u8], topic_type: i64, topic_id: &[u8], conv_id: &[u8]) -> 
 
 /// All chat conversations (`getInboxRemote`, paged), or only `conv_ids` if not empty.
 pub async fn get_inbox(rpc: &Rpc, conv_ids: &[Vec<u8>]) -> Result<Vec<Conversation>> {
+    let ids = (!conv_ids.is_empty()).then(|| {
+        (
+            "convIDs",
+            Value::Array(conv_ids.iter().map(|c| msgpack::bin(c.clone())).collect()),
+        )
+    });
+    query_inbox(rpc, ids.into_iter().collect()).await
+}
+
+/// The private implicit-team chat conversations of TLF (team) `tlfid` (Go's `findExisting` for a
+/// new 1:1 or group chat: any member status, no topic name).
+pub async fn find_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<Conversation>> {
+    let convs = query_inbox(
+        rpc,
+        vec![
+            ("tlfID", msgpack::bin(tlfid.to_vec())),
+            ("tlfVisibility", Value::from(VISIBILITY_PRIVATE)),
+            ("membersTypes", Value::Array(vec![MEMBERS_IMPTEAM.into()])),
+            (
+                "memberStatus",
+                Value::Array((0..=5).map(Value::from).collect()),
+            ),
+        ],
+    )
+    .await?;
+    Ok(convs
+        .into_iter()
+        .filter(|c| {
+            c.tlfid == tlfid
+                && c.members_type == MEMBERS_IMPTEAM
+                && c.topic_type == TOPIC_CHAT
+                && !c.public()
+        })
+        .collect())
+}
+
+/// `getInboxRemote` (paged) for chat conversations with extra query fields.
+async fn query_inbox(rpc: &Rpc, extra: Vec<(&str, Value)>) -> Result<Vec<Conversation>> {
     let mut out = Vec::new();
     let mut next: Option<Vec<u8>> = None;
     loop {
@@ -234,14 +274,7 @@ pub async fn get_inbox(rpc: &Rpc, conv_ids: &[Vec<u8>]) -> Result<Vec<Conversati
                         ("summarizeMaxMsgs", true.into()),
                     ]
                     .into_iter()
-                    .chain((!conv_ids.is_empty()).then(|| {
-                        (
-                            "convIDs",
-                            Value::Array(
-                                conv_ids.iter().map(|c| msgpack::bin(c.clone())).collect(),
-                            ),
-                        )
-                    })),
+                    .chain(extra.iter().cloned()),
                 ),
             ),
             ("pagination", msgpack::map(pag)),
@@ -1276,7 +1309,9 @@ pub fn text_body(text: &str) -> Value {
 
 /// Box a non-exploding message as MBv2 (serverHeader omitted, ready for `postRemote`).
 pub fn box_message(o: &Outgoing, typ: i64, body: Value) -> Result<Value> {
-    if int(&body, "messageType") != typ {
+    // A conversation's first message (TLFNAME) has a zero body (`MessageBody.IsNil`).
+    let first = typ == MT_TLFNAME && int(&body, "messageType") == 0;
+    if int(&body, "messageType") != typ && !first {
         return Err(chat_err("body type does not match the message type"));
     }
     let key = derive_symmetric_key(o.key, HEADER_KEY_REASON);
@@ -1407,6 +1442,119 @@ pub async fn post(
         m.push(("serverHeader".into(), sh.clone()));
     }
     Ok(boxed)
+}
+
+/// Who sends: our verified user, the device we act as and the session's Merkle client.
+pub struct Sender<'a> {
+    pub user: &'a User,
+    pub device_id: &'a str,
+    pub signer: &'a SigningKey,
+    pub merkle: &'a crate::merkle::Merkle,
+}
+
+/// `SCChatConvExists`: a chat conversation for this TLF already exists.
+pub const SC_CHAT_CONV_EXISTS: i64 = 2502;
+/// `SCChatCollision`: the conversation id collided; retry with another topic id.
+pub const SC_CHAT_COLLISION: i64 = 2510;
+/// `SCChatStalePreviousState`: retry.
+pub const SC_CHAT_STALE_PREVIOUS_STATE: i64 = 2518;
+/// `ChatTopicIDSuffix`: last byte of a chat topic id.
+const TOPIC_ID_SUFFIX: u8 = 0x20;
+const NEW_CONV_ATTEMPTS: usize = 5;
+
+/// Create the chat conversation of implicit team `team` (Go's `newConversationHelper.create`
+/// for a 1:1 or group chat): a random topic id, a TLFNAME first message boxed with the team's
+/// CHAT key, then `newConversationRemote2`. Returns the new conversation id. The server's
+/// [`SC_CHAT_CONV_EXISTS`] is returned as an error: look the existing one up instead.
+pub async fn new_conversation(
+    rpc: &Rpc,
+    api: &crate::api::Api,
+    team: &Team,
+    me: &Sender<'_>,
+) -> Result<Vec<u8>> {
+    if !team.implicit || team.public {
+        return Err(chat_err("new conversations need a private implicit team"));
+    }
+    let tlf_name = team.implicit_display_name()?;
+    let generation = team.latest_generation();
+    let key = Zeroizing::new(*team.chat_key(generation)?);
+    let tlfid = hex::decode(&team.id).map_err(chat_err)?;
+    let mut last = None;
+    for _ in 0..NEW_CONV_ATTEMPTS {
+        let mut topic_id = crate::crypto::random_bytes::<16>().to_vec();
+        topic_id[15] = TOPIC_ID_SUFFIX;
+        // Only the triple and visibility go into the header.
+        let conv = Conversation {
+            id: Vec::new(),
+            tlfid: tlfid.clone(),
+            topic_type: TOPIC_CHAT,
+            topic_id: topic_id.clone(),
+            members_type: MEMBERS_IMPTEAM,
+            visibility: VISIBILITY_PRIVATE,
+            status: 0,
+            member_status: 0,
+            read_msgid: 0,
+            max_msgid: 0,
+            mtime: 0,
+            summaries: Vec::new(),
+        };
+        let root = merkle_root(api, me.merkle).await?;
+        let outbox_id = crate::crypto::random_bytes::<8>();
+        let o = Outgoing {
+            conv: &conv,
+            tlf_name: &tlf_name,
+            sender_uid: &me.user.uid,
+            sender_device: me.device_id,
+            signer: me.signer,
+            key: &key,
+            generation,
+            prev: &[],
+            merkle_root: &root,
+            outbox_id: &outbox_id,
+            max_msgid: 0,
+            supersedes: 0,
+            deletes: &[],
+        };
+        let boxed = box_message(
+            &o,
+            MT_TLFNAME,
+            msgpack::map([("messageType", Value::from(0))]),
+        )?;
+        let arg = msgpack::map([
+            (
+                "idTriple",
+                msgpack::map([
+                    ("tlfid", msgpack::bin(tlfid.clone())),
+                    ("topicType", Value::from(TOPIC_CHAT)),
+                    ("topicID", msgpack::bin(topic_id)),
+                ]),
+            ),
+            ("TLFMessage", boxed),
+            ("membersType", Value::from(MEMBERS_IMPTEAM)),
+        ]);
+        match rpc
+            .call("chat.1.remote.newConversationRemote2", arg, CALL_TIMEOUT)
+            .await
+        {
+            Ok(res) => {
+                let id = bytes(&res, "convID");
+                if id.len() != 32 {
+                    return Err(chat_err("newConversationRemote2 without a conversation id"));
+                }
+                return Ok(id);
+            }
+            Err(Error::Api { status, endpoint })
+                if matches!(
+                    status.code,
+                    SC_CHAT_COLLISION | SC_CHAT_STALE_PREVIOUS_STATE
+                ) =>
+            {
+                last = Some(Error::Api { status, endpoint });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| chat_err("could not create the conversation")))
 }
 
 /// `markAsRead` up to `msg_id`.

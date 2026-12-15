@@ -20,6 +20,9 @@
 //!   kbcli typing <conv> on|off       send a typing indicator
 //!   kbcli mark-read <conv>      mark everything read
 //!   kbcli watch                 print pushed messages (reconnects on its own)
+//!   kbcli search <query>        search Keybase users (username, full name)
+//!   kbcli newconv <a,b,...>     open the chat with these users, creating the implicit team
+//!                               and/or the conversation if needed (we are always included)
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
 
 use kbcore::api::Api;
@@ -687,6 +690,52 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("search") => {
+            let q = args[1..].join(" ");
+            if q.trim().is_empty() {
+                return Err("usage: kbcli search <query>".into());
+            }
+            let api = Api::new().map_err(|e| e.to_string())?;
+            for h in user::search(&api, &q, 20).await.map_err(|e| e.to_string())? {
+                println!("{:<17} {}", h.username, h.full_name.unwrap_or_default());
+            }
+            Ok(())
+        }
+        Some("newconv") => {
+            let names: Vec<String> = args
+                .get(1)
+                .ok_or("usage: kbcli newconv <user1,user2,...>")?
+                .split(',')
+                .map(String::from)
+                .collect();
+            let c = Chat::connect().await?;
+            let s = kbcore::impteam::Session {
+                api: &c.li.api,
+                merkle: &c.li.merkle,
+                rpc: &c.rpc,
+                me: &c.li.user,
+                puks: &c.li.puks,
+                device_id: &c.li.device_id,
+                keys: &c.li.keys,
+            };
+            let dir = user::Direct {
+                api: &c.li.api,
+                merkle: &c.li.merkle,
+                pins: &Default::default(),
+            };
+            let o = kbcore::impteam::open_or_create(&s, &dir, &names)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "conversation {} ({}), team {}{}{}",
+                o.conv.id_hex(),
+                o.team.implicit_display_name().map_err(|e| e.to_string())?,
+                o.team.id,
+                if o.created_team { ", created the team" } else { "" },
+                if o.created_conv { ", created the conversation" } else { "" },
+            );
+            Ok(())
+        }
         Some("user") => {
             let name = args.get(1).ok_or("usage: kbcli user <name>")?;
             let api = Api::new().map_err(|e| e.to_string())?;
@@ -702,7 +751,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send <conv> <text> | reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send <conv> <text> | reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }

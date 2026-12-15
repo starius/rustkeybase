@@ -25,14 +25,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use zeroize::Zeroizing;
 
 pub const APP_CHAT: u64 = 2;
-const IMPLICIT_PREFIX: &str = "__keybase_implicit_team__";
+pub(crate) const IMPLICIT_PREFIX: &str = "__keybase_implicit_team__";
 const SEQTYPE_PUBLIC: i64 = 1;
-const SEQTYPE_SEMIPRIVATE: i64 = 3;
+pub(crate) const SEQTYPE_SEMIPRIVATE: i64 = 3;
 const SEQTYPE_TEAM_HIDDEN: i64 = 17;
 const SIG3_PREFIX: &[u8] = b"Keybase-Sigchain-3\0";
 const LINK_TYPE_ROTATE_KEY: i64 = 81;
-const CTX_EDDSA: &[u8] = b"Keybase-Derived-Team-NaCl-EdDSA-1";
-const CTX_DH: &[u8] = b"Keybase-Derived-Team-NaCl-DH-1";
+pub(crate) const CTX_EDDSA: &[u8] = b"Keybase-Derived-Team-NaCl-EdDSA-1";
+pub(crate) const CTX_DH: &[u8] = b"Keybase-Derived-Team-NaCl-DH-1";
 const CTX_SECRETBOX: &[u8] = b"Keybase-Derived-Team-NaCl-SecretBox-1";
 const CTX_CHAT: &[u8] = b"Keybase-Derived-Team-NaCl-Chat-1";
 const CTX_SEEDCHECK: &[u8] = b"Keybase-Derived-Team-Seedcheck-1";

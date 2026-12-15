@@ -206,7 +206,7 @@ impl LinkArgs<'_> {
                 "type": typ,
                 "version": 1,
             },
-            "client": {"name": "rustkeybase", "version": crate::version()},
+            "client": {"name": crate::CLIENT_NAME, "version": crate::version()},
             "ctime": self.ctime,
             "expire_in": KEY_EXPIRE_IN,
             "prev": hex::encode(prev),

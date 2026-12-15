@@ -135,6 +135,65 @@ async fn client_facade() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// User search and opening 1:1 / group chats through the façade. KB_PEERS (comma-separated,
+/// default `rkbb249306`) names users whose chat with us is opened; a chat that does not exist
+/// yet is created (implicit team and conversation).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn client_new_conversation() {
+    use kbcore::client::{Client, MsgBody};
+    let (Ok(user), Ok(phrase)) = (std::env::var("KB_USER"), std::env::var("KB_PAPERKEY")) else {
+        eprintln!("KB_USER/KB_PAPERKEY not set, skipping");
+        return;
+    };
+    let peers: Vec<String> = std::env::var("KB_PEERS")
+        .unwrap_or_else(|_| "rkbb249306".into())
+        .split(',')
+        .map(String::from)
+        .collect();
+    let dir = std::env::temp_dir().join(format!("kbcore-live-nc-{}", std::process::id()));
+    let c = Client::new(dir.join("vault.bin"));
+    c.create_vault("correct horse").await.unwrap();
+    c.login(&user, &phrase, kbcore::client::LoginMode::PaperOnly)
+        .await
+        .unwrap();
+
+    let hits = c.search_users(&peers[0]).await.unwrap();
+    assert!(hits.iter().any(|h| h.username == peers[0]), "{hits:?}");
+
+    let s = c.new_conversation(&peers).await.unwrap();
+    eprintln!("{s:?}");
+    assert_eq!(s.error, None);
+    let mut want: Vec<String> = peers.iter().chain([&user]).cloned().collect();
+    want.sort();
+    want.dedup();
+    let mut got = s.participants.clone();
+    got.sort();
+    assert_eq!(got, want);
+    // Opening it again finds the same conversation.
+    assert_eq!(c.new_conversation(&peers).await.unwrap().id, s.id);
+
+    let text = format!(
+        "new-conversation live test {}",
+        hex::encode(&rand_bytes()[..4])
+    );
+    let sent = c.send(&s.id, rand_bytes(), &text, None).await.unwrap();
+    assert_eq!(sent.body, MsgBody::Text(text));
+
+    assert!(
+        c.new_conversation(&["no_such_user_x9q".into()])
+            .await
+            .is_err()
+    );
+    assert!(
+        c.new_conversation(&["someone@twitter".into()])
+            .await
+            .is_err()
+    );
+    c.logout().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn rand_bytes() -> [u8; 16] {
     let mut b = [0; 16];
     getrandom::fill(&mut b).unwrap();

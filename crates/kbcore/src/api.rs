@@ -17,7 +17,8 @@ const API_PATH: &str = "/_/api/1.0/";
 /// What the Go client sends as `X-Keybase-Client`; the server may gate features on it.
 /// `X-Keybase-Client`: who we are (the Go client sends `keybase.io go client v<version> <os>`).
 fn client_header() -> String {
-    format!("rustkeybase v{} {}", crate::version(), std::env::consts::OS)
+    let (name, os) = (crate::CLIENT_NAME, std::env::consts::OS);
+    format!("{name} v{} {os}", crate::version())
 }
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

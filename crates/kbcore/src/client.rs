@@ -200,6 +200,8 @@ const CACHE_TTL: Duration = Duration::from_secs(600);
 /// Minimum spacing of refreshes of our own sigchain and per-user keys.
 const SELF_REFRESH: Duration = Duration::from_secs(30);
 const THREAD_PAGE: u32 = 50;
+/// User search results asked for (the official client asks for up to 100; the list shows ~10).
+const SEARCH_RESULTS: usize = 20;
 /// Pages of 100 searched back for the history of a changed message.
 const HISTORY_PAGES: usize = 10;
 
@@ -642,6 +644,18 @@ impl UserSource for Online {
     }
 }
 
+impl crate::impteam::Directory for Online {
+    /// Key box recipients are loaded fresh (never from the cache), checked against and added
+    /// to the vault's pins.
+    async fn fresh(&self, username: &str) -> Result<User> {
+        let u = user::load_user(&self.api, &self.merkle, UserRef::Name(username), None).await?;
+        let pin = self.store.read(|d| d.user_pins.get(&u.uid).cloned());
+        crate::impteam::check_eldest_pin(&u, pin.as_deref())?;
+        self.store.update(|d| pin_user(d, &u)).await?;
+        Ok(u)
+    }
+}
+
 impl Online {
     fn me(&self) -> Arc<Me> {
         self.me.lock().unwrap().clone()
@@ -1055,6 +1069,48 @@ impl Online {
             }
         }
         Ok(())
+    }
+
+    /// Open (creating the implicit team and/or the conversation if needed) the chat with
+    /// `names` and us.
+    async fn start_conversation(&self, names: &[String]) -> Result<ConvSummary> {
+        let o = match self.open_or_create(names).await {
+            // Our per-user key snapshot may be older than the team's boxes.
+            Err(e @ Error::Team(_)) => {
+                if !self.refresh_me().await.unwrap_or(false) {
+                    return Err(e);
+                }
+                self.open_or_create(names).await?
+            }
+            r => r?,
+        };
+        self.store.update(|d| pin_team(d, &o.team)).await?;
+        let id = o.team.id.clone();
+        let team = Arc::new(o.team);
+        self.teams.invalidate(&id);
+        self.teams.get(&id, || async { Ok(team) }).await?;
+        self.convs
+            .lock()
+            .unwrap()
+            .insert(o.conv.id.clone(), o.conv.clone());
+        let s = self.summary(&o.conv).await;
+        self.emit(Event::ConvUpdated(s.clone()));
+        Ok(s)
+    }
+
+    async fn open_or_create(&self, names: &[String]) -> Result<crate::impteam::Opened> {
+        let me = self.me();
+        let rpc = self.rpc().await?;
+        let s = crate::impteam::Session {
+            api: &self.api,
+            merkle: &self.merkle,
+            rpc: &rpc,
+            me: &me.user,
+            puks: &me.puks,
+            device_id: &self.device_id,
+            keys: &self.keys,
+        };
+        crate::impteam::open_or_create(&s, self, names).await
     }
 
     /// Send; on a server rejection (e.g. a stale key generation after a membership change)
@@ -2205,6 +2261,21 @@ impl Client {
                 d.notify = level;
                 Ok(changed)
             })
+            .await
+    }
+
+    /// Search Keybase users by name (server results; unverified display data).
+    pub async fn search_users(&self, query: &str) -> Result<Vec<user::SearchHit>> {
+        let o = self.online().await?;
+        o.guard(timed("search", user::search(&o.api, query, SEARCH_RESULTS)))
+            .await
+    }
+
+    /// Open the 1:1 or group chat with `usernames` (we are added), creating the implicit team
+    /// and/or its conversation if they do not exist yet. Returns the conversation's summary.
+    pub async fn new_conversation(&self, usernames: &[String]) -> Result<ConvSummary> {
+        let o = self.online().await?;
+        o.guard(timed("new conversation", o.start_conversation(usernames)))
             .await
     }
 

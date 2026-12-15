@@ -6,6 +6,7 @@ pub mod client;
 pub mod conn;
 pub mod crypto;
 pub mod error;
+pub mod impteam;
 pub mod merkle;
 pub mod msgpack;
 pub mod provision;
@@ -16,6 +17,9 @@ pub mod user;
 pub mod vault;
 
 pub use error::{Error, Result};
+
+/// Our client name: the `X-Keybase-Client` header and the `client.name` of links we sign.
+pub const CLIENT_NAME: &str = "rustkeybase";
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
