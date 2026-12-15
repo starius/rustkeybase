@@ -34,7 +34,10 @@ What is verified:
   - Every root is checked against Keybase's pinned Merkle signing key.
   - Every newer root must link back by skip pointers to the last root we verified. That root is
     stored in the vault. Before any root is stored, the built-in checkpoint takes its place.
-  - Roots older than a week are refused.
+  - Roots older than a week are refused. This only bounds a frozen server; it does not guarantee
+    current revocation status (up to a week of revocations could be withheld).
+  - Each newer root is saved to the vault before it is used, so a restart cannot roll it back.
+    Chat sends use the same verified root as user and team loads.
   - The trust-on-first-use pins from before Merkle verification are kept as defence in depth: the eldest key per user, the genesis link per team, and monotonic chain tails.
 - Users:
   - Each user is anchored in the Merkle tree: the replayed chain must end at the tree's chain tail,

@@ -3,7 +3,7 @@
 use crate::api::{Api, Auth, SC_OK, Session};
 use crate::crypto::{PaperKeys, derive_paper_keys};
 use crate::error::{Error, Result};
-use crate::merkle::Merkle;
+use crate::merkle::{Merkle, Persist, RootPin};
 use crate::puk::{self, PukRing};
 use crate::user::{self, User, UserRef};
 use std::sync::Arc;
@@ -388,14 +388,25 @@ fn pin_user(d: &mut VaultState, u: &User) -> Result<bool> {
     Ok(changed)
 }
 
-/// Store the newest verified Merkle root, so the next session's roots must link back to it.
-fn pin_root(d: &mut VaultState, m: &Merkle) -> bool {
-    let p = m.pin();
+/// Store a newly verified Merkle root, so later roots (also after a restart) must link back to
+/// it. Never moves backwards.
+fn store_root(d: &mut VaultState, p: RootPin) -> bool {
     if d.merkle.as_ref().is_some_and(|o| o.seqno >= p.seqno) {
         return false;
     }
     d.merkle = Some(p);
     true
+}
+
+/// A Merkle client for this unlocked state: starts from the vault's root and writes every newer
+/// root through the serialized vault update before using it (fails once the state is closed).
+fn vault_merkle(store: &Arc<Store>) -> Merkle {
+    let s = store.clone();
+    let persist: Persist = Arc::new(move |p: RootPin| {
+        let s = s.clone();
+        Box::pin(async move { s.update(move |d| Ok(store_root(d, p))).await })
+    });
+    Merkle::with_persist(store.read(|d| d.merkle.clone()), persist)
 }
 
 /// TOFU for a verified team: genesis pin, and visible/hidden tails (signed prefixes only).
@@ -459,9 +470,7 @@ impl UserSource for Online {
                 let pin = pin.map(|k| Kid::from_hex(&k)).transpose()?;
                 let u = user::load_user(&self.api, &self.merkle, UserRef::Uid(uid), pin.as_ref())
                     .await?;
-                self.store
-                    .update(|d| Ok(pin_user(d, &u)? | pin_root(d, &self.merkle)))
-                    .await?;
+                self.store.update(|d| pin_user(d, &u)).await?;
                 Ok(u)
             })
             .await
@@ -507,9 +516,7 @@ impl Online {
         let pin = pin.map(|k| Kid::from_hex(&k)).transpose()?;
         let user =
             user::load_user(&self.api, &self.merkle, UserRef::Uid(&uid), pin.as_ref()).await?;
-        self.store
-            .update(|d| Ok(pin_user(d, &user)? | pin_root(d, &self.merkle)))
-            .await?;
+        self.store.update(|d| pin_user(d, &user)).await?;
         let puks = puk::fetch(&self.api, &user, &self.device_id, &self.paper.dh).await?;
         *self.me.lock().unwrap() = Arc::new(Me { user, puks });
         Ok(true)
@@ -540,9 +547,7 @@ impl Online {
                         self.load_team(id).await?
                     }
                 };
-                self.store
-                    .update(|d| Ok(pin_team(d, &t)? | pin_root(d, &self.merkle)))
-                    .await?;
+                self.store.update(|d| pin_team(d, &t)).await?;
                 Ok(Arc::new(t))
             })
             .await
@@ -887,6 +892,7 @@ impl Online {
             device_id: &self.device_id,
             signer: &self.paper.sig,
             users: &u.users,
+            merkle: &self.merkle,
         };
         let rpc = self.rpc().await?;
         // Prev pointers come from the newest page only (Go's window), even when `u` reaches
@@ -1167,7 +1173,7 @@ async fn start(
     username: &str,
     phrase: &str,
 ) -> Result<Arc<Online>> {
-    let merkle = Arc::new(Merkle::new(store.read(|d| d.merkle.clone())));
+    let merkle = Arc::new(vault_merkle(&store));
     let li = login_paper_key_with(username, phrase, merkle).await?;
     let stored = store.read(|d| d.uid.clone());
     if !stored.is_empty() && stored != li.user.uid {
@@ -1184,9 +1190,7 @@ async fn start(
             li.user.username
         )));
     }
-    store
-        .update(|d| Ok(pin_user(d, &li.user)? | pin_root(d, &li.merkle)))
-        .await?;
+    store.update(|d| pin_user(d, &li.user)).await?;
     let session = li
         .api
         .session()
@@ -1636,14 +1640,13 @@ mod tests {
     #[test]
     fn merkle_root_pin_only_moves_forward() {
         let mut d = VaultState::default();
-        let m = Merkle::new(None);
-        assert!(pin_root(&mut d, &m));
-        assert_eq!(d.merkle, Some(crate::merkle::RootPin::checkpoint()));
-        assert!(!pin_root(&mut d, &m));
-        let mut later = crate::merkle::RootPin::checkpoint();
+        let ck = RootPin::checkpoint();
+        assert!(store_root(&mut d, ck.clone()));
+        assert!(!store_root(&mut d, ck.clone()));
+        let mut later = ck.clone();
         later.seqno += 10;
-        d.merkle = Some(later.clone());
-        assert!(!pin_root(&mut d, &m));
+        assert!(store_root(&mut d, later.clone()));
+        assert!(!store_root(&mut d, ck));
         assert_eq!(d.merkle, Some(later.clone()));
         // A session starts from the stored root.
         assert_eq!(Merkle::new(Some(later.clone())).pin(), later);

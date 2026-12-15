@@ -5,13 +5,14 @@
 
 use kbcore::crypto::Kid;
 use kbcore::merkle::{
-    Reset, Root, RootPin, Triple, UserLeaf, check_advance, check_team_reply, check_user_reply,
-    verify_path, verify_reset_chain, verify_skip_sequence,
+    Merkle, Persist, Reset, Root, RootPin, Triple, UserLeaf, check_advance, check_team_reply,
+    check_user_reply, verify_path, verify_reset_chain, verify_skip_sequence,
 };
 use kbcore::team::{check_merkle_leaf, verify_team};
 use kbcore::user::{Lookup, User, verify_anchored, verify_chain};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 const A: &str = "87616a9b7d025881c505a97a8558f819";
 const B: &str = "5620b02c0f303030303f7ffc7cfc0619";
@@ -73,6 +74,81 @@ fn root_links_back_to_the_checkpoint() {
     let mut fork = r.pin();
     fork.hash_meta = "00".repeat(32);
     assert!(is_merkle_err(check_advance(&r, &[], &fork)));
+}
+
+const WEEK: i64 = 7 * 24 * 3600;
+
+/// A persister that records what it was asked to store (or refuses).
+fn recorder(fail: bool) -> (Persist, Arc<Mutex<Vec<RootPin>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = log.clone();
+    let p: Persist = Arc::new(move |pin: RootPin| {
+        let l = l.clone();
+        Box::pin(async move {
+            if fail {
+                return Err(kbcore::Error::Vault("closed".into()));
+            }
+            l.lock().unwrap().push(pin);
+            Ok(())
+        })
+    });
+    (p, log)
+}
+
+#[tokio::test]
+async fn accepted_roots_are_persisted_before_use() {
+    let raw = data("merkle/root.json");
+    let r = root();
+    let (p, log) = recorder(false);
+    let m = Merkle::with_persist(None, p);
+    m.accept_reply(&raw, r.ctime + 5).await.unwrap();
+    assert_eq!(*log.lock().unwrap(), vec![r.pin()]);
+    assert_eq!(m.pin(), r.pin());
+    // The same root again is not stored again.
+    m.accept_reply(&raw, r.ctime + 5).await.unwrap();
+    assert_eq!(log.lock().unwrap().len(), 1);
+
+    // A failed save rejects the root: it is neither returned nor the new anchor.
+    let (p, _) = recorder(true);
+    let m = Merkle::with_persist(None, p);
+    assert!(m.accept_reply(&raw, r.ctime + 5).await.is_err());
+    assert_eq!(m.pin(), RootPin::checkpoint());
+}
+
+#[tokio::test]
+async fn stale_or_rolled_back_roots_are_rejected() {
+    let raw = data("merkle/root.json");
+    let r = root();
+    // Older than the root this client (or a previous session) already accepted.
+    let mut ahead = r.pin();
+    ahead.seqno += 1;
+    let (p, log) = recorder(false);
+    let m = Merkle::with_persist(Some(ahead.clone()), p);
+    assert!(is_merkle_err(m.accept_reply(&raw, r.ctime + 5).await));
+    assert_eq!(m.pin(), ahead);
+    // More than a week old: a frozen server.
+    let m = Merkle::with_persist(None, recorder(false).0);
+    assert!(is_merkle_err(
+        m.accept_reply(&raw, r.ctime + WEEK + 1).await
+    ));
+    assert_eq!(m.pin(), RootPin::checkpoint());
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sending_uses_the_shared_verified_root() {
+    let raw = data("merkle/root.json");
+    let r = root();
+    let api = kbcore::api::Api::new().unwrap();
+    // The header root comes from the shared client (so the rollback and age checks above apply
+    // to sends too): once accepted and fresh it is used without another fetch.
+    let m = Merkle::new(None);
+    m.accept_reply(&raw, r.ctime + 5).await.unwrap();
+    let h = kbcore::chat::merkle_root(&api, &m).await.unwrap();
+    let seqno = kbcore::msgpack::get(&h, "seqno").and_then(|v| v.as_u64());
+    assert_eq!(seqno, Some(r.seqno));
+    let hash = kbcore::msgpack::get(&h, "hash").and_then(|v| v.as_slice());
+    assert_eq!(hash, Some(&r.root_hash[..]));
 }
 
 #[test]

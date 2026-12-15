@@ -277,6 +277,7 @@ impl Chat {
             device_id: &self.li.device_id,
             signer: &self.li.paper.sig,
             users: &self.users,
+            merkle: &self.li.merkle,
         };
         let item = chat::send(&self.rpc, &self.li.api, &cx, &newest, &outbox, draft)
             .await
@@ -474,6 +475,7 @@ async fn run(args: &[String]) -> Result<(), String> {
                 device_id: &c.li.device_id,
                 signer: &c.li.paper.sig,
                 users: &c.users,
+                merkle: &c.li.merkle,
             };
             let draft = chat::Draft::text(text, None).map_err(|e| e.to_string())?;
             let item = chat::send(&c.rpc, &c.li.api, &cx, &recent, &outbox, draft)

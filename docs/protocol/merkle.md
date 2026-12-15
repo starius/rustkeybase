@@ -78,9 +78,15 @@ Others (`hash`, `hash_meta`, `ctime`, `txid`, ...) are unauthenticated copies of
   root must link back to it. That is stricter than Go, which accepts the first root on its
   signature alone (`mc:951-960`).
 - The last verified root (`seqno`, `hash_meta`, `ctime`) is stored in the vault and only moves
-  forward.
+  forward. Each newer root is written to the vault (through the serialized vault update) before
+  it becomes the in-memory anchor or is used for anything; if that write fails the root is
+  rejected. So a restart can never fall back behind a root this client relied on, even when the
+  lookup that fetched it failed or was cancelled. User and team loads and chat sends all share
+  one Merkle client per session.
 - Roots older than 7 days by local clock are rejected (also stricter than Go). Roots are
-  normally minutes old.
+  normally minutes old. This is only an outer bound against a frozen server: a root up to a week
+  old is accepted, so it does **not** prove that the loaded keys are not revoked or rotated as of
+  now. A server could withhold up to a week of revocations or rotations.
 
 ## 2. Skip sequences (anti-rollback/fork between two roots)
 

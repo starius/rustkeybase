@@ -985,22 +985,20 @@ pub const SC_CHAT_DUPLICATE_MESSAGE: i64 = 2515;
 /// Pages of 100 searched for the original of a duplicate send.
 const DUPLICATE_SEARCH_PAGES: usize = 20;
 
-/// `{seqno, hash}` of the current Merkle root (`merkle/root`; receivers only require it present).
-/// The root's signature by the pinned Merkle key is checked (`Root::from_reply`).
-pub async fn merkle_root(api: &crate::api::Api) -> Result<Value> {
-    let r = api
-        .get_json(
-            "merkle/root",
-            &[],
-            crate::api::Auth::Optional,
-            &[crate::api::SC_OK],
-        )
-        .await?;
-    let root = crate::merkle::Root::from_reply(&r)?;
-    Ok(msgpack::map([
+/// `{seqno, hash}` of a verified Merkle root for a message header (receivers only require it
+/// present). Taken from the session's shared Merkle client, so it is signed by the pinned key,
+/// links back to the newest root this client has accepted (no rollback), is at most a week old,
+/// and is persisted before use.
+pub async fn merkle_root(api: &crate::api::Api, merkle: &crate::merkle::Merkle) -> Result<Value> {
+    let root = merkle.root(api, crate::merkle::CHAT_FRESHNESS).await?;
+    Ok(root_header(&root))
+}
+
+fn root_header(root: &crate::merkle::Root) -> Value {
+    msgpack::map([
         ("seqno", Value::from(root.seqno)),
         ("hash", msgpack::bin(root.root_hash.to_vec())),
-    ]))
+    ])
 }
 
 /// Prev pointers for a new message (`CheckPrevPointersAndGetUnpreved`): every valid message in the
@@ -1272,6 +1270,8 @@ pub struct SendCtx<'a> {
     pub signer: &'a SigningKey,
     /// Verified users for unboxing (must include `me`).
     pub users: &'a HashMap<String, User>,
+    /// The session's Merkle client (the header's root).
+    pub merkle: &'a crate::merkle::Merkle,
 }
 
 /// Prepare, box and post a message. `recent` is the unboxed newest page of the thread (prev
@@ -1314,7 +1314,7 @@ pub async fn send(
     if let Some(done) = ours(recent) {
         return Ok(done);
     }
-    let root = merkle_root(api).await?;
+    let root = merkle_root(api, cx.merkle).await?;
     let prev = unpreved(recent);
     let max_msgid = recent
         .iter()

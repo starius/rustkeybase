@@ -17,7 +17,7 @@ use crate::user::{LinkId, uid_from_username};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The Ed25519 production key that signs roots (`MerkleProdKIDs`, `libkb/constants.go:171-174`;
@@ -37,6 +37,8 @@ pub const FRESHNESS: Duration = Duration::from_secs(60);
 /// Roots older than this by the local clock are refused (Go has no such bound; roots are normally
 /// minutes old).
 pub const MAX_ROOT_AGE_SECS: i64 = 7 * 24 * 3600;
+/// Chat messages are sent with a root at most this old (`ChatBoxerMerkleFreshness`).
+pub const CHAT_FRESHNESS: Duration = Duration::from_secs(600);
 /// Backwards ctime drift allowed per skip step and in total (`SkipSequence.verify`).
 const MAX_DRIFT_SECS: i64 = 300;
 /// `merkle/path` status asking for a newer root (`SCMerkleUpdateRoot`).
@@ -537,26 +539,43 @@ struct State {
     root: Option<(Root, Instant)>,
 }
 
-/// Merkle client state: the newest verified root. Shared by all loads of one session.
+/// Durably stores a newly accepted root before it is used (the client's serialized vault
+/// update). An error rejects the root.
+pub type Persist =
+    Arc<dyn Fn(RootPin) -> futures_util::future::BoxFuture<'static, Result<()>> + Send + Sync>;
+
+/// Merkle client state: the newest verified root. Shared by all loads (and sends) of one session.
 pub struct Merkle {
     state: Mutex<State>,
-    /// Only one root fetch at a time (`latestRootLock`).
+    /// Only one root fetch at a time (`latestRootLock`); also orders persists.
     fetching: tokio::sync::Mutex<()>,
+    persist: Option<Persist>,
 }
 
 impl Merkle {
-    /// Start from a stored root (`None`: from the checkpoint).
+    /// Start from a stored root (`None`: from the checkpoint); new roots are kept in memory only.
     pub fn new(stored: Option<RootPin>) -> Merkle {
+        Self::build(stored, None)
+    }
+
+    /// Like [`Merkle::new`], but every newer root is first handed to `persist`, and only used
+    /// once that succeeded: a restart can never fall back behind a root this client relied on.
+    pub fn with_persist(stored: Option<RootPin>, persist: Persist) -> Merkle {
+        Self::build(stored, Some(persist))
+    }
+
+    fn build(stored: Option<RootPin>, persist: Option<Persist>) -> Merkle {
         let anchor = stored
             .filter(|p| p.seqno >= CHECKPOINT_SEQNO)
             .unwrap_or_else(RootPin::checkpoint);
         Merkle {
             state: Mutex::new(State { anchor, root: None }),
             fetching: Default::default(),
+            persist,
         }
     }
 
-    /// The newest verified root, to persist.
+    /// The newest verified root.
     pub fn pin(&self) -> RootPin {
         self.state.lock().unwrap().anchor.clone()
     }
@@ -569,6 +588,17 @@ impl Merkle {
             .map(|(r, _)| r.clone())
     }
 
+    /// The full root at the anchor, if in memory (lets the server answer `skip_last`).
+    fn anchor_root(&self) -> (RootPin, Option<Root>) {
+        let st = self.state.lock().unwrap();
+        let have = st
+            .root
+            .as_ref()
+            .filter(|(r, _)| r.seqno == st.anchor.seqno)
+            .map(|(r, _)| r.clone());
+        (st.anchor.clone(), have)
+    }
+
     /// A verified root fetched less than `max_age` ago (`FetchRootFromServer`).
     pub async fn root(&self, api: &Api, max_age: Duration) -> Result<Root> {
         if let Some(r) = self.cached(max_age) {
@@ -578,15 +608,7 @@ impl Merkle {
         if let Some(r) = self.cached(max_age) {
             return Ok(r);
         }
-        let (anchor, have) = {
-            let st = self.state.lock().unwrap();
-            let have = st
-                .root
-                .as_ref()
-                .filter(|(r, _)| r.seqno == st.anchor.seqno)
-                .map(|(r, _)| r.clone());
-            (st.anchor.clone(), have)
-        };
+        let (anchor, have) = self.anchor_root();
         let last = anchor.seqno.to_string();
         let mut args = vec![("c", "1"), ("last", last.as_str())];
         if have.is_some() {
@@ -595,10 +617,23 @@ impl Merkle {
         let r = api
             .get_json("merkle/root", &args, Auth::None, &[SC_OK])
             .await?;
+        self.accept_locked(&r, unix_now()).await
+    }
+
+    /// Verify a `merkle/root` reply as [`Merkle::root`] does, at local time `now` (for tests).
+    pub async fn accept_reply(&self, r: &Json, now: i64) -> Result<Root> {
+        let _f = self.fetching.lock().await;
+        self.accept_locked(r, now).await
+    }
+
+    /// Caller holds `fetching`. Checks the signature, the link back to the anchor and the age;
+    /// persists a newer root before it becomes the anchor or is returned.
+    async fn accept_locked(&self, r: &Json, now: i64) -> Result<Root> {
+        let (anchor, have) = self.anchor_root();
         let root = match (&have, r["seqno"].as_u64()) {
             (Some(h), Some(s)) if s == h.seqno && r["payload_json"].is_null() => h.clone(),
             _ => {
-                let root = Root::from_reply(&r)?;
+                let root = Root::from_reply(r)?;
                 let skips: Vec<String> = match &r["skips"] {
                     Json::Null => Vec::new(),
                     s => serde_json::from_value(s.clone())?,
@@ -607,11 +642,16 @@ impl Merkle {
                 root
             }
         };
-        if unix_now() - root.ctime > MAX_ROOT_AGE_SECS {
+        if now - root.ctime > MAX_ROOT_AGE_SECS {
             return Err(merkle_err(format!(
                 "the newest Merkle root ({}) is more than a week old",
                 root.seqno
             )));
+        }
+        if root.seqno > anchor.seqno
+            && let Some(p) = &self.persist
+        {
+            p(root.pin()).await?;
         }
         let mut st = self.state.lock().unwrap();
         if root.seqno >= st.anchor.seqno {
