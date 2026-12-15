@@ -8,6 +8,7 @@
 use super::*;
 use crate::devices::{self, DeviceEntry};
 use crate::identify::{self, IdTable, Identity};
+use crate::vault::PendingRevoke;
 
 /// The whole identify of one user (sigchain, profile, every proof check).
 const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -39,6 +40,8 @@ pub(super) struct Ident {
     results: Mutex<HashMap<String, (Instant, IdCell)>>,
     /// Our identity table, by our chain's tail seqno.
     mine: tokio::sync::Mutex<Option<(u64, Arc<IdTable>)>>,
+    /// Held while a revocation runs (one at a time; the barrier sees it in flight).
+    revoking: tokio::sync::Mutex<()>,
 }
 
 impl Online {
@@ -210,10 +213,12 @@ impl Client {
         self.change_password(new).await
     }
 
-    /// Our devices (active first), from our freshly verified sigchain.
+    /// Our devices (active first), from our freshly verified sigchain. An unsettled
+    /// revocation of ours is reconciled first (its error says if it still is not).
     pub async fn devices(&self) -> Result<Vec<DeviceEntry>> {
         let o = self.online().await?;
         o.guard(timed("devices", async {
+            o.revoke_barrier().await?;
             o.reload_me().await?;
             let used = devices::last_used_times(&o.api).await.unwrap_or_default();
             Ok(devices::list(&o.me().user, &o.device_id, &used))
@@ -222,9 +227,11 @@ impl Client {
     }
 
     /// Revoke one of our devices (rotating the per-user key for the others). Revoking the
-    /// device we are (`this_device`) needs `this_device` set and logs out afterwards; the last
-    /// device of the account cannot be revoked.
+    /// device we are (`this_device`) needs `this_device` set and logs out afterwards (only if
+    /// the session it started in is still the current one); the last device of the account
+    /// cannot be revoked.
     pub async fn revoke_device(&self, device_id: &str, this_device: bool) -> Result<()> {
+        let (_, _, epoch) = self.current().await?;
         let o = self.online().await?;
         let current = device_id == o.device_id;
         if current != this_device {
@@ -234,31 +241,149 @@ impl Client {
                 "not this device".into()
             }));
         }
-        o.guard(timed("revoke", async {
-            o.reload_me().await?;
-            let me = o.me();
-            devices::revoke(
-                &o.api,
-                &o.merkle,
-                &me.user,
-                &me.puks,
-                &o.keys,
-                &o.device_id,
-                device_id,
-                this_device,
-                (!o.paper_only).then(|| o.ek()).as_ref(),
-            )
+        o.guard(timed("revoke", o.revoke(device_id, this_device)))
             .await?;
-            if !current {
-                o.reload_me().await?;
-            }
-            Ok(())
-        }))
-        .await?;
         if current {
-            self.logout().await?;
+            self.logout_at(epoch).await?;
         }
         Ok(())
+    }
+}
+
+/// An unsettled revocation older than this whose lease can be cancelled never landed.
+const REVOKE_SETTLE: i64 = 120;
+
+impl Online {
+    async fn set_pending_revoke(&self, p: Option<PendingRevoke>) -> Result<()> {
+        self.store
+            .update(move |d| {
+                d.pending_revoke = p;
+                Ok(true)
+            })
+            .await
+    }
+
+    /// Forget recorded revocation `p` if it is still the recorded one.
+    async fn settle_revoke(&self, p: &PendingRevoke) -> Result<()> {
+        let p = p.clone();
+        self.store
+            .update(move |d| {
+                let same = d.pending_revoke.as_ref() == Some(&p);
+                if same {
+                    d.pending_revoke = None;
+                }
+                Ok(same)
+            })
+            .await
+    }
+
+    /// The key publication barrier: while a revocation of ours is recorded and our anchored
+    /// chain does not settle it (the device revoked, or the chain past the link without it),
+    /// no per-user, user EK, team EK or team keys are published (they could reach the device
+    /// being revoked). A record that never got a lease was never posted; one whose lease we
+    /// can cancel a while later will never land.
+    pub(super) async fn revoke_barrier(&self) -> Result<()> {
+        let Some(p) = self.store.read(|d| d.pending_revoke.clone()) else {
+            return Ok(());
+        };
+        let in_flight = self.ident.revoking.try_lock().is_err();
+        let blocked = || {
+            Err(Error::Device(format!(
+                "the revocation of {} is not confirmed yet; keys are not published until it is \
+                 (Devices shows it once settled)",
+                if p.device_name.is_empty() {
+                    &p.device_id
+                } else {
+                    &p.device_name
+                }
+            )))
+        };
+        if p.lease_id.is_empty() {
+            if in_flight {
+                return blocked();
+            }
+            return self.settle_revoke(&p).await;
+        }
+        self.reload_me().await?;
+        match devices::settled(&self.me().user, &p) {
+            devices::Settled::Applied | devices::Settled::NotApplied => {
+                return self.settle_revoke(&p).await;
+            }
+            devices::Settled::Unknown => {}
+        }
+        if in_flight || crate::provision::unix_now() - p.at < REVOKE_SETTLE {
+            return blocked();
+        }
+        if devices::cancel_lease(&self.api, &p.lease_id).await.is_err() {
+            return blocked();
+        }
+        // The lease is gone: a post under it can no longer land (and one that did shows in our
+        // chain from now on, the keys published then going to the remaining devices).
+        self.reload_me().await?;
+        self.settle_revoke(&p).await
+    }
+
+    async fn revoke(&self, device_id: &str, this_device: bool) -> Result<()> {
+        let _one = self.ident.revoking.lock().await;
+        self.revoke_barrier().await?;
+        self.reload_me().await?;
+        let me = self.me();
+        let kids = devices::device_kids(&me.user, device_id);
+        // Recorded before the lease: from here on keys are not published until settled.
+        let mut record = PendingRevoke {
+            device_id: device_id.to_string(),
+            kids: kids.iter().map(Kid::to_hex).collect(),
+            // The revoke link follows the per-user key link, if any (replaced once prepared).
+            seqno: me.user.tail.map_or(0, |t| t.0) + 1 + u64::from(!me.user.puks.is_empty()),
+            at: crate::provision::unix_now(),
+            ..Default::default()
+        };
+        self.set_pending_revoke(Some(record.clone())).await?;
+        let ek = (!self.paper_only).then(|| self.ek());
+        let prepared = devices::prepare_revoke(
+            &self.api,
+            &self.merkle,
+            &me.user,
+            &me.puks,
+            &self.keys,
+            &self.device_id,
+            device_id,
+            this_device,
+            ek.as_ref(),
+        )
+        .await;
+        let prepared = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                self.settle_revoke(&record).await?;
+                return Err(e);
+            }
+        };
+        // Durable (with the lease) before posting.
+        record = prepared.record.clone();
+        self.set_pending_revoke(Some(record.clone())).await?;
+        if let Err(e) = devices::post_revoke(&self.api, &prepared).await {
+            if crate::provision::is_rejection(&e) {
+                self.settle_revoke(&record).await?;
+            }
+            return Err(e);
+        }
+        let r = devices::finish_revoke(
+            &self.api,
+            &self.merkle,
+            &me.user,
+            &self.device_id,
+            prepared,
+            ek.as_ref(),
+        )
+        .await;
+        if r.is_ok() {
+            self.settle_revoke(&record).await?;
+            if !this_device {
+                self.reload_me().await?;
+            }
+        }
+        r.map(drop)
     }
 }
 

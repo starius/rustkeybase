@@ -267,6 +267,8 @@ impl Online {
     /// A team that is fresh enough to write to; reloaded once with newer per-user keys if its
     /// keys cannot be opened yet.
     async fn team_for_write(&self, name: &str) -> Result<Arc<Team>> {
+        // Team changes box keys for our per-user key: not while a revocation is unsettled.
+        self.revoke_barrier().await?;
         // A refresh of our own chain first: the links we sign must be by live keys.
         let _ = self.refresh_me().await;
         self.named_team(name, true).await
@@ -567,6 +569,7 @@ impl Online {
     /// Create team `name`, its #general channel and the "created the team" message.
     async fn create_team(&self, name: &str) -> Result<ConvSummary> {
         let name = teamops::check_team_name(name)?;
+        self.revoke_barrier().await?;
         let _ = self.refresh_me().await;
         let me = self.me();
         let id = teamops::create_team(&self.api, &self.merkle, &self.signer(&me), &name).await?;

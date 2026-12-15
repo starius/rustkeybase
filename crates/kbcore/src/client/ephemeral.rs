@@ -78,6 +78,10 @@ impl EkHost for Online {
         self.user(uid).await
     }
 
+    async fn may_publish(&self) -> Result<()> {
+        self.revoke_barrier().await
+    }
+
     async fn team(&self, id: &str, fresh: bool) -> Result<Arc<Team>> {
         if fresh {
             self.teams.invalidate(id);

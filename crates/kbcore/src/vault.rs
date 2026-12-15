@@ -122,6 +122,26 @@ pub struct VaultState {
     pub ephemeral: crate::ephemeral::EkVault,
     /// Results of remote proof checks by sig id (Go persists its proof cache too).
     pub proof_cache: BTreeMap<String, crate::identify::CachedProof>,
+    /// A device revocation of ours recorded before posting and not yet settled by our
+    /// Merkle-anchored chain: until it is, no keys are published (see `devices::Settled`).
+    pub pending_revoke: Option<PendingRevoke>,
+}
+
+/// A device revocation about to be posted, or posted without a definitive answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingRevoke {
+    pub device_id: String,
+    pub device_name: String,
+    /// Hex KIDs being revoked.
+    pub kids: Vec<String>,
+    /// The seqno of our revoke link.
+    pub seqno: u64,
+    /// The downgrade lease it was posted under (cancelling it settles a post that never
+    /// landed).
+    pub lease_id: String,
+    /// Unix seconds when it was recorded.
+    pub at: i64,
 }
 
 /// A device provisioned by this app: its secret keys live only here.

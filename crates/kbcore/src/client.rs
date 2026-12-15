@@ -1323,6 +1323,8 @@ impl Online {
     }
 
     async fn open_or_create(&self, names: &[String]) -> Result<crate::impteam::Opened> {
+        // Creating an implicit team boxes its key for our per-user key.
+        self.revoke_barrier().await?;
         let me = self.me();
         let rpc = self.rpc().await?;
         let s = crate::impteam::Session {
@@ -2594,7 +2596,23 @@ impl Client {
     /// Log out: lock, then delete the vault once no write can follow.
     pub async fn logout(&self) -> Result<()> {
         let mut st = self.shared.state.lock().await;
-        self.replace(&mut st, Lock::Locked).await;
+        self.logout_locked(&mut st).await
+    }
+
+    /// [`Client::logout`], only if no lock, unlock or login came after `epoch` (a late
+    /// completion must not log out, and delete the vault of, a session that replaced it).
+    /// Returns whether it logged out.
+    pub(crate) async fn logout_at(&self, epoch: u64) -> Result<bool> {
+        let mut st = self.shared.state.lock().await;
+        if self.epoch() != epoch {
+            return Ok(false);
+        }
+        self.logout_locked(&mut st).await?;
+        Ok(true)
+    }
+
+    async fn logout_locked(&self, st: &mut Lock) -> Result<()> {
+        self.replace(st, Lock::Locked).await;
         let _ = self.events.send(Event::Connection(ConnState::Offline));
         if Vault::exists(&self.path) {
             Vault::delete(&self.path)?;

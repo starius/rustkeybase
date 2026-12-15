@@ -360,6 +360,9 @@ pub trait EkHost: UserSource {
     fn me(&self, fresh: bool) -> impl Future<Output = Result<(User, PukRing)>> + Send;
     /// A user reloaded from the server (not from a cache).
     fn user_fresh(&self, uid: &str) -> impl Future<Output = Result<User>> + Send;
+    /// Whether keys may be published now (not while a device revocation of ours is unsettled:
+    /// they could be boxed for the device being revoked).
+    fn may_publish(&self) -> impl Future<Output = Result<()>> + Send;
     /// A verified team with its keys; `fresh` reloads it.
     fn team(&self, id: &str, fresh: bool) -> impl Future<Output = Result<Arc<Team>>> + Send;
 }
@@ -735,6 +738,7 @@ impl<H: EkHost> Ek<'_, H> {
     /// our devices, by our sigchain as reloaded against a fresh Merkle root (a replayed
     /// statement of a revoked device or an old PUK gets nothing).
     async fn publish_user_ek(&self, root: &Root) -> Result<()> {
+        self.host.may_publish().await?;
         let (me, puks) = self.host.me(true).await?;
         let (_, puk) = puks
             .latest()
@@ -935,6 +939,7 @@ impl<H: EkHost> Ek<'_, H> {
     /// `publishNewTeamEK`: signed with the team's latest PTK, boxed for every member's current
     /// user EK. Returns the new generation.
     async fn publish_team_ek(&self, team_id: &str, root: &Root) -> Result<u64> {
+        self.host.may_publish().await?;
         let team = self.host.team(team_id, true).await?;
         let signer = team.signing_key()?;
         let members = self.member_statements(&team, root).await?;

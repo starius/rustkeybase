@@ -45,3 +45,6 @@ ego-tree = "0.11"
 [[bin]]
 name = "kbcli"
 path = "src/bin/kbcli.rs"
+
+[dev-dependencies]
+rand = "0.8"

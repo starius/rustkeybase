@@ -1,5 +1,7 @@
-//! A minimal DNS TXT lookup for DNS proofs (identify.md §3): the system's nameservers from
-//! `/etc/resolv.conf`, then Google's public resolvers, as Go's `runDNSTXTQuery` falls back to.
+//! A minimal DNS TXT lookup for DNS proofs (identify.md §3): only the system's nameservers from
+//! `/etc/resolv.conf`. Unlike Go's `runDNSTXTQuery` there is no fallback to Google's public
+//! resolvers (which would tell a third party whose proofs we check); if no system resolver
+//! answers, the proof shows as not checked (a soft DNS error).
 //! UDP with a TCP retry for truncated answers; answers are not DNSSEC-validated (neither are
 //! Go's), the proof's signature is what is checked.
 
@@ -11,7 +13,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const TYPE_TXT: u16 = 16;
 
 fn nameservers() -> Vec<IpAddr> {
-    let mut v: Vec<IpAddr> = std::fs::read_to_string("/etc/resolv.conf")
+    std::fs::read_to_string("/etc/resolv.conf")
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
@@ -21,14 +23,7 @@ fn nameservers() -> Vec<IpAddr> {
                 .flatten()
                 .and_then(|a| a.split('%').next()?.parse().ok())
         })
-        .collect();
-    for p in ["8.8.8.8", "2001:4860:4860::8888"] {
-        let ip: IpAddr = p.parse().unwrap();
-        if !v.contains(&ip) {
-            v.push(ip);
-        }
-    }
-    v
+        .collect()
 }
 
 /// Encode a TXT query for `name`.
@@ -172,7 +167,7 @@ async fn ask(server: IpAddr, name: &str) -> Result<Vec<String>, String> {
 
 /// TXT records of `name`, trying each nameserver in turn.
 pub async fn lookup_txt(name: &str) -> Result<Vec<String>, String> {
-    let mut last = String::from("no nameservers");
+    let mut last = String::from("no nameserver in /etc/resolv.conf");
     for ns in nameservers() {
         match ask(ns, name).await {
             Ok(v) => return Ok(v),

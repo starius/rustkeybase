@@ -669,9 +669,93 @@ impl Kits {
 // The network
 
 /// Proof fetches over the public internet (`ExternalAPIEngine`): Mozilla's roots, redirects
-/// followed, `http:` allowed (web proofs may be plain http).
+/// followed, `http:` allowed (web proofs may be plain http). The URLs come from other people's
+/// proofs, so only public addresses are ever contacted: every hostname (the first request and
+/// each redirect) is resolved by [`PublicOnly`], IP literals are checked by [`public_url`] on
+/// every hop, and no proxy is used (it would resolve names itself).
 pub struct Http {
     client: reqwest::Client,
+}
+
+/// Whether `ip` is a public unicast address (not loopback, private, link-local, CGNAT,
+/// multicast, documentation, reserved; IPv4 inside IPv6 judged as IPv4).
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_unspecified()
+                || v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || v.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v.segments();
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+                // NAT64: the embedded IPv4 address is what is reached.
+                let o = v.octets();
+                return is_public_ip(IpAddr::V4(std::net::Ipv4Addr::new(
+                    o[12], o[13], o[14], o[15],
+                )));
+            }
+            !(v.is_unspecified()
+                || v.is_loopback()
+                || v.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || s[..6] == [0; 6])
+        }
+    }
+}
+
+/// An `http(s)` URL whose host, if an IP literal, is public (names are checked when resolved).
+fn public_url(u: &url::Url) -> std::result::Result<(), String> {
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err(format!("refusing to fetch {u}"));
+    }
+    let ip = match u.host() {
+        Some(url::Host::Ipv4(a)) => std::net::IpAddr::V4(a),
+        Some(url::Host::Ipv6(a)) => std::net::IpAddr::V6(a),
+        Some(url::Host::Domain(_)) => return Ok(()),
+        None => return Err(format!("no host in {u}")),
+    };
+    if is_public_ip(ip) {
+        Ok(())
+    } else {
+        Err(format!("refusing to fetch {u}: not a public address"))
+    }
+}
+
+/// The system resolver, keeping only public addresses (none left: an error).
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| is_public_ip(a.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{host} has no public address").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 impl Http {
@@ -687,7 +771,17 @@ impl Http {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many redirects");
+                }
+                match public_url(attempt.url()) {
+                    Ok(()) => attempt.follow(),
+                    Err(e) => attempt.error(e),
+                }
+            }))
+            .dns_resolver(Arc::new(PublicOnly))
+            .no_proxy()
             .tls_backend_preconfigured(tls)
             .timeout(FETCH_TIMEOUT)
             .connect_timeout(Duration::from_secs(10))
@@ -722,9 +816,7 @@ impl Net for Http {
     async fn get(&self, url: &str) -> std::result::Result<String, ProofError> {
         let internal = |m: String| ProofError::new(ProofStatus::INTERNAL_ERROR, m);
         let u = url::Url::parse(url).map_err(|e| internal(format!("bad url {url}: {e}")))?;
-        if !matches!(u.scheme(), "http" | "https") {
-            return Err(internal(format!("refusing to fetch {url}")));
-        }
+        public_url(&u).map_err(internal)?;
         let mut resp = self
             .client
             .get(u)
@@ -1805,7 +1897,7 @@ pub async fn identify_user<N: Net>(
     let lk = crate::user::lookup(cx.api, who).await?;
     let leaf = cx.merkle.lookup_user(cx.api, &lk.uid).await?;
     let sigs = crate::user::fetch_sigs(cx.api, &lk.uid).await?;
-    let user = crate::user::verify_anchored(&lk, &sigs, pin, &leaf)?;
+    let user = crate::user::verify_anchored_async(&lk, &sigs, pin, &leaf).await?;
     let profile = fetch_profile(cx.api, &lk.uid).await.unwrap_or_default();
     let loaded = load(&user, &sigs, &lk.pgp, &profile)?;
     let track = mine.and_then(|t| t.track_of(&user.uid));
@@ -1885,6 +1977,68 @@ pub async fn unfollow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_public_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "192.0.2.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::7f00:1",
+            "2001:db8::1",
+            "::127.0.0.1",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "140.82.112.3",
+            "2606:4700::1111",
+            "::ffff:8.8.4.4",
+        ] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        let u = |s: &str| public_url(&url::Url::parse(s).unwrap());
+        assert!(u("https://example.com/x").is_ok());
+        assert!(u("http://127.0.0.1:8080/").is_err());
+        assert!(u("http://[::1]/").is_err());
+        assert!(
+            u("http://2130706433/").is_err(),
+            "decimal IPv4 is parsed as an IP"
+        );
+        assert!(u("file:///etc/passwd").is_err());
+    }
+
+    /// A local server is never contacted, by IP literal or by a name resolving to loopback.
+    #[tokio::test]
+    async fn proof_fetches_do_not_reach_local_services() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accepted = tokio::spawn(async move { l.accept().await.is_ok() });
+        let h = Http::new().unwrap();
+        for url in [
+            format!("http://127.0.0.1:{port}/"),
+            format!("http://localhost:{port}/"),
+        ] {
+            assert!(h.get(&url).await.is_err(), "{url}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!accepted.is_finished());
+        accepted.abort();
+    }
 
     fn view(seqno: u64, typ: &str, body: Json, sig_id: u8) -> LinkView {
         let mut b = body;

@@ -790,6 +790,7 @@ fn print_identity(id: &kbcore::identify::Identity) {
             None => "listed".to_string(),
             Some(Ok(())) if r.snoozed.is_some() => "OK (recently; check failed now)".into(),
             Some(Ok(())) => "OK".into(),
+            Some(Err(e)) if e.status.is_soft() => format!("couldn't check: {e}"),
             Some(Err(e)) => format!("FAILED {e}"),
         };
         let diff = match (&r.diff, &r.remote_diff) {
@@ -1498,7 +1499,7 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         Some("revoke") => {
             let want = args.get(1).ok_or("usage: kbcli revoke <device name or id>")?;
-            let c = app_client().await?;
+            let (c, _) = app_client().await?;
             let e = |e: kbcore::Error| e.to_string();
             let r = async {
                 let dev = c

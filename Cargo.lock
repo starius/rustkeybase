@@ -2600,6 +2600,7 @@ dependencies = [
  "image",
  "md-5",
  "pgp",
+ "rand 0.8.8",
  "regex",
  "regex-syntax",
  "reqwest",

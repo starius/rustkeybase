@@ -57,10 +57,17 @@ What is verified:
   a user signs a track statement of their identity; later identifies compare against it, and a
   followed user whose proofs broke is flagged in the inbox, the conversation and the profile.
   Proof fetches go to the proof sites (twitter, github, DNS, your own web site…) over normal web
-  PKI, not the pinned Keybase CAs, like the official client.
+  PKI, not the pinned Keybase CAs, like the official client. As their URLs come from other
+  people's proofs, they only ever reach public addresses (checked on every redirect; no proxy).
+  DNS proofs use only the system's resolvers (no fallback to Google's, unlike Go): if none
+  answers, the proof shows as not checked. PGP subkeys count only with valid binding and
+  back-signatures; PGP verification runs on a few bounded blocking workers, with the signed
+  data bounded by its expected size.
 - Devices: revoking a device posts the revoke link together with a new per-user key boxed for the
   remaining devices (with the previous key in its prev box) and a new user ephemeral key for their
-  device EKs, under a downgrade lease, as Go does.
+  device EKs, under a downgrade lease, as Go does. The revocation is recorded in the vault before
+  it is posted; until our Merkle-anchored chain settles it (or its lease is cancelled), no keys
+  are published (per-user, user/team EKs, team keys), so none can go to the device being revoked.
 - Teams: the visible and hidden chains are replayed with role rules and generation continuity.
   - The visible tail must be the team's Merkle leaf.
   - The hidden chain must reach the length the server states, and every ratchet in the visible chain must point at a served, matching hidden link.

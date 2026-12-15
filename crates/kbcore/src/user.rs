@@ -181,7 +181,7 @@ pub async fn lookup(api: &Api, who: UserRef<'_>) -> Result<Lookup> {
         )));
     }
     let mut bundles = HashSet::new();
-    let mut pgp = Vec::new();
+    let mut armored = Vec::new();
     for b in them["public_keys"]["all_bundles"]
         .as_array()
         .into_iter()
@@ -189,15 +189,25 @@ pub async fn lookup(api: &Api, who: UserRef<'_>) -> Result<Lookup> {
         .filter_map(Json::as_str)
     {
         if b.contains("BEGIN PGP") {
-            // Unparseable PGP bundles are skipped: links needing them then fail to verify.
-            if let Ok(k) = PgpKey::parse(b) {
-                bundles.insert(k.kid.clone());
-                pgp.push(k);
-            }
+            armored.push(b.to_string());
         } else if let Ok(k) = Kid::from_hex(b) {
             bundles.insert(k);
         }
     }
+    // Unparseable PGP bundles are skipped: links needing them then fail to verify. Parsing
+    // checks subkey signatures (RSA): on the bounded blocking workers.
+    let pgp: Vec<PgpKey> = if armored.is_empty() {
+        Vec::new()
+    } else {
+        crate::pgp::blocking(move || {
+            armored
+                .iter()
+                .filter_map(|b| PgpKey::parse(b).ok())
+                .collect()
+        })
+        .await?
+    };
+    bundles.extend(pgp.iter().map(|k| k.kid.clone()));
     Ok(Lookup {
         uid,
         username: username.to_string(),
@@ -311,7 +321,27 @@ pub async fn load_user(
     let lk = lookup(api, who).await?;
     let leaf = merkle.lookup_user(api, &lk.uid).await?;
     let sigs = fetch_sigs(api, &lk.uid).await?;
-    verify_anchored(&lk, &sigs, pinned_eldest, &leaf)
+    verify_anchored_async(&lk, &sigs, pinned_eldest, &leaf).await
+}
+
+/// [`verify_anchored`], on a bounded blocking worker when the chain may hold PGP-signed links
+/// (their verification is expensive).
+pub async fn verify_anchored_async(
+    lk: &Lookup,
+    raw_links: &[Json],
+    pinned_eldest: Option<&Kid>,
+    leaf: &UserLeaf,
+) -> Result<User> {
+    if lk.pgp.is_empty() {
+        return verify_anchored(lk, raw_links, pinned_eldest, leaf);
+    }
+    let (lk, raw, pin, leaf) = (
+        lk.clone(),
+        raw_links.to_vec(),
+        pinned_eldest.cloned(),
+        leaf.clone(),
+    );
+    crate::pgp::blocking(move || verify_anchored(&lk, &raw, pin.as_ref(), &leaf)).await?
 }
 
 fn merkle_err(m: impl std::fmt::Display) -> Error {
@@ -1011,7 +1041,7 @@ pub fn verify_chain_with_pgp(
                         link.seqno, b.kid
                     )));
                 }
-                let data = crate::pgp::verify(armored, &keys)
+                let data = crate::pgp::verify(armored, &keys, payload.len())
                     .map_err(|e| chain_err(format!("seqno {}: {e}", link.seqno)))?;
                 if &data != payload {
                     return Err(chain_err(format!(
@@ -1185,7 +1215,7 @@ fn verify_reverse_sig_any(
     if !sig.contains("BEGIN PGP") {
         return verify_reverse_sig(link, section, sig, kid);
     }
-    let data = crate::pgp::verify(sig, &pgp_keys_for(pgp, kid))
+    let data = crate::pgp::verify(sig, &pgp_keys_for(pgp, kid), crate::pgp::MAX_SIGNED)
         .map_err(|e| format!("reverse sig: {e}"))?;
     let signed: Json =
         serde_json::from_slice(&data).map_err(|_| "reverse sig payload is not JSON")?;

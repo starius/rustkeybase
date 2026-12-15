@@ -147,6 +147,8 @@ fn profile(id: &kbcore::identify::Identity) -> Profile {
             let status = match &r.result {
                 Some(Ok(())) => ProofStatus::Ok,
                 Some(Err(e)) if e.status == kbcore::pvl::ProofStatus::UNCHECKED => ProofStatus::Unchecked(e.desc.clone()),
+                // Temporary failures (network, DNS): not a verdict on the proof.
+                Some(Err(e)) if e.status.is_soft() => ProofStatus::Unchecked(format!("Couldn't check: {}", e.desc)),
                 Some(Err(e)) => ProofStatus::Failed(e.desc.clone()),
                 None => ProofStatus::Unchecked("not checked".into()),
             };

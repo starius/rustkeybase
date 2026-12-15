@@ -221,6 +221,12 @@ security decisions. Follower counts: `user/list_followers_for_display` / `user/l
 - Follow refuses without a fresh checked identify (made just before signing); unfollow requires an active track.
 - Revoke (Client and `kbcli revoke`): refuses the last device; the current device only with an explicit choice
   (GUI dialog), after which the app logs out and deletes its vault (the official client deprovisions).
+  A revocation is recorded in the vault (`pending_revoke`: device, KIDs, link seqno, lease) before the lease is
+  taken and again with the lease before `key/multi` is posted. While it is recorded, key publication waits (user and
+  team EKs, team changes and creation, implicit team creation, another revoke): it settles when our anchored chain
+  shows the device's keys revoked (applied) or moves past the link's seqno with them active (never landed), or, two
+  minutes on, when the lease can be cancelled (a post under it can no longer land). A definitive refusal clears it at
+  once. A self-revoke logs out only if the session it started in is still current.
   As Go's `RevokeEngine`, a new user EK signed by the new PUK goes in the same `key/multi` call (`user_ek:
   {sig, boxes}`), boxed for the non-stale device EKs of our devices except the revoked one, under the EK keygen
   lock; if it cannot be made (no device EKs, paper-key-only mode, a failed request) the revocation goes ahead
@@ -232,3 +238,14 @@ security decisions. Follower counts: `user/list_followers_for_display` / `user/l
   the same after a revoke made by an official client on another device. Verified live: after such a sync the
   official device of A decrypts with generation 7 made by rustkeybase.
 - Follower/following counts are not shown (one more request per profile; left out).
+- Proof fetches reach only public addresses: names resolve through a resolver that drops non-public addresses
+  (loopback, private, link-local, CGNAT, multicast, documentation, reserved; IPv4 in IPv6 judged as IPv4), IP
+  literals are checked on the first request and every redirect, and no proxy is used. DNS TXT lookups use only
+  `/etc/resolv.conf` (Go falls back to Google's resolvers; we do not): no answer is a soft `DNS_ERROR`, shown as
+  "couldn't check" like other soft (temporary) failures.
+- PGP bundles come from the server and only the primary key is bound by the KID: a subkey is used to verify only if
+  every binding signature on it is valid, one marks it signing-capable (with a valid back-signature), and it is not
+  revoked. Bundle parsing and PGP-signed chain verification run on two bounded blocking workers; signed data larger
+  than expected (the link payload; 1 MiB at most) is refused while decompressing.
+- The GUI merges a background identify that arrives after a full (profile) one: its follow state and warnings are
+  newer; proof rows it left unchecked keep the full identify's result.

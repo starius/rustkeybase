@@ -10,13 +10,14 @@
 
 use crate::api::{Api, Auth};
 use crate::crypto::{DeviceKeys, Kid, NaclEncryptionInfo, PukKeys, b64_encode, random_bytes};
-use crate::ephemeral::{Ek, EkHost};
+use crate::ephemeral::{Ek, EkHost, NewUserEk};
 use crate::error::{Error, Result};
 use crate::merkle::{Merkle, Root};
 use crate::msgpack;
 use crate::provision::{LinkArgs, go_json, unix_now, wait_for_link};
 use crate::puk::PukRing;
 use crate::user::{KeyStatus, User};
+use crate::vault::PendingRevoke;
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 
@@ -84,7 +85,7 @@ pub async fn last_used_times(api: &Api) -> Result<HashMap<String, i64>> {
 }
 
 /// The keys `revoke` would revoke for `device_id`: its active sibkey and subkeys.
-fn device_kids(me: &User, device_id: &str) -> Vec<Kid> {
+pub fn device_kids(me: &User, device_id: &str) -> Vec<Kid> {
     let mut kids: Vec<(bool, Kid)> = me
         .kid_to_device
         .iter()
@@ -281,14 +282,65 @@ async fn root_at_least(api: &Api, merkle: &Merkle, seqno: u64) -> Result<Root> {
     ))
 }
 
-/// Revoke `device_id` (one of `me`'s devices) as our device `ours` (`current` is its id), with
-/// `me` and `puks` freshly loaded. With `ek` (a device of our own with ephemeral keys), a new
-/// user EK signed by the new per-user key is posted along, boxed for our other devices, as Go
-/// does; if that cannot be made the revocation goes ahead without it (devices then make one
-/// when they next need it). Returns our updated, verified self (the caller reloads the
-/// per-user keys).
+/// What our Merkle-anchored chain says about a recorded revocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The device's keys are revoked (by our link or another).
+    Applied,
+    /// The chain moved past the link's seqno with the device still active: it never landed.
+    NotApplied,
+    /// The chain has not reached the seqno yet: the post may still land.
+    Unknown,
+}
+
+pub fn settled(me: &User, p: &PendingRevoke) -> Settled {
+    let active = p.kids.iter().any(|k| {
+        Kid::from_hex(k).is_ok_and(|k| {
+            me.keys
+                .get(&k)
+                .is_some_and(|i| i.status == KeyStatus::Active)
+        })
+    });
+    if !active {
+        Settled::Applied
+    } else if me.tail.is_some_and(|(s, _)| s >= p.seqno) {
+        Settled::NotApplied
+    } else {
+        Settled::Unknown
+    }
+}
+
+/// A revocation ready to post: the links, the new per-user key and user EK, under a lease.
+pub struct Prepared<'a> {
+    body: Json,
+    pub record: PendingRevoke,
+    link_id: [u8; 32],
+    kids: Vec<Kid>,
+    user_ek: Option<(NewUserEk, tokio::sync::MutexGuard<'a, ()>)>,
+}
+
+/// Free a downgrade lease (Go's `CancelDowngradeLease`): a post under it can no longer land.
+pub async fn cancel_lease(api: &Api, lease_id: &str) -> Result<()> {
+    api.post_form(
+        "downgrade/cancel",
+        &[("downgrade_lease_id", lease_id)],
+        Auth::Required,
+        &[0],
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Prepare revoking `device_id` (one of `me`'s devices) as our device `ours` (`current` is its
+/// id), with `me` and `puks` freshly loaded: take a downgrade lease, make the new per-user key
+/// and the links. With `ek` (a device of our own with ephemeral keys), a new user EK signed by
+/// the new per-user key goes along, boxed for our other devices, as Go does; if it cannot be
+/// made the revocation goes ahead without it (devices make one when they next need it).
+///
+/// The caller records [`Prepared::record`] durably before [`post_revoke`] (key publication
+/// waits until our chain settles it), then calls [`finish_revoke`].
 #[allow(clippy::too_many_arguments)]
-pub async fn revoke<H: EkHost>(
+pub async fn prepare_revoke<'a, H: EkHost>(
     api: &Api,
     merkle: &Merkle,
     me: &User,
@@ -297,8 +349,8 @@ pub async fn revoke<H: EkHost>(
     current: &str,
     device_id: &str,
     force_self: bool,
-    ek: Option<&Ek<'_, H>>,
-) -> Result<User> {
+    ek: Option<&'a Ek<'a, H>>,
+) -> Result<Prepared<'a>> {
     check_revocable(me, current, device_id, force_self)?;
     if !me.is_active_sibkey(&ours.sig.kid()) {
         return Err(dev_err("this device is no longer active"));
@@ -318,15 +370,14 @@ pub async fn revoke<H: EkHost>(
         .ok_or_else(|| dev_err("downgrade lease without id"))?
         .to_string();
     let lease_seqno = lease["merkle_seqno"].as_u64().unwrap_or(0);
-
-    let posted = async {
+    let made = async {
         let root = root_at_least(api, merkle, lease_seqno).await?;
         let puk = if me.puks.is_empty() {
             None
         } else {
             Some(new_puk(me, puks, ours, &kids)?)
         };
-        let (sigs, seqno, id) =
+        let (sigs, seqno, link_id) =
             revoke_links(me, ours, &root, device_id, &kids, puk.as_ref(), unix_now())?;
         let mut body = json!({"sigs": sigs, "downgrade_lease_id": lease_id});
         if let Some(p) = &puk {
@@ -343,34 +394,86 @@ pub async fn revoke<H: EkHost>(
                 user_ek = Some((u, guard));
             }
         }
-        api.post_json("key/multi", &body, Auth::Required, &[0])
-            .await?;
-        Ok::<_, Error>((seqno, id, user_ek))
+        Ok::<_, Error>((body, seqno, link_id, user_ek))
     }
     .await;
-    let (seqno, id, user_ek) = match posted {
+    let (body, seqno, link_id, user_ek) = match made {
         Ok(x) => x,
         Err(e) => {
-            // Free the lease so a retry is possible (Go's CancelDowngradeLease).
-            let _ = api
-                .post_form(
-                    "downgrade/cancel",
-                    &[("downgrade_lease_id", &lease_id)],
-                    Auth::Required,
-                    &[0],
-                )
-                .await;
+            let _ = cancel_lease(api, &lease_id).await;
             return Err(e);
         }
     };
-    let pin = me.eldest.clone();
-    if let (Some(ek), Some((u, _guard))) = (ek, user_ek)
+    let record = PendingRevoke {
+        device_id: device_id.to_string(),
+        device_name: me
+            .devices
+            .get(device_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_default(),
+        kids: kids.iter().map(Kid::to_hex).collect(),
+        seqno,
+        lease_id,
+        at: unix_now(),
+    };
+    Ok(Prepared {
+        body,
+        record,
+        link_id,
+        kids,
+        user_ek,
+    })
+}
+
+/// Post a prepared revocation. On a definitive refusal the lease is freed (nothing was done)
+/// and the error says so ([`crate::provision::is_rejection`]); any other error leaves the
+/// outcome unknown.
+pub async fn post_revoke(api: &Api, p: &Prepared<'_>) -> Result<()> {
+    match api
+        .post_json("key/multi", &p.body, Auth::Required, &[0])
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if crate::provision::is_rejection(&e) {
+                let _ = cancel_lease(api, &p.record.lease_id).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// After a successful post: keep our user EK box and wait for the link in our anchored
+/// chain. Returns our updated, verified self.
+pub async fn finish_revoke<H: EkHost>(
+    api: &Api,
+    merkle: &Merkle,
+    me: &User,
+    current: &str,
+    p: Prepared<'_>,
+    ek: Option<&Ek<'_, H>>,
+) -> Result<User> {
+    let device_id = p.record.device_id.clone();
+    if let (Some(ek), Some((u, _guard))) = (ek, p.user_ek)
         && device_id != current
     {
         let _ = ek.store_user_ek(u).await;
     }
-    let u = wait_for_link(api, merkle, &me.uid, pin.as_ref(), seqno, &id, 30).await?;
-    if device_kids(&u, device_id).iter().any(|k| kids.contains(k)) {
+    let pin = me.eldest.clone();
+    let u = wait_for_link(
+        api,
+        merkle,
+        &me.uid,
+        pin.as_ref(),
+        p.record.seqno,
+        &p.link_id,
+        30,
+    )
+    .await?;
+    if device_kids(&u, &device_id)
+        .iter()
+        .any(|k| p.kids.contains(k))
+    {
         return Err(dev_err("the revoked device still shows as active"));
     }
     Ok(u)
@@ -439,6 +542,24 @@ mod tests {
         let mut ring = PukRing::default();
         ring.keys.insert(1, p);
         (u, devs, ring)
+    }
+
+    #[test]
+    fn recorded_revocations_settle_by_the_chain() {
+        let (u, devs, _) = setup();
+        let rec = |dev: usize, seqno: u64| PendingRevoke {
+            device_id: format!("d{dev}"),
+            kids: vec![devs[dev].sig.kid().to_hex(), devs[dev].dh.kid().to_hex()],
+            seqno,
+            lease_id: "l".into(),
+            ..Default::default()
+        };
+        // The chain (tail 10) has not reached seqno 11, d1 still active: unknown.
+        assert_eq!(settled(&u, &rec(1, 11)), Settled::Unknown);
+        // Past the seqno and still active: never landed.
+        assert_eq!(settled(&u, &rec(1, 10)), Settled::NotApplied);
+        // Revoked keys: applied, whatever the seqno.
+        assert_eq!(settled(&u, &rec(2, 11)), Settled::Applied);
     }
 
     #[test]

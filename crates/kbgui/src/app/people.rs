@@ -92,8 +92,8 @@ pub struct People {
     pub ids: HashMap<String, Profile>,
     /// Background identifies in flight.
     pending: HashSet<String>,
-    /// Users whose entry in `ids` is from a full (profile) identify: a background result does
-    /// not replace it (it would not show self-hosted proofs as checked).
+    /// Users whose entry in `ids` is from a full (profile) identify: a later background result
+    /// is merged into it (see [`merge_background`]) rather than replacing it.
     full: HashSet<String>,
     pub devices: Devices,
     pub password: Password,
@@ -370,7 +370,10 @@ impl App {
                         }
                         if req != 0 {
                             self.people.full.insert(u.clone());
-                        } else if self.people.full.contains(&u) {
+                        } else if self.people.full.contains(&u)
+                            && let Some(old) = self.people.ids.get_mut(&u)
+                        {
+                            merge_background(old, p);
                             return Task::none();
                         }
                         self.people.ids.insert(u, p);
@@ -439,6 +442,32 @@ impl App {
     }
 }
 
+/// Merge a newer background identify `bg` into a full one: the follow state, warnings, keys
+/// and devices are `bg`'s (newer; a followed user's proofs are all checked in the background
+/// too), and proof rows are `bg`'s except those it left unchecked that the full identify did
+/// check (self-hosted proofs of users we do not follow).
+pub fn merge_background(full: &mut Profile, bg: Profile) {
+    let mut old = std::mem::take(&mut full.proofs);
+    let proofs = bg
+        .proofs
+        .into_iter()
+        .map(|row| {
+            let at = old
+                .iter()
+                .position(|o| o.service == row.service && o.value == row.value);
+            match (&row.status, at) {
+                (ProofStatus::Unchecked(_), Some(i))
+                    if !matches!(old[i].status, ProofStatus::Unchecked(_)) =>
+                {
+                    old.swap_remove(i)
+                }
+                _ => row,
+            }
+        })
+        .collect();
+    *full = Profile { proofs, ..bg };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn background_results_do_not_replace_a_profile_identify() {
+    fn background_results_merge_into_a_profile_identify() {
         let mut a = app();
         a.people.profile = Some(ProfilePanel {
             username: "bob".into(),
@@ -471,11 +500,18 @@ mod tests {
             Ok(prof("bob", true, &["twitter: remote failed"])),
         ));
         assert!(!a.people.profile.as_ref().unwrap().loading);
-        // A passive result arriving later keeps the full one.
+        // A background result arriving later brings its newer warnings (here: fixed again).
         let _ = a.on_people_data(PeopleData::Profile(
             "bob".into(),
             0,
             Ok(prof("bob", true, &[])),
+        ));
+        assert!(!a.people.ids["bob"].broken());
+        // ... and a newly broken follow is shown, not discarded.
+        let _ = a.on_people_data(PeopleData::Profile(
+            "bob".into(),
+            0,
+            Ok(prof("bob", true, &["github: remote failed"])),
         ));
         assert!(a.people.ids["bob"].broken());
         // A stale profile request is ignored for the panel state.
@@ -485,6 +521,44 @@ mod tests {
             Err(BackendError("old".into())),
         ));
         assert!(a.people.profile.as_ref().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn merge_keeps_checked_self_hosted_proofs() {
+        let row = |service: &str, status: ProofStatus| ProofRow {
+            service: service.into(),
+            value: "bob".into(),
+            url: String::new(),
+            status,
+            note: None,
+            breaks: false,
+        };
+        let mut full = prof("bob", false, &[]);
+        full.proofs = vec![
+            row("https", ProofStatus::Ok),
+            row("twitter", ProofStatus::Ok),
+        ];
+        let mut bg = prof("bob", true, &["twitter bob: remote failed"]);
+        bg.proofs = vec![
+            row("twitter", ProofStatus::Failed("gone".into())),
+            row("https", ProofStatus::Unchecked("not fetched".into())),
+            row("github", ProofStatus::Ok),
+        ];
+        merge_background(&mut full, bg);
+        assert!(full.broken());
+        let st: Vec<_> = full
+            .proofs
+            .iter()
+            .map(|r| (r.service.as_str(), r.status.clone()))
+            .collect();
+        assert_eq!(
+            st,
+            [
+                ("twitter", ProofStatus::Failed("gone".into())),
+                ("https", ProofStatus::Ok),
+                ("github", ProofStatus::Ok)
+            ]
+        );
     }
 
     #[test]
