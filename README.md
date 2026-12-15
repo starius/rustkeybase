@@ -26,7 +26,7 @@ nix build .#portable-tarball   # → ./result/rustkeybase-0.1.0-x86_64-linux.tar
 
 The GUI can't be fully static: winit, softbuffer and xkbcommon `dlopen` the display libraries (`libX11`, `libX11-xcb`, `libxcb`, `libXcursor`, `libXi`, `libxkbcommon(-x11)`, `libwayland-client`), and `dlopen` is unavailable in a static musl binary and can't load the host's glibc-linked libraries from one. So the portable build targets an old glibc instead. Notifications, the portal check and *Show in folder* speak D-Bus in Rust (zbus); only rfd's portal file dialog `dlopen`s `libdbus-1.so.3`, and without it the app uses its built-in file browser.
 
-Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|provision|provision-device|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|mark-unread|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `revoke`) run through the app's client and need `KB_VAULT`.
+Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|provision|provision-device|add-device|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|mark-unread|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `add-device`, `revoke`) run through the app's client and need `KB_VAULT`.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
@@ -54,7 +54,11 @@ If you explicitly choose *Use the paper key without provisioning a device* on th
 
 If the login is interrupted, a device that was never sent is discarded. A device that may have been sent is kept: on the next start the app shows "Finishing login…". It opens once the new keys appear on your sigchain, and asks you to log in again only once another change to your sigchain proves they can never be added. Until then you can retry.
 
-Adding a new device *from* rustkeybase (this app as the approving side) is not supported yet. The approving device must send its local-key-security (LKS) secret. A device signed in this way keeps the one it receives in the vault for that purpose; paper-key devices do not have one (`docs/protocol/kex2.md` §6).
+**Adding a device from rustkeybase.** Devices → *Add a device* → *Add a computer* or *Add a phone or tablet* lets this app approve a new device, as the official app's Devices → Add a device does (paper keys are still made in the official app). The app shows its secret phrase (and, for a phone, the QR code); type it on the new device when it asks to be authorized by another device, or type the phrase the new device shows. When the new device connects, the app asks *Add device "name"?* with its name and type; nothing is signed before you confirm. It then signs the new device's key with this device's key, after checking the new device's reverse signature over exactly the link this app prepared, and boxes your per-user key for it. Afterwards it checks that your Merkle-anchored sigchain shows the new device. It refuses while a revocation of yours is not confirmed, and it holds off revocations until the new device is on your sigchain.
+
+The new device also needs your account's local-key-security (LKS) secret, a value derived from your Keybase password, to protect its keys. A computer signed in by another device received it then. Otherwise (for example after a paper-key login) the app asks for your **Keybase password once**. It checks the password with Keybase, as the official client's login does, and keeps only the derived secret in the vault, never the password. If you change the password later, the app asks again. Accounts created with a random password (on a phone, or with a paper key) have no password to enter. Add devices to them from another device, set a password in the official app, or sign rustkeybase in from another device. `kbcli add-device [computer|phone]` does the same from the command line (`KB_VAULT`; `KB_PASSWORD` if needed; `KB_CONFIRM=yes` skips the question). Details: `docs/protocol/kex2.md` §6.
+
+**Retiring this computer.** The Devices tab cannot revoke the device you are using (that would lock you out); it shows *This device* instead of *Revoke…*. To retire this computer, log out (Settings), then revoke it from another device: the official app, or the Devices tab of another rustkeybase.
 
 ## Security model (v1)
 
@@ -92,6 +96,12 @@ What is verified:
   device EKs, under a downgrade lease, as Go does. The revocation is recorded in the vault before
   it is posted; until our Merkle-anchored chain settles it, no keys
   are published (per-user, user/team EKs, team keys), so none can go to the device being revoked.
+  The device in use is never revoked from itself.
+- Adding a device (kex2 provisioner): the new device's link is rebuilt from our own skeleton and its
+  reverse signature checked as Go does; the user confirms its name and type before we sign; it
+  runs under the same key-publication lock as other publishers, and the result is checked on our
+  Merkle-anchored chain. Only the LKS client half and its generation are kept (from the device that
+  signed us in, or from the Keybase password checked by a passphrase login); never the password.
 - Teams: the visible and hidden chains are replayed with role rules and generation continuity.
   - The visible tail must be the team's Merkle leaf.
   - The hidden chain must reach the length the server states, and every ratchet in the visible chain must point at a served, matching hidden link.

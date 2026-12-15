@@ -100,7 +100,16 @@ B in the official client as the other side:
 - **Search:** Ctrl+F in a long conversation, with `from:`, `before:` and `after:`.
 - **Devices:** provision a second throwaway device for A (for example with the official client in
   another VM), revoke it from rustkeybase, and check that messaging still works both ways
-  afterwards.
+  afterwards. The current device shows "This device" and has no Revoke button (`kbcli revoke`
+  refuses it too, saying to log out and revoke it from another device).
+- **Add a device:** in Devices → Add a device → Add a computer, type the phrase shown into a
+  second machine (official `keybase login` choosing this device, or rustkeybase's "Use another
+  device"), or type its phrase here. Check that the confirmation shows the new device's name and
+  type, that Cancel there makes the new device fail and adds nothing, and that after "Yes, add it"
+  the new device can read and send and appears in Devices. On a device signed in with a paper
+  key, the dialog asks for the Keybase password once: a wrong one is refused; after a password
+  change it asks again. On an account with a random password, it explains to use another device.
+  Revoke the test devices afterwards.
 - **Bots (optional):** make C a restricted bot in A's team and advertise a command (see the
   official `keybase chat api` docs). Check the bot label, `!` suggestions, and that C's client
   can read commands sent to it but not other messages.
