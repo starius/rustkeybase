@@ -440,6 +440,8 @@ pub enum Msg {
     ExplodeMenu(bool),
     /// Set (or turn off) the composer's exploding-message lifetime.
     SetExplode(Option<u64>),
+    /// Use the retention policy's lifetime ("(Chat policy)" in the picker).
+    ExplodePolicy,
     /// Open (or close) the "New chat" dialog.
     NewChat(bool),
     NewChatQuery(String),
@@ -796,10 +798,8 @@ impl App {
     }
 
     fn send(&self, conv: ConvId, out: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>) -> Task<Msg> {
-        // In paper-key-only mode the core explains why a conversation that forces exploding
-        // messages cannot be written to.
-        let paper_only = self.device.as_ref().is_some_and(|d| d.paper_only);
-        let fut = match explode.filter(|_| !paper_only) {
+        // (In paper-key-only mode the core refuses exploding sends, with the reason.)
+        let fut = match explode {
             Some(l) => self.backend.send_exploding(conv.clone(), out, text, reply_to, l),
             None => self.backend.send(conv.clone(), out, text, reply_to),
         };
@@ -1202,16 +1202,21 @@ impl App {
                 self.explode_due();
             }
             Msg::ExplodeMenu(open) => self.explode_menu = open,
+            Msg::ExplodePolicy => {
+                // "(Chat policy)": no timer of our own, the policy's lifetime applies.
+                self.explode_menu = false;
+                if let Some(id) = self.selected.clone() {
+                    self.explode.remove(&id);
+                }
+                return operation::focus(COMPOSER_ID);
+            }
             Msg::SetExplode(lifetime) => {
                 self.explode_menu = false;
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 match lifetime {
                     // Not offered in paper-key-only mode (the picker explains why).
                     Some(_) if self.device.as_ref().is_some_and(|d| d.paper_only) => {}
-                    // The retention policy's own lifetime (or longer) is no choice of ours.
-                    Some(l) if self.conv(&id).and_then(ConvSummary::forced_lifetime).is_some_and(|f| l >= f) => {
-                        self.explode.remove(&id);
-                    }
+                    // Kept as chosen: the composer applies the retention policy on top.
                     Some(l) => {
                         self.explode.insert(id, l);
                     }

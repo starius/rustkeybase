@@ -806,6 +806,10 @@ struct Online {
     users: Cache<User>,
     teams: Cache<Arc<Team>>,
     convs: Mutex<HashMap<Vec<u8>, Conversation>>,
+    /// The shortest exploding lifetime each pending send (by outbox id) was prepared with, so a
+    /// retry never explodes later than an earlier attempt, even if the policy relaxed meanwhile.
+    /// Removed once posted.
+    send_lifetimes: Mutex<HashMap<Vec<u8>, u64>>,
     /// Subteam ids by name (`team/get lookup_only`; server data, checked against the loaded
     /// team's computed name).
     subteam_ids: Mutex<HashMap<String, String>>,
@@ -1545,22 +1549,70 @@ impl Online {
         conv: &Conversation,
         u: &Unboxed,
         outbox_id: &[u8],
-        mut draft: chat::Draft,
+        draft: chat::Draft,
         lifetime: Option<u64>,
     ) -> Result<Item> {
+        // An earlier attempt of this send may have been prepared with a shorter lifetime.
+        let earlier = self.send_lifetimes.lock().unwrap().get(outbox_id).copied();
+        let mut lifetime = shortest(lifetime, earlier);
+        loop {
+            let conv = self.latest(conv);
+            match self
+                .post_once(&conv, u, outbox_id, draft.clone(), lifetime)
+                .await?
+            {
+                Ok(item) => {
+                    self.send_lifetimes.lock().unwrap().remove(outbox_id);
+                    return Ok(item);
+                }
+                // The policy tightened while the send was prepared: prepare it again.
+                Err(tightened) => lifetime = Some(tightened),
+            }
+        }
+    }
+
+    /// `conv` with the retention policy as last seen (it may have changed since `conv` was
+    /// read).
+    fn latest(&self, conv: &Conversation) -> Conversation {
+        let mut c = conv.clone();
+        if let Some(cur) = self.convs.lock().unwrap().get(&conv.id) {
+            c.retention = cur.retention;
+        }
+        c
+    }
+
+    /// One preparation of [`Self::post`]: `Ok(Err(lifetime))` if, just before boxing, the
+    /// policy known locally asks for a shorter lifetime than the one prepared (then nothing
+    /// was posted).
+    async fn post_once(
+        &self,
+        conv: &Conversation,
+        u: &Unboxed,
+        outbox_id: &[u8],
+        mut draft: chat::Draft,
+        lifetime: Option<u64>,
+    ) -> Result<std::result::Result<Item, u64>> {
         // An ephemeral retention policy makes texts (and attachments) explode, sooner if the
         // user asked for a shorter lifetime (Go's sender and the official composer).
+        let typ = draft.typ;
         let forced = conv
             .forced_lifetime()
-            .filter(|_| chat::retention::applies_to(draft.typ));
-        let lifetime = chat::retention::send_lifetime(draft.typ, lifetime, forced);
-        if forced.is_some() {
-            if draft.typ == chat::MT_ATTACHMENT {
-                return Err(Error::Ephemeral(FORCED_ATTACHMENT.into()));
-            }
-            if self.paper_only {
-                return Err(Error::Ephemeral(EXPLODING_PAPER_ONLY_FORCED.into()));
-            }
+            .filter(|_| chat::retention::applies_to(typ));
+        let lifetime = chat::retention::send_lifetime(typ, lifetime, forced);
+        if forced.is_some() && typ == chat::MT_ATTACHMENT {
+            return Err(Error::Ephemeral(FORCED_ATTACHMENT.into()));
+        }
+        if lifetime.is_some() && self.paper_only {
+            return Err(Error::Ephemeral(if forced.is_some() {
+                EXPLODING_PAPER_ONLY_FORCED.into()
+            } else {
+                EXPLODING_PAPER_ONLY.into()
+            }));
+        }
+        if let Some(l) = lifetime {
+            let mut m = self.send_lifetimes.lock().unwrap();
+            let e = m.entry(outbox_id.to_vec()).or_insert(l);
+            *e = (*e).min(l);
         }
         let me = self.me();
         let cx = chat::SendCtx {
@@ -1605,7 +1657,23 @@ impl Online {
             Some(l) => Some(self.ek_send(&u.team, l).await?),
             None => None,
         };
-        chat::send_with(&rpc, &self.api, &cx, &newest, outbox_id, draft, ek.as_ref()).await
+        // Recheck the policy right before boxing: a stricter one learned meanwhile (a push)
+        // means preparing the send again.
+        let now = self.latest(conv);
+        let again = chat::retention::send_lifetime(
+            typ,
+            lifetime,
+            now.forced_lifetime()
+                .filter(|_| chat::retention::applies_to(typ)),
+        );
+        if again != lifetime
+            && let Some(l) = again
+        {
+            return Ok(Err(l));
+        }
+        chat::send_with(&rpc, &self.api, &cx, &newest, outbox_id, draft, ek.as_ref())
+            .await
+            .map(Ok)
     }
 
     /// The restricted bot `draft` must be keyed for (Go's `applyTeamBotSettings`): a supersede
@@ -2038,6 +2106,14 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
     });
 }
 
+/// The shorter of two optional lifetimes (`None` = not exploding, which is the longest).
+fn shortest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Unboxed messages with what is needed to render them.
 struct Unboxed {
     items: Vec<Item>,
@@ -2424,6 +2500,7 @@ async fn open_session(
         users: Cache::new(),
         teams: Cache::new(),
         convs: Default::default(),
+        send_lifetimes: Default::default(),
         tlf_teams: Default::default(),
         subteam_ids: Default::default(),
         auditor: Default::default(),
@@ -2945,9 +3022,8 @@ impl Client {
         }
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
-        if o.paper_only {
-            return Err(Error::Ephemeral(EXPLODING_PAPER_ONLY.into()));
-        }
+        // (Paper-key-only mode is refused when the send is prepared, with the reason that
+        // applies there.)
         let send = o.send(&id, &outbox_id, text, reply_to, Some(lifetime));
         o.guard(timed("send", send)).await
     }

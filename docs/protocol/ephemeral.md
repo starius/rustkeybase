@@ -186,8 +186,11 @@ rustkeybase (`crates/kbcore/src/chat/retention.rs`): `Retention::effective`/`for
 the client's `post` applies `send_lifetime` = min(chosen, forced) to texts and replies (also
 `kbcli send/say` with a vault); `chat::send_with` refuses anything that would outlive the policy;
 attachments are refused before the upload, and paper-key-only mode refuses with an explanation;
-on a server rejection (e.g. 2519 after a policy change we missed) the conversation is refetched
-and the send retried once. Both pushes refetch the affected conversations (for a team, every
+the policy known locally is checked again right before boxing, and a send is prepared again if
+it tightened meanwhile; a retry (same outbox id) never explodes later than an earlier attempt was
+prepared to, even if the policy relaxed; on a server rejection (e.g. 2519 after a policy change
+we missed) the conversation is refetched and the send retried once. The GUI keeps an explicit
+timer as chosen (the policy caps it); "(Chat policy)" clears it. Both pushes refetch the affected conversations (for a team, every
 loaded channel of it).
 
 ## 6. Official UI (`shared/chat/conversation/...`)

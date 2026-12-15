@@ -1430,7 +1430,7 @@ impl App {
             };
             c = c.push(container(t(why, 12.0, style::REGULAR, p.black)).padding([4, 12]).width(300));
         } else {
-            let item = |label: String, value: Option<u64>| -> El<'a> {
+            let item = |label: String, value: Option<u64>, msg: Msg| -> El<'a> {
                 let selected = current == value;
                 let mut r = row![t(label, 13.0, if selected { style::SEMIBOLD } else { style::REGULAR }, p.black)].spacing(6);
                 if selected {
@@ -1439,16 +1439,16 @@ impl App {
                 button(container(r).padding([4, 12]).width(Fill))
                     .padding(0)
                     .width(Fill)
-                    .on_press(Msg::SetExplode(value))
+                    .on_press(msg)
                     .style(style::plain(Some(p.blue_lighter2)))
                     .into()
             };
             for l in EXPLODE_LIFETIMES.into_iter().filter(|l| forced.is_none_or(|f| *l < f)) {
-                c = c.push(item(lifetime_label(l), Some(l)));
+                c = c.push(item(lifetime_label(l), Some(l), Msg::SetExplode(Some(l))));
             }
             c = c.push(match forced {
-                Some(f) => item(format!("{} (Chat policy)", kbcore::chat::retention::title(f)), Some(f)),
-                None => item("Never explode (turn off)".into(), None),
+                Some(f) => item(format!("{} (Chat policy)", kbcore::chat::retention::title(f)), Some(f), Msg::ExplodePolicy),
+                None => item("Never explode (turn off)".into(), None, Msg::SetExplode(None)),
             });
         }
         container(c.width(240)).padding([4, 0]).style(style::rounded(p.white, 4.0, Some(p.black_10))).into()

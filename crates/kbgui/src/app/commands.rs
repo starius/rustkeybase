@@ -500,18 +500,26 @@ mod tests {
         // The team's policy (the channel inherits): its lifetime by default.
         a.inbox.data.as_mut().unwrap()[1].retention = Retention { conv: Some(Policy::Inherit), team: Some(Policy::Ephemeral(3600)) };
         assert_eq!(a.composer_lifetime(&r), Some(3600));
-        // A shorter timer is kept; a longer one or the policy's own means the policy's.
+        // A shorter timer is kept; a longer one means the policy's, but stays the user's
+        // choice (it applies again if the policy is relaxed).
         let _ = a.update(Msg::SetExplode(Some(300)));
         assert_eq!(a.composer_lifetime(&r), Some(300));
         let _ = a.update(Msg::SetExplode(Some(86_400)));
         assert_eq!(a.composer_lifetime(&r), Some(3600));
-        assert!(!a.explode.contains_key(&r));
+        assert_eq!(a.explode.get(&r), Some(&86_400));
+        // "(Chat policy)" drops our own timer.
         let _ = a.update(Msg::SetExplode(Some(30)));
-        let _ = a.update(Msg::SetExplode(Some(3600)));
+        let _ = a.update(Msg::ExplodePolicy);
         assert_eq!(a.composer_lifetime(&r), Some(3600));
+        assert!(!a.explode.contains_key(&r));
         // Turning the timer off is not possible either.
         let _ = a.update(Msg::SetExplode(None));
         assert_eq!(a.composer_lifetime(&r), Some(3600));
+        // A policy relaxed while a timer is chosen: the choice applies as it was.
+        let _ = a.update(Msg::SetExplode(Some(86_400)));
+        a.inbox.data.as_mut().unwrap()[1].retention = Retention::default();
+        assert_eq!(a.composer_lifetime(&r), Some(86_400));
+        a.inbox.data.as_mut().unwrap()[1].retention = Retention { conv: Some(Policy::Inherit), team: Some(Policy::Ephemeral(3600)) };
         // A timer chosen before the policy is clamped to it.
         let g = ConvId("g".into());
         a.explode.insert(g.clone(), 86_400);
