@@ -225,8 +225,9 @@ enforced as defence in depth.
   10 min old (`boxer.go:1447-1461, 1612-1633`).
 - Receiving (V2+): the server header's `merkleRoot` must equal the signed one, and must be present
   (`boxer.go:1174-1180`). Nothing else is checked.
-  **rustkeybase** also requires a 64-byte hash, and a seqno that is positive and not beyond the
-  newest root we verified.
+  **rustkeybase** also requires a 64-byte hash and a positive seqno. It does not compare that
+  root with the roots it has verified itself, and neither does Go. When sending, it takes
+  `seqno` and `hash` from a signature-verified root, not from the reply's unauthenticated copies.
 
 ### 4.4 Recipients of key boxes (`teams/member_set.go:216-260`, `teams/teams.go:1930-2030`)
 Before boxing a team key or seed to a user, Go loads the user (`loadUPAK2` with force-poll, which
