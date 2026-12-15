@@ -9,9 +9,11 @@ use crate::puk::{self, PukRing};
 use crate::user::{self, User, UserRef};
 use std::sync::Arc;
 
+mod add_device;
 mod attach;
 mod kex2;
 mod profile;
+pub use add_device::{AddDevice, AddDeviceReadiness, NEED_PASSWORD, NO_PASSWORD, NewDeviceInfo};
 pub use attach::SaveMode;
 pub use kex2::{DeviceLogin, OtherDevice};
 pub use profile::IdentifyMode;

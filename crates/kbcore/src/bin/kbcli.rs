@@ -44,6 +44,13 @@
 //!   kbcli follow <name>         identify, then sign and post a follow (track) statement
 //!   kbcli unfollow <name>       sign and post an unfollow (untrack) statement
 //!   kbcli devices               our devices (from our verified sigchain)
+//!   kbcli add-device [computer|phone]
+//!                               add a new device from this one (KB_VAULT; kex2 provisioner):
+//!                               prints our secret phrase and QR code, or takes the new device's
+//!                               phrase on stdin, then asks to confirm its name and type
+//!                               (KB_CONFIRM=yes answers yes). Asks for the Keybase password
+//!                               (KB_PASSWORD, no-echo prompt) if the vault has no current
+//!                               key-storage secret; only that secret is kept.
 //!   kbcli revoke <device>       revoke one of our devices (name or id; KB_VAULT), rotating the
 //!                               per-user key; refuses the current device (log out and revoke it
 //!                               from another device) and the last one
@@ -1742,6 +1749,25 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("add-device") => {
+            let usage = "usage: kbcli add-device [computer|phone]";
+            let other = match args.get(1).map(String::as_str) {
+                None | Some("computer") => kbcore::client::OtherDevice::Computer,
+                Some("phone") => kbcore::client::OtherDevice::Phone,
+                Some(_) => return Err(usage.into()),
+            };
+            let (c, _) = app_client().await?;
+            let r = add_device(&c, other).await;
+            c.lock().await;
+            // Exit now: the runtime would wait for the blocking stdin read.
+            match r {
+                Ok(()) => std::process::exit(0),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1)
+                }
+            }
+        }
         Some("revoke") => {
             let want = args.get(1).ok_or("usage: kbcli revoke <device name or id>")?;
             let (c, _) = app_client().await?;
@@ -1778,10 +1804,84 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | provision <name> | provision-device <name> [computer|phone] | user <name> | id <name> | follow <name> | unfollow <name> | devices | revoke <device> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | provision <name> | provision-device <name> [computer|phone] | add-device [computer|phone] | user <name> | id <name> | follow <name> | unfollow <name> | devices | revoke <device> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }
+}
+
+/// `kbcli add-device`: get the key-storage secret if needed, show our phrase, take the new
+/// device's, confirm, add.
+async fn add_device(c: &kbcore::client::Client, other: kbcore::client::OtherDevice) -> Result<(), String> {
+    use kbcore::client::AddDeviceReadiness as R;
+    let e = |e: kbcore::Error| e.to_string();
+    match c.add_device_readiness().await.map_err(e)? {
+        R::Ready => {}
+        R::NoPassword => return Err(kbcore::client::NO_PASSWORD.into()),
+        r => {
+            if r == R::PasswordChanged {
+                eprintln!("Your Keybase password changed since rustkeybase last had it.");
+            }
+            let pw = read_input("KB_PASSWORD", "Keybase password (used once, not stored)", true)?;
+            c.enter_keybase_password(&pw).await.map_err(e)?;
+            eprintln!("password checked; the key-storage secret is kept in the vault");
+        }
+    }
+    let ad = c.start_add_device(other).await.map_err(e)?;
+    let qr = kbcore::qr::QrCode::encode_with(ad.phrase().as_bytes(), kbcore::qr::Ecc::Low, 4, None)
+        .ok_or("phrase too long for a QR code")?;
+    println!("{}", qr.to_half_blocks(2));
+    println!("On the new device, choose to log in with another device and type this secret phrase:\n\n    {}\n", ad.phrase());
+    println!("Or type the secret phrase the new device shows here, then Enter:");
+    let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<Zeroizing<String>>();
+    tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+        let mut r = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(l)) = r.next_line().await {
+            if tx.send(Zeroizing::new(l)).is_err() {
+                return;
+            }
+        }
+    });
+    let hello = c.add_device_hello(&ad);
+    tokio::pin!(hello);
+    // Typed phrases: checked as the official prompt does (up to 10 attempts).
+    let (mut tries, mut entered) = (0, false);
+    let info = loop {
+        tokio::select! {
+            r = &mut hello => break r.map_err(e)?,
+            Some(l) = lines.recv(), if !entered && tries < 10 => {
+                if l.trim().is_empty() {
+                    continue;
+                }
+                tries += 1;
+                match ad.enter_phrase(&l).await {
+                    Ok(()) => {
+                        entered = true;
+                        eprintln!("phrase accepted; connecting…");
+                    }
+                    Err(err) => eprintln!("{}", err.to_string().trim_start_matches("login: ")),
+                }
+            }
+        }
+    };
+    let kind = if info.typ == "mobile" { "phone" } else { "computer" };
+    println!("Add device {:?} ({kind})?", info.name);
+    let yes = match std::env::var("KB_CONFIRM") {
+        Ok(v) => v == "yes",
+        Err(_) => {
+            eprint!("[y/N]: ");
+            lines.recv().await.is_some_and(|l| matches!(l.trim(), "y" | "Y" | "yes"))
+        }
+    };
+    if !yes {
+        let _ = c.add_device_finish(&ad, false).await;
+        return Err("not added".into());
+    }
+    println!("adding {:?}…", info.name);
+    c.add_device_finish(&ad, true).await.map_err(e)?;
+    println!("added {:?} ({kind}); it is on your sigchain", info.name);
+    Ok(())
 }
 
 /// `--public` was given: conversation lookups select public conversations (and only those).

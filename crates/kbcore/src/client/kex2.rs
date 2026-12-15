@@ -218,7 +218,7 @@ fn empty(d: &VaultState) -> bool {
     d.username.is_empty() && d.device.is_none() && d.paper_phrase.expose().is_empty()
 }
 
-fn device_bytes(id: &str) -> Result<[u8; 16]> {
+pub(super) fn device_bytes(id: &str) -> Result<[u8; 16]> {
     hex::decode(id)
         .ok()
         .and_then(|b| b.try_into().ok())

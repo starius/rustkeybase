@@ -146,7 +146,7 @@ impl Online {
     }
 
     /// Reload our own chain and per-user keys now.
-    async fn reload_me(&self) -> Result<()> {
+    pub(super) async fn reload_me(&self) -> Result<()> {
         *self.me_refreshed.lock().await = None;
         self.refresh_me().await.map(drop)
     }
