@@ -711,8 +711,14 @@ against the official CLI (team show/list-members, chat read, `audit box --attemp
     `implicitAdminBoxes` for the descendants; detected from `team.new_subteam` outer types).
   - Recipients are loaded fresh before the lease and again right before boxing; if any changed
     in between, the change stops (try again).
-  - After posting, our link (seqno, link id) is pinned in the vault as the team's chain tail, so
-    every later load (and send) of the team fails until the server serves a chain holding it.
+  - Post-change barrier: our link (seqno, link id) is recorded in the vault as pending *before*
+    the POST. Only a definitive server rejection (a Keybase status error) clears it; after a
+    transport failure, cancellation or success it stays until a Merkle-anchored load reaches
+    that seqno (resolved: our link, or another link that won the seqno). While it is pending,
+    no send whose team snapshot lacks it is made, and no snapshot older than the team's pinned
+    tail is used. Sends hold a per-team lock shared while boxing and posting; membership
+    changes hold it exclusively while recording and posting, so no send straddles a rotation.
+    Redoing the change after an unanswered POST replaces the pending link.
 - **leave (type 37)**: section `{id, ratchets?}`, payload `permanent: false`. An admin/owner first
   steps down to writer (Go's `Leave` does). The server then queues a key rotation for the remaining
   admins (CLKR), which the official clients perform; we do not process CLKR ourselves yet.

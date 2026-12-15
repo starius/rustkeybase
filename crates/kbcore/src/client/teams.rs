@@ -81,6 +81,42 @@ impl teamops::Loader for Online {
     async fn fresh_name(&self, username: &str) -> Result<User> {
         crate::impteam::Directory::fresh(self, username).await
     }
+
+    async fn pending(&self, team_id: &str, p: &teamops::Posted) -> Result<()> {
+        let pending = crate::vault::PendingLink {
+            seqno: p.seqno,
+            hash: hex::encode(p.link_id),
+            at: unix_now(),
+        };
+        let id = team_id.to_string();
+        self.store
+            .update(move |d| {
+                d.pending_links.insert(id, pending);
+                Ok(true)
+            })
+            .await?;
+        self.teams.invalidate(team_id);
+        Ok(())
+    }
+
+    async fn rejected(&self, team_id: &str, p: &teamops::Posted) -> Result<()> {
+        let hash = hex::encode(p.link_id);
+        self.store
+            .update(|d| {
+                let ours = d.pending_links.get(team_id).is_some_and(|x| x.hash == hash);
+                if ours {
+                    d.pending_links.remove(team_id);
+                }
+                Ok(ours)
+            })
+            .await
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 impl Online {
@@ -169,7 +205,10 @@ impl Online {
     async fn change_members(&self, name: &str, change: Change) -> Result<()> {
         let t = self.team_for_write(name).await?;
         let me = self.me();
-        let posted = teamops::change(
+        // No send to this team boxes or posts while our link is recorded and posted.
+        let lock = self.team_lock(&t.id);
+        let fence = lock.write().await;
+        teamops::change(
             &self.api,
             &self.merkle,
             &self.signer(&me),
@@ -178,20 +217,13 @@ impl Online {
             &change,
         )
         .await?;
-        self.posted(&t.id, &posted).await?;
+        drop(fence);
+        self.teams.invalidate(&t.id);
+        self.merkle.expire();
         // Reload: the server's chain must now hold our link (verified by our own player).
         let t = self.load_created_team(&t.id).await?;
         self.store.update(|d| pin_team(d, &t)).await?;
         Ok(())
-    }
-
-    /// A team link of ours was accepted: pin it as the chain tail before anything else loads
-    /// the team, so no load (and no send with older keys) can go on without it.
-    async fn posted(&self, team_id: &str, p: &teamops::Posted) -> Result<()> {
-        let pin = self.store.update(|d| pin_posted(d, team_id, p)).await;
-        self.teams.invalidate(team_id);
-        self.merkle.expire();
-        pin.map(drop)
     }
 
     /// Load a team we just wrote to; the new link needs a moment to reach the Merkle tree (and
@@ -200,20 +232,17 @@ impl Online {
         let mut attempt = 0;
         loop {
             self.teams.invalidate(id);
-            match self.team(id).await {
+            let r = match self.team(id).await {
+                // A chain without our pending link (or older than our tail) is not settled yet.
+                Ok(t) => self.store.read(|d| send_barrier(d, &t)).map(|_| t),
+                Err(e) => Err(e),
+            };
+            match r {
                 Ok(t) => return Ok(t),
-                Err(Error::Merkle(_) | Error::Api { .. } | Error::PinMismatch(_))
-                    if attempt < 8 =>
-                {
+                Err(Error::Merkle(_) | Error::Api { .. } | Error::Team(_)) if attempt < 8 => {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                     self.merkle.expire();
-                }
-                Err(Error::PinMismatch(e)) => {
-                    return Err(Error::Team(format!(
-                        "the team change was posted, but the server does not show it yet; \
-                         this team stays unusable (no sending with its old keys) until it does ({e})"
-                    )));
                 }
                 Err(e) => return Err(e),
             }
@@ -285,8 +314,12 @@ impl Online {
         } else {
             t
         };
-        let posted = teamops::leave(&self.api, &self.merkle, &self.signer(&me), &t).await?;
-        self.posted(&t.id, &posted).await
+        let lock = self.team_lock(&t.id);
+        let _fence = lock.write().await;
+        teamops::leave(&self.api, &self.merkle, &self.signer(&me), &t, self).await?;
+        self.teams.invalidate(&t.id);
+        self.merkle.expire();
+        Ok(())
     }
 
     /// Create team `name`, its #general channel and the "created the team" message.
@@ -418,7 +451,12 @@ impl Online {
             merkle: &self.merkle,
         };
         let rpc = self.rpc().await?;
+        // The METADATA first message is boxed with the team key: same fence as sends.
+        let lock = self.team_lock(&t.id);
+        let fence = lock.read().await;
+        self.store.read(|d| send_barrier(d, t))?;
         let id = channels::new_team_conversation(&rpc, &self.api, t, &sender, &topic, self).await?;
+        drop(fence);
         self.refresh_conversation(&id).await?;
         if topic != channels::DEFAULT_TOPIC {
             // Go posts a join message into every new channel but #general.

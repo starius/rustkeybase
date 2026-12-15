@@ -604,23 +604,48 @@ fn pin_team(d: &mut VaultState, t: &Team) -> Result<bool> {
     Ok(changed)
 }
 
-/// Pin a team link we just posted as the team's chain tail. Until the server serves a chain
-/// holding it, every load of the team fails the tail check (see [`advance_tail`]), so nothing is
-/// sent with keys from before the change (e.g. a rotation that removed someone), also after a
-/// restart or a failed reload.
-fn pin_posted(d: &mut VaultState, team_id: &str, p: &crate::teamops::Posted) -> Result<bool> {
-    let key = format!("team:{team_id}");
-    if d.tails.get(&key).is_some_and(|c| c.seqno >= p.seqno) {
-        return Ok(false);
+/// Settle our pending team link (if any) against a fresh, Merkle-anchored load `t`: it is
+/// resolved once the chain reaches its seqno (applied if the link there is ours, otherwise it
+/// lost to another link). A shorter chain leaves it pending.
+fn reconcile_pending(d: &mut VaultState, t: &Team) -> bool {
+    let Some(p) = d.pending_links.get(&t.id) else {
+        return false;
+    };
+    if (t.links.len() as u64) < p.seqno {
+        return false;
     }
-    d.tails.insert(
-        key,
-        ChainTail {
-            seqno: p.seqno,
-            hash: hex::encode(p.link_id),
-        },
-    );
-    Ok(true)
+    d.pending_links.remove(&t.id);
+    true
+}
+
+/// May we send to team `t` with this (possibly cached) snapshot? Not while a link of ours is
+/// pending that the snapshot does not hold, nor with a snapshot older than the team's newest
+/// verified tail.
+fn send_barrier(d: &VaultState, t: &Team) -> Result<()> {
+    let holds = |seqno: u64, hash: &str| {
+        (seqno as usize)
+            .checked_sub(1)
+            .and_then(|i| t.links.get(i))
+            .is_some_and(|l| hex::encode(l) == hash)
+    };
+    if let Some(p) = d.pending_links.get(&t.id)
+        && !holds(p.seqno, &p.hash)
+    {
+        return Err(Error::Team(format!(
+            "a membership change of {} is not confirmed by the server yet; not sending with \
+             the team's older keys (try again shortly, or redo the change)",
+            t.name
+        )));
+    }
+    if let Some(tail) = d.tails.get(&format!("team:{}", t.id))
+        && !holds(tail.seqno, &tail.hash)
+    {
+        return Err(Error::Team(format!(
+            "{}: a newer version of the team was seen; reload before sending",
+            t.name
+        )));
+    }
+    Ok(())
 }
 
 use crate::user::LinkId;
@@ -654,6 +679,9 @@ struct Online {
     loaded: Mutex<HashMap<Vec<u8>, Loaded>>,
     /// Server badge counts per conversation.
     unread: Mutex<HashMap<Vec<u8>, u32>>,
+    /// Per team: sends hold it shared while boxing and posting, membership changes exclusively
+    /// while recording and posting their link (so no send straddles a key rotation).
+    team_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     events: broadcast::Sender<Event>,
     closed: watch::Sender<bool>,
 }
@@ -764,10 +792,21 @@ impl Online {
                         self.load_team(id).await?
                     }
                 };
-                self.store.update(|d| pin_team(d, &t)).await?;
+                self.store
+                    .update(|d| Ok(reconcile_pending(d, &t) | pin_team(d, &t)?))
+                    .await?;
                 Ok(Arc::new(t))
             })
             .await
+    }
+
+    fn team_lock(&self, id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.team_locks
+            .lock()
+            .unwrap()
+            .entry(id.to_string())
+            .or_default()
+            .clone()
     }
 
     fn team_changed(&self, ids: &[String]) {
@@ -1221,6 +1260,9 @@ impl Online {
             merkle: &self.merkle,
         };
         chat::resolve_mentions(&self.api, &cx, self, &mut draft).await;
+        let lock = self.team_lock(&u.team.id);
+        let _fence = lock.read().await;
+        self.store.read(|d| send_barrier(d, &u.team))?;
         let rpc = self.rpc().await?;
         // Prev pointers come from the newest page only (Go's window), even when `u` reaches
         // further back.
@@ -1813,6 +1855,7 @@ async fn open_session(
         users: Cache::new(),
         teams: Cache::new(),
         convs: Default::default(),
+        team_locks: Default::default(),
         index: Default::default(),
         loaded: Default::default(),
         unread: Default::default(),
@@ -2400,34 +2443,53 @@ mod tests {
     }
 
     #[test]
-    fn a_posted_link_blocks_older_chains() {
-        let chain: Vec<LinkId> = (1..=3u8).map(|i| [i; 32]).collect();
+    fn pending_links_block_sends_until_the_chain_shows_them() {
+        let mut t = Team::default();
+        t.id = "t".into();
+        t.links = vec![[1; 32], [2; 32]];
         let mut d = VaultState::default();
-        let k = "team:t".to_string();
-        assert!(advance_tail(&mut d.tails, k.clone(), &chain[..2]).unwrap());
-        let p = crate::teamops::Posted {
-            seqno: 3,
-            link_id: [3; 32],
-        };
-        assert!(pin_posted(&mut d, "t", &p).unwrap());
-        // The chain from before our change no longer loads; the one with it does.
-        assert!(advance_tail(&mut d.tails, k.clone(), &chain[..2]).is_err());
-        let mut other = chain.clone();
-        other[2] = [7; 32];
-        assert!(advance_tail(&mut d.tails, k.clone(), &other).is_err());
-        assert!(!advance_tail(&mut d.tails, k.clone(), &chain).unwrap());
-        // A pin never moves back.
-        assert!(
-            !pin_posted(
-                &mut d,
-                "t",
-                &crate::teamops::Posted {
-                    seqno: 2,
-                    link_id: [2; 32]
-                }
-            )
-            .unwrap()
+        assert!(send_barrier(&d, &t).is_ok());
+        d.pending_links.insert(
+            "t".into(),
+            crate::vault::PendingLink {
+                seqno: 3,
+                hash: hex::encode([3u8; 32]),
+                at: 0,
+            },
         );
+        // A chain without it: still pending, no sending.
+        assert!(!reconcile_pending(&mut d, &t));
+        assert!(send_barrier(&d, &t).is_err());
+        // A snapshot holding it may send.
+        let mut newer = Team::default();
+        newer.id = "t".into();
+        newer.links = vec![[1; 32], [2; 32], [3; 32]];
+        assert!(send_barrier(&d, &newer).is_ok());
+        assert!(reconcile_pending(&mut d, &newer));
+        pin_team(&mut d, &newer).unwrap_or_default();
+        // The old snapshot may not send once the newer tail is known.
+        d.tails.insert(
+            "team:t".into(),
+            ChainTail {
+                seqno: 3,
+                hash: hex::encode([3u8; 32]),
+            },
+        );
+        assert!(send_barrier(&d, &t).is_err());
+        assert!(send_barrier(&d, &newer).is_ok());
+        // Another link took the seqno: resolved (our link did not apply), no block.
+        d.tails.clear();
+        d.pending_links.insert(
+            "t".into(),
+            crate::vault::PendingLink {
+                seqno: 3,
+                hash: hex::encode([9u8; 32]),
+                at: 0,
+            },
+        );
+        assert!(send_barrier(&d, &newer).is_err());
+        assert!(reconcile_pending(&mut d, &newer));
+        assert!(send_barrier(&d, &newer).is_ok());
     }
 
     #[test]

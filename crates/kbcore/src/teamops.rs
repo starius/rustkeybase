@@ -734,6 +734,28 @@ pub trait Loader: UserSource {
     fn fresh_uid(&self, uid: &str) -> impl Future<Output = Result<User>> + Send;
     /// A fresh load of `username`.
     fn fresh_name(&self, username: &str) -> impl Future<Output = Result<User>> + Send;
+    /// Durably record link `p` of team `team_id` as pending, right before it is posted.
+    fn pending(&self, team_id: &str, p: &Posted) -> impl Future<Output = Result<()>> + Send;
+    /// The server definitively rejected pending link `p`: forget it.
+    fn rejected(&self, team_id: &str, p: &Posted) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Post a built link, recording it as pending first. A definitive rejection by the server
+/// clears it; anything else (transport failure, cancellation, success) leaves it to be
+/// reconciled against the next Merkle-anchored load of the team.
+async fn post_link(api: &Api, loader: &impl Loader, team_id: &str, built: Built) -> Result<Posted> {
+    loader.pending(team_id, &built.link).await?;
+    match api
+        .post_json("sig/multi", &built.payload, Auth::Required, &[SC_OK])
+        .await
+    {
+        Ok(_) => Ok(built.link),
+        Err(Error::Api { endpoint, status }) if status.code > 0 => {
+            loader.rejected(team_id, &built.link).await?;
+            Err(Error::Api { endpoint, status })
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// A granted downgrade lease (`downgrade/team`): its id and the Merkle seqno links must reach.
@@ -849,9 +871,7 @@ pub async fn change(
             lease: lease.as_ref().map(|(id, _)| id.as_str()),
         };
         let built = build_change(s, t, &root, now(), c, &p)?;
-        api.post_json("sig/multi", &built.payload, Auth::Required, &[SC_OK])
-            .await?;
-        Ok(built.link)
+        post_link(api, loader, &t.id, built).await
     }
     .await;
     if let Some((id, _)) = &lease {
@@ -861,7 +881,13 @@ pub async fn change(
 }
 
 /// Post a `team.leave` for us (after the caller demoted us to writer if we were an admin).
-pub async fn leave(api: &Api, merkle: &Merkle, s: &Signer<'_>, t: &Team) -> Result<Posted> {
+pub async fn leave(
+    api: &Api,
+    merkle: &Merkle,
+    s: &Signer<'_>,
+    t: &Team,
+    loader: &impl Loader,
+) -> Result<Posted> {
     let my_uv = format!("{}%{}", s.me.uid, s.me.subchain_start);
     if t.role(&my_uv) == Role::None {
         return Err(team_err(format!("you are not a member of {}", t.name)));
@@ -871,9 +897,7 @@ pub async fn leave(api: &Api, merkle: &Merkle, s: &Signer<'_>, t: &Team) -> Resu
     }
     let root = merkle.root(api, ADMIN_FRESHNESS).await?;
     let built = build_leave(s, t, &root, now())?;
-    api.post_json("sig/multi", &built.payload, Auth::Required, &[SC_OK])
-        .await?;
-    Ok(built.link)
+    post_link(api, loader, &t.id, built).await
 }
 
 /// The team's description (`team/get showcase_only`; server data, not on the chain).

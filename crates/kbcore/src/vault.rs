@@ -49,6 +49,17 @@ pub struct ChainTail {
     pub hash: String,
 }
 
+/// A team link we are about to post (or posted without a definitive answer): until a
+/// Merkle-anchored load of the team shows what became of it, nothing is sent to the team.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingLink {
+    pub seqno: u64,
+    /// Hex link id.
+    pub hash: String,
+    /// Unix seconds when it was recorded.
+    pub at: i64,
+}
+
 /// Everything rustkeybase keeps on disk. Chat messages are never stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -68,6 +79,8 @@ pub struct VaultState {
     pub team_pins: BTreeMap<String, String>,
     /// Chain id (`user:<uid>`, `team:<id>`, `hidden:<id>`) -> highest verified tail.
     pub tails: BTreeMap<String, ChainTail>,
+    /// Team id -> our team link whose outcome is not known yet (see [`PendingLink`]).
+    pub pending_links: BTreeMap<String, PendingLink>,
     /// Free-form last-seen hints (e.g. selected conversation).
     pub hints: BTreeMap<String, String>,
     /// What desktop notifications may reveal (they leave the vault boundary).
