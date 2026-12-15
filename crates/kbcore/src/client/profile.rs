@@ -306,6 +306,10 @@ impl Online {
         }
         self.reload_me().await?;
         match devices::settled(&self.me().user, &p) {
+            // We revoked ourselves: never cleared in this session (it is closing).
+            devices::Settled::Applied if p.device_id == self.device_id => Err(Error::Device(
+                "this device has been revoked; log out".into(),
+            )),
             devices::Settled::Applied | devices::Settled::NotApplied => {
                 self.settle_revoke(&p).await
             }
@@ -380,11 +384,16 @@ impl Online {
             ek.as_ref(),
         )
         .await;
-        r?;
-        // Our new self (and per-user keys) first, then the barrier goes.
-        if !this_device {
-            self.reload_me().await?;
+        let u = r?;
+        // The verified self with our link is pinned (tail, eldest) so it cannot roll back.
+        self.store.update(|d| pin_user(d, &u)).await?;
+        if this_device {
+            // This session is revoked: the barrier stays until it closes (logout deletes the
+            // vault); nothing is published from it meanwhile.
+            return Ok(());
         }
+        // Our new self (and per-user keys) next, then the barrier goes.
+        self.reload_me().await?;
         self.settle_revoke(&record).await
     }
 }
