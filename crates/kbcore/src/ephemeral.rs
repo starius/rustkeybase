@@ -544,23 +544,43 @@ impl<H: EkHost> Ek<'_, H> {
         }
     }
 
+    /// Post the device EK of `generation`: a key already kept for that generation (e.g. one
+    /// whose publication was ambiguous) is posted again with its own seed and statement, never
+    /// replaced; otherwise `seed` is saved (unpublished) and posted.
     async fn post_device_ek(&self, generation: u64, seed: &[u8; 32], root: &Root) -> Result<()> {
-        let meta = EkMeta::new(Kind::Device, seed, generation, root);
-        let sig = sign_statement(Kind::Device, &meta, &self.keys.sig);
-        let stored = StoredDeviceEk {
-            seed: SecretString::new(hex::encode(seed)),
-            meta: EkMeta {
-                device_ctime: now_ms(),
-                ..meta
-            },
-            unpublished: true,
+        let kept = self.host.ek_vault().device.get(&generation).cloned();
+        let sig = match &kept {
+            Some(d) => {
+                if !d.unpublished {
+                    return Ok(());
+                }
+                // Signed as first made (the statement carries no local creation time).
+                let meta = EkMeta {
+                    device_ctime: 0,
+                    ..d.meta.clone()
+                };
+                sign_statement(Kind::Device, &meta, &self.keys.sig)
+            }
+            None => {
+                let meta = EkMeta::new(Kind::Device, seed, generation, root);
+                let sig = sign_statement(Kind::Device, &meta, &self.keys.sig);
+                let stored = StoredDeviceEk {
+                    seed: SecretString::new(hex::encode(seed)),
+                    meta: EkMeta {
+                        device_ctime: now_ms(),
+                        ..meta
+                    },
+                    unpublished: true,
+                };
+                self.host
+                    .ek_update(move |v| {
+                        v.device.insert(generation, stored);
+                        true
+                    })
+                    .await?;
+                sig
+            }
         };
-        self.host
-            .ek_update(move |v| {
-                v.device.insert(generation, stored);
-                true
-            })
-            .await?;
         let posted = self
             .post(
                 "user/device_ek",

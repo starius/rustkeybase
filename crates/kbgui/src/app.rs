@@ -310,6 +310,9 @@ pub struct App {
     /// failed), kept apart from threads (which a resync may drop): past it, the edit's text
     /// goes.
     edit_deadlines: HashMap<(ConvId, MsgId), i64>,
+    /// Messages seen exploded (by time or early by a delete), kept apart from threads (which a
+    /// resync may drop): late results for them are dropped.
+    exploded: std::collections::HashSet<(ConvId, MsgId)>,
     /// Emoji picker for a message, and its search text.
     pub picker: Option<(ConvId, MsgId)>,
     pub picker_query: String,
@@ -477,6 +480,7 @@ impl App {
             stash: HashMap::new(),
             failed_edit: HashMap::new(),
             edit_deadlines: HashMap::new(),
+            exploded: std::collections::HashSet::new(),
             picker: None,
             picker_query: String::new(),
             confirm_delete: None,
@@ -572,7 +576,8 @@ impl App {
 
     /// Whether message `id` of `conv` is shown as exploded.
     fn is_exploded(&self, conv: &ConvId, id: MsgId) -> bool {
-        self.threads.get(conv).is_some_and(|t| {
+        self.exploded.contains(&(conv.clone(), id))
+            || self.threads.get(conv).is_some_and(|t| {
             [t.msgs.data.as_ref(), Some(&t.msgs.pending)]
                 .into_iter()
                 .flatten()
@@ -586,6 +591,7 @@ impl App {
     /// to it being composed, and its decoded preview.
     fn purge_exploded(&mut self, conv: &ConvId, id: MsgId) {
         self.edit_deadlines.remove(&(conv.clone(), id));
+        self.exploded.insert((conv.clone(), id));
         match self.compose.get(conv) {
             Some(Compose::Edit(t)) if *t == id => {
                 if let Some(q) = self.failed_edit.get_mut(conv) {
@@ -1515,6 +1521,7 @@ impl App {
         self.stash.clear();
         self.failed_edit.clear();
         self.edit_deadlines.clear();
+        self.exploded.clear();
         self.picker = None;
         self.confirm_delete = None;
         self.new_chat = None;
