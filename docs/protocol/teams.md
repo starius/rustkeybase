@@ -723,8 +723,9 @@ against the official CLI (team show/list-members, chat read, `audit box --attemp
     user redoes the change or dismisses it (`team-dismiss`, or Dismiss in the team panel).
     The pending entry keeps the exact `sig/multi` body; the next change (or redo) first re-sends
     it if the chain still ends just before its seqno (same signed link, applied at most once;
-    a rejection, per `ApiStatus::is_rejection`, forgets it; HTTP 5xx and transport errors keep
-    it). Dismiss also works for a pending link a fresh anchored load proves is not on the chain.
+    whatever the answer, only the chain resolves it). A rejection of the *original* post (per
+    `ApiStatus::is_rejection`) forgets it; HTTP 5xx and transport errors keep it. Dismiss works
+    only for a change the chain proves failed (another link at its seqno).
     Otherwise a new change is refused while an earlier one is unresolved; the team's write lock is taken
     before the team is loaded and checked.
 - **leave (type 37)**: section `{id, ratchets?}`, payload `permanent: false`. An admin/owner first

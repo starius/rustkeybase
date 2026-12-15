@@ -126,6 +126,29 @@ impl teamops::Loader for Online {
     }
 }
 
+/// What to do about our pending team link before a new change, given the length of a fresh,
+/// Merkle-anchored chain (which already reconciled it).
+#[derive(Debug, PartialEq, Eq)]
+enum PendingAction {
+    /// None, or proven failed (the user may redo the change).
+    Proceed,
+    /// Unresolved and the chain ends just before it: re-send this exact post.
+    Resend(String),
+    /// Unresolved otherwise: wait for the chain.
+    Wait,
+}
+
+fn pending_action(p: Option<&crate::vault::PendingLink>, chain_len: u64) -> PendingAction {
+    match p {
+        None => PendingAction::Proceed,
+        Some(p) if p.failed => PendingAction::Proceed,
+        Some(p) if chain_len + 1 == p.seqno && !p.payload.is_empty() => {
+            PendingAction::Resend(p.payload.clone())
+        }
+        Some(_) => PendingAction::Wait,
+    }
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -289,16 +312,13 @@ impl Online {
 
     /// Settle an earlier change of ours that is still unresolved before starting another (call
     /// with the team's write lock held and `t` freshly loaded, which reconciled it): if its link
-    /// is not on the chain and the chain has not moved past it, re-send the recorded post (the
-    /// same signed link, so it is applied at most once). A rejection means it was never
-    /// applied; it is forgotten. Returns the team to work on.
+    /// is not on the chain and the chain ends just before it, re-send the recorded post (the
+    /// same signed link, so it is applied at most once) and reconcile. Only proof from the
+    /// chain resolves it: our exact link at its seqno (applied) or another link there (failed);
+    /// a re-send that fails or is refused only means "reconcile later". Returns the team to
+    /// work on.
     async fn settle_pending(&self, t: Arc<Team>) -> Result<Arc<Team>> {
-        let Some(p) = self.store.read(|d| d.pending_links.get(&t.id).cloned()) else {
-            return Ok(t);
-        };
-        if p.failed {
-            return Ok(t);
-        }
+        let pending = self.store.read(|d| d.pending_links.get(&t.id).cloned());
         let unconfirmed = |e: &dyn std::fmt::Display| {
             Error::Team(format!(
                 "an earlier change to {} is not confirmed by the server yet ({e}); try again \
@@ -306,32 +326,24 @@ impl Online {
                 t.name
             ))
         };
-        if t.links.len() as u64 + 1 != p.seqno || p.payload.is_empty() {
-            return Err(unconfirmed(&"waiting for the server"));
-        }
-        let payload: Json = serde_json::from_str(&p.payload)?;
-        match teamops::repost(&self.api, &payload).await {
-            Ok(()) => {
-                self.teams.invalidate(&t.id);
-                self.merkle.expire();
-                let t = self.load_created_team(&t.id).await?;
+        let payload = match pending_action(pending.as_ref(), t.links.len() as u64) {
+            PendingAction::Proceed => return Ok(t),
+            PendingAction::Wait => return Err(unconfirmed(&"waiting for the server")),
+            PendingAction::Resend(payload) => payload,
+        };
+        let payload: Json = serde_json::from_str(&payload)?;
+        let sent = teamops::repost(&self.api, &payload).await;
+        // Whatever the answer, only the chain tells what became of the link.
+        self.teams.invalidate(&t.id);
+        self.merkle.expire();
+        let fresh = self.load_created_team(&t.id).await;
+        match (fresh, sent) {
+            (Ok(t), _) => {
                 self.store.update(|d| pin_team(d, &t)).await?;
                 Ok(t)
             }
-            Err(e) if crate::provision::is_rejection(&e) => {
-                let (id, hash) = (t.id.clone(), p.hash.clone());
-                self.store
-                    .update(move |d| {
-                        let ours = d.pending_links.get(&id).is_some_and(|x| x.hash == hash);
-                        if ours {
-                            d.pending_links.remove(&id);
-                        }
-                        Ok(ours)
-                    })
-                    .await?;
-                Ok(t)
-            }
-            Err(e) => Err(unconfirmed(&e)),
+            (Err(e), Ok(())) => Err(e),
+            (Err(_), Err(e)) => Err(unconfirmed(&e)),
         }
     }
 
@@ -341,19 +353,16 @@ impl Online {
         Ok(self.team_lock(&root_team_id(&name, false)))
     }
 
-    /// Forget a change of ours that did not apply, or that a fresh, Merkle-anchored load
-    /// proves is not on the chain, so the team can be used again.
+    /// Forget a change of ours that the chain proves did not apply (another link holds its
+    /// seqno), so the team can be used again. An unresolved change cannot be dismissed.
     async fn dismiss_failed_change(&self, name: &str) -> Result<()> {
         let lock = self.named_team_lock(name)?;
         let _fence = lock.write().await;
         let t = self.named_team(name, true).await?;
-        let (id, len) = (t.id.clone(), t.links.len() as u64);
+        let id = t.id.clone();
         self.store
             .update(move |d| {
-                let gone = d
-                    .pending_links
-                    .get(&id)
-                    .is_some_and(|p| p.failed || len < p.seqno);
+                let gone = d.pending_links.get(&id).is_some_and(|p| p.failed);
                 if gone {
                     d.pending_links.remove(&id);
                 }
@@ -815,5 +824,65 @@ impl Client {
             o.set_headline(&id, text).await
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::PendingLink;
+
+    fn pending(seqno: u64, failed: bool, payload: &str) -> PendingLink {
+        PendingLink {
+            seqno,
+            hash: hex::encode([seqno as u8; 32]),
+            at: 0,
+            failed,
+            payload: payload.into(),
+        }
+    }
+
+    #[test]
+    fn resend_only_the_recorded_post_and_only_from_the_seqno_before_it() {
+        assert_eq!(pending_action(None, 4), PendingAction::Proceed);
+        assert_eq!(
+            pending_action(Some(&pending(5, true, "{}")), 4),
+            PendingAction::Proceed
+        );
+        // Unresolved, chain ends just before it: the exact recorded body is re-sent.
+        assert_eq!(
+            pending_action(Some(&pending(5, false, r#"{"sigs":[1]}"#)), 4),
+            PendingAction::Resend(r#"{"sigs":[1]}"#.into())
+        );
+        // Nothing recorded to re-send, or the chain is not where the link fits: wait.
+        assert_eq!(
+            pending_action(Some(&pending(5, false, "")), 4),
+            PendingAction::Wait
+        );
+        assert_eq!(
+            pending_action(Some(&pending(5, false, "{}")), 2),
+            PendingAction::Wait
+        );
+    }
+
+    #[test]
+    fn a_refused_resend_or_short_chain_never_clears_the_barrier() {
+        let mut d = VaultState::default();
+        d.pending_links.insert("t".into(), pending(3, false, "{}"));
+        let mut t = Team::default();
+        t.id = "t".into();
+        t.links = vec![[1; 32], [2; 32]];
+        // After a refused re-send, the chain still ends before the link: nothing resolves.
+        assert!(!reconcile_pending(&mut d, &t));
+        assert!(d.pending_links.contains_key("t"));
+        assert!(send_barrier(&d, &t).is_err());
+        assert_eq!(
+            pending_action(d.pending_links.get("t"), 2),
+            PendingAction::Resend("{}".into())
+        );
+        // Proof by our exact link resolves it.
+        t.links.push([3; 32]);
+        assert!(reconcile_pending(&mut d, &t));
+        assert!(send_barrier(&d, &t).is_ok());
     }
 }
