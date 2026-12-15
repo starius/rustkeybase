@@ -864,18 +864,21 @@ impl App {
                 ReadMarker::Read(_) => 0,
             };
             let Some(c) = self.conv_mut(&id) else { continue };
+            // Only where the summary's read marker shows it predates the update: unread
+            // messages beyond the marker (newer ones) stay unread.
             match op {
-                ReadMarker::Read(upto) => {
+                ReadMarker::Read(upto) if c.read_upto < upto => {
                     (c.unread, c.unread_count) = (false, 0);
                     c.read_upto = c.read_upto.max(upto);
                 }
-                ReadMarker::Unread(from) => {
+                ReadMarker::Unread(from) if c.read_upto != from.saturating_sub(1) => {
                     c.unread = true;
                     c.read_upto = from.saturating_sub(1);
                     if c.unread_count == 0 {
                         c.unread_count = count;
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -1936,6 +1939,10 @@ impl App {
                 }
             }
             Event::ConvUpdated(s) => {
+                // Fetched after the server's change: a done update is in it.
+                if self.read_ops.get(&s.id).is_some_and(|q| !q.busy && q.next.is_none()) {
+                    self.read_ops.remove(&s.id);
+                }
                 self.apply_summary(s);
                 self.reapply_read_intents();
             }
@@ -2319,6 +2326,28 @@ mod tests {
         (stale.unread, stale.unread_count) = (true, 3);
         let _ = a.on_data(Data::Inbox(req, Ok(vec![stale, summary(&other)])));
         assert!(!a.conv(&id).unwrap().unread);
+    }
+
+    #[test]
+    fn a_done_read_keeps_newer_unread_messages_unread() {
+        let (mut a, id, other) = opened();
+        a.conv_mut(&id).unwrap().unread = true;
+        let _ = a.update(Msg::WindowFocus(true));
+        let _ = a.on_data(Data::ReadMarker(id.clone(), ReadMarker::Read(5), Ok(())));
+        let _ = a.update(Msg::Select(other.clone()));
+        // #6 arrived after the read: the server's update shows it unread.
+        let mut s = summary(&id);
+        (s.unread, s.unread_count, s.read_upto) = (true, 1, 5);
+        let _ = a.on_event(Event::ConvUpdated(s.clone()));
+        let c = a.conv(&id).unwrap();
+        assert!(c.unread && c.unread_count == 1);
+        assert!(!a.read_ops.contains_key(&id));
+        // Also in a snapshot past the read marker while the read is still settling.
+        a.read_ops.insert(id.clone(), ReadOps { settled: Some((ReadMarker::Read(5), u64::MAX)), ..Default::default() });
+        let _ = a.load_inbox();
+        let req = a.inbox.in_flight.unwrap();
+        let _ = a.on_data(Data::Inbox(req, Ok(vec![s, summary(&other)])));
+        assert!(a.conv(&id).unwrap().unread);
     }
 
     fn hit(u: &str) -> UserHit {
