@@ -1827,6 +1827,13 @@ impl Draft {
         }
     }
 
+    /// The text `@` mentions are parsed from (Go's `handleMentions`): a text or edit body, or an
+    /// attachment's `GetTitle()` (its caption, else its filename's base name). `None` for types
+    /// without mentions.
+    pub fn mention_text(&self) -> Option<String> {
+        matches!(self.typ, MT_TEXT | MT_EDIT | MT_ATTACHMENT).then(|| self.searchable_text())
+    }
+
     /// Add the resolved user mentions `(text as typed, uid)` and the channel mention, as Go's
     /// `handleMentions`: into the text/edit body's `userMentions` (with `teamMentions` empty) and
     /// `postRemote`'s `atMentions`/`channelMention`.
@@ -2221,8 +2228,8 @@ pub async fn resolve_mentions(
     src: &impl UserSource,
     draft: &mut Draft,
 ) {
-    let Some(text) = draft.text_of() else { return };
-    let (names, channel) = parse_mentions(text);
+    let Some(text) = draft.mention_text() else { return };
+    let (names, channel) = parse_mentions(&text);
     let mut users = Vec::new();
     for name in names {
         let lower = name.to_lowercase();
@@ -2842,6 +2849,11 @@ mod tests {
         };
         assert_eq!(att("", "tmp/weather.png").searchable_text(), "weather.png");
         assert_eq!(att("forecast", "tmp/weather.png").searchable_text(), "forecast");
+        // Mentions of an uncaptioned attachment come from its filename, as Go's GetTitle().
+        let m = att("", "tmp/ask @botty now.png").mention_text().unwrap();
+        assert_eq!(parse_mentions(&m).0, ["botty"]);
+        assert_eq!(parse_mentions(&att("hi @carol", "@botty.png").mention_text().unwrap()).0, ["carol"]);
+        assert_eq!(Draft::edit(3, "@y z").mention_text().as_deref(), Some("@y z"));
     }
 
     #[test]
