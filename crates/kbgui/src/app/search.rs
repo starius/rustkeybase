@@ -256,6 +256,10 @@ impl App {
 
 /// The search's matching on GUI messages (a text, or an attachment's caption or filename).
 fn matches(q: &Query, m: &ChatMessage) -> bool {
+    // Exploding messages are never results (their text must not outlive them in the list).
+    if m.explode.is_some() {
+        return false;
+    }
     let text = match &m.body {
         Body::Text(t) => t.as_str(),
         Body::Attachment(a) if a.title.is_empty() => a.filename.as_str(),

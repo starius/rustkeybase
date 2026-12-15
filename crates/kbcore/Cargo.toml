@@ -35,6 +35,8 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 webpki-roots = "1.0.12"
 md-5 = "0.10"
 url = "2.5"
+regex = "1"
+regex-syntax = "0.8"
 
 
 [[bin]]

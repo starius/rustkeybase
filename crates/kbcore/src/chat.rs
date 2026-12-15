@@ -1813,6 +1813,20 @@ impl Draft {
         field(inner, "body").and_then(Value::as_str)
     }
 
+    /// What bot triggers and commands are matched against (Go's `SearchableText`): a text or
+    /// edit body, or an attachment's caption, else the base name of its filename.
+    pub fn searchable_text(&self) -> String {
+        if self.typ != MT_ATTACHMENT {
+            return self.text_of().unwrap_or_default().to_string();
+        }
+        let object = field(&self.body, "attachment").and_then(|a| field(a, "object"));
+        let get = |k| object.and_then(|o| field(o, k)).and_then(Value::as_str).unwrap_or("");
+        match get("title") {
+            "" => go_base(get("filename")),
+            title => title.to_string(),
+        }
+    }
+
     /// Add the resolved user mentions `(text as typed, uid)` and the channel mention, as Go's
     /// `handleMentions`: into the text/edit body's `userMentions` (with `teamMentions` empty) and
     /// `postRemote`'s `atMentions`/`channelMention`.
@@ -2565,6 +2579,19 @@ pub fn attachment_text(title: &str, filename: &str) -> String {
     format!("[attachment: {name}]")
 }
 
+/// Go's `filepath.Base` (Unix): the last element after trailing slashes, `.` for an empty path,
+/// `/` for only slashes.
+fn go_base(path: &str) -> String {
+    if path.is_empty() {
+        return ".".into();
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".into();
+    }
+    trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
+}
+
 /// Apply supersedes by the ids in the *signed* bodies. Edits must come from the author; deletes
 /// from the author or (in named teams) an admin. Messages are returned oldest first.
 pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) -> Vec<Shown> {
@@ -2788,6 +2815,33 @@ mod tests {
             ("diff", Value::from(true)),
         ]);
         assert_eq!(unread_update(&u), Some((vec![1], -2, true)));
+    }
+
+    #[test]
+    fn searchable_text_like_go() {
+        use super::*;
+        assert_eq!(go_base("dir/sub/photo.png"), "photo.png");
+        assert_eq!(go_base("photo.png"), "photo.png");
+        assert_eq!(go_base("a/b/"), "b");
+        assert_eq!(go_base(""), ".");
+        assert_eq!(go_base("//"), "/");
+        let att = |title: &str, filename: &str| Draft {
+            typ: MT_ATTACHMENT,
+            body: msgpack::map([(
+                "attachment",
+                msgpack::map([(
+                    "object",
+                    msgpack::map([("title", title.into()), ("filename", filename.into())]),
+                )]),
+            )]),
+            supersedes: 0,
+            deletes: vec![],
+            mentions: vec![],
+            channel: CHANNEL_MENTION_NONE,
+            bot_uid: None,
+        };
+        assert_eq!(att("", "tmp/weather.png").searchable_text(), "weather.png");
+        assert_eq!(att("forecast", "tmp/weather.png").searchable_text(), "forecast");
     }
 
     #[test]

@@ -19,7 +19,6 @@ use crate::msgpack::{self, Value};
 use crate::rpc::{CALL_TIMEOUT, Rpc};
 use crate::team::{BotSettings, Team};
 use crate::user::PukPublic;
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
 /// `chat1.ClientBotInfoHashVers`.
@@ -309,288 +308,131 @@ pub async fn post_teambot_key(api: &Api, team_id: &str, sig: &str, boxed: &str) 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Trigger matching: Go `regexp` syntax with `(?i)`, a common subset (literals, `.`, classes,
-// `\d\w\s\b` and their negations, `^ $`, groups, `|`, `* + ? {n,m}`). A trigger we cannot parse
-// never matches: the bot is then not keyed for the message (it does not see it).
+// Trigger matching: Go compiles `(?i)` + the trigger with `regexp` (RE2 syntax, linear time).
+// The `regex` crate is the same family (RE2 syntax, guaranteed linear time); compiled with
+// bounded program sizes. A trigger that does not compile never matches: the bot is then not
+// keyed for the message (it does not see it), as Go skips it.
 
-#[derive(Debug)]
-enum Node {
-    Char(char),
-    Any,
-    /// Ranges, negated.
-    Class(Vec<(char, char)>, bool),
-    Start,
-    End,
-    WordBoundary(bool),
-    Group(Vec<Vec<Node>>),
-    Repeat(Box<Node>, usize, usize),
-}
+/// Compiled-program and DFA cache limits for one trigger (the signed team chain is
+/// admin-controlled, but a hostile pattern must not exhaust memory).
+const TRIGGER_SIZE_LIMIT: usize = 1 << 20;
+const TRIGGER_DFA_LIMIT: usize = 1 << 20;
+/// Longest trigger compiled.
+const TRIGGER_MAX_LEN: usize = 4096;
 
-const STEP_BUDGET: usize = 200_000;
-
-/// Whether case-insensitive Go regexp `pattern` matches somewhere in `text`.
+/// Whether trigger `pattern` matches somewhere in `text`, case-insensitively as Go's
+/// `regexp.Compile("(?i)" + trigger)`.
 pub fn trigger_matches(pattern: &str, text: &str) -> bool {
-    let Some(re) = Parser::parse(&pattern.to_lowercase()) else {
-        return false;
-    };
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    let steps = Cell::new(0);
-    (0..=t.len()).any(|i| match_alt(&re, &t, i, &steps, &mut |_| true))
-}
-
-struct Parser<'a> {
-    c: std::iter::Peekable<std::str::Chars<'a>>,
-}
-
-impl Parser<'_> {
-    fn parse(p: &str) -> Option<Vec<Vec<Node>>> {
-        let mut ps = Parser {
-            c: p.chars().peekable(),
-        };
-        let alt = ps.alt()?;
-        ps.c.next().is_none().then_some(alt)
-    }
-
-    fn alt(&mut self) -> Option<Vec<Vec<Node>>> {
-        let mut alts = vec![self.seq()?];
-        while self.c.peek() == Some(&'|') {
-            self.c.next();
-            alts.push(self.seq()?);
-        }
-        Some(alts)
-    }
-
-    fn seq(&mut self) -> Option<Vec<Node>> {
-        let mut seq = Vec::new();
-        while let Some(&c) = self.c.peek() {
-            if c == '|' || c == ')' {
-                break;
-            }
-            let atom = self.atom()?;
-            seq.push(self.quantified(atom)?);
-        }
-        Some(seq)
-    }
-
-    fn quantified(&mut self, atom: Node) -> Option<Node> {
-        let (min, max) = match self.c.peek() {
-            Some('*') => (0, usize::MAX),
-            Some('+') => (1, usize::MAX),
-            Some('?') => (0, 1),
-            Some('{') => {
-                self.c.next();
-                let mut spec = String::new();
-                loop {
-                    match self.c.next()? {
-                        '}' => break,
-                        ch => spec.push(ch),
-                    }
-                }
-                let (a, b) = match spec.split_once(',') {
-                    None => (spec.parse().ok()?, spec.parse().ok()?),
-                    Some((a, "")) => (a.parse().ok()?, usize::MAX),
-                    Some((a, b)) => (a.parse().ok()?, b.parse().ok()?),
-                };
-                if a > b || a > 1000 {
-                    return None;
-                }
-                if self.c.peek() == Some(&'?') {
-                    self.c.next();
-                }
-                return Some(Node::Repeat(Box::new(atom), a, b));
-            }
-            _ => return Some(atom),
-        };
-        self.c.next();
-        // Laziness does not change whether there is a match.
-        if self.c.peek() == Some(&'?') {
-            self.c.next();
-        }
-        if matches!(atom, Node::Start | Node::End | Node::WordBoundary(_)) {
-            return None;
-        }
-        Some(Node::Repeat(Box::new(atom), min, max))
-    }
-
-    fn atom(&mut self) -> Option<Node> {
-        Some(match self.c.next()? {
-            '.' => Node::Any,
-            '^' => Node::Start,
-            '$' => Node::End,
-            '(' => {
-                if self.c.peek() == Some(&'?') {
-                    // Only non-capturing groups `(?:...)`.
-                    self.c.next();
-                    if self.c.next()? != ':' {
-                        return None;
-                    }
-                }
-                let alt = self.alt()?;
-                if self.c.next()? != ')' {
-                    return None;
-                }
-                Node::Group(alt)
-            }
-            '[' => self.class()?,
-            '\\' => self.escape(false)?,
-            '*' | '+' | '?' | '{' | ')' => return None,
-            c => Node::Char(c),
-        })
-    }
-
-    /// After `\`: a class (`\d`...), an assertion (`\b`, outside classes) or a literal.
-    fn escape(&mut self, in_class: bool) -> Option<Node> {
-        let digit = vec![('0', '9')];
-        let word = vec![('0', '9'), ('a', 'z'), ('A', 'Z'), ('_', '_')];
-        let space = vec![(' ', ' '), ('\t', '\r')];
-        Some(match self.c.next()? {
-            'd' => Node::Class(digit, false),
-            'D' => Node::Class(digit, true),
-            'w' => Node::Class(word, false),
-            'W' => Node::Class(word, true),
-            's' => Node::Class(space, false),
-            'S' => Node::Class(space, true),
-            'b' if !in_class => Node::WordBoundary(true),
-            'B' if !in_class => Node::WordBoundary(false),
-            'n' => Node::Char('\n'),
-            't' => Node::Char('\t'),
-            c if c.is_ascii_punctuation() || c == ' ' => Node::Char(c),
-            _ => return None,
-        })
-    }
-
-    fn class(&mut self) -> Option<Node> {
-        let mut negated = false;
-        if self.c.peek() == Some(&'^') {
-            self.c.next();
-            negated = true;
-        }
-        let mut ranges = Vec::new();
-        let mut first = true;
-        loop {
-            let c = self.c.next()?;
-            if c == ']' && !first {
-                break;
-            }
-            first = false;
-            let lo = if c == '\\' {
-                match self.escape(true)? {
-                    Node::Char(ch) => ch,
-                    Node::Class(r, false) => {
-                        ranges.extend(r);
-                        continue;
-                    }
-                    _ => return None,
-                }
-            } else if c == '[' && self.c.peek() == Some(&':') {
-                return None; // POSIX classes
-            } else {
-                c
-            };
-            let mut it = self.c.clone();
-            if it.next() == Some('-') && it.peek().is_some_and(|&n| n != ']') {
-                self.c.next();
-                let hi = match self.c.next()? {
-                    '\\' => match self.escape(true)? {
-                        Node::Char(ch) => ch,
-                        _ => return None,
-                    },
-                    ch => ch,
-                };
-                if hi < lo {
-                    return None;
-                }
-                ranges.push((lo, hi));
-            } else {
-                ranges.push((lo, lo));
-            }
-        }
-        Some(Node::Class(ranges, negated))
-    }
-}
-
-fn is_word(c: Option<&char>) -> bool {
-    c.is_some_and(|c| c.is_alphanumeric() || *c == '_')
-}
-
-fn match_alt(
-    alts: &[Vec<Node>],
-    t: &[char],
-    i: usize,
-    steps: &Cell<usize>,
-    k: &mut dyn FnMut(usize) -> bool,
-) -> bool {
-    alts.iter().any(|seq| match_seq(seq, t, i, steps, k))
-}
-
-fn match_seq(
-    seq: &[Node],
-    t: &[char],
-    i: usize,
-    steps: &Cell<usize>,
-    k: &mut dyn FnMut(usize) -> bool,
-) -> bool {
-    steps.set(steps.get() + 1);
-    if steps.get() > STEP_BUDGET {
+    if pattern.len() > TRIGGER_MAX_LEN {
         return false;
     }
-    let Some((node, rest)) = seq.split_first() else {
-        return k(i);
+    let Some(translated) = go_regexp(pattern) else {
+        return false;
     };
-    match node {
-        Node::Repeat(inner, min, max) => repeat(inner, *min, *max, 0, rest, t, i, steps, k),
-        _ => match_node(node, t, i, steps, &mut |j| match_seq(rest, t, j, steps, k)),
-    }
+    regex::RegexBuilder::new(&format!("(?i){translated}"))
+        .size_limit(TRIGGER_SIZE_LIMIT)
+        .dfa_size_limit(TRIGGER_DFA_LIMIT)
+        .nest_limit(64)
+        .build()
+        .is_ok_and(|re| re.is_match(text))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn repeat(
-    inner: &Node,
-    min: usize,
-    max: usize,
-    count: usize,
-    rest: &[Node],
-    t: &[char],
-    i: usize,
-    steps: &Cell<usize>,
-    k: &mut dyn FnMut(usize) -> bool,
-) -> bool {
-    // Greedy: one more (only if it consumes something), then the rest.
-    if count < max
-        && match_node(inner, t, i, steps, &mut |j| {
-            j > i && repeat(inner, min, max, count + 1, rest, t, j, steps, k)
+/// `pattern` in `regex` crate syntax with Go `regexp` semantics, or `None` if Go would reject it
+/// (or it uses syntax only the `regex` crate has). Go's `\d \w \s \b` are ASCII-only where
+/// the crate's are Unicode: each Perl class becomes the explicit ASCII class Go uses (a nested
+/// class inside brackets), and `\b \B` the ASCII word boundary. Nothing else is rewritten.
+fn go_regexp(pattern: &str) -> Option<String> {
+    use regex_syntax::ast::{self, Ast, AssertionKind, ClassPerlKind, ClassSetItem, Flag, Span};
+
+    struct V {
+        edits: Vec<(Span, &'static str)>,
+    }
+    fn perl(c: &ast::ClassPerl) -> (Span, &'static str) {
+        let class = match (&c.kind, c.negated) {
+            (ClassPerlKind::Digit, false) => "[0-9]",
+            (ClassPerlKind::Digit, true) => "[^0-9]",
+            (ClassPerlKind::Word, false) => "[0-9A-Za-z_]",
+            (ClassPerlKind::Word, true) => "[^0-9A-Za-z_]",
+            (ClassPerlKind::Space, false) => "[\\t\\n\\x0C\\r ]",
+            (ClassPerlKind::Space, true) => "[^\\t\\n\\x0C\\r ]",
+        };
+        (c.span, class)
+    }
+    fn flags_ok(f: &ast::Flags) -> bool {
+        // Go: i, m, s, U.
+        f.items.iter().all(|i| match &i.kind {
+            ast::FlagsItemKind::Flag(f) => matches!(
+                f,
+                Flag::CaseInsensitive | Flag::MultiLine | Flag::DotMatchesNewLine | Flag::SwapGreed
+            ),
+            ast::FlagsItemKind::Negation => true,
         })
-    {
-        return true;
     }
-    count >= min && match_seq(rest, t, i, steps, k)
-}
-
-fn match_node(
-    node: &Node,
-    t: &[char],
-    i: usize,
-    steps: &Cell<usize>,
-    k: &mut dyn FnMut(usize) -> bool,
-) -> bool {
-    let one = |ok: bool, k: &mut dyn FnMut(usize) -> bool| ok && k(i + 1);
-    match node {
-        Node::Char(c) => one(t.get(i) == Some(c), k),
-        Node::Any => one(t.get(i).is_some_and(|c| *c != '\n'), k),
-        Node::Class(ranges, neg) => one(
-            t.get(i)
-                .is_some_and(|c| ranges.iter().any(|(lo, hi)| lo <= c && c <= hi) != *neg),
-            k,
-        ),
-        Node::Start => i == 0 && k(i),
-        Node::End => i == t.len() && k(i),
-        Node::WordBoundary(want) => {
-            let at = is_word(i.checked_sub(1).and_then(|p| t.get(p))) != is_word(t.get(i));
-            at == *want && k(i)
+    impl ast::Visitor for V {
+        type Output = Vec<(Span, &'static str)>;
+        type Err = ();
+        fn finish(self) -> Result<Self::Output, ()> {
+            Ok(self.edits)
         }
-        Node::Group(alts) => match_alt(alts, t, i, steps, k),
-        Node::Repeat(inner, min, max) => repeat(inner, *min, *max, 0, &[], t, i, steps, k),
+        fn visit_pre(&mut self, a: &Ast) -> Result<(), ()> {
+            match a {
+                Ast::ClassPerl(c) => self.edits.push(perl(c)),
+                Ast::Assertion(x) => match x.kind {
+                    AssertionKind::WordBoundary => self.edits.push((x.span, "(?-u:\\b)")),
+                    AssertionKind::NotWordBoundary => self.edits.push((x.span, "(?-u:\\B)")),
+                    AssertionKind::StartLine
+                    | AssertionKind::EndLine
+                    | AssertionKind::StartText
+                    | AssertionKind::EndText => {}
+                    _ => return Err(()),
+                },
+                Ast::Flags(f) if !flags_ok(&f.flags) => return Err(()),
+                Ast::Group(g) => {
+                    if let ast::GroupKind::NonCapturing(f) = &g.kind
+                        && !flags_ok(f)
+                    {
+                        return Err(());
+                    }
+                }
+                // Go allows at most 1000 repetitions.
+                Ast::Repetition(r) => {
+                    if let ast::RepetitionKind::Range(range) = &r.op.kind {
+                        let (ast::RepetitionRange::Exactly(n)
+                        | ast::RepetitionRange::AtLeast(n)
+                        | ast::RepetitionRange::Bounded(_, n)) = range;
+                        if *n > 1000 {
+                            return Err(());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<(), ()> {
+            if let ClassSetItem::Perl(c) = item {
+                self.edits.push(perl(c));
+            }
+            Ok(())
+        }
+        // Set operations (`&&`, `--`, `~~`) are not Go syntax.
+        fn visit_class_set_binary_op_pre(&mut self, _: &ast::ClassSetBinaryOp) -> Result<(), ()> {
+            Err(())
+        }
     }
+
+    let parsed = ast::parse::ParserBuilder::new()
+        .nest_limit(64)
+        .build()
+        .parse(pattern)
+        .ok()?;
+    let mut edits = ast::visit(&parsed, V { edits: vec![] }).ok()?;
+    edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start.offset));
+    let mut out = pattern.to_string();
+    for (span, with) in edits {
+        out.replace_range(span.start.offset..span.end.offset, with);
+    }
+    Some(out)
 }
 
 /// Bot settings keyed by bot uid (for display: may the bot hear commands in `conv_hex`?).
@@ -627,6 +469,24 @@ mod tests {
             ("(unclosed", "unclosed", false),
             (r"(?=look)", "look", false),
             ("x$", "box", true),
+            // Negated classes keep their meaning (no lowercasing of the pattern).
+            (r"^\D+$", "abc", true),
+            (r"^\D+$", "a1c", false),
+            (r"^\W", "Hello", false),
+            (r"[\D]x", "1x", false),
+            // ASCII classes and word boundaries, as Go.
+            (r"\d", "\u{0663}", false),
+            (r"\w", "é", false),
+            (r"\bber\b", "éber", true),
+            (r"\s", "\u{00a0}", false),
+            (r"[^\s]", " ", false),
+            // Case folding is Unicode, as Go's (?i).
+            ("straße", "STRAßE", true),
+            // Not Go syntax: never matches.
+            (r"\<cat", "cat", false),
+            ("[a-z&&[^b]]", "a", false),
+            ("(?x) a", "a", false),
+            ("a{1001}", "a", false),
         ] {
             assert_eq!(trigger_matches(p, t), want, "{p} on {t}");
         }

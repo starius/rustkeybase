@@ -186,7 +186,6 @@ impl App {
         builtins_for(c.as_ref()).find(|b| b.name == name)?;
         let done = |app: &Self, fut: BoxFuture<CommandDone>| app.spawn(fut, Data::Command);
         let backend = self.backend.clone();
-        let target = |app: &Self, name: &str| app.find_conv(name);
         Some(match name {
             "me" if arg.is_empty() => (Task::none(), None),
             "me" => (Task::none(), Some(format!("_{arg}_"))),
@@ -214,7 +213,10 @@ impl App {
                 let id = match arg {
                     "" if hide => Some(conv.clone()),
                     "" => return Some((self.command_error("Usage: /unhide <conversation>"), None)),
-                    a => target(self, a),
+                    a => match self.find_conv(&Target::parse(a)) {
+                        Ok(id) => id,
+                        Err(e) => return Some((self.command_error(&e), None)),
+                    },
                 };
                 let Some(id) = id else {
                     return Some((self.command_error(&format!("No conversation {arg}")), None));
@@ -272,23 +274,31 @@ impl App {
                         None,
                     ));
                 };
-                let (found, body) = (target(self, to), body.trim().to_string());
-                let users: Vec<String> = to
-                    .trim_start_matches('@')
-                    .split(',')
-                    .map(|u| u.trim().trim_start_matches('@').to_string())
-                    .collect();
-                let team_conv = to.contains('#');
+                let body = body.trim().to_string();
+                // People are always resolved by the verified open-or-create path (never by an
+                // inbox name, which a same-named team could match); team channels only among our
+                // verified conversations; a bare name that is also a team must be disambiguated.
+                let target = Target::parse(to);
+                let found = match &target {
+                    Target::Users(_) => None,
+                    Target::Team(..) | Target::Bare(_) => match self.find_conv(&target) {
+                        Ok(id) => id,
+                        Err(e) => return Some((self.command_error(&e), None)),
+                    },
+                };
+                let bare_team = matches!(target, Target::Bare(_))
+                    && found.as_ref().and_then(|id| self.conv(id)).is_some_and(|c| c.is_team);
+                if bare_team {
+                    return Some((self.command_error(&target.ambiguous()), None));
+                }
                 let fut = async move {
-                    let id = match found {
-                        Some(id) => id,
-                        None if team_conv => {
-                            return Err(BackendError(format!(
-                                "No conversation {to}",
-                                to = users.join(",")
-                            )));
+                    let id = match (target, found) {
+                        (Target::Team(..), Some(id)) => id,
+                        (Target::Team(t, ch), None) => {
+                            return Err(BackendError(format!("No conversation {t}#{ch}")));
                         }
-                        None => backend.new_conversation(users).await?.id,
+                        (Target::Users(people), _) => backend.new_conversation(people).await?.id,
+                        (Target::Bare(n), _) => backend.new_conversation(vec![n]).await?.id,
                     };
                     backend.send(id, OutboxId::random(), body, None).await?;
                     Ok(CommandDone::Sent)
@@ -299,42 +309,42 @@ impl App {
         })
     }
 
-    /// A conversation of the inbox by name: `team#channel`, a team (its #general), or the
-    /// other participants of a 1:1 or group chat (`alice` or `alice,bob`).
-    fn find_conv(&self, name: &str) -> Option<ConvId> {
-        let name = name.trim().trim_start_matches('@').to_lowercase();
-        let convs = self.inbox.data.as_deref()?;
-        let (team, channel) = name
-            .split_once('#')
-            .map_or((name.as_str(), None), |(t, c)| (t, Some(c)));
-        let mut people: Vec<String> = name
-            .split(',')
-            .map(|u| u.trim().trim_start_matches('@').to_string())
-            .collect();
-        people.sort();
-        convs
+    /// The existing conversation `target` names, among verified (not failed) conversations we
+    /// are in. `Err` if the name is ambiguous.
+    fn find_conv(&self, target: &Target) -> Result<Option<ConvId>, String> {
+        let convs = self.inbox.data.as_deref().unwrap_or_default();
+        let team_match = |c: &ConvSummary, team: &str, channel: &str| {
+            c.is_team
+                && c.name.to_lowercase() == team
+                && c.channel.as_deref().unwrap_or("general").to_lowercase() == channel
+        };
+        let users_match = |c: &ConvSummary, people: &[String]| {
+            if c.is_team {
+                return false;
+            }
+            let mut others: Vec<String> =
+                c.participants.iter().filter(|p| **p != self.me).map(|p| p.to_lowercase()).collect();
+            if others.is_empty() {
+                others.push(self.me.to_lowercase());
+            }
+            others.sort();
+            others.dedup();
+            others == people
+        };
+        let hits: Vec<&ConvSummary> = convs
             .iter()
-            .filter(|c| !c.left)
-            .find(|c| {
-                if c.is_team {
-                    c.name.to_lowercase() == team
-                        && c.channel.as_deref().unwrap_or("general").to_lowercase()
-                            == channel.unwrap_or("general")
-                } else {
-                    let mut others: Vec<String> = c
-                        .participants
-                        .iter()
-                        .filter(|p| **p != self.me)
-                        .map(|p| p.to_lowercase())
-                        .collect();
-                    if others.is_empty() {
-                        others.push(self.me.to_lowercase());
-                    }
-                    others.sort();
-                    channel.is_none() && others == people
-                }
+            .filter(|c| !c.left && c.error.is_none())
+            .filter(|c| match target {
+                Target::Team(t, ch) => team_match(c, t, ch),
+                Target::Users(people) => users_match(c, people),
+                Target::Bare(n) => team_match(c, n, "general") || users_match(c, std::slice::from_ref(n)),
             })
-            .map(|c| c.id.clone())
+            .collect();
+        match hits.as_slice() {
+            [] => Ok(None),
+            [c] => Ok(Some(c.id.clone())),
+            _ => Err(target.ambiguous()),
+        }
     }
 
     fn command_error(&mut self, e: &str) -> Task<Msg> {
@@ -361,6 +371,41 @@ impl App {
             Err(e) => self.banner = Some(format!("Command failed: {e}")),
         }
         Task::none()
+    }
+}
+
+/// A conversation named in a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    /// `team#channel`.
+    Team(String, String),
+    /// `@alice` or `alice,bob`: people (sorted, deduplicated).
+    Users(Vec<String>),
+    /// `name`: a person or a team.
+    Bare(String),
+}
+
+impl Target {
+    fn parse(s: &str) -> Target {
+        let s = s.trim().to_lowercase();
+        if let Some((t, c)) = s.split_once('#') {
+            return Target::Team(t.to_string(), c.to_string());
+        }
+        if s.starts_with('@') || s.contains(',') {
+            let mut people: Vec<String> =
+                s.split(',').map(|u| u.trim().trim_start_matches('@').to_string()).filter(|u| !u.is_empty()).collect();
+            people.sort();
+            people.dedup();
+            return Target::Users(people);
+        }
+        Target::Bare(s)
+    }
+
+    fn ambiguous(&self) -> String {
+        match self {
+            Target::Bare(n) => format!("{n} is ambiguous: use @{n} for the person or {n}#general for the team"),
+            _ => "That name matches more than one conversation".into(),
+        }
     }
 }
 
@@ -524,11 +569,24 @@ mod tests {
         assert!(a.slash_command(&d, "/leave").is_none());
         assert!(a.slash_command(&d, "not a command").is_none());
         assert!(a.slash_command(&d, "/mute").is_some());
-        assert_eq!(a.find_conv("acme#random"), Some(ConvId("r".into())));
-        assert_eq!(a.find_conv("acme"), Some(ConvId("g".into())));
-        assert_eq!(a.find_conv("@bob"), Some(ConvId("d".into())));
-        assert_eq!(a.find_conv("carol,bob"), Some(ConvId("grp".into())));
-        assert_eq!(a.find_conv("zed"), None);
+        let find = |a: &App, s: &str| a.find_conv(&Target::parse(s));
+        assert_eq!(find(&a, "acme#random"), Ok(Some(ConvId("r".into()))));
+        assert_eq!(find(&a, "acme"), Ok(Some(ConvId("g".into()))));
+        assert_eq!(find(&a, "@bob"), Ok(Some(ConvId("d".into()))));
+        assert_eq!(find(&a, "carol,@bob"), Ok(Some(ConvId("grp".into()))));
+        assert_eq!(find(&a, "zed"), Ok(None));
+        // `@name` never selects a team; a failed conversation is never a target.
+        assert_eq!(find(&a, "@acme"), Ok(None));
+        a.inbox.data.as_mut().unwrap()[2].error = Some("unverified".into());
+        assert_eq!(find(&a, "@bob"), Ok(None));
+        a.inbox.data.as_mut().unwrap()[2].error = None;
+        // A bare name that is both a team and a person is ambiguous.
+        a.inbox.data.as_mut().unwrap()[2].participants = vec!["me".into(), "acme".into()];
+        assert!(find(&a, "acme").is_err());
+        assert_eq!(find(&a, "@acme"), Ok(Some(ConvId("d".into()))));
+        a.banner = None;
+        let _ = a.slash_command(&d, "/msg acme hi");
+        assert!(a.banner.as_deref().is_some_and(|b| b.contains("ambiguous")));
         let _ = a.slash_command(&d, "/msg");
         assert!(a.banner.as_deref().is_some_and(|b| b.starts_with("Usage")));
     }

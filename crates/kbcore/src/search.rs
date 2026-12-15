@@ -18,7 +18,7 @@ pub struct Query {
     pub from: Option<String>,
     /// Mentioned username (lowercase).
     pub to: Option<String>,
-    /// Sent before / after these times (ms, exclusive / inclusive of the day).
+    /// Sent before / at or after these times (ms, midnight UTC of the given day, as Go).
     pub before: Option<i64>,
     pub after: Option<i64>,
 }
@@ -50,7 +50,7 @@ impl Query {
             } else if let Some(d) = lower.strip_prefix("before:").and_then(parse_date) {
                 out.before = Some(d);
             } else if let Some(d) = lower.strip_prefix("after:").and_then(parse_date) {
-                out.after = Some(d + DAY_MS);
+                out.after = Some(d);
             } else {
                 words.push(w);
             }
@@ -68,9 +68,11 @@ impl Query {
             && self.after.is_none()
     }
 
-    /// Whether a shown message matches (deleted and undecryptable ones never do).
+    /// Whether a shown message matches (deleted, undecryptable and exploding ones never do:
+    /// exploding plaintext must not outlive its message in a result list).
     pub fn matches(&self, m: &ChatMessage) -> bool {
-        searchable_text(&m.body).is_some_and(|t| self.matches_text(&m.sender, m.ts, &t))
+        m.explode.is_none()
+            && searchable_text(&m.body).is_some_and(|t| self.matches_text(&m.sender, m.ts, &t))
     }
 
     /// Whether a message from `sender` at `ts` (ms) with searchable text `text` matches.
@@ -250,7 +252,7 @@ mod tests {
         assert_eq!(q.text, "hello world");
         assert_eq!(q.from.as_deref(), Some("alice"));
         assert_eq!(q.to.as_deref(), Some("bob"));
-        assert_eq!(q.after, Some(days_from_civil(2026, 1, 3) * DAY_MS));
+        assert_eq!(q.after, Some(days_from_civil(2026, 1, 2) * DAY_MS));
         assert_eq!(q.before, Some(days_from_civil(2026, 1, 5) * DAY_MS));
         assert_eq!(Query::parse("from:me", "Me1").from.as_deref(), Some("me1"));
         // Not a filter: kept as text.
@@ -273,11 +275,15 @@ mod tests {
         assert!(Query::parse("from:alice to:@bob grüße", "me").matches(&m));
         assert!(!Query::parse("to:carol", "me").matches(&m));
         assert!(Query::parse("after:2026-01-02 before:2026-01-04", "me").matches(&m));
-        assert!(!Query::parse("after:2026-01-03", "me").matches(&m));
+        assert!(Query::parse("after:2026-01-03", "me").matches(&m));
+        assert!(!Query::parse("after:2026-01-04", "me").matches(&m));
         assert!(!Query::parse("before:2026-01-03", "me").matches(&m));
         let mut d = m.clone();
         d.body = MsgBody::Deleted;
         assert!(!Query::parse("", "me").matches(&d));
+        let mut e = m.clone();
+        e.explode = Some(day + 60_000);
+        assert!(!Query::parse("straße", "me").matches(&e));
         let t = "aXa xax İx";
         assert_eq!(find_ranges(t, "xa"), vec![(1, 3), (4, 6)]);
         assert_eq!(find_ranges(t, "aa"), vec![]);

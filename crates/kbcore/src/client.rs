@@ -1413,9 +1413,15 @@ impl Online {
             merkle: &self.merkle,
         };
         chat::resolve_mentions(&self.api, &cx, self, &mut draft).await;
-        // Exploding messages would need teambot EKs, which we do not derive: not keyed.
-        if draft.bot_uid.is_none() && lifetime.is_none() {
+        if draft.bot_uid.is_none() {
             draft.bot_uid = self.keyed_bot(conv, u, &draft).await?;
+        }
+        // A restricted bot must get it, but exploding messages for bots need teambot EKs,
+        // which we do not derive: refuse rather than send it past the bot.
+        if draft.bot_uid.is_some() && lifetime.is_some() {
+            return Err(client_err(
+                "exploding messages a restricted bot should receive are not supported yet; send it without a timer",
+            ));
         }
         if let Some(b) = &draft.bot_uid {
             self.ensure_teambot_key(&u.team, &hex::encode(b)).await?;
@@ -1457,7 +1463,8 @@ impl Online {
             let bot = target.and_then(|i| i.msg.as_ref().ok()?.bot_uid.clone());
             return bot.map(|b| hex::decode(b).map_err(client_err)).transpose();
         }
-        let text = draft.text_of().unwrap_or_default();
+        let text = draft.searchable_text();
+        let text = text.as_str();
         let wants_cmds = u.team.bot_settings.values().any(|s| s.cmds);
         let commands = if wants_cmds && text.starts_with('!') {
             Some(self.bot_commands(conv).await?)
