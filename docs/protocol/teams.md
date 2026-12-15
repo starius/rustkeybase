@@ -689,7 +689,7 @@ needed to read or to create fresh teams.
 | Implicit teams: chain-derived display name == requested name (4.2) | else the server maps names to arbitrary teams |
 | Server `id` echoes requested `id` | trivial |
 
-### 5.2 Verification of tail freshness / consistency: Merkle (DEFER with risk, strongly recommended soon)
+### 5.2 Verification of tail freshness / consistency: Merkle (implemented, see `merkle.md` §4.2)
 Go always (unless cached and fresh) fetches the Merkle leaf for the team (`merkleLookupWithHidden`,
 `loader_ctx.go:233`, `LookupTeamWithHidden`) giving `(seqno, linkID)` of the chain tail, and requires
 the loaded tail to match (`loader.go:~860 "wrong sigchain link ID"`; any returned link with seqno >
@@ -718,7 +718,7 @@ actual per-user boxes agree (anti "server did not key a member / keyed a non-mem
 cannot detect a malicious/buggy **signer** that rotated keys without keying a legitimate member
 (availability) or keyed an extra party; a server cannot read keys anyway.
 
-### 5.6 Hidden-chain ratchets and blind tree - DEFER with risk
+### 5.6 Hidden-chain ratchets and blind tree - ratchets implemented (`merkle.md` §4.2); blind tree not served
 Parse `hidden` (mandatory) but skip ratchet cross-checks and blind-tree commitment checks. Deferring:
 the server can withhold the newest hidden rotation(s)/links: you stay on an older generation (key
 rollback / "freeze"), and can't see rotations that removed someone. It cannot forge keys. Seed-check

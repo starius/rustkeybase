@@ -3,6 +3,7 @@
 use crate::api::{Api, Auth, SC_OK, Session};
 use crate::crypto::{PaperKeys, derive_paper_keys};
 use crate::error::{Error, Result};
+use crate::merkle::{Merkle, RootPin, RootStore};
 use crate::puk::{self, PukRing};
 use crate::user::{self, User, UserRef};
 use std::sync::Arc;
@@ -16,6 +17,9 @@ pub struct LoggedIn {
     pub device_name: String,
     pub paper: PaperKeys,
     pub puks: PukRing,
+    /// The Merkle client state the login verified against (keep using it: it holds the newest
+    /// verified root).
+    pub merkle: Arc<Merkle>,
 }
 
 /// Operate as the user's paper-key device, following `engine/login_oneshot.go`: derive the paper keys,
@@ -23,12 +27,21 @@ pub struct LoggedIn {
 /// whose live encryption subkey is the paper DH key), check the session with `sesscheck`, then fetch and
 /// verify the per-user keys. Nothing is posted to the sigchain.
 pub async fn login_paper_key(username: &str, phrase: &str) -> Result<LoggedIn> {
+    login_paper_key_with(username, phrase, Arc::new(Merkle::new(None))).await
+}
+
+/// [`login_paper_key`] verifying against `merkle` (e.g. started from the vault's stored root).
+pub async fn login_paper_key_with(
+    username: &str,
+    phrase: &str,
+    merkle: Arc<Merkle>,
+) -> Result<LoggedIn> {
     let phrase = zeroize::Zeroizing::new(phrase.to_string());
     let paper = tokio::task::spawn_blocking(move || derive_paper_keys(&phrase))
         .await
         .map_err(|e| Error::Login(format!("key derivation task: {e}")))??;
     let api = Api::new()?;
-    let user = user::load_user(&api, UserRef::Name(username), None).await?;
+    let user = user::load_user(&api, &merkle, UserRef::Name(username), None).await?;
 
     let sig_kid = paper.sig.kid();
     let enc_kid = paper.dh.kid();
@@ -64,6 +77,7 @@ pub async fn login_paper_key(username: &str, phrase: &str) -> Result<LoggedIn> {
         device_name,
         paper,
         puks,
+        merkle,
     })
 }
 
@@ -81,8 +95,8 @@ use crate::vault::{ChainTail, NotifyLevel, SecretString, Vault, VaultState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{OnceCell, broadcast, mpsc, watch};
 use zeroize::Zeroizing;
@@ -264,15 +278,31 @@ struct Store {
     /// possibly cancelled caller) until the write and its in-memory commit are done.
     writer: Arc<tokio::sync::Mutex<()>>,
     cancel: watch::Sender<bool>,
+    /// The one Merkle client of this state (see [`Store::merkle`]).
+    merkle: OnceLock<Arc<Merkle>>,
 }
 
 impl Store {
+    /// The Merkle client of this unlocked state, shared by every session started on it: it
+    /// starts from the vault's root and saves every newer root through [`Store::update`] before
+    /// using it (failing once the state is closed).
+    fn merkle(self: &Arc<Self>) -> Arc<Merkle> {
+        self.merkle
+            .get_or_init(|| {
+                Arc::new(Merkle::with_store(Arc::new(VaultRoots(Arc::downgrade(
+                    self,
+                )))))
+            })
+            .clone()
+    }
+
     fn new(vault: Vault, data: VaultState) -> Arc<Store> {
         Arc::new(Store {
             vault: Arc::new(Mutex::new(vault)),
             data: Mutex::new(data),
             writer: Default::default(),
             cancel: watch::channel(false).0,
+            merkle: OnceLock::new(),
         })
     }
 
@@ -374,6 +404,33 @@ fn pin_user(d: &mut VaultState, u: &User) -> Result<bool> {
     Ok(changed)
 }
 
+/// Store a newly verified Merkle root, so later roots (also after a restart) must link back to
+/// it. Never moves backwards.
+fn store_root(d: &mut VaultState, p: RootPin) -> bool {
+    if d.merkle.as_ref().is_some_and(|o| o.seqno >= p.seqno) {
+        return false;
+    }
+    d.merkle = Some(p);
+    true
+}
+
+/// The vault as the Merkle client's durable root (weak: the store owns its client).
+struct VaultRoots(Weak<Store>);
+
+impl RootStore for VaultRoots {
+    fn stored(&self) -> Option<RootPin> {
+        self.0.upgrade().and_then(|s| s.read(|d| d.merkle.clone()))
+    }
+
+    fn save(&self, p: RootPin) -> futures_util::future::BoxFuture<'static, Result<()>> {
+        let s = self.0.upgrade();
+        Box::pin(async move {
+            let s = s.ok_or_else(locked)?;
+            s.update(move |d| Ok(store_root(d, p))).await
+        })
+    }
+}
+
 /// TOFU for a verified team: genesis pin, and visible/hidden tails (signed prefixes only).
 fn pin_team(d: &mut VaultState, t: &Team) -> Result<bool> {
     t.check_pins(d.team_pins.get(&t.id).map(String::as_str), None, None)?;
@@ -406,6 +463,7 @@ struct Online {
     api: Api,
     device_id: String,
     paper: PaperKeys,
+    merkle: Arc<Merkle>,
     me: Mutex<Arc<Me>>,
     me_refreshed: tokio::sync::Mutex<Option<Instant>>,
     store: Arc<Store>,
@@ -432,7 +490,8 @@ impl UserSource for Online {
             .get(uid, || async {
                 let pin = self.store.read(|d| d.user_pins.get(uid).cloned());
                 let pin = pin.map(|k| Kid::from_hex(&k)).transpose()?;
-                let u = user::load_user(&self.api, UserRef::Uid(uid), pin.as_ref()).await?;
+                let u = user::load_user(&self.api, &self.merkle, UserRef::Uid(uid), pin.as_ref())
+                    .await?;
                 self.store.update(|d| pin_user(d, &u)).await?;
                 Ok(u)
             })
@@ -477,7 +536,8 @@ impl Online {
         let uid = self.me().user.uid.clone();
         let pin = self.store.read(|d| d.user_pins.get(&uid).cloned());
         let pin = pin.map(|k| Kid::from_hex(&k)).transpose()?;
-        let user = user::load_user(&self.api, UserRef::Uid(&uid), pin.as_ref()).await?;
+        let user =
+            user::load_user(&self.api, &self.merkle, UserRef::Uid(&uid), pin.as_ref()).await?;
         self.store.update(|d| pin_user(d, &user)).await?;
         let puks = puk::fetch(&self.api, &user, &self.device_id, &self.paper.dh).await?;
         *self.me.lock().unwrap() = Arc::new(Me { user, puks });
@@ -486,7 +546,14 @@ impl Online {
 
     async fn load_team(&self, id: &str) -> Result<Team> {
         let me = self.me();
-        crate::team::load(&self.api, id, Some((&me.user, &me.puks)), self).await
+        crate::team::load(
+            &self.api,
+            &self.merkle,
+            id,
+            Some((&me.user, &me.puks)),
+            self,
+        )
+        .await
     }
 
     async fn team(&self, id: &str) -> Result<Arc<Team>> {
@@ -847,6 +914,7 @@ impl Online {
             device_id: &self.device_id,
             signer: &self.paper.sig,
             users: &u.users,
+            merkle: &self.merkle,
         };
         chat::resolve_mentions(&self.api, &cx, self, &mut draft).await;
         let rpc = self.rpc().await?;
@@ -1128,7 +1196,8 @@ async fn start(
     username: &str,
     phrase: &str,
 ) -> Result<Arc<Online>> {
-    let li = login_paper_key(username, phrase).await?;
+    let merkle = store.merkle();
+    let li = login_paper_key_with(username, phrase, merkle).await?;
     let stored = store.read(|d| d.uid.clone());
     if !stored.is_empty() && stored != li.user.uid {
         return Err(client_err(
@@ -1155,6 +1224,7 @@ async fn start(
         api: li.api,
         device_id: li.device_id,
         paper: li.paper,
+        merkle: li.merkle,
         me: Mutex::new(Arc::new(Me {
             user: li.user,
             puks: li.puks,
@@ -1588,6 +1658,21 @@ mod tests {
         assert!(advance_tail(&mut t, k(), &chain).unwrap());
         assert_eq!(t[&k()].seqno, 5);
         assert_eq!(t[&k()].hash, hex::encode([5u8; 32]));
+    }
+
+    #[test]
+    fn merkle_root_pin_only_moves_forward() {
+        let mut d = VaultState::default();
+        let ck = RootPin::checkpoint();
+        assert!(store_root(&mut d, ck.clone()));
+        assert!(!store_root(&mut d, ck.clone()));
+        let mut later = ck.clone();
+        later.seqno += 10;
+        assert!(store_root(&mut d, later.clone()));
+        assert!(!store_root(&mut d, ck));
+        assert_eq!(d.merkle, Some(later.clone()));
+        // A session starts from the stored root.
+        assert_eq!(Merkle::new(Some(later.clone())).pin(), later);
     }
 
     #[tokio::test]

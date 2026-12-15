@@ -30,19 +30,37 @@ v1 logs in with your **username + paper key** and acts *as that paper-key device
 
 What is verified:
 - TLS: only the pinned Keybase CAs are trusted, never the system roots.
-- Users: full sigchain replay, signature checks, sibkey/subkey/revocation handling, and the uid↔username binding.
+- Merkle tree (`docs/protocol/merkle.md`):
+  - Every root is checked against Keybase's pinned Merkle signing key.
+  - Every newer root must link back by skip pointers to the last root we verified. That root is
+    stored in the vault. Before any root is stored, the built-in checkpoint takes its place.
+  - Roots older than a week are refused. This only bounds a frozen server; it does not guarantee
+    current revocation status (up to a week of revocations could be withheld).
+  - Each newer root is saved to the vault before it is used, so a restart cannot roll it back.
+    Chat sends use the same verified root as user and team loads.
+  - The trust-on-first-use pins from before Merkle verification are kept as defence in depth: the eldest key per user, the genesis link per team, and monotonic chain tails.
+- Users:
+  - Each user is anchored in the Merkle tree: the replayed chain must end at the tree's chain tail,
+    the eldest key and reset state come from the tree, and the username↔uid binding is proved.
+  - Full sigchain replay, signature checks, and sibkey/subkey/revocation handling.
 - Per-user keys: the boxes are opened, and the derived public keys are checked against the chain.
-- Teams: the visible and hidden chains are replayed with role rules and generation continuity. Key seeds are checked against the chain, and the CHAT key is derived with reader key masks.
+- Teams: the visible and hidden chains are replayed with role rules and generation continuity.
+  - The visible tail must be the team's Merkle leaf.
+  - The hidden chain must reach the length the server states, and every ratchet in the visible chain must point at a served, matching hidden link.
+  - Key seeds are checked against the chain, and the CHAT key is derived with reader key masks.
 - Implicit teams: the name is checked against the chain.
 - Messages: signencrypt signature by the sender's device key, valid at the message time (Go's revocation cutoff). Header/body hash checks, conversation binding, prev/replay checks, and author-only edits.
 
 Known gaps, also shown in the app under *About security*:
-- **No Merkle-tree anchoring.** The client pins on first use instead: the eldest key per user, the genesis link per team, and monotonic chain tails. The server could present a coherent fake identity for a user or team this client has never seen.
+- **Not yet as strong as the official client:**
+  - The hidden team chain's length is stated by the server, not committed in the tree; Go trusts it as well. The hidden chain is anchored only up to the newest ratchet in the visible chain.
+  - Team audits, box audits and happens-before ordering proofs are not done yet (S4).
+  - Identity proofs are not checked (S2).
 - Not supported yet: creating new conversations or teams, attachment download, exploding messages, public chats, legacy (V1/KBFS-keyed) messages, subteams, search, and provisioning a real device.
 
 ## Layout
 
-- `crates/kbcore`: protocol core (crypto, msgpack, api, user, puk, team, rpc, chat, vault, client) and `kbcli`.
+- `crates/kbcore`: protocol core (crypto, msgpack, api, merkle, user, puk, team, rpc, chat, vault, client) and `kbcli`.
 - `crates/kbgui`: the iced GUI (`rustkeybase` binary). `backend.rs` is the UI-facing interface; `real.rs` implements it on top of `kbcore::client::Client`; `markdown.rs` parses chat markdown like the official client. Embedded fonts: Figtree (SIL OFL, `crates/kbgui/assets/fonts/Figtree-OFL.txt`), Source Code Pro for code (SIL OFL, `SourceCodePro-OFL.txt`) and the Keybase icon font (`kb-LICENSE.txt`); `nix build` installs the license files under `share/licenses/rustkeybase/`.
 - `docs/PLAN.md` holds the plan; `docs/protocol/*.md` are the protocol notes extracted from the upstream Go source.
 
@@ -50,6 +68,5 @@ Known gaps, also shown in the app under *About security*:
 
 - Provisioning a real device (sibkey + subkey + PUK box) instead of using the paper key directly.
 - Starting new conversations (implicit-team creation), attachments, and exploding messages.
-- Merkle verification.
 - An opt-in encrypted message cache.
 - A profile panel with lazy, non-blocking identity-proof checks.

@@ -724,8 +724,13 @@ fn unbox_inner(
             )));
         }
     }
-    if field(hv, "merkleRoot").is_none() {
-        return Err(chat_err("missing merkle root"));
+    // Go only requires it present (boxer.go:1174-1180); also require a sane {seqno, 64-byte hash}.
+    match field(hv, "merkleRoot") {
+        None => return Err(chat_err("missing merkle root")),
+        Some(mr) if int(mr, "seqno") <= 0 || bytes(mr, "hash").len() != 64 => {
+            return Err(chat_err("malformed merkle root"));
+        }
+        Some(_) => {}
     }
     let triple = field(hv, "conv").ok_or_else(|| chat_err("no conv triple"))?;
     if !derivable(
@@ -980,27 +985,20 @@ pub const SC_CHAT_DUPLICATE_MESSAGE: i64 = 2515;
 /// Pages of 100 searched for the original of a duplicate send.
 const DUPLICATE_SEARCH_PAGES: usize = 20;
 
-/// `{seqno, hash}` of the current Merkle root (`merkle/root`; receivers only require it present).
-pub async fn merkle_root(api: &crate::api::Api) -> Result<Value> {
-    let r = api
-        .get_json(
-            "merkle/root",
-            &[],
-            crate::api::Auth::Optional,
-            &[crate::api::SC_OK],
-        )
-        .await?;
-    let seqno = r["seqno"]
-        .as_i64()
-        .ok_or_else(|| chat_err("merkle root without seqno"))?;
-    let hash = hex::decode(r["hash"].as_str().unwrap_or("")).map_err(chat_err)?;
-    if hash.len() != 64 {
-        return Err(chat_err("bad merkle root hash"));
-    }
-    Ok(msgpack::map([
-        ("seqno", Value::from(seqno)),
-        ("hash", msgpack::bin(hash)),
-    ]))
+/// `{seqno, hash}` of a verified Merkle root for a message header (receivers only require it
+/// present). Taken from the session's shared Merkle client, so it is signed by the pinned key,
+/// links back to the newest root this client has accepted (no rollback), is at most a week old,
+/// and is persisted before use.
+pub async fn merkle_root(api: &crate::api::Api, merkle: &crate::merkle::Merkle) -> Result<Value> {
+    let root = merkle.root(api, crate::merkle::CHAT_FRESHNESS).await?;
+    Ok(root_header(&root))
+}
+
+fn root_header(root: &crate::merkle::Root) -> Value {
+    msgpack::map([
+        ("seqno", Value::from(root.seqno)),
+        ("hash", msgpack::bin(root.root_hash.to_vec())),
+    ])
 }
 
 /// Prev pointers for a new message (`CheckPrevPointersAndGetUnpreved`): every valid message in the
@@ -1416,6 +1414,8 @@ pub struct SendCtx<'a> {
     pub signer: &'a SigningKey,
     /// Verified users for unboxing (must include `me`).
     pub users: &'a HashMap<String, User>,
+    /// The session's Merkle client (the header's root).
+    pub merkle: &'a crate::merkle::Merkle,
 }
 
 /// Resolve the `@` mentions of a text or edit draft (Go's `handleMentions`/`parseItemAsUID`)
@@ -1496,7 +1496,7 @@ pub async fn send(
     if let Some(done) = ours(recent) {
         return Ok(done);
     }
-    let root = merkle_root(api).await?;
+    let root = merkle_root(api, cx.merkle).await?;
     let prev = unpreved(recent);
     let max_msgid = recent
         .iter()
@@ -2005,7 +2005,7 @@ mod tests {
                 "merkleRoot",
                 msgpack::map([
                     ("seqno", Value::from(9)),
-                    ("hash", msgpack::bin(vec![3; 32])),
+                    ("hash", msgpack::bin(vec![3; 64])),
                 ]),
             ),
         ];

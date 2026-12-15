@@ -82,13 +82,12 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-const ABOUT: [&str; 6] = [
+const ABOUT: [&str; 5] = [
     "This app operates as your paper-key device: it never provisions a new device or posts to your sigchain.",
-    "No Merkle-tree anchoring. Users and teams are pinned on first use (eldest key, team genesis, chain tails), so the server could substitute the identity of a user or team this app has never seen before.",
-    "Chat messages are kept in memory only and never written to disk. The vault holds only your account, paper key and pins, encrypted with your password.",
+    "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Not yet done: team and box audits, and identity-proof checks. The hidden team chain's length is stated by the server, as in the official client.",
+    "Chat messages are kept in memory only and never written to disk. The vault holds only your account, paper key, pins, the last Merkle root and settings, encrypted with your password.",
     "Signatures of every message are verified; messages from later-revoked keys are flagged.",
     "Not supported yet: downloading attachments, exploding messages, public chats, creating new conversations.",
-    "Identity proofs (Twitter, GitHub, …) are not checked.",
 ];
 
 /// Reactions arrive as shortcodes; show them as emoji when known.

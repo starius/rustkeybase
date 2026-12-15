@@ -526,11 +526,11 @@ device enc KIDs (active and revoked; needed to authenticate PUK boxes, section 5
 the packet without its inner hash field (`sigid.ComputeSigBodyAndID`, `sigid/sigid.go:105-124`, table in `sigid/data.go`);
 irrelevant unless an old chain has a sig_id revoke.
 
-### 4.8 Merkle (deferred)
+### 4.8 Merkle (implemented, see `merkle.md`)
 
 `merkle/root` / `merkle/path` (`libkb/merkle_client.go:747,867`) give the signed (by Keybase's root key) tree root and the
-user's leaf (eldest KID, public chain tail {seqno, linkID, sigID}). Skipping it means: you trust the server about the
-eldest KID/chain tail/rollbacks, and cannot detect fork/hide of revocations. Flag in the product as "server-trusted".
+user's leaf (eldest KID, public chain tail {seqno, linkID, sigID}). The byte-exact spec and how rustkeybase anchors
+user loads in it are in `docs/protocol/merkle.md` (§3.2, §4.1).
 
 ---------------------------------------------------------------------------------------------------
 

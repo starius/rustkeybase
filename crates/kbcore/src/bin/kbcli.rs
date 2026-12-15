@@ -143,10 +143,12 @@ impl Chat {
             }
             let t = kbcore::team::load(
                 &self.li.api,
+                &self.li.merkle,
                 &id,
                 Some((&self.li.user, &self.li.puks)),
                 &user::Direct {
                     api: &self.li.api,
+                    merkle: &self.li.merkle,
                     pins: &Default::default(),
                 },
             )
@@ -160,7 +162,8 @@ impl Chat {
     async fn load_users(&mut self, uids: impl IntoIterator<Item = String>) {
         for uid in uids {
             if !self.users.contains_key(&uid)
-                && let Ok(u) = user::load_user(&self.li.api, UserRef::Uid(&uid), None).await
+                && let Ok(u) =
+                    user::load_user(&self.li.api, &self.li.merkle, UserRef::Uid(&uid), None).await
             {
                 self.users.insert(uid, u);
             }
@@ -274,9 +277,11 @@ impl Chat {
             device_id: &self.li.device_id,
             signer: &self.li.paper.sig,
             users: &self.users,
+            merkle: &self.li.merkle,
         };
         let src = user::Direct {
             api: &self.li.api,
+            merkle: &self.li.merkle,
             pins: &Default::default(),
         };
         chat::resolve_mentions(&self.li.api, &cx, &src, &mut draft).await;
@@ -360,11 +365,15 @@ async fn run(args: &[String]) -> Result<(), String> {
             let li = login().await?;
             let me = Some((&li.user, &li.puks));
             let pins = Default::default();
-            let pins = user::Direct { api: &li.api, pins: &pins };
+            let pins = user::Direct {
+                api: &li.api,
+                merkle: &li.merkle,
+                pins: &pins,
+            };
             let t = if name.contains(',') {
-                kbcore::team::load_implicit(&li.api, name, me, &pins).await
+                kbcore::team::load_implicit(&li.api, &li.merkle, name, me, &pins).await
             } else {
-                kbcore::team::load_by_name(&li.api, name, me, &pins).await
+                kbcore::team::load_by_name(&li.api, &li.merkle, name, me, &pins).await
             }
             .map_err(|e| e.to_string())?;
             println!("team verified: {} ({})", t.id, t.name);
@@ -389,6 +398,12 @@ async fn run(args: &[String]) -> Result<(), String> {
             if let Some(tail) = t.tail() {
                 println!("chain tail: seqno {} {}", tail.seqno, tail.hash);
             }
+            println!(
+                "anchored in Merkle root {} (hidden chain: {} links, {} ratchets)",
+                li.merkle.pin().seqno,
+                t.hidden_links.len(),
+                t.ratchets.len()
+            );
             match t.chat_key(t.latest_generation()) {
                 Ok(_) => println!(
                     "CHAT key: generation {} derived (seed + RKM)",
@@ -466,9 +481,10 @@ async fn run(args: &[String]) -> Result<(), String> {
                 device_id: &c.li.device_id,
                 signer: &c.li.paper.sig,
                 users: &c.users,
+                merkle: &c.li.merkle,
             };
             let mut draft = chat::Draft::text(text, None).map_err(|e| e.to_string())?;
-            let src = user::Direct { api: &c.li.api, pins: &Default::default() };
+            let src = user::Direct { api: &c.li.api, merkle: &c.li.merkle, pins: &Default::default() };
             chat::resolve_mentions(&c.li.api, &cx, &src, &mut draft).await;
             let item = chat::send(&c.rpc, &c.li.api, &cx, &recent, &outbox, draft)
                 .await
@@ -591,10 +607,14 @@ async fn run(args: &[String]) -> Result<(), String> {
         Some("user") => {
             let name = args.get(1).ok_or("usage: kbcli user <name>")?;
             let api = Api::new().map_err(|e| e.to_string())?;
-            let u = user::load_user(&api, UserRef::Name(name), None)
+            let merkle = kbcore::merkle::Merkle::new(None);
+            let u = user::load_user(&api, &merkle, UserRef::Name(name), None)
                 .await
                 .map_err(|e| e.to_string())?;
-            println!("sigchain verified");
+            println!(
+                "sigchain verified, anchored in Merkle root {}",
+                merkle.pin().seqno
+            );
             print_user(&u);
             Ok(())
         }

@@ -17,6 +17,10 @@ pub enum Error {
     /// A TOFU pin (eldest key, team genesis, chain tail) does not match what the server sent.
     #[error("pinned identity changed: {0}")]
     PinMismatch(String),
+    /// The Merkle tree (root signature, skip pointers, paths, leaves) does not vouch for what the
+    /// server sent.
+    #[error("merkle: {0}")]
+    Merkle(String),
     #[error("team: {0}")]
     Team(String),
     #[error("per-user key: {0}")]
