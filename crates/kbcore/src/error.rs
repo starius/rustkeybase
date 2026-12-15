@@ -46,6 +46,17 @@ pub struct ApiStatus {
     pub name: String,
     #[serde(default)]
     pub desc: String,
+    /// The HTTP status of the reply (not part of the JSON).
+    #[serde(skip)]
+    pub http: u16,
+}
+
+impl ApiStatus {
+    /// The server answered normally (HTTP 2xx, a well-formed status) and refused the request:
+    /// nothing was done. Transport errors, 5xx and malformed replies are not rejections.
+    pub fn is_rejection(&self) -> bool {
+        (200..300).contains(&self.http) && self.code > 0
+    }
 }
 
 impl fmt::Display for ApiStatus {

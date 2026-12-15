@@ -141,6 +141,9 @@ async fn login() -> Result<kbcore::client::LoggedIn, String> {
             Some(_) => Err(kbcore::Error::Login(
                 "provisioning is pending; start the app (or kbcli provision) to finish it".into(),
             )),
+            None if st.paper_phrase.expose().is_empty() => Err(kbcore::Error::Login(
+                "this vault holds no login; use kbcli provision".into(),
+            )),
             None => {
                 kbcore::client::login_paper_key_with(&st.username, st.paper_phrase.expose(), merkle)
                     .await

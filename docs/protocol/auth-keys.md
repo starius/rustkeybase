@@ -103,14 +103,15 @@ ip88muP7dUJ5jR/XrBLdYqrnMFym5dyHN7AjBdTwjSkTtFKHjAxb
 | `X-Keybase-Session` | NIST token (section 1.5) or legacy session id | sent when the call needs a session |
 | `X-CSRF-Token` | legacy csrf token | ONLY with legacy cookie-style session, never with NIST |
 | `User-Agent` | `<GOOS>:Keybase CLI (<go version>):6.6.3` (`libkb/constants.go:97`), e.g. `linux:Keybase CLI (go1.22.0):6.6.3` | any sane string probably fine; unclear if server filters |
-| `X-Keybase-Client` | `keybase.io go client v6.6.3 linux` (`HeaderVersion()`, `libkb/api.go:150-152`, platform string `libkb/env.go:2059-2071`) | sent on every request |
+| `X-Keybase-Client` | Go: `keybase.io go client v6.6.3 linux`; rustkeybase: `rustkeybase v<version> <os>` (`HeaderVersion()`, `libkb/api.go:150-152`, platform string `libkb/env.go:2059-2071`) | sent on every request |
 | `X-Keybase-Device-ID` | 32-hex device id | only when session type != NONE and device id is known |
 | `X-Keybase-Install-ID` | install id | optional |
 | `X-Keybase-Log-Tags` | log tags | optional, ignore |
 
 The server may answer with `X-Keybase-Client-Upgrade-To`, `X-Keybase-Upgrade-URI`, `X-Keybase-Upgrade-Message`
-(base64) and `X-Keybase-Auth-NIST` (`verified` | `failed`) (`libkb/api.go:560-585`). Unclear whether the server
-rejects clients that do not impersonate the Go client's `X-Keybase-Client` name; identify as that string to be safe.
+(base64) and `X-Keybase-Auth-NIST` (`verified` | `failed`) (`libkb/api.go:560-585`). Verified live: the server
+accepts an honest `X-Keybase-Client` (rustkeybase sends `rustkeybase v<crate version> <os>`) for login, PUK, chat
+and device provisioning.
 
 ### 1.4 Response shape
 
@@ -366,7 +367,8 @@ reads our messages as from the new device, and rotates our PUK on a later revoke
   `device/update` (LKS) is NOT needed: the device record comes from the sibkey link, and it works for API, chat and PUK fetch.
 - `merkle_root` was included (latest verified root: `ctime`, `hash` = 128-hex SHA-512 root, `hash_meta`, `seqno`), as Go does.
 - `sig_id_short` = base64url without padding of the first 27 bytes of the sig id base (`SigID.ToShortID`).
-- `client` = `{"name":"keybase.io go client","version":"6.6.3"}`, as for every other request this client makes.
+- `client` = `{"name":"rustkeybase","version":"<crate version>"}` (the official client and the server accept it;
+  the Go client puts `keybase.io go client` there).
 - The device is visible in the Merkle tree within seconds; we poll our anchored chain like `MerkleCheckPostedUserSig`.
 - Name checks: `GET device/check_name?username=&devicename=` (no session) answers 0, 1408 `DEVICE_NAME_IN_USE` (also for
   normalized duplicates, e.g. `CLI a` vs `cli-a`) or 1404 `DEVICE_BAD_NAME`. Client-side rules: `libkb.CheckDeviceName`

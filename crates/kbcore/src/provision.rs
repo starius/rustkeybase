@@ -206,7 +206,7 @@ impl LinkArgs<'_> {
                 "type": typ,
                 "version": 1,
             },
-            "client": {"name": "keybase.io go client", "version": "6.6.3"},
+            "client": {"name": "rustkeybase", "version": crate::version()},
             "ctime": self.ctime,
             "expire_in": KEY_EXPIRE_IN,
             "prev": hex::encode(prev),
@@ -379,17 +379,23 @@ pub fn key_multi_body(links: &[SignedLink], puk: Option<Json>) -> Json {
     body
 }
 
-/// Post the delegation of `dev`. `api` must be authenticated as the paper key, `user` and `puks`
-/// must be the freshly loaded, Merkle-anchored self as seen by that paper key. Returns the posted
-/// links (the last one's id is what to wait for).
-pub async fn post_device(
+/// A delegation of a new device, built and signed but not sent.
+pub struct Prepared {
+    pub links: [SignedLink; 2],
+    body: Json,
+}
+
+/// Build the delegation of `dev` (nothing is sent). `api` must be authenticated as the paper
+/// key, `user` and `puks` must be the freshly loaded, Merkle-anchored self as seen by that paper
+/// key.
+pub async fn prepare_device(
     api: &Api,
     merkle: &Merkle,
     user: &User,
     puks: &PukRing,
     paper: &DeviceKeys,
     dev: &NewDevice,
-) -> Result<[SignedLink; 2]> {
+) -> Result<Prepared> {
     if !user.is_active_sibkey(&paper.sig.kid()) {
         return Err(prov_err(
             "the paper key is not an active key of this account",
@@ -401,9 +407,34 @@ pub async fn post_device(
     let root = merkle.root(api, FRESHNESS).await?;
     let links = delegation_links(user, paper, dev, &root, unix_now())?;
     let body = key_multi_body(&links, puk_box(user, puks, paper, dev)?);
-    api.post_json("key/multi", &body, Auth::Required, &[SC_OK])
-        .await?;
-    Ok(links)
+    Ok(Prepared { links, body })
+}
+
+/// Send a prepared delegation (`key/multi`). On error, only [`is_rejection`] means the server
+/// certainly did not take it; anything else may have been committed.
+pub async fn send_device(api: &Api, p: &Prepared) -> Result<()> {
+    api.post_json("key/multi", &p.body, Auth::Required, &[SC_OK])
+        .await
+        .map(drop)
+}
+
+/// The server answered and refused the request (see [`crate::error::ApiStatus::is_rejection`]).
+pub fn is_rejection(e: &Error) -> bool {
+    matches!(e, Error::Api { status, .. } if status.is_rejection())
+}
+
+/// [`prepare_device`], then [`send_device`].
+pub async fn post_device(
+    api: &Api,
+    merkle: &Merkle,
+    user: &User,
+    puks: &PukRing,
+    paper: &DeviceKeys,
+    dev: &NewDevice,
+) -> Result<[SignedLink; 2]> {
+    let p = prepare_device(api, merkle, user, puks, paper, dev).await?;
+    send_device(api, &p).await?;
+    Ok(p.links)
 }
 
 /// Poll our Merkle-anchored sigchain until it shows `dev` as an active device (sibkey and
@@ -450,6 +481,22 @@ mod tests {
     use super::*;
     use crate::crypto::SigningKey;
     use std::collections::HashSet;
+
+    #[test]
+    fn rejections() {
+        let e = |code, http| Error::Api {
+            endpoint: "key/multi".into(),
+            status: crate::error::ApiStatus {
+                code,
+                http,
+                ..Default::default()
+            },
+        };
+        assert!(is_rejection(&e(1408, 200)));
+        assert!(!is_rejection(&e(218, 500)));
+        assert!(!is_rejection(&e(-502, 502)));
+        assert!(!is_rejection(&crate::error::decode_err("bad JSON")));
+    }
 
     #[test]
     fn device_names() {

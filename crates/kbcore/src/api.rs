@@ -15,7 +15,10 @@ use zeroize::Zeroizing;
 pub const SERVER_URI: &str = "https://api-1.core.keybaseapi.com";
 const API_PATH: &str = "/_/api/1.0/";
 /// What the Go client sends as `X-Keybase-Client`; the server may gate features on it.
-const CLIENT_HEADER: &str = "keybase.io go client v6.6.3 linux";
+/// `X-Keybase-Client`: who we are (the Go client sends `keybase.io go client v<version> <os>`).
+fn client_header() -> String {
+    format!("rustkeybase v{} {}", crate::version(), std::env::consts::OS)
+}
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -330,7 +333,7 @@ impl Api {
             endpoint: endpoint.into(),
             source: e,
         };
-        req = req.header("X-Keybase-Client", CLIENT_HEADER);
+        req = req.header("X-Keybase-Client", client_header());
         match (&self.session, auth) {
             (_, Auth::None) => {}
             (Some(s), _) => {
@@ -362,17 +365,19 @@ impl Api {
                         code: -(http_status.as_u16() as i64),
                         name: "HTTP".into(),
                         desc: http_status.to_string(),
+                        http: http_status.as_u16(),
                     },
                 });
             }
             Err(e) => return Err(decode_err(format!("{endpoint}: bad JSON: {e}"))),
         };
-        let status: ApiStatus = v
+        let mut status: ApiStatus = v
             .get("status")
             .cloned()
             .map(serde_json::from_value)
             .transpose()?
             .ok_or_else(|| decode_err(format!("{endpoint}: reply has no status")))?;
+        status.http = http_status.as_u16();
         if (nist_failed || status.code == SC_BAD_SESSION)
             && let Some(s) = &self.session
         {

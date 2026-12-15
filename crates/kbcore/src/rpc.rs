@@ -246,6 +246,7 @@ fn status_err(v: &Value) -> Error {
             code: -1,
             name: "ERROR".into(),
             desc: s.as_str().unwrap_or("").into(),
+            http: 0,
         },
         v => ApiStatus {
             code: msgpack::get(v, "code")
@@ -259,6 +260,7 @@ fn status_err(v: &Value) -> Error {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .into(),
+            http: 0,
         },
     };
     Error::Api {
