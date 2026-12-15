@@ -32,8 +32,11 @@
               crates/kbgui/assets/fonts/kb-LICENSE.txt
           '';
           postFixup = ''
+            # The app removes RUSTKEYBASE_WRAPPER_LD_LIBRARY_PATH's entries from the
+            # LD_LIBRARY_PATH of the host programs it starts (xdg-open, the file manager).
             wrapProgram $out/bin/rustkeybase \
               --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath (runtimeLibs pkgs)} \
+              --set RUSTKEYBASE_WRAPPER_LD_LIBRARY_PATH ${pkgs.lib.makeLibraryPath (runtimeLibs pkgs)} \
               --set-default RUSTKEYBASE_EXTRA_FONTS ${pkgs.noto-fonts-color-emoji}/share/fonts/noto
           '';
           meta.mainProgram = "rustkeybase";
@@ -46,6 +49,7 @@
         default = pkgs.mkShell {
           packages = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer pkg-config cargo-deny cargo-audit ];
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (runtimeLibs pkgs);
+          RUSTKEYBASE_WRAPPER_LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (runtimeLibs pkgs);
           RUSTKEYBASE_EXTRA_FONTS = "${pkgs.noto-fonts-color-emoji}/share/fonts/noto";
         };
       });

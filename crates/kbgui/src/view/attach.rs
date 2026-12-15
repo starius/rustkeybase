@@ -174,7 +174,6 @@ impl App {
                     style::SEMIBOLD,
                     p.green_dark
                 ),
-                self.link("Open", Msg::Attach(AttachMsg::OpenFile(path.clone()))),
                 self.link(
                     "Show in folder",
                     Msg::Attach(AttachMsg::ShowInFolder(path.clone()))

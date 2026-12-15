@@ -459,6 +459,8 @@ pub enum Msg {
     ToggleAbout,
     Lock,
     DismissBanner,
+    /// Something done outside the app (a link, a file manager) failed: show it.
+    Failed(String),
     /// Tab pressed (true with Shift).
     Tab(bool),
     Attach(AttachMsg),
@@ -1165,8 +1167,9 @@ impl App {
             Msg::OpenUrl(url) => {
                 // Only web links; the official client opens them without asking.
                 if url.starts_with("https://") || url.starts_with("http://") {
-                    std::thread::spawn(move || {
-                        let _ = open::that_detached(url);
+                    return Task::perform(crate::launch::open_url(url), |r| match r {
+                        Ok(()) => Msg::Ignore,
+                        Err(e) => Msg::Failed(format!("Couldn't open the link: {e}")),
                     });
                 }
             }
@@ -1339,6 +1342,11 @@ impl App {
                 );
             }
             Msg::DismissBanner => self.banner = None,
+            Msg::Failed(e) => {
+                if self.session.is_some() {
+                    self.banner = Some(e);
+                }
+            }
             Msg::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
             Msg::Attach(m) => return self.on_attach(m),
             Msg::Team(m) => return self.team_update(m),

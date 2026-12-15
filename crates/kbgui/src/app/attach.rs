@@ -106,7 +106,6 @@ pub enum AttachMsg {
     LocalPreview(PathBuf, Option<Image>),
     CancelDownload(ConvId, MsgId),
     DismissDownload(ConvId, MsgId),
-    OpenFile(PathBuf),
     ShowInFolder(PathBuf),
     CancelUpload(ConvId, OutboxId),
     RetryUpload(ConvId, OutboxId),
@@ -561,17 +560,12 @@ impl App {
             AttachMsg::DismissDownload(conv, id) => {
                 self.files.downloads.remove(&(conv, id));
             }
-            AttachMsg::OpenFile(p) => {
-                std::thread::spawn(move || {
-                    let _ = open::that_detached(p);
-                });
-            }
+            // Downloaded files are never opened from here: they are untrusted.
             AttachMsg::ShowInFolder(p) => {
-                if let Some(dir) = p.parent().map(Path::to_path_buf) {
-                    std::thread::spawn(move || {
-                        let _ = open::that_detached(dir);
-                    });
-                }
+                return Task::perform(crate::launch::show_in_folder(p), |r| match r {
+                    Ok(()) => Msg::Ignore,
+                    Err(e) => Msg::Failed(format!("Couldn't show the file in its folder: {e}")),
+                });
             }
             AttachMsg::CancelUpload(conv, id) => {
                 if let Some(v) = self.files.uploads.get_mut(&conv) {
