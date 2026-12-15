@@ -478,42 +478,18 @@ impl Backend for MockBackend {
     }
 
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
-        self.call(move |st| {
-            if let Some(m) = st.sent.get(&outbox_id) {
-                return Ok(m.clone());
-            }
-            // Lets the "Failed to send / Retry" path be exercised by hand.
-            if text.starts_with("/fail") && st.failed_once.insert(outbox_id) {
-                return fail("simulated network error");
-            }
-            let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
-            st.next_id += 1;
-            let c = st.convs.get_mut(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
-            let reply_to = reply_to.map(|id| ReplyRef {
-                id,
-                parent: c.msgs.iter().find(|m| m.id == id).and_then(|m| match &m.body {
-                    Body::Text(t) => Some((m.sender.clone(), t.clone())),
-                    _ => None,
-                }),
-                warnings: vec![],
-            });
-            let msg = ChatMessage {
-                id: st.next_id,
-                sender: me,
-                sender_device: "paperkey".into(),
-                ts: now(),
-                body: Body::Text(text.clone()),
-                edited: false,
-                verification: Verification::Verified,
-                reactions: Vec::new(),
-                reply_to,
-            };
-            c.msgs.push(msg.clone());
-            c.summary.snippet = text;
-            c.summary.last_ts = msg.ts;
-            st.sent.insert(outbox_id, msg.clone());
-            Ok(msg)
-        })
+        self.send_inner(conv, outbox_id, text, reply_to, None)
+    }
+
+    fn send_exploding(
+        &self,
+        conv: ConvId,
+        outbox_id: OutboxId,
+        text: String,
+        reply_to: Option<MsgId>,
+        lifetime: u64,
+    ) -> BoxFuture<ChatMessage> {
+        self.send_inner(conv, outbox_id, text, reply_to, Some(lifetime))
     }
 
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()> {
@@ -645,6 +621,7 @@ impl Backend for MockBackend {
                 verification: Verification::Verified,
                 reactions: Vec::new(),
                 reply_to: None,
+                explode: None,
             };
             let Some(c) = st.convs.get_mut(&conv.0) else {
                 return Transfer::Done(fail("unknown conversation"));
@@ -724,6 +701,7 @@ fn text_msg(id: MsgId, sender: &str, ts: Timestamp, text: &str) -> ChatMessage {
         verification: Verification::Verified,
         reactions: Vec::new(),
         reply_to: None,
+        explode: None,
     }
 }
 
@@ -783,6 +761,15 @@ fn seed(st: &mut State) {
     alice[o + 9].verification = Verification::Warning("signed by device alice-phone, revoked after this message was sent".into());
     alice[o + 11].reply_to = Some(ReplyRef { id: alice[o + 10].id, parent: Some((me.clone(), "*bold* _italic_ ~strike~ …".into())), warnings: vec![] });
 
+    // Exploding messages: one exploded early by its sender, one counting down (from the
+    // mock's start, so it explodes while the app runs).
+    let mut gone = m("alice", t - 8 * min, "");
+    gone.body = Body::Exploded { by: Some("alice".into()) };
+    gone.explode = Some(t + 52 * min);
+    let mut ticking = m("alice", t - 7 * min, "this one explodes in two minutes :bomb:");
+    ticking.explode = Some(now() + 2 * min);
+    alice.extend([gone, ticking]);
+
     let group = vec![
         m("bob", t - 5 * hour, "who's bringing the projector?"),
         m("carol", t - 5 * hour + 2 * min, "I can"),
@@ -807,7 +794,9 @@ fn seed(st: &mut State) {
             Body::Placeholder(s) => s.clone(),
             Body::Attachment(a) => format!("[attachment: {}]", a.filename),
             Body::Deleted => "message deleted".into(),
+            Body::Exploded { .. } => "[exploded]".into(),
         };
+        let snippet = if last.live_exploding() { format!("{}: [exploding message]", last.sender) } else { snippet };
         let summary = ConvSummary {
             id: ConvId(id.into()),
             name: name.into(),
@@ -860,4 +849,53 @@ fn seed(st: &mut State) {
         },
     );
     st.next_id = 1000;
+}
+
+impl MockBackend {
+    fn send_inner(
+        &self,
+        conv: ConvId,
+        outbox_id: OutboxId,
+        text: String,
+        reply_to: Option<MsgId>,
+        lifetime: Option<u64>,
+    ) -> BoxFuture<ChatMessage> {
+        self.call(move |st| {
+            if let Some(m) = st.sent.get(&outbox_id) {
+                return Ok(m.clone());
+            }
+            // Lets the "Failed to send / Retry" path be exercised by hand.
+            if text.starts_with("/fail") && st.failed_once.insert(outbox_id) {
+                return fail("simulated network error");
+            }
+            let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
+            st.next_id += 1;
+            let c = st.convs.get_mut(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
+            let reply_to = reply_to.map(|id| ReplyRef {
+                id,
+                parent: c.msgs.iter().find(|m| m.id == id).and_then(|m| match &m.body {
+                    Body::Text(t) => Some((m.sender.clone(), t.clone())),
+                    _ => None,
+                }),
+                warnings: vec![],
+            });
+            let msg = ChatMessage {
+                id: st.next_id,
+                sender: me,
+                sender_device: "paperkey".into(),
+                ts: now(),
+                body: Body::Text(text.clone()),
+                edited: false,
+                verification: Verification::Verified,
+                reactions: Vec::new(),
+                reply_to,
+                explode: lifetime.map(|l| now() + l as i64 * 1000),
+            };
+            c.msgs.push(msg.clone());
+            c.summary.snippet = if lifetime.is_some() { "[exploding message]".into() } else { text };
+            c.summary.last_ts = msg.ts;
+            st.sent.insert(outbox_id, msg.clone());
+            Ok(msg)
+        })
+    }
 }

@@ -45,6 +45,10 @@ pub enum Icon {
     Attachment = 0xe907,
     Download = 0xe918,
     File = 0xe975,
+    /// `iconfont-timer` (exploding messages).
+    Timer = 0xe963,
+    /// `iconfont-boom` (an exploded message).
+    Boom = 0xe909,
 }
 
 pub fn icon<'a, M>(i: Icon, size: f32, c: Color) -> Element<'a, M> {

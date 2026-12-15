@@ -310,6 +310,14 @@ impl App {
         let mut col = column![t("Send attachment", 18.0, style::BOLD, p.black)]
             .spacing(12)
             .width(460);
+        if self.explode.contains_key(&d.conv) {
+            col = col.push(t(
+                "Attachments are not sent as exploding messages yet: this one will not explode.",
+                13.0,
+                style::REGULAR,
+                p.red,
+            ));
+        }
         match d.files.get(d.index) {
             Some((path, caption)) => {
                 let name = path

@@ -139,9 +139,11 @@ pub type TransferStream<T> = Pin<Box<dyn Stream<Item = Transfer<T>> + Send>>;
 pub enum Body {
     Text(String),
     Attachment(Attachment),
-    /// Something we can't render in v1 (attachment, exploding, unsupported...).
+    /// Something we can't render (unsupported...), or why a message is unavailable.
     Placeholder(String),
     Deleted,
+    /// An exploding message after its explosion; `by` exploded it early.
+    Exploded { by: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +165,19 @@ pub struct ChatMessage {
     /// Emoji (shortcode such as `:+1:`) -> usernames who reacted.
     pub reactions: Vec<(String, Vec<String>)>,
     pub reply_to: Option<ReplyRef>,
+    /// Exploding message: when it explodes (local clock).
+    pub explode: Option<Timestamp>,
 }
+
+impl ChatMessage {
+    /// An exploding message that has not exploded yet (its content stays in the thread view).
+    pub fn live_exploding(&self) -> bool {
+        self.explode.is_some() && !matches!(self.body, Body::Exploded { .. })
+    }
+}
+
+/// The lifetimes the composer offers for exploding messages (seconds), as the official app.
+pub const EXPLODE_LIFETIMES: [u64; 7] = kbcore::ephemeral::LIFETIMES;
 
 /// The quoted parent of a reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +307,16 @@ pub trait Backend: Send + Sync + 'static {
     /// Send `text` (a reply if `reply_to`); calling again with the same
     /// `outbox_id` is a retry and must not produce a second message.
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage>;
+    /// [`Backend::send`] as an exploding message that explodes `lifetime` seconds after it is
+    /// sent.
+    fn send_exploding(
+        &self,
+        conv: ConvId,
+        outbox_id: OutboxId,
+        text: String,
+        reply_to: Option<MsgId>,
+        lifetime: u64,
+    ) -> BoxFuture<ChatMessage>;
     /// Edit our message; returns its new state.
     fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>>;
     /// Delete our message; returns the messages that changed.

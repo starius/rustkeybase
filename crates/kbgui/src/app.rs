@@ -86,6 +86,8 @@ pub struct Outgoing {
     pub id: OutboxId,
     pub text: String,
     pub reply_to: Option<MsgId>,
+    /// Exploding: the lifetime (seconds).
+    pub explode: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -313,6 +315,10 @@ pub struct App {
     pub info: Option<Info>,
     /// "Create a team" / "Create a channel".
     pub dialog: Option<TeamDialog>,
+    /// The composer's exploding-message lifetime (seconds) per conversation.
+    pub explode: HashMap<ConvId, u64>,
+    /// The lifetime picker is open.
+    pub explode_menu: bool,
     /// Who is typing where (expiring).
     pub typing: HashMap<ConvId, Vec<(String, Instant)>>,
     /// When we last told the server we are typing, and where.
@@ -397,8 +403,12 @@ pub enum Msg {
     React(MsgId, String),
     OpenUrl(String),
     WindowFocus(bool),
-    /// Expire typing indicators.
+    /// Expire typing indicators, explode messages.
     Tick,
+    /// Open (true) or close the exploding-message lifetime picker.
+    ExplodeMenu(bool),
+    /// Set (or turn off) the composer's exploding-message lifetime.
+    SetExplode(Option<u64>),
     /// Open (or close) the "New chat" dialog.
     NewChat(bool),
     NewChatQuery(String),
@@ -467,6 +477,8 @@ impl App {
             new_chat: None,
             info: None,
             dialog: None,
+            explode: HashMap::new(),
+            explode_menu: false,
             typing: HashMap::new(),
             typing_sent: None,
             focused: true,
@@ -508,10 +520,34 @@ impl App {
                 b.events().map(move |e| Msg::Data(g, Box::new(Data::Event(e))))
             }));
         }
-        if !self.typing.is_empty() {
+        // Typing indicators expire; exploding messages count down and explode.
+        if !self.typing.is_empty() || self.any_live_exploding() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
         Subscription::batch(subs)
+    }
+
+    fn any_live_exploding(&self) -> bool {
+        self.threads.values().any(|t| t.msgs.data.iter().flatten().any(ChatMessage::live_exploding))
+    }
+
+    /// Explode loaded messages whose time has come: their text is wiped.
+    fn explode_due(&mut self) {
+        let now = chrono::Local::now().timestamp_millis();
+        for t in self.threads.values_mut() {
+            for list in [t.msgs.data.as_mut(), Some(&mut t.msgs.pending)].into_iter().flatten() {
+                for m in list.iter_mut().filter(|m| m.live_exploding() && m.explode.is_some_and(|e| e <= now)) {
+                    if let Body::Text(text) | Body::Placeholder(text) = &mut m.body {
+                        text.zeroize();
+                    }
+                    m.body = Body::Exploded { by: None };
+                    m.reactions.clear();
+                }
+            }
+            for m in t.below.values_mut().filter(|m| m.live_exploding() && m.explode.is_some_and(|e| e <= now)) {
+                m.body = Body::Exploded { by: None };
+            }
+        }
     }
 
     pub fn conv(&self, id: &ConvId) -> Option<&ConvSummary> {
@@ -633,8 +669,12 @@ impl App {
         }
     }
 
-    fn send(&self, conv: ConvId, out: OutboxId, text: String, reply_to: Option<MsgId>) -> Task<Msg> {
-        self.spawn(self.backend.send(conv.clone(), out, text, reply_to), move |r| Data::Sent(conv, out, r))
+    fn send(&self, conv: ConvId, out: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>) -> Task<Msg> {
+        let fut = match explode {
+            Some(l) => self.backend.send_exploding(conv.clone(), out, text, reply_to, l),
+            None => self.backend.send(conv.clone(), out, text, reply_to),
+        };
+        self.spawn(fut, move |r| Data::Sent(conv, out, r))
     }
 
     /// Run an edit/delete/reaction; the result updates the thread.
@@ -711,6 +751,8 @@ impl App {
             return;
         }
         let text = match &m.body {
+            // Exploding content never leaves the thread (as the official app).
+            Body::Text(_) | Body::Attachment(_) if m.explode.is_some() => "💣 exploding message.".to_string(),
             Body::Text(t) => t.clone(),
             Body::Attachment(a) => format!("[attachment: {}]", if a.title.is_empty() { &a.filename } else { &a.title }),
             _ => return,
@@ -889,16 +931,23 @@ impl App {
                     _ => None,
                 };
                 let out = OutboxId::random();
-                self.outboxes.entry(id.clone()).or_default().push(Outgoing { id: out, text: text.clone(), reply_to, error: None });
-                return Task::batch([stop, self.send(id, out, text, reply_to), to_bottom()]);
+                let explode = self.explode.get(&id).copied();
+                self.outboxes.entry(id.clone()).or_default().push(Outgoing {
+                    id: out,
+                    text: text.clone(),
+                    reply_to,
+                    explode,
+                    error: None,
+                });
+                return Task::batch([stop, self.send(id, out, text, reply_to, explode), to_bottom()]);
             }
             Msg::Resend(id, out) => {
                 let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) else {
                     return Task::none();
                 };
                 o.error = None;
-                let (text, reply_to) = (o.text.clone(), o.reply_to);
-                return self.send(id, out, text, reply_to);
+                let (text, reply_to, explode) = (o.text.clone(), o.reply_to, o.explode);
+                return self.send(id, out, text, reply_to, explode);
             }
             Msg::Hover(h) => self.hovered = Some(h),
             Msg::Unhover(h) => {
@@ -933,6 +982,7 @@ impl App {
             }
             Msg::CancelCompose => {
                 if self.picker.take().is_some()
+                    || std::mem::take(&mut self.explode_menu)
                     || self.confirm_delete.take().is_some()
                     || self.new_chat.take_if(|n| !n.starting).is_some()
                     || self.files.dialog.take().is_some()
@@ -999,6 +1049,23 @@ impl App {
                     v.retain(|(_, t)| now - *t < TYPING_TTL);
                 }
                 self.typing.retain(|_, v| !v.is_empty());
+                self.explode_due();
+            }
+            Msg::ExplodeMenu(open) => self.explode_menu = open,
+            Msg::SetExplode(lifetime) => {
+                self.explode_menu = false;
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                match lifetime {
+                    // Not offered in paper-key-only mode (the picker explains why).
+                    Some(_) if self.device.as_ref().is_some_and(|d| d.paper_only) => {}
+                    Some(l) => {
+                        self.explode.insert(id, l);
+                    }
+                    None => {
+                        self.explode.remove(&id);
+                    }
+                }
+                return operation::focus(COMPOSER_ID);
             }
             Msg::ToggleSettings => {
                 self.settings = !self.settings;

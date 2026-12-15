@@ -86,13 +86,14 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-const ABOUT: [&str; 6] = [
+const ABOUT: [&str; 7] = [
     "At login this computer becomes a new device of your account, signed in by your paper key (its keys never leave the encrypted vault, and the paper key is not kept). Only if you choose so, the app acts as the paper key itself.",
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Not yet done: team and box audits, and identity-proof checks. The hidden team chain's length is stated by the server, as in the official client.",
-    "Chat messages are kept in memory only and never written to disk. The vault holds only your account, device keys (or the paper key in paper-key-only mode), pins, the last Merkle root and settings, encrypted with your password.",
+    "Chat messages are kept in memory only and never written to disk. The vault holds only your account, device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root and settings, encrypted with your password.",
     "Signatures of every message are verified; messages from later-revoked keys are flagged.",
     "Attachments are verified and decrypted like the official client (signed, hash-checked chunks); previews are kept in memory only, and plaintext is written only to the file you choose.",
-    "Not supported yet: video/audio playback, exploding messages, public chats, chats with users who have no per-user key or with social-network identities.",
+    "Exploding messages use ephemeral keys as the official client: this device's key secrets are kept only in the vault and deleted on the official schedule (but may linger in old disk blocks until overwritten). Messages explode on time and their text is wiped from memory; they never appear in notifications. Not available in paper-key-only mode.",
+    "Not supported yet: video/audio playback, sending exploding attachments, public chats, chats with users who have no per-user key or with social-network identities.",
 ];
 
 /// Reactions arrive as shortcodes; show them as emoji when known.
@@ -109,6 +110,20 @@ const COMMON_EMOJI: [&str; 32] = [
 ];
 
 const PICKER_MAX: usize = 64;
+
+/// The picker's names for lifetimes (`set-explode-popup/hooks.tsx`).
+fn lifetime_label(secs: u64) -> String {
+    match secs {
+        30 => "30 seconds".into(),
+        300 => "5 minutes".into(),
+        3600 => "60 minutes".into(),
+        21_600 => "6 hours".into(),
+        86_400 => "24 hours".into(),
+        259_200 => "3 days".into(),
+        604_800 => "7 days".into(),
+        s => kbcore::ephemeral::format_short(s as i64 * 1000),
+    }
+}
 
 /// "alice is typing…" as in the official client.
 fn typing_text(users: &[String]) -> String {
@@ -1017,6 +1032,13 @@ impl App {
                 c = c.push(self.reply_quote(&self.quote_of(id, r)));
             }
             c = c.push(self.markdown(&o.text, self.channels(), p.black_35, false));
+            if let Some(l) = o.explode {
+                c = c.push(
+                    row![icon(Icon::Timer, 11.0, p.black_35), t(kbcore::ephemeral::format_short(l as i64 * 1000), 10.0, style::BOLD, p.black_35)]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                );
+            }
             if let Some(e) = &o.error {
                 c = c.push(
                     row![
@@ -1199,6 +1221,21 @@ impl App {
                 None => space().into(),
             },
             Body::Deleted => t("This message was deleted.", 14.0, style::REGULAR, p.black_35).into(),
+            // The official ash line.
+            Body::Exploded { by } => {
+                let label = match by {
+                    Some(u) => format!("EXPLODED BY {}", u.to_uppercase()),
+                    None => "EXPLODED".into(),
+                };
+                container(
+                    row![icon(Icon::Boom, 12.0, p.black_35), t(label, 10.0, style::BOLD, p.black_35)]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .padding([3, 8])
+                .style(style::rounded(p.black_05, 3.0, Some(p.black_10)))
+                .into()
+            }
         };
         body = body.push(content);
         if let Verification::Warning(w) = &m.verification {
@@ -1223,12 +1260,30 @@ impl App {
         } else {
             container(body).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).width(Fill).into()
         };
-        let line = row![container(main).width(Fill), actions].align_y(Alignment::Start);
+        let line = row![container(main).width(Fill), self.explode_badge(m), actions].align_y(Alignment::Start);
         let bgc = if hovered { p.blue_grey } else { Color::TRANSPARENT };
         mouse_area(container(line).width(Fill).style(style::bg(bgc)))
             .on_enter(Msg::Hover(m.id))
             .on_exit(Msg::Unhover(m.id))
             .into()
+    }
+
+    /// The countdown of a live exploding message (`exploding-meta.tsx`): a round black badge,
+    /// red in the last minute.
+    fn explode_badge<'a>(&self, m: &ChatMessage) -> El<'a> {
+        let p = self.pal();
+        let Some(at) = m.explode.filter(|_| m.live_exploding()) else { return space().width(0).into() };
+        let left = at - Local::now().timestamp_millis();
+        let bgc = if left < 60_000 { p.red } else { p.black };
+        container(
+            container(t(kbcore::ephemeral::format_short(left), 9.0, style::BOLD, p.white))
+                .center_x(Length::Shrink)
+                .center_y(20)
+                .padding([0, 5])
+                .style(style::rounded(bgc, 10.0, None)),
+        )
+        .padding(Padding { top: 8.0, right: 4.0, ..Padding::ZERO })
+        .into()
     }
 
     /// React / reply / edit / delete, shown while the message is hovered (a
@@ -1244,7 +1299,7 @@ impl App {
         if own_text {
             acts.push((Icon::Edit, Msg::StartEdit(m.id)));
         }
-        if m.sender == self.me && !matches!(m.body, Body::Deleted) {
+        if m.sender == self.me && !matches!(m.body, Body::Deleted | Body::Exploded { .. }) {
             acts.push((Icon::Trash, Msg::AskDelete(m.id)));
         }
         let w = 28.0 * 4.0 + 12.0;
@@ -1296,6 +1351,36 @@ impl App {
         row(pills).push(add).spacing(4).wrap().into()
     }
 
+    /// The lifetime picker (`set-explode-popup`), or why exploding messages are unavailable.
+    fn explode_menu<'a>(&self, current: Option<u64>) -> El<'a> {
+        let p = self.pal();
+        let mut c = Column::new().spacing(0);
+        c = c.push(container(t("Explode message after:", 11.0, style::SEMIBOLD, p.black_50)).padding([6, 12]));
+        if self.device.as_ref().is_some_and(|d| d.paper_only) {
+            let why = kbcore::client::EXPLODING_PAPER_ONLY;
+            c = c.push(container(t(why, 12.0, style::REGULAR, p.black)).padding([4, 12]).width(300));
+        } else {
+            let item = |label: String, value: Option<u64>| -> El<'a> {
+                let selected = current == value;
+                let mut r = row![t(label, 13.0, if selected { style::SEMIBOLD } else { style::REGULAR }, p.black)].spacing(6);
+                if selected {
+                    r = r.push(t("✓", 13.0, style::BOLD, p.blue));
+                }
+                button(container(r).padding([4, 12]).width(Fill))
+                    .padding(0)
+                    .width(Fill)
+                    .on_press(Msg::SetExplode(value))
+                    .style(style::plain(Some(p.blue_lighter2)))
+                    .into()
+            };
+            for l in EXPLODE_LIFETIMES {
+                c = c.push(item(lifetime_label(l), Some(l)));
+            }
+            c = c.push(item("Never explode (turn off)".into(), None));
+        }
+        container(c.width(240)).padding([4, 0]).style(style::rounded(p.white, 4.0, Some(p.black_10))).into()
+    }
+
     fn composer<'a>(&'a self, id: &'a ConvId, conv: Option<&'a ConvSummary>) -> El<'a> {
         let p = self.pal();
         let hint = match conv {
@@ -1311,6 +1396,9 @@ impl App {
             }
             None => "Write a message".into(),
         };
+        let exploding = self.explode.get(id).copied();
+        let editing = matches!(self.compose.get(id), Some(Compose::Edit(_)));
+        let hint = if exploding.is_some() && !editing { "Write an exploding message".to_string() } else { hint };
         let Some(content) = self.drafts.get(id) else { return space().into() };
         let compose = self.compose.get(id).copied();
         let empty = content.text().trim().is_empty();
@@ -1347,8 +1435,30 @@ impl App {
             }
             None => {}
         }
-        let border = if matches!(compose, Some(Compose::Edit(_))) { p.blue } else { p.black_20 };
-        let boxed = container(row![self.attach_button(), editor].spacing(2).align_y(Alignment::Center))
+        if self.explode_menu {
+            col = col.push(self.explode_menu(exploding));
+        }
+        let border = if editing {
+            p.blue
+        } else if exploding.is_some() && !editing {
+            p.black
+        } else {
+            p.black_20
+        };
+        // The timer button (`ExplodingButton`): the icon, or the chosen lifetime on black.
+        let timer: El<'a> = match exploding.filter(|_| !editing) {
+            Some(l) => container(t(kbcore::ephemeral::format_short(l as i64 * 1000), 10.0, style::BOLD, p.white))
+                .center_x(32)
+                .center_y(28)
+                .style(style::rounded(p.black, 3.0, None))
+                .into(),
+            None => container(icon(Icon::Timer, 16.0, if self.explode_menu { p.black } else { p.black_35 }))
+                .center_x(32)
+                .center_y(28)
+                .into(),
+        };
+        let timer = button(timer).padding(0).on_press(Msg::ExplodeMenu(!self.explode_menu)).style(style::plain(None));
+        let boxed = container(row![self.attach_button(), timer, editor].spacing(2).align_y(Alignment::Center))
             .padding(2)
             .style(style::rounded(p.white, 4.0, Some(border)));
         let typers: Vec<String> = self.typing.get(id).map(|v| v.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default();

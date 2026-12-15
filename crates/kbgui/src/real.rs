@@ -72,6 +72,7 @@ fn message(m: kc::ChatMessage) -> ChatMessage {
             kc::MsgBody::Placeholder(p) => Body::Placeholder(p),
             kc::MsgBody::Attachment(a) => Body::Attachment(attachment(a)),
             kc::MsgBody::Deleted => Body::Deleted,
+            kc::MsgBody::Exploded { by } => Body::Exploded { by },
         },
         edited: m.edited,
         verification: match m.verification {
@@ -80,6 +81,7 @@ fn message(m: kc::ChatMessage) -> ChatMessage {
         },
         reactions: m.reactions,
         reply_to: m.reply_to.map(|r| ReplyRef { id: r.id, parent: r.parent, warnings: r.warnings }),
+        explode: m.explode,
     }
 }
 
@@ -205,6 +207,19 @@ impl Backend for RealBackend {
 
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
         self.with(move |c| async move { Ok(message(c.send(&conv.0, outbox_id.0, &text, reply_to).await?)) })
+    }
+
+    fn send_exploding(
+        &self,
+        conv: ConvId,
+        outbox_id: OutboxId,
+        text: String,
+        reply_to: Option<MsgId>,
+        lifetime: u64,
+    ) -> BoxFuture<ChatMessage> {
+        self.with(move |c| async move {
+            Ok(message(c.send_exploding(&conv.0, outbox_id.0, &text, reply_to, lifetime).await?))
+        })
     }
 
     fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>> {
