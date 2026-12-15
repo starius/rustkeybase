@@ -705,8 +705,14 @@ against the official CLI (team show/list-members, chat read, `audit box --attemp
     `team_id, member_uids` → `downgrade_lease_id, merkle_seqno`); the link is signed against a
     Merkle root at least that new, sent with `downgrade_lease_id`, and the lease is cancelled
     (`downgrade/cancel`) if posting fails.
-  - Refused locally (as the server/player would): non-admins changing members, admins touching
-    owners, removing the last owner, bots, implicit teams.
+  - Refused locally: non-admins changing members, admins touching owners, removing the last
+    owner, anything involving bots or restricted bots (restricted bots hold no key box),
+    implicit teams, and new admins/owners in a team with subteams (they would need
+    `implicitAdminBoxes` for the descendants; detected from `team.new_subteam` outer types).
+  - Recipients are loaded fresh before the lease and again right before boxing; if any changed
+    in between, the change stops (try again).
+  - After posting, our link (seqno, link id) is pinned in the vault as the team's chain tail, so
+    every later load (and send) of the team fails until the server serves a chain holding it.
 - **leave (type 37)**: section `{id, ratchets?}`, payload `permanent: false`. An admin/owner first
   steps down to writer (Go's `Leave` does). The server then queues a key rotation for the remaining
   admins (CLKR), which the official clients perform; we do not process CLKR ourselves yet.

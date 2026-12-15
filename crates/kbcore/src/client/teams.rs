@@ -56,6 +56,17 @@ fn role_str(r: Role) -> String {
     teamops::role_key(r).to_string()
 }
 
+impl channels::ChannelNames for Online {
+    /// The verified names of `convs`, failing closed (for duplicate-name checks).
+    async fn channel_names(&self, convs: &[Conversation]) -> Result<Vec<String>> {
+        let mut v = Vec::new();
+        for c in convs {
+            v.push(self.channel_meta(c).await?.0);
+        }
+        Ok(v)
+    }
+}
+
 impl teamops::Loader for Online {
     /// Key box recipients are loaded fresh (never from the cache), checked against and added
     /// to the vault's pins.
@@ -158,7 +169,7 @@ impl Online {
     async fn change_members(&self, name: &str, change: Change) -> Result<()> {
         let t = self.team_for_write(name).await?;
         let me = self.me();
-        teamops::change(
+        let posted = teamops::change(
             &self.api,
             &self.merkle,
             &self.signer(&me),
@@ -167,25 +178,42 @@ impl Online {
             &change,
         )
         .await?;
-        self.teams.invalidate(&t.id);
-        self.merkle.expire();
-        // Reload: the official client's view of the change, verified by our own player.
+        self.posted(&t.id, &posted).await?;
+        // Reload: the server's chain must now hold our link (verified by our own player).
         let t = self.load_created_team(&t.id).await?;
         self.store.update(|d| pin_team(d, &t)).await?;
         Ok(())
     }
 
-    /// Load a team we just wrote to; the new link needs a moment to reach the Merkle tree.
+    /// A team link of ours was accepted: pin it as the chain tail before anything else loads
+    /// the team, so no load (and no send with older keys) can go on without it.
+    async fn posted(&self, team_id: &str, p: &teamops::Posted) -> Result<()> {
+        let pin = self.store.update(|d| pin_posted(d, team_id, p)).await;
+        self.teams.invalidate(team_id);
+        self.merkle.expire();
+        pin.map(drop)
+    }
+
+    /// Load a team we just wrote to; the new link needs a moment to reach the Merkle tree (and
+    /// the pinned tail of a link we posted fails the load until it does).
     async fn load_created_team(&self, id: &str) -> Result<Arc<Team>> {
         let mut attempt = 0;
         loop {
             self.teams.invalidate(id);
             match self.team(id).await {
                 Ok(t) => return Ok(t),
-                Err(Error::Merkle(_) | Error::Api { .. }) if attempt < 8 => {
+                Err(Error::Merkle(_) | Error::Api { .. } | Error::PinMismatch(_))
+                    if attempt < 8 =>
+                {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                     self.merkle.expire();
+                }
+                Err(Error::PinMismatch(e)) => {
+                    return Err(Error::Team(format!(
+                        "the team change was posted, but the server does not show it yet; \
+                         this team stays unusable (no sending with its old keys) until it does ({e})"
+                    )));
                 }
                 Err(e) => return Err(e),
             }
@@ -257,10 +285,8 @@ impl Online {
         } else {
             t
         };
-        teamops::leave(&self.api, &self.merkle, &self.signer(&me), &t).await?;
-        self.teams.invalidate(&t.id);
-        self.merkle.expire();
-        Ok(())
+        let posted = teamops::leave(&self.api, &self.merkle, &self.signer(&me), &t).await?;
+        self.posted(&t.id, &posted).await
     }
 
     /// Create team `name`, its #general channel and the "created the team" message.
@@ -309,36 +335,50 @@ impl Online {
     }
 
     /// The team's channels with their verified names and headlines.
+    /// A channel's verified name (newest METADATA) and description (newest HEADLINE). Fails if
+    /// the name cannot be verified.
+    async fn channel_meta(&self, conv: &Conversation) -> Result<(String, String)> {
+        let newest = |typ: i64| {
+            conv.summaries
+                .iter()
+                .filter(|s| s.typ == typ)
+                .map(|s| s.msg_id)
+                .max()
+        };
+        let meta = newest(chat::MT_METADATA)
+            .ok_or_else(|| client_err(format!("channel {} has no name", conv.id_hex())))?;
+        let ids: Vec<u64> = [Some(meta), newest(chat::MT_HEADLINE)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let boxed = chat::get_messages(&self.rpc().await?, &conv.id, &ids).await?;
+        let u = self.unbox(conv, &boxed).await?;
+        let (mut name, mut headline) = (None, String::new());
+        for it in u.items {
+            match (it.id, it.msg.map(|m| m.body)) {
+                (id, Ok(Body::Metadata { title })) if id == meta => name = Some(title),
+                (_, Ok(Body::Headline { headline: h })) => headline = h,
+                (id, Err(e)) if id == meta => {
+                    return Err(client_err(format!(
+                        "channel {}: name not verified: {e}",
+                        conv.id_hex()
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let name = name
+            .ok_or_else(|| client_err(format!("channel {}: name not verified", conv.id_hex())))?;
+        Ok((name, headline))
+    }
+
+    /// The team's channels with their verified names and headlines (empty if unverifiable).
     async fn channel_list(&self, t: &Team) -> Result<Vec<(TlfConv, String, String)>> {
         let tlfid = hex::decode(&t.id).map_err(client_err)?;
         let convs = channels::tlf_conversations(&self.rpc().await?, &tlfid).await?;
         let mut out = Vec::new();
         for c in convs {
-            let newest = |typ: i64| {
-                c.conv
-                    .summaries
-                    .iter()
-                    .filter(|s| s.typ == typ)
-                    .map(|s| s.msg_id)
-                    .max()
-            };
-            let ids: Vec<u64> = [newest(chat::MT_METADATA), newest(chat::MT_HEADLINE)]
-                .into_iter()
-                .flatten()
-                .collect();
-            let (mut name, mut headline) = (String::new(), String::new());
-            if !ids.is_empty()
-                && let Ok(boxed) = chat::get_messages(&self.rpc().await?, &c.conv.id, &ids).await
-                && let Ok(u) = self.unbox(&c.conv, &boxed).await
-            {
-                for it in u.items {
-                    match it.msg.map(|m| m.body) {
-                        Ok(Body::Metadata { title }) => name = title,
-                        Ok(Body::Headline { headline: h }) => headline = h,
-                        _ => {}
-                    }
-                }
-            }
+            let (name, headline) = self.channel_meta(&c.conv).await.unwrap_or_default();
             out.push((c, name, headline));
         }
         out.sort_by(|a, b| {
@@ -370,8 +410,6 @@ impl Online {
         if description.chars().count() > channels::HEADLINE_MAX {
             return Err(Error::Team("the description is too long".into()));
         }
-        let existing = self.channel_list(t).await?;
-        let names: Vec<String> = existing.iter().map(|(_, n, _)| n.clone()).collect();
         let me = self.me();
         let sender = chat::Sender {
             user: &me.user,
@@ -380,8 +418,7 @@ impl Online {
             merkle: &self.merkle,
         };
         let rpc = self.rpc().await?;
-        let id =
-            channels::new_team_conversation(&rpc, &self.api, t, &sender, &topic, &names).await?;
+        let id = channels::new_team_conversation(&rpc, &self.api, t, &sender, &topic, self).await?;
         self.refresh_conversation(&id).await?;
         if topic != channels::DEFAULT_TOPIC {
             // Go posts a join message into every new channel but #general.
@@ -396,10 +433,12 @@ impl Online {
                 )
                 .await?;
             }
-            let general = existing
-                .iter()
+            let general = self
+                .channel_list(t)
+                .await?
+                .into_iter()
                 .find(|(_, n, _)| n == channels::DEFAULT_TOPIC)
-                .map(|(c, _, _)| c.conv.id.clone());
+                .map(|(c, _, _)| c.conv.id);
             if let Some(g) = general {
                 let body = channels::system_new_channel(&me.user.username, &topic, &id);
                 let _ = self.post_body(&g, chat::MT_SYSTEM, body).await;

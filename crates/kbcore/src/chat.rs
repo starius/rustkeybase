@@ -212,7 +212,7 @@ impl Conversation {
 }
 
 /// `ConversationIDTriple.Derivable`: sha256(tlfid || topicID || decimal topicType)[2..] == convID[2..].
-fn derivable(tlfid: &[u8], topic_type: i64, topic_id: &[u8], conv_id: &[u8]) -> bool {
+pub(crate) fn derivable(tlfid: &[u8], topic_type: i64, topic_id: &[u8], conv_id: &[u8]) -> bool {
     let h = sha256(&[tlfid, topic_id, topic_type.to_string().as_bytes()].concat());
     conv_id.len() == 32 && h[2..] == conv_id[2..]
 }
@@ -1745,14 +1745,19 @@ pub async fn new_conversation(
             ("TLFMessage", boxed),
             ("membersType", Value::from(MEMBERS_IMPTEAM)),
         ]);
+        let triple_topic = conv.topic_id.clone();
         match rpc
             .call("chat.1.remote.newConversationRemote2", arg, CALL_TIMEOUT)
             .await
         {
             Ok(res) => {
                 let id = bytes(&res, "convID");
-                if id.len() != 32 {
-                    return Err(chat_err("newConversationRemote2 without a conversation id"));
+                // The id must be the one our triple derives (shard bytes aside): anything
+                // else would send our next messages into another conversation.
+                if !derivable(&tlfid, TOPIC_CHAT, &triple_topic, &id) {
+                    return Err(chat_err(
+                        "newConversationRemote2 returned a conversation id that is not ours",
+                    ));
                 }
                 return Ok(id);
             }

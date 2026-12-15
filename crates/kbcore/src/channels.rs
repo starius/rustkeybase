@@ -210,26 +210,32 @@ fn system_body(typ: i64, key: &str, v: Value) -> Value {
     ])
 }
 
+/// Verified channel names (for duplicate checks): fails if any name cannot be verified.
+pub trait ChannelNames: Sync {
+    fn channel_names(
+        &self,
+        convs: &[Conversation],
+    ) -> impl std::future::Future<Output = Result<Vec<String>>> + Send;
+}
+
 /// Create channel `topic` of named team `team` (Go `newConversationHelper.create` for a TEAM
 /// conversation): a random topic id, a METADATA first message with the channel name boxed with
-/// the team's CHAT key, and the current topic name state of the team's channels. `existing`
-/// are the team's channels as just listed. Returns the new conversation id; a name already in
-/// use is an error.
+/// the team's CHAT key, and the current topic name state of the team's channels. `names`
+/// returns the verified names of the listed channels (failing if any cannot be verified); it
+/// is called on every attempt with the same listing the topic name state is computed from.
+/// Returns the new conversation id; a name already in use is an error.
 pub async fn new_team_conversation(
     rpc: &Rpc,
     api: &crate::api::Api,
     team: &Team,
     me: &Sender<'_>,
     topic: &str,
-    existing_names: &[String],
+    names: &impl ChannelNames,
 ) -> Result<Vec<u8>> {
     if team.implicit || team.public {
         return Err(chat_err("channels need a private named team"));
     }
     let topic = check_topic_name(topic)?;
-    if existing_names.contains(&topic) {
-        return Err(chat_err(format!("#{topic} already exists")));
-    }
     let tlfid = hex::decode(&team.id).map_err(chat_err)?;
     let generation = team.latest_generation();
     let key = Zeroizing::new(*team.chat_key(generation)?);
@@ -241,6 +247,15 @@ pub async fn new_team_conversation(
             .into_iter()
             .map(|c| c.conv)
             .collect();
+        if convs.iter().any(|c| c.tlfid != tlfid) {
+            return Err(chat_err(
+                "getTLFConversations returned another team's conversation",
+            ));
+        }
+        // Names and state from the same listing (a concurrent creation shows up in both).
+        if names.channel_names(&convs).await?.contains(&topic) {
+            return Err(chat_err(format!("#{topic} already exists")));
+        }
         let state = topic_name_state(&convs);
         let mut topic_id = crate::crypto::random_bytes::<16>().to_vec();
         topic_id[15] = TOPIC_ID_SUFFIX;
@@ -299,8 +314,11 @@ pub async fn new_team_conversation(
                 let id = msgpack::get(&res, "convID")
                     .and_then(|v| msgpack::as_bytes(v).ok())
                     .unwrap_or_default();
-                if id.len() != 32 {
-                    return Err(chat_err("newConversationRemote2 without a conversation id"));
+                // Only the id our triple derives: the description and join message go there.
+                if !chat::derivable(&tlfid, TOPIC_CHAT, &conv.topic_id, &id) {
+                    return Err(chat_err(
+                        "newConversationRemote2 returned a conversation id that is not ours",
+                    ));
                 }
                 return Ok(id);
             }

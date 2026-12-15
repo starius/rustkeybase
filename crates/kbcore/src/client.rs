@@ -604,6 +604,25 @@ fn pin_team(d: &mut VaultState, t: &Team) -> Result<bool> {
     Ok(changed)
 }
 
+/// Pin a team link we just posted as the team's chain tail. Until the server serves a chain
+/// holding it, every load of the team fails the tail check (see [`advance_tail`]), so nothing is
+/// sent with keys from before the change (e.g. a rotation that removed someone), also after a
+/// restart or a failed reload.
+fn pin_posted(d: &mut VaultState, team_id: &str, p: &crate::teamops::Posted) -> Result<bool> {
+    let key = format!("team:{team_id}");
+    if d.tails.get(&key).is_some_and(|c| c.seqno >= p.seqno) {
+        return Ok(false);
+    }
+    d.tails.insert(
+        key,
+        ChainTail {
+            seqno: p.seqno,
+            hash: hex::encode(p.link_id),
+        },
+    );
+    Ok(true)
+}
+
 use crate::user::LinkId;
 
 /// Our own verified user and per-user key secrets (refreshed when a team needs newer ones).
@@ -2378,6 +2397,37 @@ mod tests {
         assert!(advance_tail(&mut t, k(), &chain).unwrap());
         assert_eq!(t[&k()].seqno, 5);
         assert_eq!(t[&k()].hash, hex::encode([5u8; 32]));
+    }
+
+    #[test]
+    fn a_posted_link_blocks_older_chains() {
+        let chain: Vec<LinkId> = (1..=3u8).map(|i| [i; 32]).collect();
+        let mut d = VaultState::default();
+        let k = "team:t".to_string();
+        assert!(advance_tail(&mut d.tails, k.clone(), &chain[..2]).unwrap());
+        let p = crate::teamops::Posted {
+            seqno: 3,
+            link_id: [3; 32],
+        };
+        assert!(pin_posted(&mut d, "t", &p).unwrap());
+        // The chain from before our change no longer loads; the one with it does.
+        assert!(advance_tail(&mut d.tails, k.clone(), &chain[..2]).is_err());
+        let mut other = chain.clone();
+        other[2] = [7; 32];
+        assert!(advance_tail(&mut d.tails, k.clone(), &other).is_err());
+        assert!(!advance_tail(&mut d.tails, k.clone(), &chain).unwrap());
+        // A pin never moves back.
+        assert!(
+            !pin_posted(
+                &mut d,
+                "t",
+                &crate::teamops::Posted {
+                    seqno: 2,
+                    link_id: [2; 32]
+                }
+            )
+            .unwrap()
+        );
     }
 
     #[test]

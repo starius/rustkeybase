@@ -113,6 +113,10 @@ pub struct Team {
     /// stubs (and unauthenticated hidden links) are not part of the tail we vouch for.
     signed_len: usize,
     hidden_signed_len: usize,
+    /// The chain has made a subteam (`team.new_subteam`, stubbed or not): admins of this team
+    /// are implicit admins of its descendants, whose keys we do not box (subteams are not
+    /// supported), so admin/owner grants are refused.
+    pub has_subteams: bool,
     /// Verified usernames of the users loaded for this team (signers, implicit-team members).
     pub usernames: BTreeMap<String, String>,
     /// Hidden chain links pinned by ratchets in visible links: seqno -> link id.
@@ -846,6 +850,9 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
         return Err(team_err(format!("outer seqtype {}", o.seqtype)));
     }
     let link_id = sha256(&outer_raw);
+    if o.typ == 34 {
+        t.has_subteams = true;
+    }
     let (Some(payload), Some(si)) = (payload, si) else {
         if seqno == 1 || !stub_ok(o.typ) {
             return Err(team_err(format!(

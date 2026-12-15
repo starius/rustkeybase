@@ -158,6 +158,21 @@ pub(crate) fn link_json(
 pub(crate) struct Signed {
     pub inner: String,
     pub sig: String,
+    /// `sha256(outer)`: the link id the chain will hold.
+    pub link_id: LinkId,
+}
+
+/// A team link we posted: where the chain must hold it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Posted {
+    pub seqno: u64,
+    pub link_id: LinkId,
+}
+
+/// A built team post and the link it adds.
+pub struct Built {
+    pub payload: Json,
+    pub link: Posted,
 }
 
 /// Sign a team link. With `ptk`, the per-team signing key first signs the link with
@@ -196,7 +211,11 @@ pub(crate) fn sign_link(
         false.into(),
     ]));
     let sig = s.sig.sign_info_v0(&outer).to_armored();
-    Ok(Signed { inner, sig })
+    Ok(Signed {
+        inner,
+        sig,
+        link_id: sha256(&outer),
+    })
 }
 
 /// A new per-team key generation: its seed and derived key pairs.
@@ -466,8 +485,20 @@ pub fn check_change(t: &Team, me: &User, c: &Change) -> Result<String> {
         if mine != Role::Owner && (*role == Role::Owner || t.role(uv) == Role::Owner) {
             return Err(team_err("only owners can add, remove or change owners"));
         }
-        if matches!(role, Role::Bot | Role::RestrictedBot) {
+        // Bots are not supported either way: a restricted bot holds no key box, so promoting
+        // one would need boxes we do not make.
+        if matches!(role, Role::Bot | Role::RestrictedBot)
+            || matches!(t.role(uv), Role::Bot | Role::RestrictedBot)
+        {
             return Err(team_err("bots are not supported"));
+        }
+        // New admins and owners are implicit admins of every subteam and need its keys boxed
+        // too (`implicitAdminBoxes`); subteams are not supported, so refuse.
+        if *role >= Role::Admin && t.role(uv) < Role::Admin && t.has_subteams {
+            return Err(team_err(format!(
+                "{} has subteams: adding admins or owners is not supported here",
+                t.name
+            )));
         }
         if *role != Role::None
             && t.members
@@ -521,7 +552,7 @@ pub fn build_change(
     ctime: i64,
     c: &Change,
     p: &Prepared,
-) -> Result<Json> {
+) -> Result<Built> {
     let my_uv = check_change(t, s.me, c)?;
     let (admin_seqno, _) = t
         .last_role_change(&my_uv)
@@ -653,12 +684,18 @@ pub fn build_change(
     if let Some((_, keys)) = ratchet {
         payload["ratchet_blinding_keys"] = Json::from(keys);
     }
-    Ok(payload)
+    Ok(Built {
+        payload,
+        link: Posted {
+            seqno: t.links.len() as u64 + 1,
+            link_id: signed.link_id,
+        },
+    })
 }
 
 /// Build the `team.leave` post (`Team.Leave`): no keys change (the server has someone rotate
 /// later), only the ratchet.
-pub fn build_leave(s: &Signer, t: &Team, root: &Root, ctime: i64) -> Result<Json> {
+pub fn build_leave(s: &Signer, t: &Team, root: &Root, ctime: i64) -> Result<Built> {
     let mut section = json!({"id": t.id});
     let ratchet = make_ratchet(t);
     if let Some((r, _)) = &ratchet {
@@ -679,7 +716,13 @@ pub fn build_leave(s: &Signer, t: &Team, root: &Root, ctime: i64) -> Result<Json
     if let Some((_, keys)) = ratchet {
         payload["ratchet_blinding_keys"] = Json::from(keys);
     }
-    Ok(payload)
+    Ok(Built {
+        payload,
+        link: Posted {
+            seqno: t.links.len() as u64 + 1,
+            link_id: signed.link_id,
+        },
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -748,7 +791,7 @@ pub async fn change(
     t: &Team,
     loader: &impl Loader,
     c: &Change,
-) -> Result<()> {
+) -> Result<Posted> {
     check_change(t, s.me, c)?;
     let removing = c.set.values().any(|r| *r == Role::None);
     let added: Vec<&String> = c
@@ -770,10 +813,14 @@ pub async fn change(
                 .map(|(uv, _)| uv.split('%').next().unwrap_or(uv).to_string()),
         );
     }
-    merkle.expire();
-    let loaded =
-        futures_util::future::try_join_all(uids.iter().map(|u| loader.fresh_uid(u))).await?;
-    let users: HashMap<String, User> = loaded.into_iter().map(|u| (u.uid.clone(), u)).collect();
+    let load = async || -> Result<HashMap<String, User>> {
+        merkle.expire();
+        let loaded =
+            futures_util::future::try_join_all(uids.iter().map(|u| loader.fresh_uid(u))).await?;
+        Ok(loaded.into_iter().map(|u| (u.uid.clone(), u)).collect())
+    };
+    // An early load fails fast (unknown or reset users) before any lease is taken.
+    let early = load().await?;
     let down = downgraded(t, c);
     let lease = if down.is_empty() {
         None
@@ -785,14 +832,26 @@ pub async fn change(
             Some((_, min)) => root_at_least(api, merkle, *min).await?,
             None => merkle.root(api, ADMIN_FRESHNESS).await?,
         };
+        // Recipients may have changed keys while we waited for the lease and root: load them
+        // again right before boxing, and stop if anything moved (Go's `ChangeMembership`
+        // reloads and retries; the caller can simply try again).
+        let users = load().await?;
+        if users
+            .iter()
+            .any(|(uid, u)| early.get(uid).map(|e| &e.link_ids) != Some(&u.link_ids))
+        {
+            return Err(team_err(
+                "a member's keys changed while the change was prepared; try again",
+            ));
+        }
         let p = Prepared {
             users: &users,
             lease: lease.as_ref().map(|(id, _)| id.as_str()),
         };
-        let payload = build_change(s, t, &root, now(), c, &p)?;
-        api.post_json("sig/multi", &payload, Auth::Required, &[SC_OK])
-            .await
-            .map(drop)
+        let built = build_change(s, t, &root, now(), c, &p)?;
+        api.post_json("sig/multi", &built.payload, Auth::Required, &[SC_OK])
+            .await?;
+        Ok(built.link)
     }
     .await;
     if let Some((id, _)) = &lease {
@@ -802,7 +861,7 @@ pub async fn change(
 }
 
 /// Post a `team.leave` for us (after the caller demoted us to writer if we were an admin).
-pub async fn leave(api: &Api, merkle: &Merkle, s: &Signer<'_>, t: &Team) -> Result<()> {
+pub async fn leave(api: &Api, merkle: &Merkle, s: &Signer<'_>, t: &Team) -> Result<Posted> {
     let my_uv = format!("{}%{}", s.me.uid, s.me.subchain_start);
     if t.role(&my_uv) == Role::None {
         return Err(team_err(format!("you are not a member of {}", t.name)));
@@ -811,10 +870,10 @@ pub async fn leave(api: &Api, merkle: &Merkle, s: &Signer<'_>, t: &Team) -> Resu
         return Err(team_err("admins must step down to writer before leaving"));
     }
     let root = merkle.root(api, ADMIN_FRESHNESS).await?;
-    let payload = build_leave(s, t, &root, now())?;
-    api.post_json("sig/multi", &payload, Auth::Required, &[SC_OK])
-        .await
-        .map(drop)
+    let built = build_leave(s, t, &root, now())?;
+    api.post_json("sig/multi", &built.payload, Auth::Required, &[SC_OK])
+        .await?;
+    Ok(built.link)
 }
 
 /// The team's description (`team/get showcase_only`; server data, not on the chain).
@@ -1031,7 +1090,9 @@ mod tests {
             users: &users(&all),
             lease: None,
         };
-        let post = build_change(&signer(&a), &t, &root(), 1_800_000_200, &change, &p).unwrap();
+        let post = build_change(&signer(&a), &t, &root(), 1_800_000_200, &change, &p)
+            .unwrap()
+            .payload;
         assert!(post["per_team_key"]["prev"].is_null());
         assert_eq!(post["per_team_key"]["boxes"].as_object().unwrap().len(), 2);
         served.push(&post, &a.user);
@@ -1045,7 +1106,9 @@ mod tests {
         let change = Change {
             set: [(uv(&b), Role::Admin)].into(),
         };
-        let post = build_change(&signer(&a), &t, &root(), 1_800_000_300, &change, &p).unwrap();
+        let post = build_change(&signer(&a), &t, &root(), 1_800_000_300, &change, &p)
+            .unwrap()
+            .payload;
         assert!(post.get("per_team_key").is_none());
         assert!(downgraded(&t, &change).is_empty());
         served.push(&post, &a.user);
@@ -1060,7 +1123,9 @@ mod tests {
             users: &users(&all),
             lease: Some("lease"),
         };
-        let post = build_change(&signer(&b), &t, &root(), 1_800_000_400, &change, &p).unwrap();
+        let post = build_change(&signer(&b), &t, &root(), 1_800_000_400, &change, &p)
+            .unwrap()
+            .payload;
         let ptk = &post["per_team_key"];
         assert_eq!(ptk["generation"], 2);
         assert!(ptk["prev"].is_string());
@@ -1137,11 +1202,13 @@ mod tests {
             lease: None,
         };
         served.push(
-            &build_change(&signer(&a), &t, &root(), 2, &change, &p).unwrap(),
+            &build_change(&signer(&a), &t, &root(), 2, &change, &p)
+                .unwrap()
+                .payload,
             &a.user,
         );
         let t = load(&served, &id, &b, &all);
-        let post = build_leave(&signer(&b), &t, &root(), 3).unwrap();
+        let post = build_leave(&signer(&b), &t, &root(), 3).unwrap().payload;
         assert!(post["sigs"][0].get("public_keys").is_none());
         served.push(&post, &b.user);
         let t = load(&served, &id, &a, &all);
@@ -1158,5 +1225,57 @@ mod tests {
         let m = crate::team::parse_blinding_keys(&Json::from(keys)).unwrap();
         let r: [u8; 32] = hex::decode(r).unwrap().try_into().unwrap();
         assert_eq!(m.get(&r), Some(&(2, [8; 32])));
+    }
+
+    #[test]
+    fn bots_and_admin_grants_with_subteams_are_refused() {
+        let a = fixture("alice", 10);
+        let b = fixture("bob", 20);
+        let (id, payload) = build_root_team(&signer(&a), &root(), "acme", 1_800_000_100).unwrap();
+        let mut served = Served {
+            chain: vec![],
+            posts: vec![],
+        };
+        served.push(&payload, &a.user);
+        let mut t = load(&served, &id, &a, &[&a, &b]);
+        let set = |r: Role| Change {
+            set: [(uv(&b), r)].into(),
+        };
+        assert!(check_change(&t, &a.user, &set(Role::Admin)).is_ok());
+        // A restricted bot holds no key box: promoting it is refused, not left keyless.
+        t.members.insert(uv(&b), Role::RestrictedBot);
+        assert!(check_change(&t, &a.user, &set(Role::Writer)).is_err());
+        t.members.remove(&uv(&b));
+        // With subteams, new admins/owners would need subteam boxes.
+        t.has_subteams = true;
+        assert!(check_change(&t, &a.user, &set(Role::Admin)).is_err());
+        assert!(check_change(&t, &a.user, &set(Role::Owner)).is_err());
+        assert!(check_change(&t, &a.user, &set(Role::Writer)).is_ok());
+    }
+
+    #[test]
+    fn built_links_name_their_seqno_and_id() {
+        let a = fixture("alice", 10);
+        let b = fixture("bob", 20);
+        let (id, payload) = build_root_team(&signer(&a), &root(), "acme", 1_800_000_100).unwrap();
+        let mut served = Served {
+            chain: vec![],
+            posts: vec![],
+        };
+        served.push(&payload, &a.user);
+        let t = load(&served, &id, &a, &[&a, &b]);
+        let users = users(&[&a, &b]);
+        let p = Prepared {
+            users: &users,
+            lease: None,
+        };
+        let change = Change {
+            set: [(uv(&b), Role::Writer)].into(),
+        };
+        let built = build_change(&signer(&a), &t, &root(), 1_800_000_200, &change, &p).unwrap();
+        served.push(&built.payload, &a.user);
+        let t2 = load(&served, &id, &a, &[&a, &b]);
+        assert_eq!(built.link.seqno, 2);
+        assert_eq!(t2.links[1], built.link.link_id);
     }
 }
