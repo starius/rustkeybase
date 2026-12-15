@@ -1073,7 +1073,7 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
 
 /// Decode `ratchet_blinding_keys` (base64 msgpack `[{b: Tail{h, s, t}, r: {k, r}, v: 1}]`) and
 /// check each blinding: `HMAC-SHA512(k, msgpack(b))[..32] == r` (`teams/hidden/ratchet.go:135-234`).
-fn parse_blinding_keys(v: &Json) -> Result<HashMap<[u8; 32], (u64, LinkId)>> {
+pub(crate) fn parse_blinding_keys(v: &Json) -> Result<HashMap<[u8; 32], (u64, LinkId)>> {
     let mut out = HashMap::new();
     let s = match v {
         Json::Null => return Ok(out),

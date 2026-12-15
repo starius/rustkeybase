@@ -26,6 +26,23 @@
 //!   kbcli newconv <a,b,...>     open the chat with these users, creating the implicit team
 //!                               and/or the conversation if needed (we are always included)
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
+//!
+//! Teams and channels (KB_VAULT only: they run through the app's client, as the GUI does):
+//!   kbcli team-info <team>                 members, roles and description
+//!   kbcli team-create <team>               create a team (and its #general channel)
+//!   kbcli team-add <team> <user> <role>    add a member (owner, admin, writer, reader)
+//!   kbcli team-rm <team> <user>            remove a member (rotates the team key)
+//!   kbcli team-role <team> <user> <role>   change a member's role
+//!   kbcli team-leave <team>                leave a team
+//!   kbcli team-desc <team> <text>          set the team description ("" clears it)
+//!   kbcli channels <team>                  list the team's channels (joined or not)
+//!   kbcli channel-create <team> <name> [description]
+//!   kbcli channel-join <team> <name>       join a channel
+//!   kbcli channel-leave <team> <name>      leave a channel
+//!   kbcli headline <conv> <text>           set a channel's description
+//!   kbcli mute <conv> on|off               mute or unmute a conversation
+//!   kbcli hide <conv> on|off               hide or unhide a conversation
+//!   kbcli convs                            the app's inbox (with hidden/muted flags)
 
 use kbcore::api::Api;
 use kbcore::attachments;
@@ -390,8 +407,208 @@ fn fmt_time(ms: i64) -> String {
     )
 }
 
+/// The app's client on the vault `KB_VAULT` (unlocked; the session starts on first use).
+async fn app_client() -> Result<kbcore::client::Client, String> {
+    let (path, pw) =
+        vault_args()?.ok_or("set KB_VAULT (team and channel commands use the vault's device)")?;
+    let c = kbcore::client::Client::new(path);
+    c.unlock(&pw)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("the vault holds no account")?;
+    Ok(c)
+}
+
+/// A conversation of the app's inbox by id prefix or name (`a,b`, `team#channel`).
+async fn app_conv(
+    c: &kbcore::client::Client,
+    want: &str,
+) -> Result<kbcore::client::ConvSummary, String> {
+    let convs = c.inbox().await.map_err(|e| e.to_string())?;
+    convs
+        .into_iter()
+        .find(|s| {
+            s.id.starts_with(want)
+                || match &s.channel {
+                    Some(ch) => format!("{}#{ch}", s.name) == want,
+                    None => s.name == want,
+                }
+        })
+        .ok_or_else(|| format!("no conversation {want:?}"))
+}
+
+/// A channel of `team` by name.
+async fn app_channel(
+    c: &kbcore::client::Client,
+    team: &str,
+    name: &str,
+) -> Result<kbcore::client::ChannelInfo, String> {
+    let name = name.trim_start_matches('#');
+    c.channels(team)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|ch| ch.name == name)
+        .ok_or_else(|| format!("{team} has no channel #{name}"))
+}
+
+fn print_conv(s: &kbcore::client::ConvSummary) {
+    let name = match &s.channel {
+        Some(ch) => format!("{}#{ch}", s.name),
+        None => s.name.clone(),
+    };
+    let mut flags = vec![];
+    if s.muted {
+        flags.push("muted");
+    }
+    if s.hidden {
+        flags.push("hidden");
+    }
+    if s.left {
+        flags.push("left");
+    }
+    if s.unread {
+        flags.push("unread");
+    }
+    println!(
+        "{}  {name}  [{}]{}{}",
+        &s.id[..16],
+        flags.join(","),
+        s.headline
+            .as_ref()
+            .map_or(String::new(), |h| format!("  headline: {h:?}")),
+        s.error
+            .as_ref()
+            .map_or(String::new(), |e| format!("  error: {e}")),
+    );
+}
+
+/// Team, channel and conversation-setting commands (through the app's client).
+async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
+    let e = |e: kbcore::Error| e.to_string();
+    let arg = |i: usize, usage: &str| {
+        args.get(i)
+            .cloned()
+            .ok_or_else(|| format!("usage: kbcli {usage}"))
+    };
+    let c = app_client().await?;
+    match cmd {
+        "team-info" => {
+            let t = c.team_info(&arg(1, "team-info <team>")?).await.map_err(e)?;
+            println!("team {} ({}), you are {}", t.name, t.id, t.my_role);
+            println!("description: {:?}", t.description);
+            for m in &t.members {
+                println!("  {:<16} {}", m.username, m.role);
+            }
+        }
+        "team-create" => {
+            let s = c
+                .create_team(&arg(1, "team-create <team>")?)
+                .await
+                .map_err(e)?;
+            print!("created; ");
+            print_conv(&s);
+        }
+        "team-add" => {
+            let u = "team-add <team> <user> <role>";
+            c.add_member(&arg(1, u)?, &arg(2, u)?, &arg(3, u)?)
+                .await
+                .map_err(e)?;
+            println!("added");
+        }
+        "team-rm" => {
+            let u = "team-rm <team> <user>";
+            c.remove_member(&arg(1, u)?, &arg(2, u)?).await.map_err(e)?;
+            println!("removed (team key rotated)");
+        }
+        "team-role" => {
+            let u = "team-role <team> <user> <role>";
+            c.set_role(&arg(1, u)?, &arg(2, u)?, &arg(3, u)?)
+                .await
+                .map_err(e)?;
+            println!("role changed");
+        }
+        "team-leave" => {
+            c.leave_team(&arg(1, "team-leave <team>")?)
+                .await
+                .map_err(e)?;
+            println!("left");
+        }
+        "team-desc" => {
+            let u = "team-desc <team> <text>";
+            c.set_team_description(&arg(1, u)?, &arg(2, u)?)
+                .await
+                .map_err(e)?;
+            println!("description set");
+        }
+        "channels" => {
+            for ch in c.channels(&arg(1, "channels <team>")?).await.map_err(e)? {
+                println!(
+                    "{}  #{:<20} {}  {:?}",
+                    &ch.conv[..16],
+                    ch.name,
+                    if ch.joined { "joined" } else { "      " },
+                    ch.headline
+                );
+            }
+        }
+        "channel-create" => {
+            let u = "channel-create <team> <name> [description]";
+            let desc = args.get(3).cloned().unwrap_or_default();
+            let s = c
+                .create_channel(&arg(1, u)?, &arg(2, u)?, &desc)
+                .await
+                .map_err(e)?;
+            print!("created; ");
+            print_conv(&s);
+        }
+        "channel-join" => {
+            let u = "channel-join <team> <name>";
+            let ch = app_channel(&c, &arg(1, u)?, &arg(2, u)?).await?;
+            let s = c.join_channel(&ch.conv).await.map_err(e)?;
+            print!("joined; ");
+            print_conv(&s);
+        }
+        "channel-leave" => {
+            let u = "channel-leave <team> <name>";
+            let ch = app_channel(&c, &arg(1, u)?, &arg(2, u)?).await?;
+            c.leave_conversation(&ch.conv).await.map_err(e)?;
+            println!("left #{}", ch.name);
+        }
+        "headline" => {
+            let u = "headline <conv> <text>";
+            let s = app_conv(&c, &arg(1, u)?).await?;
+            print_conv(&c.set_headline(&s.id, &arg(2, u)?).await.map_err(e)?);
+        }
+        "mute" | "hide" => {
+            let u = format!("{cmd} <conv> on|off");
+            let s = app_conv(&c, &arg(1, &u)?).await?;
+            let on = arg(2, &u)? == "on";
+            let s = if cmd == "mute" {
+                c.set_muted(&s.id, on).await
+            } else {
+                c.set_hidden(&s.id, on).await
+            };
+            print_conv(&s.map_err(e)?);
+        }
+        "convs" => {
+            for s in c.inbox().await.map_err(e)? {
+                print_conv(&s);
+            }
+        }
+        _ => unreachable!(),
+    }
+    c.lock().await;
+    Ok(())
+}
+
 async fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
+        Some(
+            cmd @ ("team-info" | "team-create" | "team-add" | "team-rm" | "team-role"
+            | "team-leave" | "team-desc" | "channels" | "channel-create" | "channel-join"
+            | "channel-leave" | "headline" | "mute" | "hide" | "convs"),
+        ) => run_app(cmd, args).await,
         Some("provision") => {
             let name = args.get(1).ok_or("usage: kbcli provision <device name>")?;
             let (path, pw) = vault_args()?.ok_or("set KB_VAULT to the vault to keep the device keys in")?;

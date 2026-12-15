@@ -578,7 +578,11 @@ pub enum Body {
     Deleted,
     /// A nil body (e.g. the TLFNAME message that starts a conversation).
     Empty,
-    /// A type we do not render (system, unfurl, payments, ...).
+    /// A system message (team created, new channel, member added, ...) as display text.
+    System {
+        text: String,
+    },
+    /// A type we do not render (unfurl, payments, ...).
     Unsupported {
         typ: i64,
     },
@@ -891,10 +895,42 @@ fn parse_body(mb: &Value, typ: i64) -> Body {
         },
         MT_JOIN => Body::Join,
         MT_LEAVE => Body::Leave,
+        MT_SYSTEM => Body::System {
+            text: system_text(&case("system")),
+        },
         MT_DELETEHISTORY => Body::DeleteHistory {
             upto: uint(&case("deletehistory"), "upto"),
         },
         _ => Body::Unsupported { typ },
+    }
+}
+
+/// What a system message says (the official client's wording for the common ones).
+fn system_text(sys: &Value) -> String {
+    let at = |v: &Value, k: &str| format!("@{}", string(v, k));
+    let case = |k: &str| field(sys, k).cloned().unwrap_or(Value::Nil);
+    match int(sys, "systemType") {
+        0 => {
+            let a = case("addedtoteam");
+            format!("{} added {} to the team", at(&a, "adder"), at(&a, "addee"))
+        }
+        3 => {
+            let c = case("createteam");
+            format!(
+                "{} created the team {}",
+                at(&c, "creator"),
+                string(&c, "team")
+            )
+        }
+        9 => {
+            let c = case("newchannel");
+            format!(
+                "{} created a new channel #{}",
+                at(&c, "creator"),
+                string(&c, "nameAtCreation")
+            )
+        }
+        _ => "system message".into(),
     }
 }
 
@@ -2079,7 +2115,7 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                     }
                     Body::Join => Ok("[joined]".into()),
                     Body::Leave => Ok("[left]".into()),
-                    Body::Unsupported { typ } if *typ == MT_SYSTEM => Ok("[system message]".into()),
+                    Body::System { text } => Ok(format!("[{text}]")),
                     Body::Unsupported { typ } => Ok(format!("[unsupported message type {typ}]")),
                     _ => continue, // bookkeeping and deleted bodies
                 },

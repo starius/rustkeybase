@@ -173,6 +173,9 @@ async fn finish_provisioning(
 // =============================================================================================
 // `Client`: the GUI-facing façade
 
+mod teams;
+pub use teams::{ChannelInfo, TeamInfo, TeamMember};
+
 use crate::chat::{self, Activity, Body, Conversation, Item};
 use crate::conn::{ChatConn, ConnEvent, ConnState};
 use crate::crypto::Kid;
@@ -251,12 +254,18 @@ pub struct ConvSummary {
     pub unread_count: u32,
     /// Muted by us: no notifications.
     pub muted: bool,
+    /// Hidden by us: not shown in the inbox until there is new activity.
+    pub hidden: bool,
+    /// We left (or were removed from) this channel: drop it from the inbox.
+    pub left: bool,
     pub read_upto: u64,
     /// Last activity (ms).
     pub last_ts: i64,
     pub is_team: bool,
     /// Channel (topic) name of team conversations.
     pub channel: Option<String>,
+    /// The channel's description (newest headline) of team conversations.
+    pub headline: Option<String>,
     /// Everyone (including us) in an implicit-team conversation.
     pub participants: Vec<String>,
     /// Set when this conversation could not be verified; it is still listed.
@@ -997,10 +1006,16 @@ impl Online {
                 .copied()
                 .unwrap_or(0),
             muted: conv.status == chat::CONV_STATUS_MUTED,
+            hidden: conv.status == crate::channels::STATUS_IGNORED,
+            left: !matches!(
+                conv.member_status,
+                crate::channels::MEMBER_ACTIVE | crate::channels::MEMBER_PREVIEW | 4
+            ),
             read_upto: conv.read_msgid,
             last_ts: conv.mtime,
             is_team: conv.members_type == chat::MEMBERS_TEAM,
             channel: None,
+            headline: None,
             participants: vec![],
             error: None,
         };
@@ -1049,6 +1064,7 @@ impl Online {
         let ids: Vec<u64> = [
             newest(&snippet_types),
             newest(&[chat::MT_METADATA]).filter(|_| !team.implicit),
+            newest(&[chat::MT_HEADLINE]).filter(|_| !team.implicit),
         ]
         .into_iter()
         .flatten()
@@ -1061,6 +1077,7 @@ impl Online {
             match it.msg {
                 Ok(m) => match m.body {
                     Body::Metadata { title } => s.channel = Some(title),
+                    Body::Headline { headline } => s.headline = Some(headline),
                     Body::Text { body, .. } => s.snippet = format!("{}: {body}", m.sender_name),
                     Body::Attachment(a) => {
                         let text = chat::attachment_text(&a.object.title, &a.object.filename);
@@ -2149,6 +2166,12 @@ impl Client {
                 chat::get_inbox(&o.rpc().await?, &[]).await
             })
             .await?;
+            // Channels we left or were removed from are not listed (Go's inbox: active,
+            // preview and reset memberships).
+            let convs: Vec<Conversation> = convs
+                .into_iter()
+                .filter(|c| matches!(c.member_status, 0 | 3 | 4))
+                .collect();
             *o.convs.lock().unwrap() = convs.iter().map(|c| (c.id.clone(), c.clone())).collect();
             // Badge counts are best effort: without them only the unread flag shows.
             let session = o

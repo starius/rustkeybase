@@ -1,0 +1,618 @@
+//! Teams and channels for the GUI and `kbcli` (F5): team info, creating teams, managing
+//! members, leaving; browsing, creating, joining and leaving channels; muting and hiding
+//! conversations. Built on [`crate::teamops`] and [`crate::channels`].
+
+use super::*;
+use crate::channels::{self, TlfConv};
+use crate::team::{Role, root_team_id};
+use crate::teamops::{self, Change, Loader};
+
+/// Team operations also load every member fresh, so they get more time.
+const TEAM_OP_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// A member of a team (verified username and role).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamMember {
+    pub username: String,
+    /// `owner`, `admin`, `writer`, `reader`, `bot` or `restricted_bot`.
+    pub role: String,
+}
+
+/// A named team as its info panel shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamInfo {
+    pub id: String,
+    pub name: String,
+    /// The team's description (server data, set by admins).
+    pub description: String,
+    /// Our role (`none` if we are not a member).
+    pub my_role: String,
+    /// Members by role (owners first), then name.
+    pub members: Vec<TeamMember>,
+}
+
+impl TeamInfo {
+    /// We may add, remove and change members.
+    pub fn can_admin(&self) -> bool {
+        matches!(self.my_role.as_str(), "owner" | "admin")
+    }
+}
+
+/// A channel of a team as the channel browser shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelInfo {
+    /// Hex conversation id.
+    pub conv: String,
+    pub name: String,
+    /// The channel's description (its newest headline).
+    pub headline: String,
+    /// We are an active member.
+    pub joined: bool,
+    /// Last activity (ms).
+    pub mtime: i64,
+}
+
+fn role_str(r: Role) -> String {
+    teamops::role_key(r).to_string()
+}
+
+impl teamops::Loader for Online {
+    /// Key box recipients are loaded fresh (never from the cache), checked against and added
+    /// to the vault's pins.
+    async fn fresh_uid(&self, uid: &str) -> Result<User> {
+        let u = user::load_user(&self.api, &self.merkle, UserRef::Uid(uid), None).await?;
+        let pin = self.store.read(|d| d.user_pins.get(&u.uid).cloned());
+        crate::impteam::check_eldest_pin(&u, pin.as_deref())?;
+        self.store.update(|d| pin_user(d, &u)).await?;
+        Ok(u)
+    }
+
+    async fn fresh_name(&self, username: &str) -> Result<User> {
+        crate::impteam::Directory::fresh(self, username).await
+    }
+}
+
+impl Online {
+    fn signer<'a>(&'a self, me: &'a Me) -> crate::impteam::Signer<'a> {
+        crate::impteam::Signer {
+            me: &me.user,
+            sig: &self.keys.sig,
+            dh: &self.keys.dh,
+        }
+    }
+
+    /// A named team by name: from the cache, or loaded fresh (`fresh`, before writing to it).
+    async fn named_team(&self, name: &str, fresh: bool) -> Result<Arc<Team>> {
+        let name = teamops::check_team_name(name)?;
+        let id = root_team_id(&name, false);
+        if fresh {
+            self.teams.invalidate(&id);
+            self.merkle.expire();
+        }
+        let t = self.team(&id).await?;
+        if t.implicit || !t.name.eq_ignore_ascii_case(&name) {
+            return Err(Error::Team(format!("team {id} is not named {name:?}")));
+        }
+        Ok(t)
+    }
+
+    /// A team that is fresh enough to write to; reloaded once with newer per-user keys if its
+    /// keys cannot be opened yet.
+    async fn team_for_write(&self, name: &str) -> Result<Arc<Team>> {
+        // A refresh of our own chain first: the links we sign must be by live keys.
+        let _ = self.refresh_me().await;
+        self.named_team(name, true).await
+    }
+
+    async fn team_info(&self, name: &str) -> Result<TeamInfo> {
+        let t = self.named_team(name, false).await?;
+        let me = self.me();
+        let my_uv = format!("{}%{}", me.user.uid, me.user.subchain_start);
+        let mut members = Vec::new();
+        for (uv, role) in &t.members {
+            let uid = uv.split('%').next().unwrap_or(uv);
+            let username = match t.usernames.get(uid) {
+                Some(n) => n.clone(),
+                None => self
+                    .user(uid)
+                    .await
+                    .map(|u| u.username)
+                    .unwrap_or_else(|_| uid.into()),
+            };
+            members.push((*role, username));
+        }
+        members.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let description = teamops::description(&self.api, &t.id)
+            .await
+            .unwrap_or_default();
+        Ok(TeamInfo {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            description,
+            my_role: role_str(t.role(&my_uv)),
+            members: members
+                .into_iter()
+                .map(|(r, username)| TeamMember {
+                    username,
+                    role: role_str(r),
+                })
+                .collect(),
+        })
+    }
+
+    /// The member's user version in `t` by verified username.
+    async fn member_uv(&self, t: &Team, username: &str) -> Result<String> {
+        let u = self
+            .fresh_name(username.trim().trim_start_matches('@'))
+            .await?;
+        let uv = format!("{}%{}", u.uid, u.subchain_start);
+        if !t.members.contains_key(&uv) {
+            return Err(Error::Team(format!(
+                "{} is not a member of {}",
+                u.username, t.name
+            )));
+        }
+        Ok(uv)
+    }
+
+    async fn change_members(&self, name: &str, change: Change) -> Result<()> {
+        let t = self.team_for_write(name).await?;
+        let me = self.me();
+        teamops::change(
+            &self.api,
+            &self.merkle,
+            &self.signer(&me),
+            &t,
+            self,
+            &change,
+        )
+        .await?;
+        self.teams.invalidate(&t.id);
+        self.merkle.expire();
+        // Reload: the official client's view of the change, verified by our own player.
+        let t = self.load_created_team(&t.id).await?;
+        self.store.update(|d| pin_team(d, &t)).await?;
+        Ok(())
+    }
+
+    /// Load a team we just wrote to; the new link needs a moment to reach the Merkle tree.
+    async fn load_created_team(&self, id: &str) -> Result<Arc<Team>> {
+        let mut attempt = 0;
+        loop {
+            self.teams.invalidate(id);
+            match self.team(id).await {
+                Ok(t) => return Ok(t),
+                Err(Error::Merkle(_) | Error::Api { .. }) if attempt < 8 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    self.merkle.expire();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn add_member(&self, name: &str, username: &str, role: Role) -> Result<()> {
+        let u = self
+            .fresh_name(username.trim().trim_start_matches('@'))
+            .await?;
+        let uv = format!("{}%{}", u.uid, u.subchain_start);
+        let t = self.named_team(name, false).await?;
+        if t.members.contains_key(&uv) {
+            return Err(Error::Team(format!(
+                "{} is already a member of {}",
+                u.username, t.name
+            )));
+        }
+        self.change_members(
+            name,
+            Change {
+                set: [(uv, role)].into(),
+            },
+        )
+        .await
+    }
+
+    async fn set_role(&self, name: &str, username: &str, role: Role) -> Result<()> {
+        let t = self.named_team(name, true).await?;
+        let uv = self.member_uv(&t, username).await?;
+        if t.role(&uv) == role {
+            return Ok(());
+        }
+        self.change_members(
+            name,
+            Change {
+                set: [(uv, role)].into(),
+            },
+        )
+        .await
+    }
+
+    async fn remove_member(&self, name: &str, username: &str) -> Result<()> {
+        let t = self.named_team(name, true).await?;
+        let uv = self.member_uv(&t, username).await?;
+        self.change_members(
+            name,
+            Change {
+                set: [(uv, Role::None)].into(),
+            },
+        )
+        .await
+    }
+
+    async fn leave_team(&self, name: &str) -> Result<()> {
+        let me = self.me();
+        let my_uv = format!("{}%{}", me.user.uid, me.user.subchain_start);
+        let t = self.team_for_write(name).await?;
+        // Admins and owners step down to writer first (`downgradeIfOwnerOrAdmin`).
+        let t = if t.role(&my_uv) >= Role::Admin {
+            self.change_members(
+                name,
+                Change {
+                    set: [(my_uv, Role::Writer)].into(),
+                },
+            )
+            .await?;
+            self.team_for_write(name).await?
+        } else {
+            t
+        };
+        teamops::leave(&self.api, &self.merkle, &self.signer(&me), &t).await?;
+        self.teams.invalidate(&t.id);
+        self.merkle.expire();
+        Ok(())
+    }
+
+    /// Create team `name`, its #general channel and the "created the team" message.
+    async fn create_team(&self, name: &str) -> Result<ConvSummary> {
+        let name = teamops::check_team_name(name)?;
+        let _ = self.refresh_me().await;
+        let me = self.me();
+        let id = teamops::create_team(&self.api, &self.merkle, &self.signer(&me), &name).await?;
+        let t = self.load_created_team(&id).await?;
+        self.store.update(|d| pin_team(d, &t)).await?;
+        let general = self
+            .create_channel_in(&t, channels::DEFAULT_TOPIC, "")
+            .await?;
+        let body = channels::system_create_team(&t.name, &me.user.username);
+        // Best effort, as Go's `SendTeamChatCreateMessage`.
+        let _ = self.post_body(&general, chat::MT_SYSTEM, body).await;
+        let conv = self.refresh_conversation(&general).await?;
+        let s = self.summary(&conv).await;
+        self.emit(Event::ConvUpdated(s.clone()));
+        Ok(s)
+    }
+
+    /// Post a message of our own (join, leave, headline, system) into a conversation.
+    async fn post_body(&self, conv_id: &[u8], typ: i64, body: Value) -> Result<Item> {
+        let (conv, u) = self.recent(conv_id).await?;
+        let draft = chat::Draft {
+            typ,
+            body,
+            supersedes: 0,
+            deletes: vec![],
+            mentions: vec![],
+            channel: chat::CHANNEL_MENTION_NONE,
+        };
+        let outbox: [u8; 16] = crate::crypto::random_bytes();
+        let item = self.post(&conv, &u, &outbox, draft).await?;
+        self.remember(
+            conv_id,
+            &Unboxed {
+                items: vec![item.clone()],
+                team: u.team,
+                users: u.users,
+            },
+            false,
+        );
+        Ok(item)
+    }
+
+    /// The team's channels with their verified names and headlines.
+    async fn channel_list(&self, t: &Team) -> Result<Vec<(TlfConv, String, String)>> {
+        let tlfid = hex::decode(&t.id).map_err(client_err)?;
+        let convs = channels::tlf_conversations(&self.rpc().await?, &tlfid).await?;
+        let mut out = Vec::new();
+        for c in convs {
+            let newest = |typ: i64| {
+                c.conv
+                    .summaries
+                    .iter()
+                    .filter(|s| s.typ == typ)
+                    .map(|s| s.msg_id)
+                    .max()
+            };
+            let ids: Vec<u64> = [newest(chat::MT_METADATA), newest(chat::MT_HEADLINE)]
+                .into_iter()
+                .flatten()
+                .collect();
+            let (mut name, mut headline) = (String::new(), String::new());
+            if !ids.is_empty()
+                && let Ok(boxed) = chat::get_messages(&self.rpc().await?, &c.conv.id, &ids).await
+                && let Ok(u) = self.unbox(&c.conv, &boxed).await
+            {
+                for it in u.items {
+                    match it.msg.map(|m| m.body) {
+                        Ok(Body::Metadata { title }) => name = title,
+                        Ok(Body::Headline { headline: h }) => headline = h,
+                        _ => {}
+                    }
+                }
+            }
+            out.push((c, name, headline));
+        }
+        out.sort_by(|a, b| {
+            (a.1 != channels::DEFAULT_TOPIC, &a.1).cmp(&(b.1 != channels::DEFAULT_TOPIC, &b.1))
+        });
+        Ok(out)
+    }
+
+    async fn channels(&self, name: &str) -> Result<Vec<ChannelInfo>> {
+        let t = self.named_team(name, false).await?;
+        Ok(self
+            .channel_list(&t)
+            .await?
+            .into_iter()
+            .map(|(c, name, headline)| ChannelInfo {
+                conv: c.conv.id_hex(),
+                joined: c.joined(),
+                mtime: c.conv.mtime,
+                name,
+                headline,
+            })
+            .collect())
+    }
+
+    /// Create channel `topic` in `t` (we are its first member), post its description and the
+    /// "new channel" message in #general. Returns the conversation id.
+    async fn create_channel_in(&self, t: &Team, topic: &str, description: &str) -> Result<Vec<u8>> {
+        let topic = channels::check_topic_name(topic)?;
+        if description.chars().count() > channels::HEADLINE_MAX {
+            return Err(Error::Team("the description is too long".into()));
+        }
+        let existing = self.channel_list(t).await?;
+        let names: Vec<String> = existing.iter().map(|(_, n, _)| n.clone()).collect();
+        let me = self.me();
+        let sender = chat::Sender {
+            user: &me.user,
+            device_id: &self.device_id,
+            signer: &self.keys.sig,
+            merkle: &self.merkle,
+        };
+        let rpc = self.rpc().await?;
+        let id =
+            channels::new_team_conversation(&rpc, &self.api, t, &sender, &topic, &names).await?;
+        self.refresh_conversation(&id).await?;
+        if topic != channels::DEFAULT_TOPIC {
+            // Go posts a join message into every new channel but #general.
+            let _ = self
+                .post_body(&id, chat::MT_JOIN, channels::join_body())
+                .await;
+            if !description.trim().is_empty() {
+                self.post_body(
+                    &id,
+                    chat::MT_HEADLINE,
+                    channels::headline_body(description.trim()),
+                )
+                .await?;
+            }
+            let general = existing
+                .iter()
+                .find(|(_, n, _)| n == channels::DEFAULT_TOPIC)
+                .map(|(c, _, _)| c.conv.id.clone());
+            if let Some(g) = general {
+                let body = channels::system_new_channel(&me.user.username, &topic, &id);
+                let _ = self.post_body(&g, chat::MT_SYSTEM, body).await;
+            }
+        }
+        Ok(id)
+    }
+
+    async fn create_channel(
+        &self,
+        team: &str,
+        topic: &str,
+        description: &str,
+    ) -> Result<ConvSummary> {
+        let t = self.named_team(team, true).await?;
+        let id = self.create_channel_in(&t, topic, description).await?;
+        let conv = self.refresh_conversation(&id).await?;
+        let s = self.summary(&conv).await;
+        self.emit(Event::ConvUpdated(s.clone()));
+        Ok(s)
+    }
+
+    async fn join_channel(&self, conv_id: &[u8]) -> Result<ConvSummary> {
+        channels::join(&self.rpc().await?, conv_id).await?;
+        let conv = self.refresh_conversation(conv_id).await?;
+        if conv.member_status != channels::MEMBER_ACTIVE {
+            return Err(client_err("the server did not let us join"));
+        }
+        let _ = self
+            .post_body(conv_id, chat::MT_JOIN, channels::join_body())
+            .await;
+        let conv = self.refresh_conversation(conv_id).await?;
+        let s = self.summary(&conv).await;
+        self.emit(Event::ConvUpdated(s.clone()));
+        Ok(s)
+    }
+
+    /// Leave a channel: as a member by posting a LEAVE message, else `leaveConversation`
+    /// (Go's `LeaveConversation`). #general cannot be left.
+    async fn leave_conversation(&self, conv_id: &[u8]) -> Result<()> {
+        let conv = self.refresh_conversation(conv_id).await?;
+        if conv.members_type != chat::MEMBERS_TEAM {
+            return Err(client_err(
+                "only team channels can be left; hide this conversation instead",
+            ));
+        }
+        let mut s = self.summary(&conv).await;
+        if s.channel.as_deref() == Some(channels::DEFAULT_TOPIC) {
+            return Err(client_err(
+                "you can't leave #general; leave the team instead",
+            ));
+        }
+        if conv.member_status == channels::MEMBER_ACTIVE {
+            self.post_body(conv_id, chat::MT_LEAVE, channels::leave_body())
+                .await?;
+        } else {
+            channels::leave_remote(&self.rpc().await?, conv_id).await?;
+        }
+        if let Ok(c) = self.refresh_conversation(conv_id).await {
+            s = self.summary(&c).await;
+        }
+        s.left = true;
+        self.emit(Event::ConvUpdated(s));
+        Ok(())
+    }
+
+    async fn set_status(&self, conv_id: &[u8], status: i64) -> Result<ConvSummary> {
+        channels::set_status(&self.rpc().await?, conv_id, status).await?;
+        let conv = self.refresh_conversation(conv_id).await?;
+        let s = self.summary(&conv).await;
+        self.emit(Event::ConvUpdated(s.clone()));
+        Ok(s)
+    }
+
+    async fn set_headline(&self, conv_id: &[u8], text: &str) -> Result<ConvSummary> {
+        if text.chars().count() > channels::HEADLINE_MAX {
+            return Err(Error::Team("the description is too long".into()));
+        }
+        self.post_body(
+            conv_id,
+            chat::MT_HEADLINE,
+            channels::headline_body(text.trim()),
+        )
+        .await?;
+        let conv = self.refresh_conversation(conv_id).await?;
+        let s = self.summary(&conv).await;
+        self.emit(Event::ConvUpdated(s.clone()));
+        Ok(s)
+    }
+}
+
+impl Client {
+    async fn team_op<T>(&self, what: &str, f: impl AsyncFnOnce(&Online) -> Result<T>) -> Result<T> {
+        let o = self.online().await?;
+        o.guard(timed_for(what, TEAM_OP_TIMEOUT, f(&o))).await
+    }
+
+    /// The members, roles and description of named team `name`.
+    pub async fn team_info(&self, name: &str) -> Result<TeamInfo> {
+        self.team_op("team", async |o| o.team_info(name).await)
+            .await
+    }
+
+    /// Create team `name` with us as its owner, and its #general channel (returned).
+    pub async fn create_team(&self, name: &str) -> Result<ConvSummary> {
+        self.team_op("create team", async |o| o.create_team(name).await)
+            .await
+    }
+
+    /// Add `username` to team `team` as `role` (`owner`, `admin`, `writer`, `reader`).
+    pub async fn add_member(&self, team: &str, username: &str, role: &str) -> Result<()> {
+        let role = teamops::parse_role(role)?;
+        self.team_op("add member", async |o| {
+            o.add_member(team, username, role).await
+        })
+        .await
+    }
+
+    /// Remove `username` from team `team`, rotating the team key.
+    pub async fn remove_member(&self, team: &str, username: &str) -> Result<()> {
+        self.team_op("remove member", async |o| {
+            o.remove_member(team, username).await
+        })
+        .await
+    }
+
+    /// Change the role of member `username` of `team`.
+    pub async fn set_role(&self, team: &str, username: &str, role: &str) -> Result<()> {
+        let role = teamops::parse_role(role)?;
+        self.team_op("change role", async |o| {
+            o.set_role(team, username, role).await
+        })
+        .await
+    }
+
+    /// Leave team `team` (stepping down to writer first if we are an admin or owner).
+    pub async fn leave_team(&self, team: &str) -> Result<()> {
+        self.team_op("leave team", async |o| o.leave_team(team).await)
+            .await
+    }
+
+    /// Set the team's description (admins).
+    pub async fn set_team_description(&self, team: &str, text: &str) -> Result<()> {
+        self.team_op("team description", async |o| {
+            let t = o.named_team(team, false).await?;
+            teamops::set_description(&o.api, &t.id, text).await
+        })
+        .await
+    }
+
+    /// The channels of named team `team`.
+    pub async fn channels(&self, team: &str) -> Result<Vec<ChannelInfo>> {
+        self.team_op("channels", async |o| o.channels(team).await)
+            .await
+    }
+
+    /// Create channel `name` of `team` with an optional description; returns its summary.
+    pub async fn create_channel(
+        &self,
+        team: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<ConvSummary> {
+        self.team_op("create channel", async |o| {
+            o.create_channel(team, name, description).await
+        })
+        .await
+    }
+
+    /// Join a channel (hex conversation id from [`Client::channels`]).
+    pub async fn join_channel(&self, conv: &str) -> Result<ConvSummary> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        self.team_op("join channel", async |o| o.join_channel(&id).await)
+            .await
+    }
+
+    /// Leave a team channel.
+    pub async fn leave_conversation(&self, conv: &str) -> Result<()> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        self.team_op("leave channel", async |o| o.leave_conversation(&id).await)
+            .await
+    }
+
+    /// Mute (no notifications) or unmute a conversation.
+    pub async fn set_muted(&self, conv: &str, muted: bool) -> Result<ConvSummary> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let status = if muted {
+            channels::STATUS_MUTED
+        } else {
+            channels::STATUS_UNFILED
+        };
+        self.team_op("mute", async |o| o.set_status(&id, status).await)
+            .await
+    }
+
+    /// Hide a conversation from the inbox (until there is new activity), or unhide it.
+    pub async fn set_hidden(&self, conv: &str, hidden: bool) -> Result<ConvSummary> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let status = if hidden {
+            channels::STATUS_IGNORED
+        } else {
+            channels::STATUS_UNFILED
+        };
+        self.team_op("hide", async |o| o.set_status(&id, status).await)
+            .await
+    }
+
+    /// Set a channel's description (its headline).
+    pub async fn set_headline(&self, conv: &str, text: &str) -> Result<ConvSummary> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        self.team_op("channel description", async |o| {
+            o.set_headline(&id, text).await
+        })
+        .await
+    }
+}

@@ -1148,4 +1148,15 @@ mod tests {
         assert_eq!(t.role(&uv(&b)), Role::None);
         assert_eq!(t.members.len(), 1);
     }
+
+    #[test]
+    fn ratchets_unblind_like_the_loader() {
+        let mut t = Team::default();
+        assert!(make_ratchet(&t).is_none());
+        t.hidden_links = vec![[7; 32], [8; 32]];
+        let (r, keys) = make_ratchet(&t).unwrap();
+        let m = crate::team::parse_blinding_keys(&Json::from(keys)).unwrap();
+        let r: [u8; 32] = hex::decode(r).unwrap().try_into().unwrap();
+        assert_eq!(m.get(&r), Some(&(2, [8; 32])));
+    }
 }
