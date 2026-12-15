@@ -4,7 +4,7 @@ rustkeybase is a standalone Keybase chat client written in Rust: **one binary, n
 It speaks the Keybase protocol itself. It verifies sigchains, team chains, and message signatures and encryption, and its desktop UI is modelled on the official client.
 
 - **CPU rendering only:** iced uses the `tiny-skia` software renderer, so there is no GPU and no wgpu. It works in QubesOS AppVMs and over remote displays.
-- **Mandatory password:** on first start you choose a password. All local state lives in one Argon2id + XChaCha20-Poly1305 vault: account, paper key, identity pins and chain tails. No password, no data.
+- **Mandatory password:** on first start you choose a password. All local state lives in one Argon2id + XChaCha20-Poly1305 vault: account, device keys, identity pins and chain tails. No password, no data.
 - **No plaintext chat on disk:** messages are kept only in memory.
 - **Private notifications:** desktop notifications leave the encrypted vault, so Settings offers full preview, sender only (the default) or none. Nothing is notified while locked.
 - **Nothing slow blocks the UI:** every network operation is async with a timeout. A conversation that fails to load is marked on its own and doesn't block the others. Identity proofs (twitter, github, …) are never fetched.
@@ -24,7 +24,13 @@ Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|
 
 ## Logging in
 
-v1 logs in with your **username + paper key** and acts *as that paper-key device*. Nothing is written to your sigchain. You can create a paper key with `keybase paperkey` in the official client, or in Settings → Devices. If you revoke the paper key, this client loses access.
+You log in with your **username + a paper key + a name for this computer**. The paper key signs in this computer as a new desktop device of your account, as the official client's paper-key provisioning does: a fresh signing key (sibkey, with its reverse signature) and encryption key (subkey) are added to your sigchain, and your current per-user key is boxed for the new device. The device keys live only in the vault; the paper phrase is not kept. You can create a paper key with `keybase paperkey` in the official client, or in Settings → Devices.
+
+Device names follow the official rules (3–64 characters, letters, digits, space, `+ _ - '`) and must not repeat a name you have used before. The device shows up in `keybase device list` like any other; revoke it there or in the official app if you lose this computer. Logging out deletes the vault but, as in the official client, does not revoke the device.
+
+If you explicitly choose *Use the paper key without provisioning a device* on the login screen, the app acts as the paper key itself and keeps the phrase in the vault; nothing is written to your sigchain. Settings can provision such a login later. A revoked device (or paper key) stops working at the next start; there is no silent fallback to the paper key.
+
+`kbcli provision <name>` does the same from the command line (`KB_VAULT` names the vault to keep the device keys in; with `KB_VAULT` set, every `kbcli` command acts as that device).
 
 ## Security model (v1)
 
@@ -56,7 +62,7 @@ Known gaps, also shown in the app under *About security*:
   - The hidden team chain's length is stated by the server, not committed in the tree; Go trusts it as well. The hidden chain is anchored only up to the newest ratchet in the visible chain.
   - Team audits, box audits and happens-before ordering proofs are not done yet (S4).
   - Identity proofs are not checked (S2).
-- Not supported yet: creating new conversations or teams, attachment download, exploding messages, public chats, legacy (V1/KBFS-keyed) messages, subteams, search, and provisioning a real device.
+- Not supported yet: creating new conversations or teams, attachment download, exploding messages (including the device ephemeral keys the official client creates for them), public chats, legacy (V1/KBFS-keyed) messages, subteams, search, and provisioning from another device (QR/secret phrase).
 
 ## Layout
 
@@ -66,7 +72,6 @@ Known gaps, also shown in the app under *About security*:
 
 ## Follow-ups
 
-- Provisioning a real device (sibkey + subkey + PUK box) instead of using the paper key directly.
 - Starting new conversations (implicit-team creation), attachments, and exploding messages.
 - An opt-in encrypted message cache.
 - A profile panel with lazy, non-blocking identity-proof checks.

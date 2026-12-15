@@ -309,7 +309,7 @@ Matching the paper key to the account (what `matchPaperKey` verifies): the deriv
 `backup`-type device and the derived enc KID must equal that same device's encryption subkey
 (`engine/common.go:67-94`, uses `ckf.GetSibkeyForDevice`/`GetEncryptionSubkeyForDevice`, `libkb/keyfamily.go:1091+`).
 
-### 3.3 Provisioning a NEW device via paper key (later phase)
+### 3.3 Provisioning a NEW device via paper key (implemented in F2: `crates/kbcore/src/provision.rs`)
 
 Go: `PaperProvisionEngine` (`engine/paperprovision.go:55-130`) -> `paper()` (`:132-170`) ->
 `DeviceWrap` -> `DeviceKeygen.Push` (`engine/device_keygen.go:129-207`).
@@ -359,6 +359,19 @@ Steps:
 7. Go then also self-checks the post with a Merkle check (`MerkleCheckPostedUserSig`); deferable.
 
 Creating the PUK link for the very first PUK is not needed here (paper provisioning only re-boxes an existing PUK).
+
+Live-verified by rustkeybase F2 (Dec 2026, test account A; the official CLI then lists the device, verifies the chain,
+reads our messages as from the new device, and rotates our PUK on a later revoke):
+- `key/multi` with exactly the two sigs and the `per_user_key` section above is accepted under the paper key's NIST;
+  `device/update` (LKS) is NOT needed: the device record comes from the sibkey link, and it works for API, chat and PUK fetch.
+- `merkle_root` was included (latest verified root: `ctime`, `hash` = 128-hex SHA-512 root, `hash_meta`, `seqno`), as Go does.
+- `sig_id_short` = base64url without padding of the first 27 bytes of the sig id base (`SigID.ToShortID`).
+- `client` = `{"name":"keybase.io go client","version":"6.6.3"}`, as for every other request this client makes.
+- The device is visible in the Merkle tree within seconds; we poll our anchored chain like `MerkleCheckPostedUserSig`.
+- Name checks: `GET device/check_name?username=&devicename=` (no session) answers 0, 1408 `DEVICE_NAME_IN_USE` (also for
+  normalized duplicates, e.g. `CLI a` vs `cli-a`) or 1404 `DEVICE_BAD_NAME`. Client-side rules: `libkb.CheckDeviceName`
+  (`libkb/checkers.go:19-21,69-90`) and the duplicate check against all device names (`engine/login_provision.go:545-625`).
+- Paper provisioning creates no ephemeral keys (`EkReboxer` is nil); Go makes the device EK lazily for exploding messages (F6).
 
 ---------------------------------------------------------------------------------------------------
 
@@ -665,8 +678,8 @@ decompressed form (4.3) so you can skip the packet for reading them.
 5. `revoke.sig_ids` requires SigID computation (4.7) with the legacy-hash quirk; v1 should fail closed on unmappable sig_id revokes.
 6. Unknown link types and `ignore_if_unsupported`: Go treats unknown-but-ignorable types as no-ops (`libkb/chain_link_v2.go:516-585`); replicate to avoid breaking on new
    server features. Wallet/team/WoT link types need only hash-chain + signature checks.
-7. Provisioning (3.3): unclear whether `device/update` (LKS fields) and `merkle_root` inside the link are mandatory server-side; `sig_id_short` format; exact `sigs[]` field set
-   was derived from Go (`libkb/delegatekey.go:232-285`) but not from server docs. Test on a throwaway account first.
+7. Provisioning (3.3): RESOLVED live (F2): `device/update` is not needed, `merkle_root` is sent, `sig_id_short` is base64url of
+   the first 27 bytes of the sig id; see the notes at the end of 3.3.
 8. `key/fetch_per_user_key_secrets` semantics of `generation` (whether prevs <= that generation are filtered) are inferred from the client code only.
 9. The user may be a "reset" account (eldest changed): the paper device may be on an older subchain; then it is not valid. The spec above follows Go and only trusts the
    current subchain.
