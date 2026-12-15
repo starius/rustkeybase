@@ -596,7 +596,7 @@ impl Online {
             channel: chat::CHANNEL_MENTION_NONE,
         };
         let outbox: [u8; 16] = crate::crypto::random_bytes();
-        let item = self.post(&conv, &u, &outbox, draft).await?;
+        let item = self.post(&conv, &u, &outbox, draft, None).await?;
         self.remember(
             conv_id,
             &Unboxed {

@@ -1402,6 +1402,23 @@ pub fn own_reaction(items: &[Item], target: u64, emoji: &str, me: &str) -> Optio
         .map(|m| m.id)
 }
 
+/// The lifetime (seconds) of an edit or reaction of `target` (`getSupersederEphemeralMetadata`):
+/// the target's remaining lifetime if it is exploding, `None` if it is not.
+pub fn superseder_lifetime(items: &[Item], target: u64, now: i64) -> Result<Option<u64>> {
+    let Some(x) = items
+        .iter()
+        .find(|i| i.id == target)
+        .and_then(|i| i.explode)
+    else {
+        return Ok(None);
+    };
+    let remaining = (x.etime - now + 500) / 1000;
+    if remaining <= 0 {
+        return Err(chat_err("this message has exploded"));
+    }
+    Ok(Some(remaining as u64))
+}
+
 /// The uid of the verified sender of a message we can react or reply to.
 pub fn target_sender(items: &[Item], target: u64) -> Result<String> {
     match verified(items, target) {
@@ -2113,7 +2130,7 @@ pub async fn send(
 
 /// The keys of an exploding send.
 pub struct EkSend<'a> {
-    /// Seconds ([`crate::ephemeral::MIN_LIFETIME`]..=[`crate::ephemeral::MAX_LIFETIME`]).
+    /// Seconds (at most [`crate::ephemeral::MAX_LIFETIME`]).
     pub lifetime: u64,
     /// The team's latest team EK.
     pub generation: u64,
@@ -2138,9 +2155,9 @@ pub async fn send_with(
     let ek_keys = match ek {
         None => EkKeys::none(),
         Some(e) => {
-            if !(crate::ephemeral::MIN_LIFETIME..=crate::ephemeral::MAX_LIFETIME)
-                .contains(&e.lifetime)
-            {
+            // Edits and reactions carry what is left of their target's lifetime, which may be
+            // below the minimum a new message may have.
+            if !(1..=crate::ephemeral::MAX_LIFETIME).contains(&e.lifetime) {
                 return Err(chat_err("exploding lifetime out of range"));
             }
             EkKeys {

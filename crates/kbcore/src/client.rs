@@ -280,6 +280,10 @@ pub enum MsgBody {
     /// A description such as "[joined]", or why the message cannot be shown.
     Placeholder(String),
     Deleted,
+    /// An exploding message after its explosion (its content is gone); `by` exploded it early.
+    Exploded {
+        by: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,6 +306,16 @@ pub struct ChatMessage {
     pub reactions: Vec<(String, Vec<String>)>,
     /// The parent of a reply.
     pub reply_to: Option<ReplyRef>,
+    /// Exploding message: when it explodes (local clock, ms).
+    pub explode: Option<i64>,
+}
+
+impl ChatMessage {
+    /// An exploding message that has not exploded yet: its content must not leave the
+    /// conversation view (notifications, snippets).
+    pub fn live_exploding(&self) -> bool {
+        self.explode.is_some() && !matches!(self.body, MsgBody::Exploded { .. })
+    }
 }
 
 /// The quoted parent of a reply.
@@ -723,6 +737,9 @@ fn send_barrier(d: &VaultState, t: &Team) -> Result<()> {
 
 use crate::user::LinkId;
 
+mod ephemeral;
+pub use ephemeral::PAPER_ONLY as EXPLODING_PAPER_ONLY;
+
 /// Our own verified user and per-user key secrets (refreshed when a team needs newer ones).
 struct Me {
     user: User,
@@ -757,6 +774,9 @@ struct Online {
     team_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     events: broadcast::Sender<Event>,
     closed: watch::Sender<bool>,
+    /// Acting as a paper key (no device of our own, hence no ephemeral keys).
+    paper_only: bool,
+    ephemeral: ephemeral::EkState,
 }
 
 impl UserSource for Online {
@@ -953,9 +973,10 @@ impl Online {
             }
         }
         let keys = chat::Keys::Team(&team);
+        let ek = self.ek_keys(conv, boxed).await;
         let mut items: Vec<Item> = boxed
             .iter()
-            .map(|b| chat::unbox(b, conv, &keys, &users))
+            .map(|b| chat::unbox_with(b, conv, &keys, &users, &ek))
             .collect();
         self.index
             .lock()
@@ -1061,8 +1082,14 @@ impl Online {
     ) -> Result<Vec<ChatMessage>> {
         type Parent = (String, String, Vec<String>);
         let shown = chat::render(items, Some(&u.team), &u.users);
+        // Exploding parents are not quoted: the quote would outlive the explosion.
         let quote = |m: &chat::Shown| -> Option<Parent> {
-            Some((m.sender.clone(), m.text.clone().ok()?, m.warnings.clone()))
+            let text = match &m.explode {
+                Some(x) if x.exploded => return None,
+                Some(_) => "[exploding message]".to_string(),
+                None => m.text.clone().ok()?,
+            };
+            Some((m.sender.clone(), text, m.warnings.clone()))
         };
         let mut parents: HashMap<u64, Option<Parent>> =
             shown.iter().map(|m| (m.id, quote(m))).collect();
@@ -1089,7 +1116,7 @@ impl Online {
                 }
                 let mut fetched: Vec<Item> = boxed
                     .iter()
-                    .map(|b| chat::unbox(b, conv, &keys, &users))
+                    .map(|b| chat::unbox_with(b, conv, &keys, &users, &chat::EkKeys::none()))
                     .collect();
                 self.index
                     .lock()
@@ -1205,6 +1232,20 @@ impl Online {
         }
         let boxed = chat::get_messages(&self.rpc().await?, &conv.id, &ids).await?;
         for it in self.unbox(conv, &boxed).await?.items {
+            if it.explode.is_some() {
+                // Exploding content stays out of the inbox (and notifications).
+                if it.id == ids[0] {
+                    let who = it.msg.as_ref().map_or("", |m| m.sender_name.as_str());
+                    let gone = it.explode.is_some_and(|x| x.etime <= chat::now_ms());
+                    let what = if gone {
+                        "[exploded]"
+                    } else {
+                        "[exploding message]"
+                    };
+                    s.snippet = format!("{who}: {what}");
+                }
+                continue;
+            }
             match it.msg {
                 Ok(m) => match m.body {
                     Body::Metadata { title } => s.channel = Some(title),
@@ -1275,12 +1316,23 @@ impl Online {
         outbox_id: &[u8; 16],
         text: &str,
         reply_to: Option<u64>,
+        lifetime: Option<u64>,
     ) -> Result<ChatMessage> {
-        match self.send_once(conv_id, outbox_id, text, reply_to).await {
+        match self
+            .send_once(conv_id, outbox_id, text, reply_to, lifetime)
+            .await
+        {
             Err(Error::Api { .. }) => {
                 let conv = self.refresh_conversation(conv_id).await?;
-                self.teams.invalidate(&hex::encode(&conv.tlfid));
-                self.send_once(conv_id, outbox_id, text, reply_to).await
+                let id = hex::encode(&conv.tlfid);
+                if lifetime.is_some()
+                    && let Ok(team) = self.team(&id).await
+                {
+                    self.ek_forget(&team);
+                }
+                self.teams.invalidate(&id);
+                self.send_once(conv_id, outbox_id, text, reply_to, lifetime)
+                    .await
             }
             r => r,
         }
@@ -1292,6 +1344,7 @@ impl Online {
         outbox_id: &[u8; 16],
         text: &str,
         reply_to: Option<u64>,
+        lifetime: Option<u64>,
     ) -> Result<ChatMessage> {
         let (conv, mut u) = self.recent(conv_id).await?;
         if let Some(p) = reply_to
@@ -1304,7 +1357,7 @@ impl Online {
             None => None,
         };
         let draft = chat::Draft::text(text, parent.as_ref().map(|(p, uid)| (*p, uid.as_str())))?;
-        let item = self.post(&conv, &u, outbox_id, draft).await?;
+        let item = self.post(&conv, &u, outbox_id, draft, lifetime).await?;
         let mut all = u.items.clone();
         all.push(item.clone());
         let mut shown = self.shown(&conv, &u, &all).await?;
@@ -1314,13 +1367,15 @@ impl Online {
             .ok_or_else(|| client_err("the sent message cannot be shown"))
     }
 
-    /// Box and post `draft` into `conv`; `u` holds the newest page (prev pointers).
+    /// Box and post `draft` into `conv` (exploding after `lifetime` seconds if given); `u` holds
+    /// the newest page (prev pointers).
     async fn post(
         &self,
         conv: &Conversation,
         u: &Unboxed,
         outbox_id: &[u8],
         mut draft: chat::Draft,
+        lifetime: Option<u64>,
     ) -> Result<Item> {
         let me = self.me();
         let cx = chat::SendCtx {
@@ -1345,7 +1400,11 @@ impl Online {
             v.truncate(THREAD_PAGE as usize);
             v
         };
-        chat::send(&rpc, &self.api, &cx, &newest, outbox_id, draft).await
+        let ek = match lifetime {
+            Some(l) => Some(self.ek_send(&u.team, l).await?),
+            None => None,
+        };
+        chat::send_with(&rpc, &self.api, &cx, &newest, outbox_id, draft, ek.as_ref()).await
     }
 
     /// Edit, delete or react to message `target`: build the draft from the verified thread
@@ -1360,8 +1419,14 @@ impl Online {
         let conv = self.conversation(conv_id).await?;
         let u = self.history_to(&conv, target).await?;
         let draft = make(&u.items, &self.me().user.uid)?;
+        // Edits and reactions of an exploding message explode with it.
+        let lifetime = if matches!(draft.typ, chat::MT_EDIT | chat::MT_REACTION) {
+            chat::superseder_lifetime(&u.items, target, chat::now_ms())?
+        } else {
+            None
+        };
         let outbox: [u8; 16] = crate::crypto::random_bytes();
-        let item = self.post(&conv, &u, &outbox, draft).await?;
+        let item = self.post(&conv, &u, &outbox, draft, lifetime).await?;
         let mut targets = vec![target];
         // Removing a reaction deletes the reaction message, but changes its target.
         if let Ok(m) = &item.msg
@@ -1486,6 +1551,7 @@ impl Online {
                     verification: Verification::Verified,
                     reactions: vec![],
                     reply_to: None,
+                    explode: None,
                 })
             })
             .collect())
@@ -1594,11 +1660,18 @@ struct Loaded {
 
 fn to_chat_message(s: chat::Shown) -> ChatMessage {
     let mut warnings = s.warnings;
-    let body = match s.text {
-        Ok(_) if s.attachment.is_some() => MsgBody::Attachment(s.attachment.expect("checked")),
-        Ok(t) if s.placeholder => MsgBody::Placeholder(t),
-        Ok(t) => MsgBody::Text(t),
-        Err(e) => {
+    let body = match (s.text, &s.explode) {
+        (_, Some(x)) if x.exploded => MsgBody::Exploded {
+            by: x.exploded_by.clone(),
+        },
+        // An exploding message we have no key for: the reason is the message.
+        (Err(e), Some(_)) if e.starts_with(crate::ephemeral::UNAVAILABLE) => {
+            MsgBody::Placeholder(e)
+        }
+        (Ok(_), _) if s.attachment.is_some() => MsgBody::Attachment(s.attachment.expect("checked")),
+        (Ok(t), _) if s.placeholder => MsgBody::Placeholder(t),
+        (Ok(t), _) => MsgBody::Text(t),
+        (Err(e), _) => {
             warnings.insert(0, e);
             MsgBody::Placeholder("[unable to decrypt or verify this message]".into())
         }
@@ -1617,6 +1690,7 @@ fn to_chat_message(s: chat::Shown) -> ChatMessage {
         },
         reactions: s.reactions.into_iter().collect(),
         reply_to: None,
+        explode: s.explode.map(|x| x.etime),
     }
 }
 
@@ -1923,7 +1997,7 @@ async fn open_session(
             puks: li.puks,
         })),
         me_refreshed: Default::default(),
-        store,
+        store: store.clone(),
         conn,
         users: Cache::new(),
         teams: Cache::new(),
@@ -1934,8 +2008,11 @@ async fn open_session(
         unread: Default::default(),
         events,
         closed: watch::channel(false).0,
+        paper_only: store.read(|d| d.device.is_none()),
+        ephemeral: Default::default(),
     });
     spawn_dispatcher(&o, rx);
+    ephemeral::spawn_ephemeral(&o);
     Ok(o)
 }
 
@@ -2043,8 +2120,16 @@ impl Client {
         let account = (!data.username.is_empty()).then(|| Account {
             username: data.username.clone(),
         });
+        let store = Store::new(vault, data);
+        // Ephemeral keys expire offline too (by the local clock): before anything else.
+        store
+            .update(|d| {
+                let now = chat::now_ms();
+                Ok(crate::ephemeral::prune(&mut d.ephemeral, None, None, now))
+            })
+            .await?;
         let new = Lock::Unlocked {
-            store: Store::new(vault, data),
+            store,
             session: Default::default(),
         };
         self.replace(&mut st, new).await;
@@ -2364,8 +2449,33 @@ impl Client {
     ) -> Result<ChatMessage> {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
-        o.guard(timed("send", o.send(&id, &outbox_id, text, reply_to)))
+        o.guard(timed("send", o.send(&id, &outbox_id, text, reply_to, None)))
             .await
+    }
+
+    /// [`Client::send`] as an exploding message: it explodes `lifetime` seconds after it is
+    /// sent (30 s to 7 days). Not available in paper-key-only mode.
+    pub async fn send_exploding(
+        &self,
+        conv: &str,
+        outbox_id: [u8; 16],
+        text: &str,
+        reply_to: Option<u64>,
+        lifetime: u64,
+    ) -> Result<ChatMessage> {
+        use crate::ephemeral::{MAX_LIFETIME, MIN_LIFETIME};
+        if !(MIN_LIFETIME..=MAX_LIFETIME).contains(&lifetime) {
+            return Err(client_err(
+                "an exploding message lives between 30 seconds and 7 days",
+            ));
+        }
+        let id = hex::decode(conv).map_err(client_err)?;
+        let o = self.online().await?;
+        if o.paper_only {
+            return Err(Error::Ephemeral(EXPLODING_PAPER_ONLY.into()));
+        }
+        let send = o.send(&id, &outbox_id, text, reply_to, Some(lifetime));
+        o.guard(timed("send", send)).await
     }
 
     /// Replace the text of our message `target`. Returns its new state.

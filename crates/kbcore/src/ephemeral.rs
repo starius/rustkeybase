@@ -28,6 +28,38 @@ pub const MAX_LIFETIME: u64 = 7 * 86_400;
 /// The official composer's choices, seconds (`set-explode-popup/hooks.tsx`).
 pub const LIFETIMES: [u64; 7] = [30, 300, 3600, 6 * 3600, 86_400, 3 * 86_400, 7 * 86_400];
 
+/// A duration (ms) the way the official app shows explosion countdowns and lifetimes
+/// (`formatDurationShort`): `7d`, `6h`, `5m`, `30s`.
+pub fn format_short(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s {
+        s if s >= 86_400 => format!("{}d", s / 86_400),
+        s if s >= 3600 => format!("{}h", s / 3600),
+        s if s >= 60 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
+/// A lifetime such as `30s`, `5m`, `1h`, `7d` or plain seconds, within 30 s..7 days.
+pub fn parse_lifetime(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (n, unit) = match s.char_indices().last()? {
+        (i, c) if c.is_ascii_alphabetic() => (&s[..i], c),
+        _ => (s, 's'),
+    };
+    let unit = match unit.to_ascii_lowercase() {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        _ => return None,
+    };
+    let secs = n.parse::<u64>().ok()?.checked_mul(unit)?;
+    (MIN_LIFETIME..=MAX_LIFETIME)
+        .contains(&secs)
+        .then_some(secs)
+}
+
 const DAY_MS: i64 = 86_400_000;
 /// `EphemeralKeyGenInterval`: a new key per day.
 pub const KEYGEN_INTERVAL_MS: i64 = DAY_MS;
@@ -992,6 +1024,22 @@ mod tests {
     use super::*;
 
     const H: i64 = 3_600_000;
+
+    #[test]
+    fn lifetimes_parse_and_format_like_the_app() {
+        assert_eq!(parse_lifetime("5m"), Some(300));
+        assert_eq!(parse_lifetime("7d"), Some(MAX_LIFETIME));
+        assert_eq!(parse_lifetime("30"), Some(30));
+        assert_eq!(parse_lifetime("29s"), None);
+        assert_eq!(parse_lifetime("8d"), None);
+        assert_eq!(parse_lifetime("1w"), None);
+        let shown: Vec<String> = LIFETIMES
+            .iter()
+            .map(|l| format_short(*l as i64 * 1000))
+            .collect();
+        assert_eq!(shown, ["30s", "5m", "1h", "6h", "1d", "3d", "7d"]);
+        assert_eq!(format_short(59_999), "59s");
+    }
 
     #[test]
     fn statement_json_matches_go() {

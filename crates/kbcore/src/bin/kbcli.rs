@@ -389,6 +389,47 @@ impl Chat {
     }
 }
 
+/// One message as `read` prints it (with its explosion countdown, if exploding).
+fn print_app_message(m: &kbcore::client::ChatMessage) {
+    use kbcore::client::{MsgBody, Verification};
+    let now = chat::now_ms();
+    let text = match &m.body {
+        MsgBody::Text(t) | MsgBody::Placeholder(t) => t.clone(),
+        MsgBody::Attachment(a) => chat::attachment_text(&a.title, &a.filename),
+        MsgBody::Deleted => "[deleted]".into(),
+        MsgBody::Exploded { by: Some(by) } => format!("[EXPLODED BY {by}]"),
+        MsgBody::Exploded { by: None } => "[EXPLODED]".into(),
+    };
+    let fuse = match m.explode {
+        Some(_) if matches!(m.body, MsgBody::Exploded { .. }) => String::new(),
+        Some(at) => format!(
+            " (explodes in {})",
+            kbcore::ephemeral::format_short(at - now)
+        ),
+        None => String::new(),
+    };
+    let mut notes = String::new();
+    if m.edited {
+        notes.push_str(" (edited)");
+    }
+    if let Some(r) = &m.reply_to {
+        notes.push_str(&format!(" (reply to #{})", r.id));
+    }
+    println!(
+        "#{:<4} {} {} [{}]: {text}{fuse}{notes}",
+        m.id,
+        fmt_time(m.ts),
+        m.sender,
+        m.sender_device
+    );
+    for (emoji, who) in &m.reactions {
+        println!("        {emoji} by {}", who.join(", "));
+    }
+    if let Verification::Warning(w) = &m.verification {
+        println!("        warning: {w}");
+    }
+}
+
 fn fmt_time(ms: i64) -> String {
     let s = ms / 1000;
     let (days, rem) = (s.div_euclid(86400), s.rem_euclid(86400));
@@ -763,6 +804,41 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("read") if std::env::var_os("KB_VAULT").is_some() => {
+            // With a vault, read as the app does: exploding messages are opened with the
+            // vault's ephemeral keys and shown with their countdowns.
+            let want = args.get(1).ok_or("usage: kbcli read <conv id prefix | name>")?;
+            let c = app_client().await?;
+            let id = app_conv(&c, want).await?.id;
+            let page = c.thread_page(&id).await.map_err(|e| e.to_string());
+            c.lock().await;
+            let (msgs, _) = page?;
+            println!("conversation {id}");
+            for m in &msgs {
+                print_app_message(m);
+            }
+            Ok(())
+        }
+        Some("send") if args.get(1).is_some_and(|a| a == "--explode") => {
+            // kbcli send --explode <lifetime> <conv> <text>: an exploding message (30s..7d).
+            let usage = "usage: kbcli send --explode <30s..7d> <conv> <text>";
+            let (Some(life), Some(want), Some(text)) = (args.get(2), args.get(3), args.get(4)) else {
+                return Err(usage.into());
+            };
+            let lifetime = kbcore::ephemeral::parse_lifetime(life)
+                .ok_or("the lifetime must be 30s..7d (e.g. 30s, 5m, 1h, 1d)")?;
+            let c = app_client().await?;
+            let id = app_conv(&c, want).await?.id;
+            let outbox = kbcore::crypto::random_bytes::<16>();
+            let m = c
+                .send_exploding(&id, outbox, text, None, lifetime)
+                .await
+                .map_err(|e| e.to_string());
+            c.lock().await;
+            let m = m?;
+            println!("sent exploding message #{} (explodes in {})", m.id, kbcore::ephemeral::format_short(lifetime as i64 * 1000));
+            Ok(())
+        }
         Some("read") => {
             // <conv>: a conversation id (prefix) or its verified name (`a,b` / `team#channel`).
             let want = args.get(1).ok_or("usage: kbcli read <conv id prefix | name>")?;
@@ -780,7 +856,13 @@ async fn run(args: &[String]) -> Result<(), String> {
                     (false, Some(p)) => format!(" (reply to #{p})"),
                     (false, None) => String::new(),
                 };
-                let text = m.text.unwrap_or_else(|e| format!("<unable to decrypt: {e}>"));
+                let text = match &m.explode {
+                    Some(x) if x.exploded => match &x.exploded_by {
+                        Some(by) => format!("[EXPLODED BY {by}]"),
+                        None => "[EXPLODED]".into(),
+                    },
+                    _ => m.text.unwrap_or_else(|e| format!("<unable to decrypt: {e}>")),
+                };
                 println!("#{:<4} {} {} [{}]: {text}{edited}", m.id, fmt_time(m.ctime), m.sender, m.device);
                 for (emoji, who) in &m.reactions {
                     println!("        {emoji} by {}", who.join(", "));
@@ -876,6 +958,27 @@ async fn run(args: &[String]) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?;
             println!("posted attachment #{}", item.id);
+            Ok(())
+        }
+        Some("download") if std::env::var_os("KB_VAULT").is_some() && args.get(4).is_none() => {
+            // With a vault, download as the app does (exploding attachments open with the
+            // vault's ephemeral keys, and not at all once exploded).
+            let usage = "usage: kbcli download <conv> <id> <out path>";
+            let (Some(want), Some(id), Some(out)) =
+                (args.get(1), args.get(2).and_then(|i| i.parse::<u64>().ok()), args.get(3))
+            else {
+                return Err(usage.into());
+            };
+            let c = app_client().await?;
+            let conv = app_conv(&c, want).await?.id;
+            let progress = |_: u64, _: u64| {};
+            let r = c
+                .download_attachment(&conv, id, std::path::Path::new(out), attachments::SaveMode::Replace, &progress)
+                .await
+                .map_err(|e| e.to_string());
+            c.lock().await;
+            let (n, path) = r?;
+            println!("saved {n} bytes to {}", path.display());
             Ok(())
         }
         Some("download") => {
@@ -993,7 +1096,13 @@ async fn run(args: &[String]) -> Result<(), String> {
             index.check(&mut b);
             let team = c.teams.get(&hex::encode(&conv.tlfid));
             for m in chat::render(&b, team, &c.users) {
-                let text = m.text.unwrap_or_else(|e| format!("<unable to decrypt: {e}>"));
+                let text = match &m.explode {
+                    Some(x) if x.exploded => match &x.exploded_by {
+                        Some(by) => format!("[EXPLODED BY {by}]"),
+                        None => "[EXPLODED]".into(),
+                    },
+                    _ => m.text.unwrap_or_else(|e| format!("<unable to decrypt: {e}>")),
+                };
                 println!("#{:<4} {} {}: {text}", m.id, fmt_time(m.ctime), m.sender);
             }
             println!("({} messages older than #{before}; more: {more})", b.len());
@@ -1112,7 +1221,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }

@@ -114,7 +114,7 @@ impl Online {
         draft: chat::Draft,
     ) -> Result<ChatMessage> {
         let (conv, u) = self.recent(conv_id).await?;
-        let item = self.post(&conv, &u, outbox_id, draft).await?;
+        let item = self.post(&conv, &u, outbox_id, draft, None).await?;
         let mut all = u.items.clone();
         all.push(item.clone());
         let mut shown = self.shown(&conv, &u, &all).await?;
