@@ -28,6 +28,17 @@ pub const PAPER_ONLY: &str = "Exploding messages need a device of their own: in 
      are no device ephemeral keys, so exploding messages can be neither sent nor read. Log in \
      as a new device to use them.";
 
+/// Why nothing can be sent into a conversation whose retention policy makes messages explode,
+/// in paper-key-only mode.
+pub const PAPER_ONLY_FORCED: &str = "Messages in this conversation must explode (its retention \
+     policy), but in paper-key-only mode there are no device ephemeral keys to send exploding \
+     messages with. Log in as a new device to write here.";
+
+/// Why attachments cannot be sent into a conversation whose retention policy makes messages
+/// explode.
+pub const FORCED_ATTACHMENT: &str = "Messages in this conversation must explode (its retention \
+     policy), and sending exploding attachments is not supported yet: the file was not sent.";
+
 /// Exploding-message state of a session.
 #[derive(Default)]
 pub(super) struct EkState {

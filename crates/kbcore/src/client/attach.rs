@@ -82,7 +82,11 @@ impl Online {
         title: &str,
         progress: att::Progress<'_>,
     ) -> Result<ChatMessage> {
-        let conv = self.conversation(conv_id).await?;
+        // Fresh, so an ephemeral retention policy set meanwhile is seen before the upload.
+        let conv = self.refresh_conversation(conv_id).await?;
+        if conv.forced_lifetime().is_some() {
+            return Err(Error::Ephemeral(super::FORCED_ATTACHMENT.into()));
+        }
         // Fails early for conversations we cannot post to.
         self.conv_team(&conv, 0).await?;
         let body = att::upload_file(

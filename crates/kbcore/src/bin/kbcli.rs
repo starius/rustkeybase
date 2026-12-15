@@ -17,7 +17,9 @@
 //!   kbcli team <name | a,b>     load and verify a team (implicit if it has a comma), derive its chat key
 //!   kbcli inbox                 list chat conversations (verified names)
 //!   kbcli read <conv> [n]       decrypt and verify the newest n messages (conv: id prefix or name)
-//!   kbcli send <conv> <text> [outbox hex]  send a text message (same outbox id = retry)
+//!   kbcli send <conv> <text> [outbox hex]  send a text message (same outbox id = retry); in a
+//!                               conversation whose retention policy makes messages explode it
+//!                               is sent exploding as the app does (needs KB_VAULT)
 //!   kbcli reply <conv> <id> <text>   reply to message <id>
 //!   kbcli upload <conv> <path> [title]   upload a file (with a preview for images) and post it
 //!   kbcli download <conv> <id> <out> [preview]  verify, decrypt and save attachment <id>
@@ -59,12 +61,14 @@
 //!   kbcli headline <conv> <text>           set a channel's description
 //!   kbcli mute <conv> on|off               mute or unmute a conversation
 //!   kbcli hide <conv> on|off               hide or unhide a conversation
-//!   kbcli convs                            the app's inbox (with hidden/muted flags)
+//!   kbcli convs                            the app's inbox (with hidden/muted flags and the
+//!                                          retention policy in effect)
 //!   kbcli search <conv> <query>            search a conversation's history (verified pages;
 //!                                          from:@user to:@user before:/after:YYYY-MM-DD text)
 //!   kbcli bot-commands <conv>              the bot commands advertised into a conversation
 //!   kbcli say <conv> <text>                send as the app does (keyed for restricted bots
-//!                                          when their settings ask for it)
+//!                                          when their settings ask for it; exploding if the
+//!                                          retention policy makes messages explode)
 
 use kbcore::api::Api;
 use kbcore::attachments;
@@ -530,6 +534,14 @@ async fn app_channel(
         .ok_or_else(|| format!("{team} has no channel #{name}"))
 }
 
+/// " (explodes in 1h)" for a message we just sent, if it is exploding.
+fn explodes_in(explode: Option<i64>) -> String {
+    explode.map_or(String::new(), |at| {
+        let left = at - kbcore::chat::now_ms();
+        format!(" (explodes in {})", kbcore::ephemeral::format_short(left + 999))
+    })
+}
+
 fn print_conv(s: &kbcore::client::ConvSummary) {
     let name = match &s.channel {
         Some(ch) => format!("{}#{ch}", s.name),
@@ -554,12 +566,15 @@ fn print_conv(s: &kbcore::client::ConvSummary) {
     let reset = s.reset.iter().map(|r| format!("reset:{r}")).collect::<Vec<_>>();
     flags.extend(reset.iter().map(String::as_str));
     println!(
-        "{}  {name}  [{}]{}{}",
+        "{}  {name}  [{}]{}{}{}",
         &s.id[..16],
         flags.join(","),
         s.headline
             .as_ref()
             .map_or(String::new(), |h| format!("  headline: {h:?}")),
+        s.retention
+            .summary()
+            .map_or(String::new(), |r| format!("  retention: {r}")),
         s.error
             .as_ref()
             .map_or(String::new(), |e| format!("  error: {e}")),
@@ -807,10 +822,11 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
                 .await
                 .map_err(e)?;
             println!(
-                "sent #{}{}",
+                "sent #{}{}{}",
                 m.id,
                 m.bot
-                    .map_or(String::new(), |b| format!(" (encrypted for @{b})"))
+                    .map_or(String::new(), |b| format!(" (encrypted for @{b})")),
+                explodes_in(m.explode)
             );
         }
         _ => unreachable!(),
@@ -1092,7 +1108,11 @@ async fn run(args: &[String]) -> Result<(), String> {
                     _ if conv.unread() => " *unread*".into(),
                     _ => String::new(),
                 };
-                println!("{}  {name}  (max msg {}){unread}", &conv.id_hex()[..16], conv.max_msgid);
+                let retention = conv
+                    .retention
+                    .summary()
+                    .map_or(String::new(), |r| format!("  retention: {r}"));
+                println!("{}  {name}  (max msg {}){unread}{retention}", &conv.id_hex()[..16], conv.max_msgid);
             }
             Ok(())
         }
@@ -1128,7 +1148,8 @@ async fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string());
             c.lock().await;
             let m = m?;
-            println!("sent exploding message #{} (explodes in {})", m.id, kbcore::ephemeral::format_short(lifetime as i64 * 1000));
+            // (A retention policy may have shortened it.)
+            println!("sent exploding message #{}{}", m.id, explodes_in(m.explode));
             Ok(())
         }
         Some("read") => {
@@ -1188,6 +1209,24 @@ async fn run(args: &[String]) -> Result<(), String> {
             };
             let mut c = Chat::connect().await?;
             let conv = c.find(want).await?;
+            if let Some(forced) = conv.forced_lifetime() {
+                // Its retention policy makes messages explode: that needs the vault's device
+                // ephemeral keys, so send as the app does.
+                if std::env::var_os("KB_VAULT").is_none() {
+                    return Err(format!(
+                        "messages in this conversation must explode within {} (its retention \
+                         policy); exploding messages need a device of our own: set KB_VAULT",
+                        kbcore::chat::retention::title(forced)
+                    ));
+                }
+                let outbox: [u8; 16] = outbox.try_into().map_err(|_| "the outbox id must be 16 bytes")?;
+                let (app, _) = app_client().await?;
+                let m = app.send(&conv.id_hex(), outbox, text, None).await.map_err(|e| e.to_string());
+                app.lock().await;
+                let m = m?;
+                println!("sent exploding message #{}{} (outbox id {})", m.id, explodes_in(m.explode), hex::encode(outbox));
+                return Ok(());
+            }
             let (page, _) = chat::get_thread(&c.rpc, &conv.id, 50, None).await.map_err(|e| e.to_string())?;
             let recent = c.unbox_all(&conv, &page).await?;
             let cx = chat::SendCtx {
@@ -1215,6 +1254,9 @@ async fn run(args: &[String]) -> Result<(), String> {
             let title = args.get(3).cloned().unwrap_or_default();
             let mut c = Chat::connect().await?;
             let conv = c.find(want).await?;
+            if conv.forced_lifetime().is_some() {
+                return Err(kbcore::client::FORCED_ATTACHMENT.into());
+            }
             let outbox = kbcore::crypto::random_bytes::<16>();
             let last = std::sync::atomic::AtomicU64::new(u64::MAX);
             let progress = |d: u64, t: u64| {
@@ -1463,6 +1505,9 @@ async fn run(args: &[String]) -> Result<(), String> {
                     }
                     kbcore::conn::ConnEvent::Activity(chat::Activity::TeamChanged { team_ids }) => {
                         println!("[team change: {team_ids:?}]");
+                    }
+                    kbcore::conn::ConnEvent::Activity(chat::Activity::TeamRetention { team_id }) => {
+                        println!("[team retention policy changed: {team_id}]");
                     }
                     kbcore::conn::ConnEvent::Activity(chat::Activity::RotateRequest(i)) => {
                         println!("[key rotation request: {:?}]", chat::parse_clkr(&i.body));

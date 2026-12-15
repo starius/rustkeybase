@@ -288,8 +288,19 @@ pub struct ConvSummary {
     pub finalized_by: Option<String>,
     pub superseded_by: Option<String>,
     pub supersedes: Option<String>,
+    /// The conversation's and its team's retention policies (server data, as in Go): an
+    /// ephemeral one makes everything sent here explode (see
+    /// [`chat::retention::Retention::forced_lifetime`]).
+    pub retention: chat::retention::Retention,
     /// Set when this conversation could not be verified; it is still listed.
     pub error: Option<String>,
+}
+
+impl ConvSummary {
+    /// The exploding lifetime (seconds) the retention policy forces on what is sent here.
+    pub fn forced_lifetime(&self) -> Option<u64> {
+        self.retention.forced_lifetime()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -770,6 +781,7 @@ mod ephemeral;
 mod rotate;
 pub use audits::TeamAudits;
 pub use ephemeral::PAPER_ONLY as EXPLODING_PAPER_ONLY;
+pub use ephemeral::{FORCED_ATTACHMENT, PAPER_ONLY_FORCED as EXPLODING_PAPER_ONLY_FORCED};
 
 /// Our own verified user and per-user key secrets (refreshed when a team needs newer ones).
 struct Me {
@@ -1270,6 +1282,11 @@ impl Online {
             finalized_by: conv.finalized_by.clone(),
             superseded_by: conv.superseded_by.first().map(hex::encode),
             supersedes: conv.supersedes.first().map(hex::encode),
+            retention: if chat::retention::required_for(conv.topic_type) {
+                conv.retention
+            } else {
+                Default::default()
+            },
             error: None,
         };
         match tokio::time::timeout(CONV_TIMEOUT, self.fill_summary(conv, &mut s)).await {
@@ -1478,7 +1495,8 @@ impl Online {
             Err(Error::Api { .. }) => {
                 let conv = self.refresh_conversation(conv_id).await?;
                 let id = hex::encode(&conv.tlfid);
-                if lifetime.is_some()
+                // (The policy may have just made it exploding.)
+                if (lifetime.is_some() || conv.forced_lifetime().is_some())
                     && let Ok(team) = self.team(&id).await
                 {
                     self.ek_forget(&team);
@@ -1530,6 +1548,20 @@ impl Online {
         mut draft: chat::Draft,
         lifetime: Option<u64>,
     ) -> Result<Item> {
+        // An ephemeral retention policy makes texts (and attachments) explode, sooner if the
+        // user asked for a shorter lifetime (Go's sender and the official composer).
+        let forced = conv
+            .forced_lifetime()
+            .filter(|_| chat::retention::applies_to(draft.typ));
+        let lifetime = chat::retention::send_lifetime(draft.typ, lifetime, forced);
+        if forced.is_some() {
+            if draft.typ == chat::MT_ATTACHMENT {
+                return Err(Error::Ephemeral(FORCED_ATTACHMENT.into()));
+            }
+            if self.paper_only {
+                return Err(Error::Ephemeral(EXPLODING_PAPER_ONLY_FORCED.into()));
+            }
+        }
         let me = self.me();
         let cx = chat::SendCtx {
             conv,
@@ -1547,9 +1579,12 @@ impl Online {
         // A restricted bot must get it, but exploding messages for bots need teambot EKs,
         // which we do not derive: refuse rather than send it past the bot.
         if draft.bot_uid.is_some() && lifetime.is_some() {
-            return Err(client_err(
-                "exploding messages a restricted bot should receive are not supported yet; send it without a timer",
-            ));
+            return Err(client_err(if forced.is_some() {
+                "exploding messages a restricted bot should receive are not supported yet, and \
+                 this conversation's retention policy makes every message explode"
+            } else {
+                "exploding messages a restricted bot should receive are not supported yet; send it without a timer"
+            }));
         }
         if let Some(b) = &draft.bot_uid {
             self.ensure_teambot_key(&u.team, &hex::encode(b)).await?;
@@ -1917,7 +1952,7 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                 },
             };
             let Some(o) = weak.upgrade() else { return };
-            let (conv_id, boxed) = match ev {
+            let pushed = match ev {
                 ConnEvent::State(s) => {
                     if s == ConnState::Connected {
                         o.queue_rotation(rotate::Job::Sync);
@@ -1964,28 +1999,41 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                     continue;
                 }
                 ConnEvent::Activity(Activity::NewMessage { conv_id, boxed }) => {
-                    (conv_id, Some(boxed))
+                    vec![(conv_id, Some(boxed))]
                 }
-                ConnEvent::Activity(Activity::ConvChanged { conv_id, .. }) => (conv_id, None),
+                ConnEvent::Activity(Activity::ConvChanged { conv_id, .. }) => vec![(conv_id, None)],
+                // Every known channel of the team is refetched (with its new policy).
+                ConnEvent::Activity(Activity::TeamRetention { team_id }) => o
+                    .convs
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|c| {
+                        c.members_type == chat::MEMBERS_TEAM && hex::encode(&c.tlfid) == team_id
+                    })
+                    .map(|c| (c.id.clone(), None))
+                    .collect(),
             };
-            let tx = workers.entry(conv_id.clone()).or_insert_with(|| {
-                let (tx, mut wrx) = mpsc::unbounded_channel();
-                let weak = weak.clone();
-                tasks.spawn(async move {
-                    while let Some(boxed) = wrx.recv().await {
-                        let Some(o) = weak.upgrade() else { return };
-                        // A failure only loses this push; the GUI refetches on demand.
-                        let r = tokio::time::timeout(
-                            CONV_TIMEOUT,
-                            o.on_activity(conv_id.clone(), boxed),
-                        )
-                        .await;
-                        crate::log::outcome(module_path!(), "chat push", &r);
-                    }
+            for (conv_id, boxed) in pushed {
+                let tx = workers.entry(conv_id.clone()).or_insert_with(|| {
+                    let (tx, mut wrx) = mpsc::unbounded_channel();
+                    let weak = weak.clone();
+                    tasks.spawn(async move {
+                        while let Some(boxed) = wrx.recv().await {
+                            let Some(o) = weak.upgrade() else { return };
+                            // A failure only loses this push; the GUI refetches on demand.
+                            let r = tokio::time::timeout(
+                                CONV_TIMEOUT,
+                                o.on_activity(conv_id.clone(), boxed),
+                            )
+                            .await;
+                            crate::log::outcome(module_path!(), "chat push", &r);
+                        }
+                    });
+                    tx
                 });
-                tx
-            });
-            let _ = tx.send(boxed);
+                let _ = tx.send(boxed);
+            }
         }
     });
 }

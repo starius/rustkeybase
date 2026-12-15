@@ -35,6 +35,7 @@ pub(crate) const PACKET: usize = CHUNK + 16 + 64;
 pub(crate) const TEAM_APP_CHAT: u8 = 2;
 const INBOX_TIMEOUT: Duration = Duration::from_secs(120);
 
+pub mod retention;
 mod system;
 mod v1;
 
@@ -267,6 +268,9 @@ pub struct Conversation {
     /// (`supersedes`, `supersededBy`; server data).
     pub supersedes: Vec<Vec<u8>>,
     pub superseded_by: Vec<Vec<u8>>,
+    /// The conversation's and its team's retention policies (`convRetention`,
+    /// `teamRetention`; server data, unsigned as in Go).
+    pub retention: retention::Retention,
 }
 
 impl Conversation {
@@ -313,6 +317,7 @@ impl Conversation {
                 .iter()
                 .map(|m| bytes(m, "conversationID"))
                 .collect(),
+            retention: retention::Retention::from_conversation(c),
         };
         if !derivable(&conv.tlfid, conv.topic_type, &conv.topic_id, &conv.id) {
             return Err(chat_err(format!(
@@ -330,6 +335,12 @@ impl Conversation {
     }
     pub fn unread(&self) -> bool {
         self.max_msgid > self.read_msgid
+    }
+    /// The exploding lifetime (seconds) the retention policy forces on new messages here.
+    pub fn forced_lifetime(&self) -> Option<u64> {
+        self.retention
+            .forced_lifetime()
+            .filter(|_| retention::required_for(self.topic_type))
     }
     /// Server-claimed TLF name from the newest summary (display hint only).
     pub fn tlf_name_hint(&self) -> &str {
@@ -2342,6 +2353,7 @@ pub async fn new_conversation(
             finalized_by: None,
             supersedes: Vec::new(),
             superseded_by: Vec::new(),
+            retention: Default::default(),
         };
         let root = merkle_root(api, me.merkle).await?;
         let outbox_id = crate::crypto::random_bytes::<8>();
@@ -2515,6 +2527,17 @@ pub async fn send_with(
     if ek.is_some() && draft.bot_uid.is_some() {
         return Err(chat_err("exploding messages for bots are not supported"));
     }
+    // An ephemeral retention policy: nothing may outlive it (the server refuses that as well,
+    // with 2519).
+    if retention::applies_to(draft.typ)
+        && let Some(forced) = cx.conv.forced_lifetime()
+        && ek.is_none_or(|e| e.lifetime > forced)
+    {
+        return Err(chat_err(format!(
+            "messages in this conversation must explode within {} (its retention policy)",
+            retention::title(forced)
+        )));
+    }
     let ek_keys = match ek {
         None => EkKeys::none(),
         Some(e) => {
@@ -2664,6 +2687,8 @@ pub enum Activity {
     /// per-user key changed, e.g. a device was revoked). Untrusted: the handler checks the
     /// verified team.
     RotateRequest(GregorItem),
+    /// A team's retention policy changed (`chat.teamretention`): refetch its conversations.
+    TeamRetention { team_id: String },
     /// A server-counted unread badge for a conversation (from a newMessage/readMessage push).
     Unread {
         conv_id: Vec<u8>,
@@ -2739,6 +2764,25 @@ fn parse_oobm(oobm: &Value) -> Vec<Activity> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             }]
+        }
+        // Retention policy changes (`SetConvRetentionUpdate`, `SetTeamRetentionUpdate`): the
+        // policy itself is read back from the inbox.
+        "chat.convretention" => {
+            let conv_id = bytes(&body, "convID");
+            if conv_id.is_empty() {
+                return vec![];
+            }
+            vec![Activity::ConvChanged {
+                conv_id,
+                action: "setConvRetention".into(),
+            }]
+        }
+        "chat.teamretention" => {
+            let team_id = string(&body, "teamID");
+            if team_id.is_empty() {
+                return vec![];
+            }
+            vec![Activity::TeamRetention { team_id }]
         }
         "chat.activity" => {
             let action = string(&body, "Action");
@@ -3276,6 +3320,7 @@ mod tests {
             finalized_by: None,
             supersedes: vec![],
             superseded_by: vec![],
+            retention: Default::default(),
         };
         let signer = SigningKey::from_seed(&[5; 32]);
         let mut u = User {
@@ -4361,5 +4406,48 @@ mod tests {
         assert_eq!(team_ids_of(rows), ["aa", "bb"]);
         assert_eq!(team_ids_of(br#"{"team_id":"cc","generation":2}"#), ["cc"]);
         assert!(team_ids_of(b"junk").is_empty());
+    }
+
+    #[test]
+    fn retention_pushes() {
+        use crate::msgpack::{bin, encode, map};
+        let oobm = |system: &str, body: Value| {
+            map([
+                ("system", Value::from(system)),
+                ("body", bin(encode(&body))),
+            ])
+        };
+        let policy = map([
+            ("typ", Value::from(4)),
+            ("ephemeral", map([("age", Value::from(300))])),
+        ]);
+        let conv = oobm(
+            "chat.convretention",
+            map([
+                ("inboxVers", Value::from(7)),
+                ("convID", bin(vec![1u8; 32])),
+                ("policy", policy.clone()),
+            ]),
+        );
+        match parse_oobm(&conv).as_slice() {
+            [Activity::ConvChanged { conv_id, action }] => {
+                assert_eq!(conv_id, &vec![1u8; 32]);
+                assert_eq!(action, "setConvRetention");
+            }
+            a => panic!("{a:?}"),
+        }
+        let team = oobm(
+            "chat.teamretention",
+            map([
+                ("inboxVers", Value::from(7)),
+                ("teamID", Value::from("ab".repeat(15) + "24")),
+                ("policy", policy),
+            ]),
+        );
+        match parse_oobm(&team).as_slice() {
+            [Activity::TeamRetention { team_id }] => assert_eq!(team_id, &("ab".repeat(15) + "24")),
+            a => panic!("{a:?}"),
+        }
+        assert!(parse_oobm(&oobm("chat.teamretention", map([("x", Value::Nil)]))).is_empty());
     }
 }
