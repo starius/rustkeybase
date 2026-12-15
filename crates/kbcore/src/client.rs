@@ -1842,6 +1842,15 @@ impl Client {
         }
     }
 
+    /// Fail if a lock, an unlock or another login came after `epoch` (e.g. while waiting for
+    /// the provisioning lock): nothing should be created that could not be installed.
+    fn still_current(&self, epoch: u64) -> Result<()> {
+        if self.epoch() != epoch {
+            return Err(client_err("login superseded by a lock or another login"));
+        }
+        Ok(())
+    }
+
     /// Log in with a paper key. With [`LoginMode::Provision`] this computer becomes a new device
     /// of the account (the paper key signs it in) and the paper phrase is not kept; with
     /// [`LoginMode::PaperOnly`] the app acts as the paper key itself and keeps the phrase.
@@ -1850,6 +1859,7 @@ impl Client {
         let ev = self.events.clone();
         // Both modes run under the provisioning lock until the account is installed.
         let one = store.provisioning().await?;
+        self.still_current(epoch)?;
         // A vault that already holds a device (an interrupted provisioning, whose keys may
         // already be on the account) is resolved first, whatever the mode.
         let staged = store.read(|d| d.device.is_some());
@@ -1896,6 +1906,7 @@ impl Client {
     pub async fn provision(&self, name: &str) -> Result<Account> {
         let (store, _, epoch) = self.current().await?;
         let one = store.provisioning().await?;
+        self.still_current(epoch)?;
         let (username, phrase, has_device) = store.read(|d| {
             let phrase = Zeroizing::new(d.paper_phrase.expose().to_string());
             (d.username.clone(), phrase, d.device.is_some())
