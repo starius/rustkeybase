@@ -1,0 +1,151 @@
+# Manual testing before using a real account
+
+Work through the stages in order. Each stage risks more than the one before it, so go on to
+the next only when the current one looks right. Stages 1–3 can never touch your real account.
+
+## What rustkeybase writes to your Keybase account
+
+Reading is harmless. The actions below write signed data to Keybase's servers:
+
+| Action | Written to | Undo |
+|---|---|---|
+| Logging in (provisioning) | your sigchain: a new device | revoke the device |
+| Follow / unfollow | your sigchain | the opposite action |
+| Revoking a device | your sigchain, plus a new per-user key | none (that is the purpose) |
+| Exploding messages | a new device/user/team ephemeral key, published about once a day | expire by themselves |
+| Team admin actions (add, remove, role change, create team or channel) | team chain | the opposite action |
+| **Automatic** team key rotation | team chain, for teams where you are an admin | none needed (harmless, but visible) |
+| Messages to a restricted bot | publishes that bot's key for the team (admins only) | none needed |
+
+The automatic rotation happens without a click: when the server asks for a rotation (someone
+revoked a device or left), or when a team's box audit fails twice. The official client does the
+same thing, but if you are an admin of important teams, know that rustkeybase will sign
+rotations in them.
+
+Nothing rustkeybase does deletes your account or messages, or removes other people's devices,
+unless you click it.
+
+## Stage 0: build and inspect
+
+```sh
+git log --oneline -5           # you know what you are building
+nix build .                    # result/bin/rustkeybase, result/bin/kbcli
+```
+
+In QubesOS, run every stage in a **separate AppVM** (or a disposable VM for stages 1–3), not
+in the VM where you keep the official client or other secrets. If you want, restrict the
+VM's firewall. rustkeybase talks to:
+
+- `api-1.core.keybaseapi.com` and `chat-1.core.keybaseapi.com` (pinned Keybase CAs);
+- `*.amazonaws.com` (attachments; only Keybase's signed URLs);
+- proof sites of the people whose profiles you open (twitter, github, reddit, their own web
+  sites, DNS). Blocking these only makes proofs show "couldn't check".
+
+`ss -tnp` while the app runs shows its connections.
+
+## Stage 1: fake data, no network
+
+```sh
+RUSTKEYBASE_MOCK=1 ./result/bin/rustkeybase
+```
+
+You get the full UI against an in-memory fake account. Check the look and feel: inbox,
+threads, composer and markdown (`*bold*`, `_italic_`, `` `code` ``, code blocks, quotes),
+emoji, reactions, editing, replies, the exploding timer, search (Ctrl+F), the team panel,
+Devices, Settings, light/dark theme, and Lock.
+
+## Stage 2: the password vault, still no account
+
+Start without the mock and with a scratch data directory:
+
+```sh
+export XDG_DATA_HOME=$(mktemp -d)
+./result/bin/rustkeybase
+```
+
+1. Choose a password. Quit and start again: it asks for the password, and a wrong one fails.
+2. Start a second copy while the first one is open. It must refuse ("vault is in use").
+3. `ls -l $XDG_DATA_HOME/rustkeybase/` shows `vault.bin` (mode 600), `vault.bin.lock`
+   (empty), and nothing else.
+
+## Stage 3: throwaway accounts
+
+Create two new Keybase accounts, A and B, with the **official** client (in a different VM).
+For A, also make a paper key (`keybase paperkey`). Optionally create a third account C to
+test bots.
+
+Log in to rustkeybase as A with A's paper key and a name for this computer. In the official
+client, `keybase device list` for A now shows that device. Then go through this list, using
+B in the official client as the other side:
+
+- **Messages:** send and receive in a 1:1 chat both ways. Also check edit, delete, reactions,
+  replies, typing, unread markers and desktop notifications (with each notification setting).
+- **New chats:** start a new 1:1 and a group chat from "New chat".
+- **Attachments:** send a file and an image, and download B's (the preview shows; the saved
+  file is identical to the sent one: compare `sha256sum`).
+- **Exploding messages:** send one with a 30 s timer; it explodes on both sides. B's exploding
+  messages explode on your side too. "Explode now" works.
+- **Teams:** B creates a team and adds A. A reads and writes in #general, and joins and leaves
+  another channel. In a team owned by A, add B, change B's role, and remove B; B then can't
+  read new messages.
+- **Profiles:** open B's profile, follow and unfollow. B's `keybase list-followers` reflects
+  each change. Open a well-known user's profile (for example `chris`): proofs must match
+  `keybase id chris`.
+- **Search:** Ctrl+F in a long conversation, with `from:`, `before:` and `after:`.
+- **Devices:** provision a second throwaway device for A (for example with the official client in
+  another VM), revoke it from rustkeybase, and check that messaging still works both ways
+  afterwards.
+- **Bots (optional):** make C a restricted bot in A's team and advertise a command (see the
+  official `keybase chat api` docs). Check the bot label, `!` suggestions, and that C's client
+  can read commands sent to it but not other messages.
+- **Lock and restart:** Lock, unlock, quit, start again. Everything comes back; the vault password
+  is required.
+
+Check that nothing in plaintext leaked to disk. Send yourself a message with a unique word,
+such as `zebracanary42`, then:
+
+```sh
+grep -rl zebracanary42 ~ /tmp /var/tmp 2>/dev/null
+```
+
+The search must find nothing (the vault is encrypted). Also check
+`~/.cache` and `~/.local/share` for anything that rustkeybase created besides the vault.
+
+Finally, log out in Settings: the vault is deleted, but the device is **not** revoked (same
+as the official client). Revoke it from the official client.
+
+## Stage 4: your real account
+
+Do this in a VM of its own. Use the official client (elsewhere) as your safety net: it still
+works, and it can revoke rustkeybase's device at any time.
+
+1. Make a **new** paper key just for this login (`keybase paperkey` in the official client).
+   After the login you can revoke that paper key again: the paper key isn't needed by the new
+   device, and its phrase is not stored.
+2. Log in with a recognisable device name, for example `rustkeybase-qubes`. Do **not** pick
+   "Use the paper key without provisioning a device" (that mode stores the phrase in the vault).
+3. Choose a strong vault password. It is the only protection for your device keys on disk.
+4. First, just read: the inbox, a few conversations, teams. Compare with the official client:
+   the same messages, and no unexpected warnings. A red warning (verification failed, or
+   messages from a revoked or reset key) is worth comparing with the official client before
+   you trust either.
+5. Send a message to someone you know, or to yourself in a team, and check in the official
+   client that it arrived and shows no warning.
+6. Use it for a while with the official client still installed elsewhere. In the official client,
+   look at `keybase device list` and the team admin logs now and then: rustkeybase should add
+   only its own device, and the team key rotations listed in the table above.
+
+If something looks wrong, revoke the `rustkeybase-…` device from the official client. That
+ends its access completely; delete the VM (or `vault.bin`) as well.
+
+## Reporting problems
+
+`kbcli` uses the same core as the GUI, which helps to narrow problems down. It can run on a
+**copy** of the vault while the GUI is closed:
+
+```sh
+KB_VAULT=/path/to/copy-of-vault.bin kbcli convs
+KB_VAULT=/path/to/copy-of-vault.bin kbcli read <conversation> 20
+```
+
+Don't paste paper keys, vault passwords or vault files into bug reports.
