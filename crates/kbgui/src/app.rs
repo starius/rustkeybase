@@ -235,6 +235,20 @@ impl<T: Merge + Clone> Loadable<T> {
     }
 }
 
+/// A read-marker update: read up to, or unread from, a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMarker {
+    Read(MsgId),
+    Unread(MsgId),
+}
+
+/// The read-marker updates of one conversation: one in flight, the latest one waiting.
+#[derive(Debug, Default)]
+struct ReadOps {
+    busy: bool,
+    next: Option<ReadMarker>,
+}
+
 #[derive(Debug, Default)]
 pub struct Thread {
     pub msgs: Loadable<ChatMessage>,
@@ -341,10 +355,14 @@ pub struct App {
     pub picker: Option<(ConvId, MsgId)>,
     pub picker_query: String,
     pub confirm_delete: Option<(ConvId, MsgId)>,
-    /// Marked unread while open: not marked read again until the user selects it anew or a
-    /// message arrives in it (the official client marks read on navigation and new messages,
-    /// not while it just stays open).
-    kept_unread: Option<ConvId>,
+    /// Marked unread while open, with the newest message then loaded: not marked read again
+    /// until the user selects it anew or a newer message arrives in it (the official client
+    /// marks read on navigation and new messages, not while it just stays open).
+    kept_unread: Option<(ConvId, MsgId)>,
+    /// Read-marker updates per conversation, one at a time in the order the user caused them
+    /// (the latest waiting one replaces older waiting ones), so an earlier one finishing late
+    /// can't undo a later one.
+    read_ops: HashMap<ConvId, ReadOps>,
     pub new_chat: Option<NewChat>,
     /// The info panel of the open conversation (members, channels, settings).
     pub info: Option<Info>,
@@ -407,6 +425,7 @@ pub enum Data {
     Command(Res<CommandDone>),
     People(PeopleData),
     Done,
+    ReadMarker(ConvId, ReadMarker, Res<()>),
 }
 
 #[derive(Debug, Clone)]
@@ -539,6 +558,7 @@ impl App {
             picker_query: String::new(),
             confirm_delete: None,
             kept_unread: None,
+            read_ops: HashMap::new(),
             new_chat: None,
             info: None,
             dialog: None,
@@ -802,7 +822,7 @@ impl App {
     /// window has focus: reading happens on screen).
     fn mark_read(&mut self) -> Task<Msg> {
         let Some(id) = self.selected.clone() else { return Task::none() };
-        if !self.focused || self.kept_unread.as_ref() == Some(&id) {
+        if !self.focused || self.kept_unread.as_ref().is_some_and(|(k, _)| *k == id) {
             return Task::none();
         }
         let Some(last) = self.threads.get(&id).and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
@@ -814,9 +834,54 @@ impl App {
                 c.unread_count = 0;
                 c.read_upto = last;
                 // Best effort: the next inbox load shows the server's view.
-                let task = self.backend.mark_read(id, last);
-                self.spawn(task, |_| Data::Done)
+                self.read_marker(id, ReadMarker::Read(last))
             }
+            _ => Task::none(),
+        }
+    }
+
+    /// Queue a read-marker update for `id`: it runs after the one in flight, if any.
+    fn read_marker(&mut self, id: ConvId, op: ReadMarker) -> Task<Msg> {
+        let q = self.read_ops.entry(id.clone()).or_default();
+        if q.busy {
+            q.next = Some(op);
+            return Task::none();
+        }
+        q.busy = true;
+        let fut = match op {
+            ReadMarker::Read(upto) => self.backend.mark_read(id.clone(), upto),
+            ReadMarker::Unread(from) => self.backend.mark_unread(id.clone(), from),
+        };
+        self.spawn(fut, move |r| Data::ReadMarker(id, op, r))
+    }
+
+    fn read_marker_done(&mut self, id: ConvId, op: ReadMarker, r: Res<()>) -> Task<Msg> {
+        let next = match self.read_ops.get_mut(&id) {
+            Some(q) => {
+                q.busy = false;
+                q.next.take()
+            }
+            None => None,
+        };
+        if let Some(next) = next {
+            // A later update is due: it decides the state, failed or not.
+            return self.read_marker(id, next);
+        }
+        self.read_ops.remove(&id);
+        match (op, r) {
+            (ReadMarker::Unread(_), Err(e)) => {
+                kbcore::log_warn!("mark as unread failed");
+                self.banner = Some(format!("Couldn't mark as unread: {}", e.0));
+                // Back to the server's view: the conversation was not marked unread.
+                self.kept_unread.take_if(|(k, _)| *k == id);
+                if let Some(t) = self.threads.get_mut(&id)
+                    && t.marked_unread
+                {
+                    (t.new_after, t.marked_unread) = (None, false);
+                }
+                Task::batch([self.load_inbox(), self.mark_read()])
+            }
+            // Best effort, as before: the next inbox load shows the server's view.
             _ => Task::none(),
         }
     }
@@ -1152,19 +1217,19 @@ impl App {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 let Ok(upto) = kbcore::client::unread_marker(from) else { return Task::none() };
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+                let tail = t.msgs.data.iter().flatten().map(|m| m.id).max().unwrap_or(from);
                 // The server's count (pushed back) settles it; until then, the loaded messages
                 // (ours too: the server counts everything after the read marker).
                 let count = t.msgs.data.iter().flatten().filter(|m| m.id >= from && m.body != Body::Deleted).count();
                 t.new_after = Some(upto);
                 t.marked_unread = true;
-                self.kept_unread = Some(id.clone());
+                self.kept_unread = Some((id.clone(), tail));
                 if let Some(c) = self.conv_mut(&id) {
                     c.unread = true;
                     c.unread_count = count as u32;
                     c.read_upto = upto;
                 }
-                let task = self.backend.mark_unread(id, from);
-                return self.spawn(task, |_| Data::Done);
+                return self.read_marker(id, ReadMarker::Unread(from));
             }
             Msg::CancelCompose => {
                 if self.picker.take().is_some()
@@ -1527,7 +1592,7 @@ impl App {
                         (t.new_after, t.marked_unread) = (None, false);
                         t.msgs.push(m);
                     }
-                    self.kept_unread.take_if(|k| *k == id);
+                    self.kept_unread.take_if(|(k, _)| *k == id);
                 }
                 Err(e) => {
                     if let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) {
@@ -1640,6 +1705,7 @@ impl App {
             Data::Command(r) => return self.on_command_done(r),
             Data::People(d) => return self.on_people_data(d),
             Data::Done => {}
+            Data::ReadMarker(id, op, r) => return self.read_marker_done(id, op, r),
         }
         Task::none()
     }
@@ -1677,6 +1743,7 @@ impl App {
         self.picker = None;
         self.confirm_delete = None;
         self.kept_unread = None;
+        self.read_ops.clear();
         self.new_chat = None;
         self.info = None;
         self.dialog = None;
@@ -1790,8 +1857,9 @@ impl App {
                     v.retain(|(u, _)| *u != m.sender);
                 }
                 let open = self.selected.as_ref() == Some(&id);
-                // A new message ends "Mark as unread": the open conversation is read again.
-                self.kept_unread.take_if(|k| *k == id);
+                // A newer message ends "Mark as unread": the open conversation is read again
+                // (not a late or repeated push of one that was loaded then).
+                self.kept_unread.take_if(|(k, tail)| *k == id && m.id > *tail);
                 if let Some(t) = self.threads.get_mut(&id) {
                     let appended = t.msgs.data.as_ref().is_some_and(|d| d.last().is_none_or(|l| l.id < m.id));
                     // Reading history: don't move the view (at the bottom,
@@ -2063,6 +2131,60 @@ mod tests {
         let _ = a.update(Msg::Select(other.clone()));
         assert!(a.conv(&id).unwrap().unread);
         let _ = a.update(Msg::Select(id.clone()));
+        assert!(!a.conv(&id).unwrap().unread);
+    }
+
+    /// An app with conversations `c` (open, messages 2..=5) and `d`.
+    fn opened() -> (App, ConvId, ConvId) {
+        let mut a = app();
+        a.me = "me".into();
+        let (id, other) = (ConvId("c".into()), ConvId("d".into()));
+        a.inbox.data = Some(vec![summary(&id), summary(&other)]);
+        a.selected = Some(id.clone());
+        let mut t = Thread::default();
+        t.msgs.data = Some(vec![text(2, "alice"), text(3, "me"), text(4, "alice"), text(5, "alice")]);
+        a.threads.insert(id.clone(), t);
+        (a, id, other)
+    }
+
+    #[test]
+    fn read_marker_updates_run_one_at_a_time_latest_last() {
+        let (mut a, id, _) = opened();
+        a.conv_mut(&id).unwrap().unread = true;
+        let _ = a.update(Msg::WindowFocus(true)); // an automatic read: in flight
+        assert!(a.read_ops[&id].busy);
+        let _ = a.update(Msg::MarkUnread(3));
+        let _ = a.update(Msg::MarkUnread(4));
+        // Waits for the read; only the latest intent is kept.
+        assert_eq!(a.read_ops[&id].next, Some(ReadMarker::Unread(4)));
+        let _ = a.on_data(Data::ReadMarker(id.clone(), ReadMarker::Read(5), Ok(())));
+        assert!(a.read_ops[&id].busy && a.read_ops[&id].next.is_none());
+        let _ = a.on_data(Data::ReadMarker(id.clone(), ReadMarker::Unread(4), Ok(())));
+        assert!(!a.read_ops.contains_key(&id));
+        assert!(a.conv(&id).unwrap().unread);
+    }
+
+    #[test]
+    fn a_failed_mark_unread_is_shown_and_undone() {
+        let (mut a, id, _) = opened();
+        let _ = a.update(Msg::MarkUnread(3));
+        let _ = a.on_data(Data::ReadMarker(id.clone(), ReadMarker::Unread(3), Err(BackendError("offline".into()))));
+        assert!(a.banner.as_deref().is_some_and(|b| b.contains("offline")));
+        assert!(a.kept_unread.is_none());
+        let t = &a.threads[&id];
+        assert_eq!((t.new_after, t.marked_unread), (None, false));
+        // Open and on screen: read again (queued, as the server never changed).
+        assert!(!a.conv(&id).unwrap().unread);
+    }
+
+    #[test]
+    fn only_a_newer_message_ends_mark_as_unread() {
+        let (mut a, id, _) = opened();
+        let _ = a.update(Msg::MarkUnread(3));
+        // A late or repeated push of a loaded message.
+        let _ = a.on_event(Event::NewMessage(id.clone(), text(5, "alice")));
+        assert!(a.conv(&id).unwrap().unread);
+        let _ = a.on_event(Event::NewMessage(id.clone(), text(6, "alice")));
         assert!(!a.conv(&id).unwrap().unread);
     }
 
