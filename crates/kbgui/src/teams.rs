@@ -85,6 +85,8 @@ pub enum TeamMsg {
     SaveHeadline,
     Join(ConvId),
     Open(ConvId),
+    /// Forget our membership change that did not apply.
+    Dismiss,
     Mute(bool),
     Hide(bool),
     Dialog(Option<DialogKind>),
@@ -259,6 +261,11 @@ impl App {
                 (i.busy, i.error) = (true, None);
                 let fut = self.backend.set_headline(i.conv.clone(), text.trim().to_string());
                 return self.spawn(fut, |r| team_data(TeamData::Conv(r)));
+            }
+            TeamMsg::Dismiss => {
+                let Some((_, team)) = self.begin() else { return Task::none() };
+                let fut = self.backend.dismiss_failed_change(team);
+                return self.spawn(fut, |r| team_data(TeamData::Changed(r)));
             }
             TeamMsg::Join(conv) => {
                 let Some(i) = self.info.as_mut().filter(|i| !i.busy) else { return Task::none() };
@@ -472,7 +479,13 @@ mod tests {
         let _ = a.open_info(ConvId("g".into()), InfoTab::Members);
         let old = a.info.as_ref().unwrap().req;
         let _ = a.open_info(ConvId("r".into()), InfoTab::Members);
-        let info = TeamInfo { name: "t".into(), description: String::new(), my_role: "owner".into(), members: vec![] };
+        let info = TeamInfo {
+            name: "t".into(),
+            description: String::new(),
+            my_role: "owner".into(),
+            members: vec![],
+            failed_change: false,
+        };
         let _ = a.team_data(TeamData::Info(old, Ok(info.clone())));
         assert!(a.info.as_ref().unwrap().team_info.is_none());
         let new = a.info.as_ref().unwrap().req;

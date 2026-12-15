@@ -604,18 +604,27 @@ fn pin_team(d: &mut VaultState, t: &Team) -> Result<bool> {
     Ok(changed)
 }
 
-/// Settle our pending team link (if any) against a fresh, Merkle-anchored load `t`: it is
-/// resolved once the chain reaches its seqno (applied if the link there is ours, otherwise it
-/// lost to another link). A shorter chain leaves it pending.
+/// Settle our pending team link (if any) against a fresh, Merkle-anchored load `t`: once the
+/// chain reaches its seqno it is cleared if the link there is exactly ours, and marked failed
+/// (our change did not apply) if another link holds that seqno. A shorter chain leaves it
+/// pending.
 fn reconcile_pending(d: &mut VaultState, t: &Team) -> bool {
-    let Some(p) = d.pending_links.get(&t.id) else {
+    let Some(p) = d.pending_links.get_mut(&t.id) else {
         return false;
     };
-    if (t.links.len() as u64) < p.seqno {
+    let Some(link) = (p.seqno as usize)
+        .checked_sub(1)
+        .and_then(|i| t.links.get(i))
+    else {
         return false;
+    };
+    if hex::encode(link) == p.hash {
+        d.pending_links.remove(&t.id);
+        return true;
     }
-    d.pending_links.remove(&t.id);
-    true
+    let changed = !p.failed;
+    p.failed = true;
+    changed
 }
 
 /// May we send to team `t` with this (possibly cached) snapshot? Not while a link of ours is
@@ -628,6 +637,15 @@ fn send_barrier(d: &VaultState, t: &Team) -> Result<()> {
             .and_then(|i| t.links.get(i))
             .is_some_and(|l| hex::encode(l) == hash)
     };
+    if let Some(p) = d.pending_links.get(&t.id)
+        && p.failed
+    {
+        return Err(Error::Team(format!(
+            "your membership change of {} did not apply (another change landed first); not \
+             sending until you redo it or dismiss it",
+            t.name
+        )));
+    }
     if let Some(p) = d.pending_links.get(&t.id)
         && !holds(p.seqno, &p.hash)
     {
@@ -2455,6 +2473,7 @@ mod tests {
                 seqno: 3,
                 hash: hex::encode([3u8; 32]),
                 at: 0,
+                failed: false,
             },
         );
         // A chain without it: still pending, no sending.
@@ -2477,7 +2496,8 @@ mod tests {
         );
         assert!(send_barrier(&d, &t).is_err());
         assert!(send_barrier(&d, &newer).is_ok());
-        // Another link took the seqno: resolved (our link did not apply), no block.
+        // Another link took the seqno: our change did not apply. Marked failed, and sends
+        // stay blocked (also with the newer snapshot) until the user redoes or dismisses it.
         d.tails.clear();
         d.pending_links.insert(
             "t".into(),
@@ -2485,11 +2505,14 @@ mod tests {
                 seqno: 3,
                 hash: hex::encode([9u8; 32]),
                 at: 0,
+                failed: false,
             },
         );
         assert!(send_barrier(&d, &newer).is_err());
         assert!(reconcile_pending(&mut d, &newer));
-        assert!(send_barrier(&d, &newer).is_ok());
+        assert!(d.pending_links["t"].failed);
+        assert!(send_barrier(&d, &newer).is_err());
+        assert!(!reconcile_pending(&mut d, &newer));
     }
 
     #[test]

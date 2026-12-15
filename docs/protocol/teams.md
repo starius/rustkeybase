@@ -718,7 +718,11 @@ against the official CLI (team show/list-members, chat read, `audit box --attemp
     no send whose team snapshot lacks it is made, and no snapshot older than the team's pinned
     tail is used. Sends hold a per-team lock shared while boxing and posting; membership
     changes hold it exclusively while recording and posting, so no send straddles a rotation.
-    Redoing the change after an unanswered POST replaces the pending link.
+    A load clears it only when the link at that seqno is exactly ours; if another link holds
+    it, our change did not apply: it is reported as a failure and sends stay paused until the
+    user redoes the change or dismisses it (`team-dismiss`, or Dismiss in the team panel).
+    A new change is refused while an earlier one is unresolved; the team's write lock is taken
+    before the team is loaded and checked.
 - **leave (type 37)**: section `{id, ratchets?}`, payload `permanent: false`. An admin/owner first
   steps down to writer (Go's `Leave` does). The server then queues a key rotation for the remaining
   admins (CLKR), which the official clients perform; we do not process CLKR ourselves yet.

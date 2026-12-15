@@ -241,7 +241,7 @@ impl Backend for MockBackend {
                 t.members.iter().map(|(u, r)| TeamMember { username: u.clone(), role: r.clone() }).collect();
             let rank = |r: &str| ROLES.iter().position(|x| *x == r).unwrap_or(9);
             members.sort_by(|a, b| rank(&a.role).cmp(&rank(&b.role)).then(a.username.cmp(&b.username)));
-            Ok(TeamInfo { name: team, description: t.description.clone(), my_role, members })
+            Ok(TeamInfo { name: team, description: t.description.clone(), my_role, members, failed_change: false })
         })
     }
 
@@ -299,6 +299,10 @@ impl Backend for MockBackend {
             st.convs.retain(|_, c| c.summary.name != team || !c.summary.is_team);
             Ok(())
         })
+    }
+
+    fn dismiss_failed_change(&self, _team: String) -> BoxFuture<()> {
+        self.call(|_| Ok(()))
     }
 
     fn set_team_description(&self, team: String, text: String) -> BoxFuture<()> {

@@ -288,6 +288,7 @@ impl Backend for RealBackend {
                 name: t.name,
                 description: t.description,
                 my_role: t.my_role,
+                failed_change: t.failed_change,
                 members: t.members.into_iter().map(|m| TeamMember { username: m.username, role: m.role }).collect(),
             })
         })
@@ -311,6 +312,10 @@ impl Backend for RealBackend {
 
     fn leave_team(&self, team: String) -> BoxFuture<()> {
         self.with(move |c| async move { c.leave_team(&team).await })
+    }
+
+    fn dismiss_failed_change(&self, team: String) -> BoxFuture<()> {
+        self.with(move |c| async move { c.dismiss_failed_change(&team).await })
     }
 
     fn set_team_description(&self, team: String, text: String) -> BoxFuture<()> {

@@ -58,6 +58,10 @@ pub struct PendingLink {
     pub hash: String,
     /// Unix seconds when it was recorded.
     pub at: i64,
+    /// Another link took its seqno: our change did not apply. Sends stay blocked until the
+    /// user redoes the change or dismisses it.
+    #[serde(default)]
+    pub failed: bool,
 }
 
 /// Everything rustkeybase keeps on disk. Chat messages are never stored.

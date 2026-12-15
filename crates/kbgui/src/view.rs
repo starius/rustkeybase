@@ -1457,6 +1457,25 @@ impl App {
         let admin = ti.can_admin();
         let idle = !info.busy;
         let mut col = Column::new().spacing(10);
+        if ti.failed_change {
+            col = col.push(
+                container(
+                    column![
+                        t(
+                            "Your last membership change did not apply: another change to the team landed first. Sending to this team is paused. Check the members and redo the change, or dismiss.",
+                            13.0,
+                            style::REGULAR,
+                            p.brown_75,
+                        ),
+                        self.small_btn("Dismiss", Btn::Secondary, idle.then_some(Msg::Team(TeamMsg::Dismiss))),
+                    ]
+                    .spacing(8),
+                )
+                .padding(10)
+                .width(Fill)
+                .style(style::rounded(p.yellow, 6.0, None)),
+            );
+        }
         // The team description, editable by admins.
         match &info.desc_edit {
             Some(d) => {

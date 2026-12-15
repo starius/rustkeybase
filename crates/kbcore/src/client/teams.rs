@@ -29,6 +29,9 @@ pub struct TeamInfo {
     pub my_role: String,
     /// Members by role (owners first), then name.
     pub members: Vec<TeamMember>,
+    /// A membership change of ours did not apply (another change landed first); sending to
+    /// the team is paused until it is redone or dismissed.
+    pub failed_change: bool,
 }
 
 impl TeamInfo {
@@ -87,10 +90,18 @@ impl teamops::Loader for Online {
             seqno: p.seqno,
             hash: hex::encode(p.link_id),
             at: unix_now(),
+            failed: false,
         };
         let id = team_id.to_string();
         self.store
             .update(move |d| {
+                // Never replace an unresolved attempt (a later rejection would erase its
+                // barrier); a failed one is replaced by the user's redo.
+                if d.pending_links.get(&id).is_some_and(|p| !p.failed) {
+                    return Err(Error::Team(
+                        "an earlier change to this team is not confirmed yet".into(),
+                    ));
+                }
                 d.pending_links.insert(id, pending);
                 Ok(true)
             })
@@ -177,6 +188,9 @@ impl Online {
             name: t.name.clone(),
             description,
             my_role: role_str(t.role(&my_uv)),
+            failed_change: self
+                .store
+                .read(|d| d.pending_links.get(&t.id).is_some_and(|p| p.failed)),
             members: members
                 .into_iter()
                 .map(|(r, username)| TeamMember {
@@ -203,11 +217,18 @@ impl Online {
     }
 
     async fn change_members(&self, name: &str, change: Change) -> Result<()> {
+        // No send to this team boxes or posts (and no other change starts) while we load,
+        // check, record and post our link.
+        let lock = self.named_team_lock(name)?;
+        let _fence = lock.write().await;
+        self.change_members_locked(name, change).await
+    }
+
+    /// [`Self::change_members`] with the team's write lock held.
+    async fn change_members_locked(&self, name: &str, change: Change) -> Result<()> {
         let t = self.team_for_write(name).await?;
+        self.no_unresolved_change(&t)?;
         let me = self.me();
-        // No send to this team boxes or posts while our link is recorded and posted.
-        let lock = self.team_lock(&t.id);
-        let fence = lock.write().await;
         teamops::change(
             &self.api,
             &self.merkle,
@@ -217,36 +238,86 @@ impl Online {
             &change,
         )
         .await?;
-        drop(fence);
         self.teams.invalidate(&t.id);
         self.merkle.expire();
-        // Reload: the server's chain must now hold our link (verified by our own player).
+        // Reload: the server's chain must now hold exactly our link.
         let t = self.load_created_team(&t.id).await?;
         self.store.update(|d| pin_team(d, &t)).await?;
         Ok(())
     }
 
-    /// Load a team we just wrote to; the new link needs a moment to reach the Merkle tree (and
-    /// the pinned tail of a link we posted fails the load until it does).
+    /// Load a team we just wrote to (the new link needs a moment to reach the Merkle tree)
+    /// and settle our pending link: done once the chain holds exactly our link; an error if
+    /// another link took its place (our change did not apply) or if it is still unconfirmed.
     async fn load_created_team(&self, id: &str) -> Result<Arc<Team>> {
         let mut attempt = 0;
         loop {
             self.teams.invalidate(id);
-            let r = match self.team(id).await {
-                // A chain without our pending link (or older than our tail) is not settled yet.
-                Ok(t) => self.store.read(|d| send_barrier(d, &t)).map(|_| t),
-                Err(e) => Err(e),
-            };
-            match r {
-                Ok(t) => return Ok(t),
-                Err(Error::Merkle(_) | Error::Api { .. } | Error::Team(_)) if attempt < 8 => {
+            let r = self.team(id).await;
+            let pending = self.store.read(|d| d.pending_links.get(id).cloned());
+            match (r, pending) {
+                (Ok(t), None) => {
+                    self.store.read(|d| send_barrier(d, &t))?;
+                    return Ok(t);
+                }
+                (Ok(t), Some(p)) if p.failed => {
+                    return Err(Error::Team(format!(
+                        "your change to {} did not apply: another change to the team landed \
+                         first. Check the members and redo it (sending to the team is paused \
+                         until you redo or dismiss it)",
+                        t.name
+                    )));
+                }
+                (Ok(_) | Err(Error::Merkle(_) | Error::Api { .. }), _) if attempt < 8 => {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                     self.merkle.expire();
                 }
-                Err(e) => return Err(e),
+                (Ok(t), Some(_)) => {
+                    return Err(Error::Team(format!(
+                        "your change to {} is not confirmed by the server yet; sending to the \
+                         team is paused until it is",
+                        t.name
+                    )));
+                }
+                (Err(e), _) => return Err(e),
             }
         }
+    }
+
+    /// Refuse to start a change while an earlier one of ours is unresolved (call with the
+    /// team's write lock held, after a fresh load has reconciled it).
+    fn no_unresolved_change(&self, t: &Team) -> Result<()> {
+        match self.store.read(|d| d.pending_links.get(&t.id).cloned()) {
+            Some(p) if !p.failed => Err(Error::Team(format!(
+                "an earlier change to {} is not confirmed by the server yet; try again shortly",
+                t.name
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// The team's write lock, by name.
+    fn named_team_lock(&self, name: &str) -> Result<Arc<tokio::sync::RwLock<()>>> {
+        let name = teamops::check_team_name(name)?;
+        Ok(self.team_lock(&root_team_id(&name, false)))
+    }
+
+    /// Forget a change of ours that did not apply, so the team can be used again.
+    async fn dismiss_failed_change(&self, name: &str) -> Result<()> {
+        let t = self.named_team(name, true).await?;
+        let id = t.id.clone();
+        self.store
+            .update(move |d| {
+                let failed = d.pending_links.get(&id).is_some_and(|p| p.failed);
+                if failed {
+                    d.pending_links.remove(&id);
+                }
+                Ok(failed)
+            })
+            .await?;
+        self.teams.invalidate(&t.id);
+        Ok(())
     }
 
     async fn add_member(&self, name: &str, username: &str, role: Role) -> Result<()> {
@@ -300,10 +371,13 @@ impl Online {
     async fn leave_team(&self, name: &str) -> Result<()> {
         let me = self.me();
         let my_uv = format!("{}%{}", me.user.uid, me.user.subchain_start);
+        let lock = self.named_team_lock(name)?;
+        let _fence = lock.write().await;
         let t = self.team_for_write(name).await?;
+        self.no_unresolved_change(&t)?;
         // Admins and owners step down to writer first (`downgradeIfOwnerOrAdmin`).
         let t = if t.role(&my_uv) >= Role::Admin {
-            self.change_members(
+            self.change_members_locked(
                 name,
                 Change {
                     set: [(my_uv, Role::Writer)].into(),
@@ -314,8 +388,6 @@ impl Online {
         } else {
             t
         };
-        let lock = self.team_lock(&t.id);
-        let _fence = lock.write().await;
         teamops::leave(&self.api, &self.merkle, &self.signer(&me), &t, self).await?;
         self.teams.invalidate(&t.id);
         self.merkle.expire();
@@ -608,6 +680,14 @@ impl Client {
         let role = teamops::parse_role(role)?;
         self.team_op("change role", async |o| {
             o.set_role(team, username, role).await
+        })
+        .await
+    }
+
+    /// Forget a membership change of ours that did not apply (see [`TeamInfo::failed_change`]).
+    pub async fn dismiss_failed_change(&self, team: &str) -> Result<()> {
+        self.team_op("dismiss change", async |o| {
+            o.dismiss_failed_change(team).await
         })
         .await
     }
