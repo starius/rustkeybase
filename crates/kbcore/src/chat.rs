@@ -724,8 +724,13 @@ fn unbox_inner(
             )));
         }
     }
-    if field(hv, "merkleRoot").is_none() {
-        return Err(chat_err("missing merkle root"));
+    // Go only requires it present (boxer.go:1174-1180); also require a sane {seqno, 64-byte hash}.
+    match field(hv, "merkleRoot") {
+        None => return Err(chat_err("missing merkle root")),
+        Some(mr) if int(mr, "seqno") <= 0 || bytes(mr, "hash").len() != 64 => {
+            return Err(chat_err("malformed merkle root"));
+        }
+        Some(_) => {}
     }
     let triple = field(hv, "conv").ok_or_else(|| chat_err("no conv triple"))?;
     if !derivable(
@@ -981,6 +986,7 @@ pub const SC_CHAT_DUPLICATE_MESSAGE: i64 = 2515;
 const DUPLICATE_SEARCH_PAGES: usize = 20;
 
 /// `{seqno, hash}` of the current Merkle root (`merkle/root`; receivers only require it present).
+/// The root's signature by the pinned Merkle key is checked (`Root::from_reply`).
 pub async fn merkle_root(api: &crate::api::Api) -> Result<Value> {
     let r = api
         .get_json(
@@ -990,16 +996,10 @@ pub async fn merkle_root(api: &crate::api::Api) -> Result<Value> {
             &[crate::api::SC_OK],
         )
         .await?;
-    let seqno = r["seqno"]
-        .as_i64()
-        .ok_or_else(|| chat_err("merkle root without seqno"))?;
-    let hash = hex::decode(r["hash"].as_str().unwrap_or("")).map_err(chat_err)?;
-    if hash.len() != 64 {
-        return Err(chat_err("bad merkle root hash"));
-    }
+    let root = crate::merkle::Root::from_reply(&r)?;
     Ok(msgpack::map([
-        ("seqno", Value::from(seqno)),
-        ("hash", msgpack::bin(hash)),
+        ("seqno", Value::from(root.seqno)),
+        ("hash", msgpack::bin(root.root_hash.to_vec())),
     ]))
 }
 
@@ -1796,7 +1796,7 @@ mod tests {
                 "merkleRoot",
                 msgpack::map([
                     ("seqno", Value::from(9)),
-                    ("hash", msgpack::bin(vec![3; 32])),
+                    ("hash", msgpack::bin(vec![3; 64])),
                 ]),
             ),
         ];
