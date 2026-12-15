@@ -338,6 +338,19 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// `errFromAppStatus`: the server's "made before this device/member existed" and "stale" answers
+/// to a box fetch mean we cannot have this key (a new one is made), not a failure.
+fn from_app_status(e: Error) -> Error {
+    match e {
+        Error::Api { endpoint, status } if matches!(status.code, 2906..=2909) => ek_err(format!(
+            "{}: no box for us (code {})",
+            crate::error::op_name(&endpoint),
+            status.code
+        )),
+        e => e,
+    }
+}
+
 /// `IsEphemeralRetryableError`: races with other devices/members; try again.
 fn retryable(e: &Error) -> bool {
     matches!(e, Error::Api { status, .. }
@@ -854,7 +867,8 @@ impl<H: EkHost> Ek<'_, H> {
                 "user/user_ek_box",
                 &[("generation", &g), ("recipient_device_id", self.device_id)],
             )
-            .await?;
+            .await
+            .map_err(from_app_status)?;
         if r["result"].is_null() {
             return Err(ek_err(format!(
                 "no user EK generation {generation} boxed for this device"
@@ -1012,7 +1026,8 @@ impl<H: EkHost> Ek<'_, H> {
                 "team/team_ek_box",
                 &[("team_id", team_id), ("generation", &g)],
             )
-            .await?;
+            .await
+            .map_err(from_app_status)?;
         if r["result"].is_null() {
             return Err(ek_err(format!(
                 "no team EK generation {generation} boxed for us"
@@ -1185,6 +1200,25 @@ mod tests {
     use super::*;
 
     const H: i64 = 3_600_000;
+
+    #[test]
+    fn a_box_made_before_this_device_means_a_new_key() {
+        let api = |code| Error::Api {
+            endpoint: "user/user_ek_box".into(),
+            status: crate::error::ApiStatus {
+                code,
+                name: String::new(),
+                desc: String::new(),
+                http: 200,
+            },
+        };
+        // DeviceAfterEK, MemberAfterEK, DeviceStale, UserStale: regenerate (Go's
+        // errFromAppStatus); anything else stays an error.
+        for code in 2906..=2909 {
+            assert!(matches!(from_app_status(api(code)), Error::Ephemeral(_)));
+        }
+        assert!(matches!(from_app_status(api(2902)), Error::Api { .. }));
+    }
 
     #[test]
     fn lifetimes_parse_and_format_like_the_app() {

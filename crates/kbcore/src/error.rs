@@ -94,7 +94,7 @@ impl Error {
 
 /// An operation name for logs: endpoints are fixed API paths and RPC method names; anything
 /// else (a URL, a query, an unexpected character) is not shown.
-fn op_name(endpoint: &str) -> &str {
+pub(crate) fn op_name(endpoint: &str) -> &str {
     let ok = !endpoint.is_empty()
         && endpoint.len() <= 64
         && endpoint
