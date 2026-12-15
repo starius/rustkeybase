@@ -166,7 +166,7 @@ impl Online {
         self.store
             .update(move |d| record_pending(d, &id, pending, retry))
             .await?;
-        self.teams.invalidate(team_id);
+        self.invalidate_team(team_id);
         Ok(())
     }
 
@@ -199,11 +199,11 @@ impl Online {
             }
             None => {
                 teamops::leave(&self.api, &self.merkle, &self.signer(&me), &t, &r).await?;
-                self.teams.invalidate(&t.id);
+                self.invalidate_team(&t.id);
                 return Ok(());
             }
         }
-        self.teams.invalidate(&t.id);
+        self.invalidate_team(&t.id);
         self.merkle.expire();
         let t = self.load_created_team(&t.id).await?;
         self.store.update(|d| pin_team(d, &t)).await?;
@@ -254,7 +254,7 @@ impl Online {
         let name = teamops::check_team_name(name)?;
         let id = root_team_id(&name, false);
         if fresh {
-            self.teams.invalidate(&id);
+            self.invalidate_team(&id);
             self.merkle.expire();
         }
         let t = self.team(&id).await?;
@@ -351,7 +351,7 @@ impl Online {
             &change,
         )
         .await?;
-        self.teams.invalidate(&t.id);
+        self.invalidate_team(&t.id);
         self.merkle.expire();
         // Reload: the server's chain must now hold exactly our link.
         let t = self.load_created_team(&t.id).await?;
@@ -365,7 +365,7 @@ impl Online {
     async fn load_created_team(&self, id: &str) -> Result<Arc<Team>> {
         let mut attempt = 0;
         loop {
-            self.teams.invalidate(id);
+            self.invalidate_team(id);
             let r = self.team(id).await;
             let pending = self.store.read(|d| d.pending_links.get(id).cloned());
             match (r, pending) {
@@ -451,7 +451,7 @@ impl Online {
         }
         let sent = teamops::repost(&self.api, &payload).await;
         // Whatever the answer, only the chain tells what became of the link.
-        self.teams.invalidate(&t.id);
+        self.invalidate_team(&t.id);
         self.merkle.expire();
         let fresh = self.load_created_team(&t.id).await;
         match (fresh, sent) {
@@ -486,7 +486,7 @@ impl Online {
                 Ok(gone)
             })
             .await?;
-        self.teams.invalidate(&t.id);
+        self.invalidate_team(&t.id);
         Ok(())
     }
 
@@ -559,7 +559,7 @@ impl Online {
             t
         };
         teamops::leave(&self.api, &self.merkle, &self.signer(&me), &t, self).await?;
-        self.teams.invalidate(&t.id);
+        self.invalidate_team(&t.id);
         self.merkle.expire();
         Ok(())
     }

@@ -1276,6 +1276,44 @@ fn removals(
     }
 }
 
+/// The exploded messages among `items` at `now`: exploding messages past their time, and
+/// those exploded early by an authorized delete ("explode now"); with the superseders
+/// (edits, reactions, uploads) of any of them, whose content must go too.
+pub fn exploded_ids<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    team: Option<&Team>,
+    users: &HashMap<String, User>,
+    now: i64,
+) -> BTreeSet<u64> {
+    let items: Vec<&Item> = items.into_iter().collect();
+    let by_id: HashMap<u64, &Message> = items
+        .iter()
+        .filter_map(|i| i.msg.as_ref().ok())
+        .map(|m| (m.id, m))
+        .collect();
+    let deleted = removals(&by_id, team, users).deleted_by;
+    let mut out: BTreeSet<u64> = items
+        .iter()
+        .filter(|i| {
+            i.explode
+                .is_some_and(|x| x.etime <= now || deleted.contains_key(&i.id))
+        })
+        .map(|i| i.id)
+        .collect();
+    let superseders: Vec<u64> = by_id
+        .values()
+        .filter(|m| match &m.body {
+            Body::Edit { target, .. }
+            | Body::Reaction { target, .. }
+            | Body::AttachmentUploaded { target, .. } => out.contains(target),
+            _ => false,
+        })
+        .map(|m| m.id)
+        .collect();
+    out.extend(superseders);
+    out
+}
+
 fn uploaded_for<'a>(
     items: &'a [Item],
     target: &Message,
@@ -2474,6 +2512,13 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                 continue;
             }
             let m = it.msg.as_ref().ok();
+            // Only a message that unboxed (header signature or pairwise MAC checked) has an
+            // authenticated explosion; otherwise its metadata is the server's word, and why it
+            // could not be opened stays attached.
+            let warnings = match &it.msg {
+                Ok(_) => warnings.remove(&it.id).unwrap_or_default(),
+                Err(e) => vec![e.clone()],
+            };
             index.insert(it.id, out.len());
             out.push(Shown {
                 id: it.id,
@@ -2485,7 +2530,7 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                 edited: false,
                 reply_to: None,
                 reactions: BTreeMap::new(),
-                warnings: vec![],
+                warnings,
                 attachment: None,
                 explode,
             });
@@ -3497,10 +3542,39 @@ mod tests {
             &Keys::Public,
             &users,
         );
-        let shown = render(&[first.clone(), fresh(i64::MAX), del], None, &users);
+        let shown = render(&[first.clone(), fresh(i64::MAX), del.clone()], None, &users);
         let x = shown[1].explode.clone().unwrap();
         assert!(x.exploded && x.exploded_by.as_deref() == Some("alice"));
         assert_eq!(shown[1].text, Ok(String::new()));
+        // What must be wiped: the deleted exploding message (not the regular one), and only
+        // once the delete is there.
+        let live = [first.clone(), fresh(i64::MAX)];
+        assert!(exploded_ids(&live, None, &users, now_ms()).is_empty());
+        let all = [first.clone(), fresh(i64::MAX), del];
+        assert_eq!(
+            exploded_ids(&all, None, &users, now_ms()),
+            BTreeSet::from([2])
+        );
+        // A message that failed authentication (forged MAC) keeps its error once its
+        // unauthenticated metadata says it exploded: never a clean ash line.
+        let bad = unbox_with(
+            &forged,
+            &f.conv,
+            &Keys::Public,
+            &users,
+            &keys(Some(ours), true, 0),
+        );
+        let bad = Item {
+            explode: Some(Explode {
+                lifetime: 300,
+                generation: 2,
+                etime: now_ms() - 1,
+            }),
+            ..bad
+        };
+        let shown = render(&[bad], None, &users);
+        assert!(shown[0].explode.as_ref().unwrap().exploded);
+        assert!(shown[0].warnings[0].contains("pairwise MAC"));
         // Exploded by time; ash lines disappear a week later.
         let now = now_ms();
         assert!(

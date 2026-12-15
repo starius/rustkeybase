@@ -902,12 +902,20 @@ impl Online {
             .clone()
     }
 
+    /// Drop a cached team and what was decided by it: its latest team EK choice (bound to
+    /// the team's membership and key) and the team EK generations we found no box for.
+    pub(super) fn invalidate_team(&self, id: &str) {
+        self.teams.invalidate(id);
+        self.ephemeral.forget_team(id);
+    }
+
     fn team_changed(&self, ids: &[String]) {
         if ids.is_empty() {
             self.teams.clear();
+            self.ephemeral.forget_teams();
         }
         for id in ids {
-            self.teams.invalidate(id);
+            self.invalidate_team(id);
         }
     }
 
@@ -952,7 +960,7 @@ impl Online {
         if t.latest_generation() >= need {
             return Ok(t);
         }
-        self.teams.invalidate(&id);
+        self.invalidate_team(&id);
         self.team(&id).await
     }
 
@@ -1046,6 +1054,9 @@ impl Online {
         }
         l.users
             .extend(u.users.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // An exploding message deleted ("explode now") loses its plaintext (and its edits')
+        // right away, not at its timer.
+        ephemeral::wipe_exploded(l, Some(&u.team), chat::now_ms());
     }
 
     /// Messages older than `before`, oldest first, rendered with everything loaded since (so
@@ -1282,7 +1293,7 @@ impl Online {
         self.store.update(|d| pin_team(d, &o.team)).await?;
         let id = o.team.id.clone();
         let team = Arc::new(o.team);
-        self.teams.invalidate(&id);
+        self.invalidate_team(&id);
         self.teams.get(&id, || async { Ok(team) }).await?;
         self.convs
             .lock()
@@ -1330,7 +1341,7 @@ impl Online {
                 {
                     self.ek_forget(&team);
                 }
-                self.teams.invalidate(&id);
+                self.invalidate_team(&id);
                 self.send_once(conv_id, outbox_id, text, reply_to, lifetime)
                     .await
             }
@@ -1427,6 +1438,16 @@ impl Online {
         };
         let outbox: [u8; 16] = crate::crypto::random_bytes();
         let item = self.post(&conv, &u, &outbox, draft, lifetime).await?;
+        // A delete of an exploding message wipes what is loaded of it now.
+        self.remember(
+            conv_id,
+            &Unboxed {
+                items: vec![item.clone()],
+                team: u.team.clone(),
+                users: u.users.clone(),
+            },
+            false,
+        );
         let mut targets = vec![target];
         // Removing a reaction deletes the reaction message, but changes its target.
         if let Ok(m) = &item.msg
@@ -1664,8 +1685,13 @@ fn to_chat_message(s: chat::Shown) -> ChatMessage {
         (_, Some(x)) if x.exploded => MsgBody::Exploded {
             by: x.exploded_by.clone(),
         },
-        // An exploding message we have no key for: the reason is the message.
+        // An exploding message we have no key for: the reason is the message (and, as it was
+        // not authenticated, a warning).
         (Err(e), Some(_)) if e.starts_with(crate::ephemeral::UNAVAILABLE) => {
+            warnings.insert(
+                0,
+                "not verified: it could not be opened on this device".into(),
+            );
             MsgBody::Placeholder(e)
         }
         (Ok(_), _) if s.attachment.is_some() => MsgBody::Attachment(s.attachment.expect("checked")),

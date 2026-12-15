@@ -534,7 +534,8 @@ impl App {
     /// Explode loaded messages whose time has come: their text is wiped.
     fn explode_due(&mut self) {
         let now = chrono::Local::now().timestamp_millis();
-        for t in self.threads.values_mut() {
+        let mut gone = Vec::new();
+        for (conv, t) in self.threads.iter_mut() {
             for list in [t.msgs.data.as_mut(), Some(&mut t.msgs.pending)].into_iter().flatten() {
                 for m in list.iter_mut().filter(|m| m.live_exploding() && m.explode.is_some_and(|e| e <= now)) {
                     if let Body::Text(text) | Body::Placeholder(text) = &mut m.body {
@@ -542,12 +543,60 @@ impl App {
                     }
                     m.body = Body::Exploded { by: None };
                     m.reactions.clear();
+                    gone.push((conv.clone(), m.id));
                 }
             }
             for m in t.below.values_mut().filter(|m| m.live_exploding() && m.explode.is_some_and(|e| e <= now)) {
                 m.body = Body::Exploded { by: None };
             }
         }
+        for (conv, id) in gone {
+            self.purge_exploded(&conv, id);
+        }
+    }
+
+    /// Whether message `id` of `conv` is shown as exploded.
+    fn is_exploded(&self, conv: &ConvId, id: MsgId) -> bool {
+        self.threads.get(conv).is_some_and(|t| {
+            [t.msgs.data.as_ref(), Some(&t.msgs.pending)]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|m| m.id == id && matches!(m.body, Body::Exploded { .. }))
+        })
+    }
+
+    /// Everything the UI still holds of an exploded message goes: its edit in the composer
+    /// (the editor gets back what was put aside), failed edits waiting to be reopened, a reply
+    /// to it being composed, and its decoded preview.
+    fn purge_exploded(&mut self, conv: &ConvId, id: MsgId) {
+        match self.compose.get(conv) {
+            Some(Compose::Edit(t)) if *t == id => {
+                if let Some(q) = self.failed_edit.get_mut(conv) {
+                    for (_, text) in q.iter_mut().filter(|(t, _)| *t == id) {
+                        text.zeroize();
+                    }
+                    q.retain(|(t, _)| *t != id);
+                }
+                self.end_edit(conv);
+            }
+            Some(Compose::Reply(t)) if *t == id => {
+                self.compose.remove(conv);
+            }
+            _ => {}
+        }
+        if let Some(q) = self.failed_edit.get_mut(conv) {
+            for (_, text) in q.iter_mut().filter(|(t, _)| *t == id) {
+                text.zeroize();
+            }
+            q.retain(|(t, _)| *t != id);
+        }
+        if let Some((_, c)) = self.stash.get_mut(conv)
+            && matches!(c, Some(Compose::Reply(t) | Compose::Edit(t)) if *t == id)
+        {
+            *c = None;
+        }
+        self.drop_preview(conv, id);
     }
 
     pub fn conv(&self, id: &ConvId) -> Option<&ConvSummary> {
@@ -1300,7 +1349,10 @@ impl App {
                         v.retain(|o| o.id != out);
                     }
                     if let Some(c) = self.conv_mut(&id) {
-                        if let Body::Text(t) = &m.body {
+                        // Exploding content stays in the thread (as the core's snippets).
+                        if m.explode.is_some() {
+                            c.snippet = format!("{}: [exploding message]", m.sender);
+                        } else if let Body::Text(t) = &m.body {
                             c.snippet = t.clone();
                         }
                         c.last_ts = c.last_ts.max(m.ts);
@@ -1344,16 +1396,23 @@ impl App {
             }
             Data::Changed(id, r) => match r {
                 Ok(msgs) => {
+                    let gone: Vec<MsgId> =
+                        msgs.iter().filter(|m| matches!(m.body, Body::Exploded { .. })).map(|m| m.id).collect();
                     if let Some(t) = self.threads.get_mut(&id) {
                         for m in msgs {
                             t.change(m);
                         }
                     }
+                    for m in gone {
+                        self.purge_exploded(&id, m);
+                    }
                 }
                 Err(e) => self.banner = Some(e.0),
             },
-            Data::Edited(id, target, text, r) => match r {
+            Data::Edited(id, target, mut text, r) => match r {
                 Ok(msgs) => return self.on_data(Data::Changed(id, Ok(msgs))),
+                // The message exploded meanwhile: the edit is not kept.
+                Err(_) if self.is_exploded(&id, target) => text.zeroize(),
                 Err(e) => {
                     self.banner = Some(format!("Couldn't edit the message: {}", e.0));
                     if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
@@ -1502,8 +1561,12 @@ impl App {
         match ev {
             Event::Connection(c) => return Task::batch([self.set_connection(c), self.mark_read()]),
             Event::Changed(id, m) => {
+                let gone = matches!(m.body, Body::Exploded { .. }).then_some(m.id);
                 if let Some(t) = self.threads.get_mut(&id) {
                     t.change(m);
+                }
+                if let Some(m) = gone {
+                    self.purge_exploded(&id, m);
                 }
             }
             Event::Unread(id, n) => {

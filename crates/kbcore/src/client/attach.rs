@@ -99,7 +99,7 @@ impl Online {
         match self.post_shown(conv_id, outbox_id, draft.clone()).await {
             Err(Error::Api { .. }) => {
                 let conv = self.refresh_conversation(conv_id).await?;
-                self.teams.invalidate(&hex::encode(&conv.tlfid));
+                self.invalidate_team(&hex::encode(&conv.tlfid));
                 self.post_shown(conv_id, outbox_id, draft).await
             }
             r => r,

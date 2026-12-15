@@ -2,7 +2,7 @@
 //! ephemeral-key code, team EKs for reading and sending, background key generation and
 //! deletion, and exploding loaded messages on time.
 
-use super::{Event, OP_TIMEOUT, Online, to_chat_message};
+use super::{Event, Loaded, OP_TIMEOUT, Online, to_chat_message};
 use crate::chat::{self, Body, Conversation};
 use crate::crypto::{KID_TYPE_DH, Kid};
 use crate::ephemeral::{Ek, EkHost, EkVault, MAX_PAIRWISE_MEMBERS, UNAVAILABLE};
@@ -34,6 +34,20 @@ pub(super) struct EkState {
     pub lib: crate::ephemeral::EkLib,
     /// (team id, generation) we could not get a team EK for, and when.
     missing: std::sync::Mutex<HashMap<(String, u64), Instant>>,
+}
+
+impl EkState {
+    /// After a change of team `id`: its cached latest team EK is not used again, and team EK
+    /// boxes not found for us are asked for again.
+    pub fn forget_team(&self, id: &str) {
+        self.lib.forget_team(id);
+        self.missing.lock().unwrap().retain(|(t, _), _| t != id);
+    }
+
+    pub fn forget_teams(&self) {
+        self.lib.forget_teams();
+        self.missing.lock().unwrap().clear();
+    }
 }
 
 impl EkHost for Online {
@@ -173,7 +187,7 @@ impl Online {
     /// Forget what an exploding send relies on (team members and their keys) before a retry:
     /// the server refuses MACs that miss a member's device (2905).
     pub(super) fn ek_forget(&self, team: &Team) {
-        self.ephemeral.lib.forget_team(&team.id);
+        self.ephemeral.forget_team(&team.id);
         for uv in team.members.keys() {
             self.users
                 .invalidate(uv.split('%').next().unwrap_or_default());
@@ -188,18 +202,8 @@ impl Online {
         {
             let mut all = self.loaded.lock().unwrap();
             for (conv, l) in all.iter_mut() {
-                for it in l.items.values_mut() {
-                    if !it.explode.is_some_and(|x| x.etime <= now) {
-                        continue;
-                    }
-                    let Ok(m) = &mut it.msg else { continue };
-                    if matches!(m.body, Body::Exploded) {
-                        continue;
-                    }
-                    wipe(&mut m.body);
-                    if matches!(m.typ, chat::MT_TEXT | chat::MT_ATTACHMENT) {
-                        changed.push((conv.clone(), it.clone()));
-                    }
+                for it in wipe_exploded(l, None, now) {
+                    changed.push((conv.clone(), it));
                 }
             }
         }
@@ -209,6 +213,27 @@ impl Online {
             }
         }
     }
+}
+
+/// Wipe the loaded messages that have exploded (by time, or by an authorized delete when
+/// `team` is given) and their superseders; returns the shown ones newly wiped.
+pub(super) fn wipe_exploded(l: &mut Loaded, team: Option<&Team>, now: i64) -> Vec<chat::Item> {
+    let ids = chat::exploded_ids(l.items.values(), team, &l.users, now);
+    let mut out = Vec::new();
+    for id in ids {
+        let Some(it) = l.items.get_mut(&id) else {
+            continue;
+        };
+        let Ok(m) = &mut it.msg else { continue };
+        if matches!(m.body, Body::Exploded) {
+            continue;
+        }
+        wipe(&mut m.body);
+        if it.explode.is_some() && matches!(m.typ, chat::MT_TEXT | chat::MT_ATTACHMENT) {
+            out.push(it.clone());
+        }
+    }
+    out
 }
 
 /// Replace a message body by [`Body::Exploded`], zeroing its text first.

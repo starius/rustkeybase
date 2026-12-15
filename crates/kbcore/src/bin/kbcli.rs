@@ -1028,6 +1028,27 @@ async fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        Some(cmd @ ("edit" | "delete")) if std::env::var_os("KB_VAULT").is_some() => {
+            // With a vault, as the app does: exploding messages can be edited (the edit
+            // explodes with them) and exploded early ("explode now").
+            let usage = "usage: kbcli edit <conv> <id> <text> | delete <conv> <id>";
+            let (Some(want), Some(target)) = (args.get(1), args.get(2).and_then(|i| i.parse::<u64>().ok())) else {
+                return Err(usage.into());
+            };
+            let c = app_client().await?;
+            let conv = app_conv(&c, want).await?.id;
+            let r = match (cmd, args.get(3)) {
+                ("edit", Some(text)) => c.edit(&conv, target, text).await,
+                ("edit", None) => Err(kbcore::Error::Ephemeral(usage.into())),
+                _ => c.delete(&conv, target).await,
+            }
+            .map_err(|e| e.to_string());
+            c.lock().await;
+            for m in &r? {
+                print_app_message(m);
+            }
+            Ok(())
+        }
         Some(cmd @ ("reply" | "edit" | "delete" | "react")) => {
             let usage = "usage: kbcli reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:>";
             let (Some(want), Some(target)) = (args.get(1), args.get(2).and_then(|i| i.parse::<u64>().ok())) else {
@@ -1221,7 +1242,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }

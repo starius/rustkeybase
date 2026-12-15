@@ -232,6 +232,9 @@ pub struct StoredDeviceEk {
     /// Hex seed.
     pub seed: SecretString,
     pub meta: EkMeta,
+    /// Saved before its statement was posted and not yet known to be published: reconciled
+    /// with the server (kept if published, else dropped) before any new key is made.
+    pub unpublished: bool,
 }
 
 /// A user or team EK boxed for us: openable only with the parent key of `parent_generation`
@@ -302,6 +305,11 @@ pub fn team_ek_expired(ctime: i64, now: i64) -> bool {
     now - ctime >= MIN_KEY_LIFETIME_MS
 }
 
+/// Team members that get team EKs: readers and up, and (unrestricted) bots.
+fn full_member(role: crate::team::Role) -> bool {
+    role > crate::team::Role::RestrictedBot
+}
+
 /// `keygenNeeded`: the key is a day old (by the root's clock).
 pub fn keygen_needed(ctime: i64, root_ms: i64) -> bool {
     root_ms - ctime >= KEYGEN_INTERVAL_MS
@@ -359,7 +367,8 @@ pub trait EkHost: UserSource {
 pub struct EkLib {
     keygen: tokio::sync::Mutex<()>,
     teams: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    latest: Mutex<HashMap<String, (u64, Instant)>>,
+    /// Team id -> (team EK generation, the PTK generation it was chosen under, when).
+    latest: Mutex<HashMap<String, (u64, u32, Instant)>>,
 }
 
 impl EkLib {
@@ -374,6 +383,10 @@ impl EkLib {
     /// Forget the cached latest generation of a team (e.g. after a membership change).
     pub fn forget_team(&self, id: &str) {
         self.latest.lock().unwrap().remove(id);
+    }
+    /// Forget the cached latest generations of all teams.
+    pub fn forget_teams(&self) {
+        self.latest.lock().unwrap().clear();
     }
 }
 
@@ -449,8 +462,8 @@ impl<H: EkHost> Ek<'_, H> {
 
     async fn keygen_locked(&self, root: &Root) -> Result<()> {
         let mut last = Ok(());
-        for attempt in 0..MAX_RETRIES {
-            last = self.keygen_once(root, attempt > 0).await;
+        for _ in 0..MAX_RETRIES {
+            last = self.keygen_once(root).await;
             match &last {
                 Err(e) if retryable(e) => continue,
                 _ => break,
@@ -459,12 +472,13 @@ impl<H: EkHost> Ek<'_, H> {
         last
     }
 
-    async fn keygen_once(&self, root: &Root, fresh: bool) -> Result<()> {
+    async fn keygen_once(&self, root: &Root) -> Result<()> {
+        self.reconcile_device_eks().await?;
         if self.device_ek_needed(root) {
             self.publish_device_ek(root).await?;
         }
         if self.user_ek_needed(root).await? {
-            self.publish_user_ek(root, fresh).await?;
+            self.publish_user_ek(root).await?;
         }
         Ok(())
     }
@@ -476,7 +490,43 @@ impl<H: EkHost> Ek<'_, H> {
         }
     }
 
-    /// `publishNewDeviceEK`: the seed is in the vault before the statement is posted.
+    /// Settle device EKs saved but not known to be published (the post was interrupted or its
+    /// outcome lost): kept if the server holds their statement, else deleted, so an unpublished
+    /// key never stands in for a published one.
+    async fn reconcile_device_eks(&self) -> Result<()> {
+        let pending: Vec<(u64, String)> = self
+            .host
+            .ek_vault()
+            .device
+            .iter()
+            .filter(|(_, d)| d.unpublished)
+            .map(|(g, d)| (*g, d.meta.kid.clone()))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let server = self.device_eks(true).await?;
+        let published = server
+            .get(self.device_id)
+            .map(|m| (m.generation, m.kid.clone()));
+        self.host
+            .ek_update(move |v| {
+                for (g, kid) in pending {
+                    if published.as_ref() == Some(&(g, kid)) {
+                        if let Some(d) = v.device.get_mut(&g) {
+                            d.unpublished = false;
+                        }
+                    } else {
+                        v.device.remove(&g);
+                    }
+                }
+                true
+            })
+            .await
+    }
+
+    /// `publishNewDeviceEK`: the seed is in the vault (marked unpublished) before the
+    /// statement is posted.
     async fn publish_device_ek(&self, root: &Root) -> Result<()> {
         let seed = Zeroizing::new(random_bytes::<32>());
         let local = self.host.ek_vault().device.keys().next_back().copied();
@@ -502,6 +552,7 @@ impl<H: EkHost> Ek<'_, H> {
                 device_ctime: now_ms(),
                 ..meta
             },
+            unpublished: true,
         };
         self.host
             .ek_update(move |v| {
@@ -515,18 +566,36 @@ impl<H: EkHost> Ek<'_, H> {
                 &[("sig", &sig), ("device_id", self.device_id)],
             )
             .await;
-        if posted.is_err() {
-            let _ = self
-                .host
-                .ek_update(move |v| v.device.remove(&generation).is_some())
-                .await;
+        match posted {
+            Ok(_) => {
+                self.host
+                    .ek_update(move |v| match v.device.get_mut(&generation) {
+                        Some(d) => {
+                            d.unpublished = false;
+                            true
+                        }
+                        None => false,
+                    })
+                    .await
+            }
+            // Refused: never published.
+            Err(e @ Error::Api { .. }) => {
+                let _ = self
+                    .host
+                    .ek_update(move |v| v.device.remove(&generation).is_some())
+                    .await;
+                Err(e)
+            }
+            // Outcome unknown: reconciled on the next keygen.
+            Err(e) => Err(e),
         }
-        posted.map(drop)
     }
 
     /// The latest statement of each of our devices (`allDeviceEKMetadataMaybeStale`): every
-    /// signature must be by the signing key of one of our own live devices.
-    async fn device_eks(&self) -> Result<BTreeMap<String, EkMeta>> {
+    /// signature must be by the signing key of one of our own live devices. With `fresh` (to
+    /// box new secrets) our sigchain is reloaded against a fresh Merkle root first, and
+    /// statements by keys that are not live devices then are left out.
+    async fn device_eks(&self, fresh: bool) -> Result<BTreeMap<String, EkMeta>> {
         let r = self.get("user/device_eks", &[]).await?;
         let sigs: Vec<&str> = r["sigs"]
             .as_array()
@@ -541,9 +610,9 @@ impl<H: EkHost> Ek<'_, H> {
                 .filter_map(|k| Some((k.kid.clone(), me.kid_to_device.get(&k.kid)?.clone())))
                 .collect()
         };
-        let (me, _) = self.host.me(false).await?;
+        let (me, _) = self.host.me(fresh).await?;
         let mut by_kid = devices(&me);
-        let mut reloaded = false;
+        let mut reloaded = fresh;
         let mut out = BTreeMap::new();
         for sig in sigs {
             let (signer, meta) = open_statement(Kind::Device, sig)?;
@@ -551,9 +620,12 @@ impl<H: EkHost> Ek<'_, H> {
                 by_kid = devices(&self.host.me(true).await?.0);
                 reloaded = true;
             }
-            let device = by_kid
-                .get(&signer)
-                .ok_or_else(|| ek_err(format!("device EK signed by unknown key {signer}")))?;
+            let Some(device) = by_kid.get(&signer) else {
+                if fresh {
+                    continue;
+                }
+                return Err(ek_err(format!("device EK signed by unknown key {signer}")));
+            };
             out.insert(device.clone(), meta);
         }
         Ok(out)
@@ -561,7 +633,7 @@ impl<H: EkHost> Ek<'_, H> {
 
     async fn server_device_generation(&self, _root: &Root) -> Result<u64> {
         Ok(self
-            .device_eks()
+            .device_eks(false)
             .await?
             .get(self.device_id)
             .map_or(0, |m| m.generation))
@@ -628,9 +700,10 @@ impl<H: EkHost> Ek<'_, H> {
     }
 
     /// `publishNewUserEK`: signed with our latest PUK, boxed for every non-stale device EK of
-    /// our devices.
-    async fn publish_user_ek(&self, root: &Root, fresh: bool) -> Result<()> {
-        let (me, puks) = self.host.me(fresh).await?;
+    /// our devices, by our sigchain as reloaded against a fresh Merkle root (a replayed
+    /// statement of a revoked device or an old PUK gets nothing).
+    async fn publish_user_ek(&self, root: &Root) -> Result<()> {
+        let (me, puks) = self.host.me(true).await?;
         let (_, puk) = puks
             .latest()
             .ok_or_else(|| ek_err("a per-user key is needed to make ephemeral keys"))?;
@@ -639,16 +712,14 @@ impl<H: EkHost> Ek<'_, H> {
                 "our per-user key secrets are not the latest generation",
             ));
         }
-        let st = self
-            .user_statement(&me, async || Ok(self.host.me(true).await?.0))
-            .await?;
+        let st = self.user_statement(&me, async || Ok(me.clone())).await?;
         let generation = st.meta.map_or(st.latest_generation, |m| m.generation) + 1;
         let seed = Zeroizing::new(random_bytes::<32>());
         let meta = EkMeta::new(Kind::User, &seed, generation, root);
         let sig = sign_statement(Kind::User, &meta, &puk.sig);
         let mut boxes = Vec::new();
         let mut mine = None;
-        for (device, d) in self.device_eks().await? {
+        for (device, d) in self.device_eks(true).await? {
             if is_stale(d.ctime, root_ms(root)) {
                 continue;
             }
@@ -748,8 +819,9 @@ impl<H: EkHost> Ek<'_, H> {
     }
 
     /// `fetchTeamMemberStatements` + `activeUserEKMetadata`: the current user EK of every member
-    /// the server lists, each checked against the team's membership and the member's latest PUK,
-    /// without stale ones.
+    /// the server lists, each checked against `team` (loaded fresh) and the member's latest PUK
+    /// (the member's sigchain reloaded against a fresh Merkle root), without stale ones.
+    /// Restricted bots are not members for this: they get teambot keys, never team EKs.
     async fn member_statements(
         &self,
         team: &Team,
@@ -759,24 +831,18 @@ impl<H: EkHost> Ek<'_, H> {
             .get("team/member_eks", &[("team_id", &team.id)])
             .await?;
         let sigs = r["sigs"].as_object().cloned().unwrap_or_default();
-        let mut team_now: Option<Arc<Team>> = None;
         let mut out = BTreeMap::new();
         for (uid, sig) in sigs {
             let Some(sig) = sig.as_str() else { continue };
-            let Ok(user) = self.host.user(&uid).await else {
+            let Ok(user) = self.host.user_fresh(&uid).await else {
                 continue;
             };
             let uv = format!("{uid}%{}", user.subchain_start);
-            if team.role(&uv) == crate::team::Role::None {
-                if team_now.is_none() {
-                    team_now = Some(self.host.team(&team.id, true).await?);
-                }
-                if team_now.as_ref().unwrap().role(&uv) == crate::team::Role::None {
-                    continue;
-                }
+            if !full_member(team.role(&uv)) {
+                continue;
             }
             let st = self
-                .check_user_statement(&user, sig, async || self.host.user_fresh(&uid).await)
+                .check_user_statement(&user, sig, async || Ok(user.clone()))
                 .await?;
             match st.meta {
                 Some(m) if !is_stale(m.ctime, root_ms(root)) => {
@@ -790,8 +856,8 @@ impl<H: EkHost> Ek<'_, H> {
 
     /// `publishNewTeamEK`: signed with the team's latest PTK, boxed for every member's current
     /// user EK. Returns the new generation.
-    async fn publish_team_ek(&self, team_id: &str, root: &Root, fresh: bool) -> Result<u64> {
-        let team = self.host.team(team_id, fresh).await?;
+    async fn publish_team_ek(&self, team_id: &str, root: &Root) -> Result<u64> {
+        let team = self.host.team(team_id, true).await?;
         let signer = team.signing_key()?;
         let members = self.member_statements(&team, root).await?;
         let (prev, latest, _) = self.team_statement(team_id).await?;
@@ -908,19 +974,24 @@ impl<H: EkHost> Ek<'_, H> {
     }
 
     async fn latest_team_ek_once(&self, team_id: &str, fresh: bool) -> Result<TeamEk> {
+        // The cached choice holds only while the team's key is the one it was made under: a
+        // removal rotates the PTK, and the next send then needs a team EK the removed member
+        // never got.
+        let ptk = self.host.team(team_id, fresh).await?.latest_generation();
         let cached = self
             .lib
             .latest
             .lock()
             .unwrap()
             .get(team_id)
-            .filter(|(_, at)| at.elapsed() < LATEST_CACHE)
-            .map(|(g, _)| *g);
-        if let Some(generation) = cached {
-            match self.team_ek(team_id, generation).await {
+            .filter(|(_, p, at)| *p == ptk && at.elapsed() < LATEST_CACHE)
+            .map(|(g, _, _)| *g);
+        match cached {
+            Some(generation) => match self.team_ek(team_id, generation).await {
                 Ok(seed) => return Ok(TeamEk { generation, seed }),
                 Err(_) => self.lib.forget_team(team_id),
-            }
+            },
+            None => self.lib.forget_team(team_id),
         }
         let root = self.root().await?;
         {
@@ -940,7 +1011,7 @@ impl<H: EkHost> Ek<'_, H> {
             Some((m, seed)) if !keygen_needed(m.ctime, root_ms(&root)) => {
                 if renewal_due(m.ctime, root_ms(&root)) {
                     // Go renews in the background here; the current key stays usable.
-                    match self.publish_team_ek(team_id, &root, fresh).await {
+                    match self.publish_team_ek(team_id, &root).await {
                         Ok(g) => (g, self.team_ek(team_id, g).await?),
                         Err(_) => (m.generation, seed),
                     }
@@ -949,7 +1020,7 @@ impl<H: EkHost> Ek<'_, H> {
                 }
             }
             _ => {
-                let g = self.publish_team_ek(team_id, &root, fresh).await?;
+                let g = self.publish_team_ek(team_id, &root).await?;
                 (g, self.team_ek(team_id, g).await?)
             }
         };
@@ -957,7 +1028,7 @@ impl<H: EkHost> Ek<'_, H> {
             .latest
             .lock()
             .unwrap()
-            .insert(team_id.to_string(), (generation, Instant::now()));
+            .insert(team_id.to_string(), (generation, ptk, Instant::now()));
         let _ = self.cleanup(Some(&root)).await;
         Ok(TeamEk { generation, seed })
     }
@@ -1139,6 +1210,17 @@ mod tests {
     }
 
     #[test]
+    fn recipients_and_publication_state() {
+        use crate::team::Role;
+        // Restricted bots get teambot keys, never team EKs.
+        assert!(!full_member(Role::None) && !full_member(Role::RestrictedBot));
+        assert!(full_member(Role::Bot) && full_member(Role::Reader));
+        // Device EKs stored before publication was tracked count as published.
+        let old: StoredDeviceEk = serde_json::from_str(r#"{"seed":"00","meta":{}}"#).unwrap();
+        assert!(!old.unpublished);
+    }
+
+    #[test]
     fn prune_deletes_offline_by_local_time_and_on_reset() {
         let day = 24 * H;
         let dev = |ctime, device_ctime| StoredDeviceEk {
@@ -1148,6 +1230,7 @@ mod tests {
                 device_ctime,
                 ..Default::default()
             },
+            unpublished: false,
         };
         let boxed = |ctime| StoredBox {
             meta: EkMeta {

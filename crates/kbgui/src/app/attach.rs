@@ -590,6 +590,14 @@ impl App {
         Task::none()
     }
 
+    /// Drop the decoded preview of a message (exploded); a late decode is then ignored.
+    pub(super) fn drop_preview(&mut self, conv: &ConvId, id: MsgId) {
+        if let Some(Preview::Ready(_, w, h)) = self.files.previews.remove(&(conv.clone(), id)) {
+            let freed = u64::from(w) * u64::from(h) * 4;
+            self.files.preview_bytes = self.files.preview_bytes.saturating_sub(freed);
+        }
+    }
+
     pub(super) fn on_attach_data(&mut self, d: AttachData) -> Task<Msg> {
         match d {
             AttachData::Preview(conv, id, r) => {
