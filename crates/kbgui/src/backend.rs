@@ -178,8 +178,9 @@ pub trait Backend: Send + Sync + 'static {
     /// again. The GUI waits for this before allowing a new unlock.
     fn lock(&self) -> BoxFuture<()>;
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>>;
-    /// The most recent messages, oldest first.
-    fn thread(&self, conv: ConvId) -> BoxFuture<Vec<ChatMessage>>;
+    /// The most recent messages, oldest first, and the cursor for `older` (`None`: nothing
+    /// older). The cursor is there even if no message of the page is shown.
+    fn thread(&self, conv: ConvId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)>;
     /// Messages older than `before` (a message id or a cursor returned here), oldest first,
     /// and the cursor of the next page (`None`: the beginning was reached).
     fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)>;

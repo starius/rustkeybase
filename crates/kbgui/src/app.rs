@@ -240,7 +240,7 @@ pub struct App {
     notify_gen: u64,
     /// Bumped whenever the policy changes or the session ends: a queued notification job only
     /// delivers if it is unchanged.
-    notify_fence: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    notify_fence: std::sync::Arc<std::sync::Mutex<u64>>,
     /// The message under the mouse (shows its actions).
     pub hovered: Option<MsgId>,
     /// Editing or replying, per conversation.
@@ -249,7 +249,7 @@ pub struct App {
     /// when the edit ends.
     stash: HashMap<ConvId, (String, Option<Compose>)>,
     /// An edit that failed while another was being composed: reopened when that one ends.
-    failed_edit: HashMap<ConvId, (MsgId, String)>,
+    failed_edit: HashMap<ConvId, std::collections::VecDeque<(MsgId, String)>>,
     /// Emoji picker for a message, and its search text.
     pub picker: Option<(ConvId, MsgId)>,
     pub picker_query: String,
@@ -268,16 +268,16 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub enum Data {
     Inbox(u64, Res<Vec<ConvSummary>>),
-    Thread(ConvId, u64, Res<Vec<ChatMessage>>),
+    Thread(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
     Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     /// Result of an edit, delete or reaction.
     Changed(ConvId, Res<Vec<ChatMessage>>),
     /// An edit's result: on failure its text goes back into the composer.
     Edited(ConvId, MsgId, String, Res<Vec<ChatMessage>>),
-    /// The setting loaded, or a failed save (`Some(level before)`), for the setting generation
-    /// it was started at.
-    Notify(u64, Res<NotifyLevel>, Option<Option<NotifyLevel>>),
+    /// The setting loaded, or (`true`) a failed save, for the setting generation it was
+    /// started at.
+    Notify(u64, Res<NotifyLevel>, bool),
     Event(Event),
     Done,
 }
@@ -451,7 +451,7 @@ impl App {
         self.was_connected = false;
         self.screen = Screen::Main;
         let g = self.notify_gen;
-        let notify = self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, None));
+        let notify = self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false));
         Task::batch([self.load_inbox(), notify])
     }
 
@@ -487,11 +487,11 @@ impl App {
 
     fn load_older(&mut self, id: ConvId) -> Task<Msg> {
         let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
-        let Some(first) = t.msgs.data.as_ref().and_then(|d| d.first()).map(|m| m.id) else { return Task::none() };
+        let first = t.msgs.data.as_ref().and_then(|d| d.first()).map(|m| m.id);
+        let Some(before) = t.cursor.or(first) else { return Task::none() };
         if !t.more || t.older_loading || t.msgs.loading() {
             return Task::none();
         }
-        let before = t.cursor.map_or(first, |c| c.min(first));
         t.older_loading = true;
         t.older_error = None;
         let req = self.req();
@@ -554,6 +554,11 @@ impl App {
         self.spawn(self.backend.typing(conv.clone(), typing), |_| Data::Done)
     }
 
+    /// Invalidate queued notifications; returns once no submission is in progress.
+    fn bump_notify_fence(&self) {
+        *self.notify_fence.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    }
+
     /// Edit `target` with `text` in the composer, putting the composer's own text aside.
     fn enter_edit(&mut self, id: &ConvId, target: MsgId, text: &str) {
         let current = self.drafts.get(id).map(|d| d.text()).unwrap_or_default();
@@ -573,7 +578,7 @@ impl App {
         if let Some(c) = compose {
             self.compose.insert(id.clone(), c);
         }
-        if let Some((target, text)) = self.failed_edit.remove(id) {
+        if let Some((target, text)) = self.failed_edit.get_mut(id).and_then(|q| q.pop_front()) {
             self.enter_edit(id, target, &text);
         }
     }
@@ -611,10 +616,13 @@ impl App {
             _ => (place, format!("New message from {}", m.sender)),
         };
         let fence = self.notify_fence.clone();
-        let at = fence.load(std::sync::atomic::Ordering::SeqCst);
+        let at = *fence.lock().unwrap_or_else(|e| e.into_inner());
         std::thread::spawn(move || {
-            // Locked or the setting changed since: drop it.
-            if fence.load(std::sync::atomic::Ordering::SeqCst) == at {
+            // Submitted while holding the fence: a lock or setting change (which bumps it under
+            // the same mutex) waits for a submission in progress, and later ones see the bump
+            // and are dropped.
+            let now = fence.lock().unwrap_or_else(|e| e.into_inner());
+            if *now == at {
                 let _ = notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show();
             }
         });
@@ -863,12 +871,12 @@ impl App {
                 let old = self.notify.replace(l);
                 if old != Some(l) {
                     self.notify_gen += 1;
-                    self.notify_fence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.bump_notify_fence();
                     let g = self.notify_gen;
                     let fut = self.backend.set_notify_level(l);
                     return self.spawn(fut, move |r| match r {
                         Ok(()) => Data::Done,
-                        Err(e) => Data::Notify(g, Err(BackendError(format!("Couldn't save the setting: {e}"))), Some(old)),
+                        Err(e) => Data::Notify(g, Err(BackendError(format!("Couldn't save the setting: {e}"))), true),
                     });
                 }
             }
@@ -878,7 +886,7 @@ impl App {
                 // End the session (cancels in-flight work, stale results are
                 // dropped by generation) and forget everything in memory.
                 self.session = None;
-                self.notify_fence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.bump_notify_fence();
                 self.notify = None;
                 self.notify_gen += 1;
                 self.compose.clear();
@@ -924,14 +932,22 @@ impl App {
                 let unread_from = self.conv(&id).filter(|c| c.unread).map(|c| c.read_upto);
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
                 let first = t.msgs.data.is_none();
+                let (r, cursor) = match r {
+                    Ok((msgs, cursor)) => (Ok(msgs), cursor),
+                    Err(e) => (Err(e), None),
+                };
                 if !t.msgs.finish(req, r) {
                     return Task::none();
                 }
                 if first {
                     t.new_after = unread_from;
                 }
-                // A (re)load holds only the newest page again.
-                t.more = t.msgs.data.as_ref().is_some_and(|d| !d.is_empty());
+                // A (re)load holds only the newest page again; paging goes by the raw cursor,
+                // also when the page shows nothing (only edits/reactions).
+                if t.msgs.error.is_none() {
+                    t.cursor = cursor;
+                    t.more = cursor.is_some();
+                }
                 if self.selected.as_ref() == Some(&id) {
                     let mut tasks = vec![self.mark_read()];
                     if first {
@@ -1003,7 +1019,7 @@ impl App {
                 Err(e) => {
                     self.banner = Some(format!("Couldn't edit the message: {}", e.0));
                     if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
-                        self.failed_edit.insert(id, (target, text));
+                        self.failed_edit.entry(id).or_default().push_back((target, text));
                     } else {
                         self.enter_edit(&id, target, &text);
                     }
@@ -1012,18 +1028,15 @@ impl App {
             // A result for an older setting generation is stale (the user changed it since).
             Data::Notify(g, _, _) if g != self.notify_gen => {}
             Data::Notify(_, Ok(l), _) => self.notify = Some(l),
-            Data::Notify(_, Err(e), restore) => {
+            Data::Notify(_, Err(e), save) => {
                 self.banner = Some(e.0);
-                if let Some(old) = restore {
-                    // The save failed: the vault still holds the old setting (reload it if it
-                    // was not known yet).
+                if save {
+                    // The save failed: nothing is notified until the durable setting is reloaded.
                     self.notify_gen += 1;
-                    self.notify_fence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    self.notify = old;
-                    if old.is_none() {
-                        let g = self.notify_gen;
-                        return self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, None));
-                    }
+                    self.bump_notify_fence();
+                    self.notify = None;
+                    let g = self.notify_gen;
+                    return self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false));
                 }
             }
             Data::Event(ev) => return self.on_event(ev),

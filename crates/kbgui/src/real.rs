@@ -121,8 +121,11 @@ impl Backend for RealBackend {
         self.with(|c| async move { Ok(c.inbox().await?.into_iter().map(summary).collect()) })
     }
 
-    fn thread(&self, conv: ConvId) -> BoxFuture<Vec<ChatMessage>> {
-        self.with(|c| async move { Ok(c.thread(&conv.0).await?.into_iter().map(message).collect()) })
+    fn thread(&self, conv: ConvId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {
+        self.with(|c| async move {
+            let (v, cursor) = c.thread_page(&conv.0).await?;
+            Ok((messages(v), cursor))
+        })
     }
 
     fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {

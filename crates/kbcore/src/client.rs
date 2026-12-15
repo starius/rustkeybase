@@ -668,10 +668,23 @@ impl Online {
     }
 
     async fn recent(&self, conv_id: &[u8]) -> Result<(Conversation, Unboxed)> {
-        let conv = self.conversation(conv_id).await?;
-        let (boxed, _) = chat::get_thread(&self.rpc().await?, conv_id, THREAD_PAGE, None).await?;
-        let u = self.unbox(&conv, &boxed).await?;
+        let (conv, u, _) = self.recent_page(conv_id).await?;
         Ok((conv, u))
+    }
+
+    /// The newest page and the cursor before it (its oldest raw message id; `None` if there is
+    /// nothing older).
+    async fn recent_page(&self, conv_id: &[u8]) -> Result<(Conversation, Unboxed, Option<u64>)> {
+        let conv = self.conversation(conv_id).await?;
+        let (boxed, next) =
+            chat::get_thread(&self.rpc().await?, conv_id, THREAD_PAGE, None).await?;
+        let cursor = boxed
+            .iter()
+            .filter_map(msg_id)
+            .min()
+            .filter(|_| next.is_some());
+        let u = self.unbox(&conv, &boxed).await?;
+        Ok((conv, u, cursor))
     }
 
     /// The thread from the newest message back to `oldest` (bounded), unboxed together.
@@ -692,10 +705,10 @@ impl Online {
         Ok(u)
     }
 
-    async fn thread(&self, conv_id: &[u8]) -> Result<Vec<ChatMessage>> {
-        let (conv, u) = self.recent(conv_id).await?;
+    async fn thread(&self, conv_id: &[u8]) -> Result<(Vec<ChatMessage>, Option<u64>)> {
+        let (conv, u, cursor) = self.recent_page(conv_id).await?;
         self.remember(conv_id, &u, true);
-        self.shown(&conv, &u, &u.items).await
+        Ok((self.shown(&conv, &u, &u.items).await?, cursor))
     }
 
     /// Add verified items to the loaded history of a conversation (`reset`: start it over;
@@ -1577,13 +1590,20 @@ impl Client {
 
     /// The newest messages of a conversation, oldest first.
     pub async fn thread(&self, conv: &str) -> Result<Vec<ChatMessage>> {
+        Ok(self.thread_page(conv).await?.0)
+    }
+
+    /// The newest messages of a conversation, oldest first, and the cursor for [`Self::older`]
+    /// (`None`: nothing older). The cursor goes by raw messages, so it is there even if the page
+    /// shows nothing (only edits or reactions).
+    pub async fn thread_page(&self, conv: &str) -> Result<(Vec<ChatMessage>, Option<u64>)> {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
         o.guard(timed("thread", o.thread(&id))).await
     }
 
-    /// Messages older than `before`, oldest first, and whether older ones may exist. They are
-    /// checked against everything verified in this conversation so far.
+    /// Messages older than `before`, checked against everything verified in this conversation
+    /// so far.
     /// Messages older than `before` (a message id or a returned cursor), oldest first, and the
     /// cursor of the next page (`None`: this is the beginning).
     pub async fn older(&self, conv: &str, before: u64) -> Result<(Vec<ChatMessage>, Option<u64>)> {

@@ -140,7 +140,7 @@ impl Backend for MockBackend {
         self.call(|st| Ok(st.convs.values().map(|c| c.summary.clone()).collect()))
     }
 
-    fn thread(&self, conv: ConvId) -> BoxFuture<Vec<ChatMessage>> {
+    fn thread(&self, conv: ConvId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {
         let st = self.st.clone();
         Box::pin(async move {
             if conv.0 == BROKEN_CONV {
@@ -150,7 +150,10 @@ impl Backend for MockBackend {
             tokio::time::sleep(LATENCY).await;
             let st = st.lock().unwrap();
             let c = st.convs.get(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
-            Ok(c.msgs[c.msgs.len().saturating_sub(PAGE)..].to_vec())
+            let start = c.msgs.len().saturating_sub(PAGE);
+            let page = c.msgs[start..].to_vec();
+            let cursor = page.first().map(|m| m.id).filter(|_| start > 0);
+            Ok((page, cursor))
         })
     }
 
