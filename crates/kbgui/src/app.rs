@@ -309,10 +309,34 @@ pub struct Thread {
     during: HashMap<MsgId, ChatMessage>,
 }
 
+impl Drop for Thread {
+    /// A thread that goes (resync, background, window replaced) leaves no plaintext behind.
+    fn drop(&mut self) {
+        for m in self.msgs.data.iter_mut().flatten() {
+            window::wipe(m);
+        }
+        for m in self.other_copies() {
+            window::wipe(m);
+        }
+    }
+}
+
 impl Thread {
     /// A window request (around a message, or a newer page) is in flight.
     fn fetching_window(&self) -> bool {
         self.around.is_some() || self.newer_loading
+    }
+
+    /// Forget the pushes kept for a window request, wiping them.
+    pub(crate) fn clear_during(&mut self) {
+        for (_, mut m) in self.during.drain() {
+            window::wipe(&mut m);
+        }
+    }
+
+    /// Every copy of a message this thread holds besides `msgs.data`.
+    fn other_copies(&mut self) -> impl Iterator<Item = &mut ChatMessage> {
+        self.msgs.pending.iter_mut().chain(self.below.values_mut()).chain(self.during.values_mut())
     }
 
     /// Keep push `m` for the window request in flight, if any.
@@ -721,7 +745,9 @@ impl App {
     }
 
     fn any_live_exploding(&self) -> bool {
-        self.threads.values().any(|t| t.msgs.data.iter().flatten().any(ChatMessage::live_exploding))
+        self.threads.values().any(|t| {
+            t.msgs.data.iter().flatten().chain(&t.msgs.pending).chain(t.below.values()).chain(t.during.values()).any(ChatMessage::live_exploding)
+        })
     }
 
     /// Explode loaded messages whose time has come: their text is wiped.
@@ -729,18 +755,14 @@ impl App {
         let now = crate::view::now_ms();
         let mut gone = Vec::new();
         for (conv, t) in self.threads.iter_mut() {
-            for list in [t.msgs.data.as_mut(), Some(&mut t.msgs.pending)].into_iter().flatten() {
-                for m in list.iter_mut().filter(|m| m.live_exploding() && m.explode.is_some_and(|e| e <= now)) {
-                    if let Body::Text(text) | Body::Placeholder(text) = &mut m.body {
-                        text.zeroize();
-                    }
-                    m.body = Body::Exploded { by: None };
-                    m.reactions.clear();
-                    gone.push((conv.clone(), m.id));
-                }
+            for m in t.msgs.data.iter_mut().flatten().filter(|m| m.live_exploding() && m.explode.is_some_and(|e| e <= now)) {
+                explode(m);
+                gone.push((conv.clone(), m.id));
             }
-            for m in t.below.values_mut().filter(|m| m.live_exploding() && m.explode.is_some_and(|e| e <= now)) {
-                m.body = Body::Exploded { by: None };
+            // Pushes kept for pages in flight, and changes of messages not loaded, too.
+            for m in t.other_copies().filter(|m| m.live_exploding() && m.explode.is_some_and(|e| e <= now)) {
+                explode(m);
+                gone.push((conv.clone(), m.id));
             }
         }
         let due: Vec<(ConvId, MsgId)> =
@@ -791,6 +813,12 @@ impl App {
 
     fn purge_exploded(&mut self, conv: &ConvId, id: MsgId) {
         self.search_gone(conv, id);
+        // Every copy the thread keeps aside (the shown one is replaced by the caller).
+        if let Some(t) = self.threads.get_mut(conv) {
+            for m in t.other_copies().filter(|m| m.id == id && !matches!(m.body, Body::Exploded { .. })) {
+                explode(m);
+            }
+        }
         self.edit_deadlines.remove(&(conv.clone(), id));
         self.exploded.insert((conv.clone(), id));
         match self.compose.get(conv) {
@@ -1968,6 +1996,13 @@ impl App {
         }
         self.mark_read()
     }
+}
+
+/// Message `m` explodes here: its plaintext is wiped.
+fn explode(m: &mut ChatMessage) {
+    window::wipe(m);
+    m.body = Body::Exploded { by: None };
+    m.reactions.clear();
 }
 
 /// `m` of `conv` as last seen: a message seen exploded or deleted stays so (and loses its
