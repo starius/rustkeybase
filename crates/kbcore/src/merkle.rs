@@ -540,15 +540,41 @@ struct State {
 }
 
 /// Durably stores a newly accepted root before it is used (the client's serialized vault
-/// update). An error rejects the root.
-pub type Persist =
-    Arc<dyn Fn(RootPin) -> futures_util::future::BoxFuture<'static, Result<()>> + Send + Sync>;
+/// update; it must never move the stored root backwards) and returns the stored root afterwards.
+/// An error rejects the root.
+pub type Persist = Arc<
+    dyn Fn(RootPin) -> futures_util::future::BoxFuture<'static, Result<Option<RootPin>>>
+        + Send
+        + Sync,
+>;
+
+/// Make a verified `root` the anchor (and cached root). `stored` is the durable (vault) root:
+/// the anchor first catches up with it, and a root behind it (or a different root at its seqno)
+/// is refused.
+fn commit(state: &Mutex<State>, root: Root, stored: Option<RootPin>) -> Result<Root> {
+    let mut st = state.lock().unwrap();
+    if let Some(p) = stored.filter(|p| p.seqno > st.anchor.seqno) {
+        st.anchor = p;
+        st.root = None;
+    }
+    if root.seqno < st.anchor.seqno
+        || (root.seqno == st.anchor.seqno && root.pin().hash_meta != st.anchor.hash_meta)
+    {
+        return Err(merkle_err(format!(
+            "Merkle root {} is behind or forks from the stored root {}",
+            root.seqno, st.anchor.seqno
+        )));
+    }
+    st.anchor = root.pin();
+    st.root = Some((root.clone(), Instant::now()));
+    Ok(root)
+}
 
 /// Merkle client state: the newest verified root. Shared by all loads (and sends) of one session.
 pub struct Merkle {
-    state: Mutex<State>,
-    /// Only one root fetch at a time (`latestRootLock`); also orders persists.
-    fetching: tokio::sync::Mutex<()>,
+    state: Arc<Mutex<State>>,
+    /// Only one root fetch at a time (`latestRootLock`); held until the root is committed.
+    fetching: Arc<tokio::sync::Mutex<()>>,
     persist: Option<Persist>,
 }
 
@@ -569,7 +595,7 @@ impl Merkle {
             .filter(|p| p.seqno >= CHECKPOINT_SEQNO)
             .unwrap_or_else(RootPin::checkpoint);
         Merkle {
-            state: Mutex::new(State { anchor, root: None }),
+            state: Arc::new(Mutex::new(State { anchor, root: None })),
             fetching: Default::default(),
             persist,
         }
@@ -604,7 +630,7 @@ impl Merkle {
         if let Some(r) = self.cached(max_age) {
             return Ok(r);
         }
-        let _f = self.fetching.lock().await;
+        let f = self.fetching.clone().lock_owned().await;
         if let Some(r) = self.cached(max_age) {
             return Ok(r);
         }
@@ -617,18 +643,23 @@ impl Merkle {
         let r = api
             .get_json("merkle/root", &args, Auth::None, &[SC_OK])
             .await?;
-        self.accept_locked(&r, unix_now()).await
+        self.accept_locked(f, &r, unix_now()).await
     }
 
     /// Verify a `merkle/root` reply as [`Merkle::root`] does, at local time `now` (for tests).
     pub async fn accept_reply(&self, r: &Json, now: i64) -> Result<Root> {
-        let _f = self.fetching.lock().await;
-        self.accept_locked(r, now).await
+        let f = self.fetching.clone().lock_owned().await;
+        self.accept_locked(f, r, now).await
     }
 
-    /// Caller holds `fetching`. Checks the signature, the link back to the anchor and the age;
-    /// persists a newer root before it becomes the anchor or is returned.
-    async fn accept_locked(&self, r: &Json, now: i64) -> Result<Root> {
+    /// `fetch` is the held fetch lock. Checks the signature, the link back to the anchor and the
+    /// age, then commits (see [`commit`]).
+    async fn accept_locked(
+        &self,
+        fetch: tokio::sync::OwnedMutexGuard<()>,
+        r: &Json,
+        now: i64,
+    ) -> Result<Root> {
         let (anchor, have) = self.anchor_root();
         let root = match (&have, r["seqno"].as_u64()) {
             (Some(h), Some(s)) if s == h.seqno && r["payload_json"].is_null() => h.clone(),
@@ -648,17 +679,19 @@ impl Merkle {
                 root.seqno
             )));
         }
-        if root.seqno > anchor.seqno
-            && let Some(p) = &self.persist
-        {
-            p(root.pin()).await?;
-        }
-        let mut st = self.state.lock().unwrap();
-        if root.seqno >= st.anchor.seqno {
-            st.anchor = root.pin();
-        }
-        st.root = Some((root.clone(), Instant::now()));
-        Ok(root)
+        let Some(persist) = self.persist.clone().filter(|_| root.seqno > anchor.seqno) else {
+            return commit(&self.state, root, None);
+        };
+        // The save and the commit run to completion together even if the caller is cancelled,
+        // still under the fetch lock: the in-memory anchor never lags behind the stored one.
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let _fetch = fetch;
+            let stored = persist(root.pin()).await?;
+            commit(&state, root, stored)
+        })
+        .await
+        .map_err(|e| merkle_err(format!("saving the Merkle root: {e}")))?
     }
 
     /// GET `merkle/path` for the current root, refreshing the root when the server asks to

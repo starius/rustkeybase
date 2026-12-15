@@ -88,8 +88,8 @@ fn recorder(fail: bool) -> (Persist, Arc<Mutex<Vec<RootPin>>>) {
             if fail {
                 return Err(kbcore::Error::Vault("closed".into()));
             }
-            l.lock().unwrap().push(pin);
-            Ok(())
+            l.lock().unwrap().push(pin.clone());
+            Ok(Some(pin))
         })
     });
     (p, log)
@@ -113,6 +113,41 @@ async fn accepted_roots_are_persisted_before_use() {
     let m = Merkle::with_persist(None, p);
     assert!(m.accept_reply(&raw, r.ctime + 5).await.is_err());
     assert_eq!(m.pin(), RootPin::checkpoint());
+}
+
+#[tokio::test]
+async fn cancelled_saves_still_commit_and_the_vault_anchor_wins() {
+    let raw = data("merkle/root.json");
+    let r = root();
+    // A slow save whose caller gives up: the save and the in-memory anchor still move together.
+    let slow: Persist = Arc::new(|pin: RootPin| {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Ok(Some(pin))
+        })
+    });
+    let m = Merkle::with_persist(None, slow);
+    let t = std::time::Duration::from_millis(10);
+    assert!(
+        tokio::time::timeout(t, m.accept_reply(&raw, r.ctime + 5))
+            .await
+            .is_err()
+    );
+    // Waiting for the fetch lock waits for the commit.
+    m.accept_reply(&raw, r.ctime + 5).await.unwrap();
+    assert_eq!(m.pin(), r.pin());
+
+    // The vault already holds a newer root (saved elsewhere): this one is behind it.
+    let mut ahead = r.pin();
+    ahead.seqno += 1;
+    let a = ahead.clone();
+    let vault: Persist = Arc::new(move |_| {
+        let a = a.clone();
+        Box::pin(async move { Ok(Some(a)) })
+    });
+    let m = Merkle::with_persist(None, vault);
+    assert!(is_merkle_err(m.accept_reply(&raw, r.ctime + 5).await));
+    assert_eq!(m.pin(), ahead);
 }
 
 #[tokio::test]

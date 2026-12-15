@@ -404,7 +404,10 @@ fn vault_merkle(store: &Arc<Store>) -> Merkle {
     let s = store.clone();
     let persist: Persist = Arc::new(move |p: RootPin| {
         let s = s.clone();
-        Box::pin(async move { s.update(move |d| Ok(store_root(d, p))).await })
+        Box::pin(async move {
+            s.update(move |d| Ok(store_root(d, p))).await?;
+            Ok(s.read(|d| d.merkle.clone()))
+        })
     });
     Merkle::with_persist(store.read(|d| d.merkle.clone()), persist)
 }
