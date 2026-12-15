@@ -17,9 +17,9 @@
 //!   kbcli team <name | a,b>     load and verify a team (implicit if it has a comma), derive its chat key
 //!   kbcli inbox                 list chat conversations (verified names)
 //!   kbcli read <conv> [n]       decrypt and verify the newest n messages (conv: id prefix or name)
-//!   kbcli send <conv> <text> [outbox hex]  send a text message (same outbox id = retry); in a
-//!                               conversation whose retention policy makes messages explode it
-//!                               is sent exploding as the app does (needs KB_VAULT)
+//!   kbcli send <conv> <text> [outbox hex]  send a text message (same outbox id = retry); with
+//!                               KB_VAULT as the app does (exploding if the conversation's
+//!                               retention policy says so; without a vault that is refused)
 //!   kbcli reply <conv> <id> <text>   reply to message <id>
 //!   kbcli upload <conv> <path> [title]   upload a file (with a preview for images) and post it
 //!   kbcli download <conv> <id> <out> [preview]  verify, decrypt and save attachment <id>
@@ -1152,6 +1152,27 @@ async fn run(args: &[String]) -> Result<(), String> {
             println!("sent exploding message #{}{}", m.id, explodes_in(m.explode));
             Ok(())
         }
+        Some("send") if std::env::var_os("KB_VAULT").is_some() => {
+            // With a vault, send as the app does (a retention policy that makes messages
+            // explode is applied with the vault's ephemeral keys).
+            let (Some(want), Some(text)) = (args.get(1), args.get(2)) else {
+                return Err("usage: kbcli send <conv> <text> [outbox id hex]".into());
+            };
+            let outbox: [u8; 16] = match args.get(3) {
+                Some(h) => hex::decode(h)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or("the outbox id must be 16 bytes of hex")?,
+                None => kbcore::crypto::random_bytes::<16>(),
+            };
+            let (c, _) = app_client().await?;
+            let id = app_conv(&c, want).await?.id;
+            let m = c.send(&id, outbox, text, None).await.map_err(|e| e.to_string());
+            c.lock().await;
+            let m = m?;
+            println!("sent message #{}{} (outbox id {})", m.id, explodes_in(m.explode), hex::encode(outbox));
+            Ok(())
+        }
         Some("read") => {
             // <conv>: a conversation id (prefix) or its verified name (`a,b` / `team#channel`).
             let want = args.get(1).ok_or("usage: kbcli read <conv id prefix | name>")?;
@@ -1210,22 +1231,13 @@ async fn run(args: &[String]) -> Result<(), String> {
             let mut c = Chat::connect().await?;
             let conv = c.find(want).await?;
             if let Some(forced) = conv.forced_lifetime() {
-                // Its retention policy makes messages explode: that needs the vault's device
-                // ephemeral keys, so send as the app does.
-                if std::env::var_os("KB_VAULT").is_none() {
-                    return Err(format!(
-                        "messages in this conversation must explode within {} (its retention \
-                         policy); exploding messages need a device of our own: set KB_VAULT",
-                        kbcore::chat::retention::title(forced)
-                    ));
-                }
-                let outbox: [u8; 16] = outbox.try_into().map_err(|_| "the outbox id must be 16 bytes")?;
-                let (app, _) = app_client().await?;
-                let m = app.send(&conv.id_hex(), outbox, text, None).await.map_err(|e| e.to_string());
-                app.lock().await;
-                let m = m?;
-                println!("sent exploding message #{}{} (outbox id {})", m.id, explodes_in(m.explode), hex::encode(outbox));
-                return Ok(());
+                // Its retention policy makes messages explode, which needs a device's ephemeral
+                // keys (with KB_VAULT, `send` goes through the app's client).
+                return Err(format!(
+                    "messages in this conversation must explode within {} (its retention \
+                     policy); exploding messages need a device of our own: set KB_VAULT",
+                    kbcore::chat::retention::title(forced)
+                ));
             }
             let (page, _) = chat::get_thread(&c.rpc, &conv.id, 50, None).await.map_err(|e| e.to_string())?;
             let recent = c.unbox_all(&conv, &page).await?;
@@ -1364,10 +1376,11 @@ async fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        Some(cmd @ ("edit" | "delete")) if std::env::var_os("KB_VAULT").is_some() => {
+        Some(cmd @ ("edit" | "delete" | "reply" | "react")) if std::env::var_os("KB_VAULT").is_some() => {
             // With a vault, as the app does: exploding messages can be edited (the edit
-            // explodes with them) and exploded early ("explode now").
-            let usage = "usage: kbcli edit <conv> <id> <text> | delete <conv> <id>";
+            // explodes with them) and exploded early ("explode now"), and replies follow the
+            // conversation's retention policy.
+            let usage = "usage: kbcli edit|reply <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:>";
             let (Some(want), Some(target)) = (args.get(1), args.get(2).and_then(|i| i.parse::<u64>().ok())) else {
                 return Err(usage.into());
             };
@@ -1375,7 +1388,12 @@ async fn run(args: &[String]) -> Result<(), String> {
             let conv = app_conv(&c, want).await?.id;
             let r = match (cmd, args.get(3)) {
                 ("edit", Some(text)) => c.edit(&conv, target, text).await,
-                ("edit", None) => Err(kbcore::Error::Ephemeral(usage.into())),
+                ("reply", Some(text)) => {
+                    let outbox = kbcore::crypto::random_bytes::<16>();
+                    c.send(&conv, outbox, text, Some(target)).await.map(|m| vec![m])
+                }
+                ("react", Some(emoji)) => c.react(&conv, target, emoji).await,
+                ("edit" | "reply" | "react", None) => Err(kbcore::Error::Ephemeral(usage.into())),
                 _ => c.delete(&conv, target).await,
             }
             .map_err(|e| e.to_string());
