@@ -5,7 +5,8 @@
 //!                               its keys in the vault KB_VAULT (created if missing; password from
 //!                               KB_VAULT_PASSWORD or a prompt). The paper phrase is not stored.
 //!
-//! Public conversations are only selected with `--public` (anywhere in the arguments): without
+//! Public conversations are only selected with `kbcli --public <command> ...` (a global option
+//! before the command; later arguments, such as message text, are kept verbatim): without
 //! it a name or id prefix matches only private conversations, with it only public ones, so
 //! private text is never posted with the public (all-zero) key by a name collision. A name or
 //! prefix that matches more than one conversation is refused.
@@ -1564,6 +1565,16 @@ fn public_wanted() -> bool {
     PUBLIC.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Remove the global `--public` option, which must come before the command: arguments after
+/// the command (message text, captions) are never taken as options.
+fn take_public(args: &mut Vec<String>) -> bool {
+    let public = args.first().is_some_and(|a| a == "--public");
+    if public {
+        args.remove(0);
+    }
+    public
+}
+
 /// The one conversation matched, refusing none and several.
 fn single<T>(mut found: Vec<T>, want: &str) -> Result<T, String> {
     match found.len() {
@@ -1581,8 +1592,7 @@ fn single<T>(mut found: Vec<T>, want: &str) -> Result<T, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(i) = args.iter().position(|a| a == "--public") {
-        args.remove(i);
+    if take_public(&mut args) {
         PUBLIC.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     match run(&args).await {
@@ -1590,6 +1600,34 @@ async fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_public;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn public_is_a_global_option_only() {
+        let mut a = args(&["--public", "say", "c", "hi"]);
+        assert!(take_public(&mut a));
+        assert_eq!(a, args(&["say", "c", "hi"]));
+        // Message text and captions stay verbatim.
+        for cmd in [
+            &["say", "c", "--public"][..],
+            &["send", "c", "--public"],
+            &["reply", "c", "3", "--public"],
+            &["edit", "c", "3", "--public"],
+            &["upload", "c", "/tmp/f", "--public"],
+        ] {
+            let mut a = args(cmd);
+            assert!(!take_public(&mut a));
+            assert_eq!(a, args(cmd));
         }
     }
 }
