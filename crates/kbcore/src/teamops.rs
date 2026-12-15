@@ -734,13 +734,14 @@ pub trait Loader: UserSource {
     fn fresh_uid(&self, uid: &str) -> impl Future<Output = Result<User>> + Send;
     /// A fresh load of `username`.
     fn fresh_name(&self, username: &str) -> impl Future<Output = Result<User>> + Send;
-    /// Durably record link `p` of team `team_id`, and the exact post carrying it, as pending,
-    /// right before it is posted.
+    /// Durably record link `p` of team `team_id`, the exact post carrying it and what it
+    /// does (`intent`, to rebuild it), as pending, right before it is posted.
     fn pending(
         &self,
         team_id: &str,
         p: &Posted,
         payload: &Json,
+        intent: &Intent,
     ) -> impl Future<Output = Result<()>> + Send;
     /// The server definitively rejected pending link `p`: forget it.
     fn rejected(&self, team_id: &str, p: &Posted) -> impl Future<Output = Result<()>> + Send;
@@ -749,8 +750,56 @@ pub trait Loader: UserSource {
 /// Post a built link, recording it as pending first. A definitive rejection by the server
 /// clears it; anything else (transport failure, cancellation, success) leaves it to be
 /// reconciled against the next Merkle-anchored load of the team.
-async fn post_link(api: &Api, loader: &impl Loader, team_id: &str, built: Built) -> Result<Posted> {
-    loader.pending(team_id, &built.link, &built.payload).await?;
+/// What a posted link does, so it can be rebuilt (fresh recipients, boxes, lease) if its post
+/// is stuck.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Intent {
+    /// Membership change: user version -> new role (`role_key`, `none` removes).
+    Change(BTreeMap<String, String>),
+    Leave,
+}
+
+impl Intent {
+    pub fn of(c: &Change) -> Intent {
+        Intent::Change(
+            c.set
+                .iter()
+                .map(|(uv, r)| (uv.clone(), role_key(*r).to_string()))
+                .collect(),
+        )
+    }
+
+    /// The membership change this intent describes (`None` for a leave).
+    pub fn change(&self) -> Result<Option<Change>> {
+        match self {
+            Intent::Leave => Ok(None),
+            Intent::Change(m) => Ok(Some(Change {
+                set: m
+                    .iter()
+                    .map(|(uv, r)| {
+                        let role = if r == "none" {
+                            Role::None
+                        } else {
+                            parse_role(r)?
+                        };
+                        Ok((uv.clone(), role))
+                    })
+                    .collect::<Result<_>>()?,
+            })),
+        }
+    }
+}
+
+async fn post_link(
+    api: &Api,
+    loader: &impl Loader,
+    team_id: &str,
+    built: Built,
+    intent: Intent,
+) -> Result<Posted> {
+    loader
+        .pending(team_id, &built.link, &built.payload, &intent)
+        .await?;
     match repost(api, &built.payload).await {
         Ok(()) => Ok(built.link),
         Err(e) if crate::provision::is_rejection(&e) => {
@@ -882,7 +931,7 @@ pub async fn change(
             lease: lease.as_ref().map(|(id, _)| id.as_str()),
         };
         let built = build_change(s, t, &root, now(), c, &p)?;
-        post_link(api, loader, &t.id, built).await
+        post_link(api, loader, &t.id, built, Intent::of(c)).await
     }
     .await;
     if let Some((id, _)) = &lease {
@@ -908,7 +957,7 @@ pub async fn leave(
     }
     let root = merkle.root(api, ADMIN_FRESHNESS).await?;
     let built = build_leave(s, t, &root, now())?;
-    post_link(api, loader, &t.id, built).await
+    post_link(api, loader, &t.id, built, Intent::Leave).await
 }
 
 /// The team's description (`team/get showcase_only`; server data, not on the chain).

@@ -33,6 +33,9 @@ pub struct TeamInfo {
     /// A membership change of ours did not apply (another change landed first); sending to
     /// the team is paused until it is redone or dismissed.
     pub failed_change: bool,
+    /// A membership change of ours is not confirmed yet (sending is paused); "Retry change"
+    /// rebuilds it if the server keeps refusing it.
+    pub pending_change: bool,
 }
 
 impl TeamInfo {
@@ -86,43 +89,125 @@ impl teamops::Loader for Online {
         crate::impteam::Directory::fresh(self, username).await
     }
 
-    async fn pending(&self, team_id: &str, p: &teamops::Posted, payload: &Json) -> Result<()> {
+    async fn pending(
+        &self,
+        team_id: &str,
+        p: &teamops::Posted,
+        payload: &Json,
+        intent: &teamops::Intent,
+    ) -> Result<()> {
+        self.record(team_id, p, payload, intent, false).await
+    }
+
+    async fn rejected(&self, team_id: &str, p: &teamops::Posted) -> Result<()> {
+        let hash = hex::encode(p.link_id);
+        self.store
+            .update(|d| Ok(forget_rejected(d, team_id, &hash)))
+            .await
+    }
+}
+
+/// [`Online`] rebuilding an unconfirmed change ("Retry change"): its link is recorded as
+/// another attempt at the same seqno, and a refusal drops only that attempt.
+struct Retrying<'a>(&'a Online);
+
+impl UserSource for Retrying<'_> {
+    async fn user(&self, uid: &str) -> Result<User> {
+        self.0.user(uid).await
+    }
+}
+
+impl teamops::Loader for Retrying<'_> {
+    async fn fresh_uid(&self, uid: &str) -> Result<User> {
+        self.0.fresh_uid(uid).await
+    }
+
+    async fn fresh_name(&self, username: &str) -> Result<User> {
+        self.0.fresh_name(username).await
+    }
+
+    async fn pending(
+        &self,
+        team_id: &str,
+        p: &teamops::Posted,
+        payload: &Json,
+        intent: &teamops::Intent,
+    ) -> Result<()> {
+        self.0.record(team_id, p, payload, intent, true).await
+    }
+
+    async fn rejected(&self, team_id: &str, p: &teamops::Posted) -> Result<()> {
+        self.0.rejected(team_id, p).await
+    }
+}
+
+impl Online {
+    async fn record(
+        &self,
+        team_id: &str,
+        p: &teamops::Posted,
+        payload: &Json,
+        intent: &teamops::Intent,
+        retry: bool,
+    ) -> Result<()> {
         let pending = crate::vault::PendingLink {
             seqno: p.seqno,
             hash: hex::encode(p.link_id),
             at: unix_now(),
             failed: false,
             payload: serde_json::to_string(payload)?,
+            intent: match intent {
+                teamops::Intent::Change(m) => Some(m.clone()),
+                teamops::Intent::Leave => None,
+            },
+            retries: vec![],
         };
         let id = team_id.to_string();
         self.store
-            .update(move |d| {
-                // Never replace an unresolved attempt (a later rejection would erase its
-                // barrier); a failed one is replaced by the user's redo.
-                if d.pending_links.get(&id).is_some_and(|p| !p.failed) {
-                    return Err(Error::Team(
-                        "an earlier change to this team is not confirmed yet".into(),
-                    ));
-                }
-                d.pending_links.insert(id, pending);
-                Ok(true)
-            })
+            .update(move |d| record_pending(d, &id, pending, retry))
             .await?;
         self.teams.invalidate(team_id);
         Ok(())
     }
 
-    async fn rejected(&self, team_id: &str, p: &teamops::Posted) -> Result<()> {
-        let hash = hex::encode(p.link_id);
-        self.store
-            .update(|d| {
-                let ours = d.pending_links.get(team_id).is_some_and(|x| x.hash == hash);
-                if ours {
-                    d.pending_links.remove(team_id);
-                }
-                Ok(ours)
-            })
-            .await
+    /// "Retry change": rebuild our unconfirmed change (its original post was refused on
+    /// re-send and the chain has not moved) at the same seqno with fresh recipients, boxes and
+    /// lease. Both attempts stay recorded; sends stay blocked until the chain shows which one
+    /// won. A refusal of the rebuilt one keeps the original barrier.
+    async fn retry_change(&self, name: &str) -> Result<()> {
+        let lock = self.named_team_lock(name)?;
+        let _fence = lock.write().await;
+        let t = self.team_for_write(name).await?;
+        let Some(p) = self.store.read(|d| d.pending_links.get(&t.id).cloned()) else {
+            return Err(Error::Team(format!("{} has no unconfirmed change", t.name)));
+        };
+        if p.failed || t.links.len() as u64 + 1 != p.seqno {
+            return Err(Error::Team(format!(
+                "{}: the change can't be retried here (it was resolved, or the team moved on)",
+                t.name
+            )));
+        }
+        let me = self.me();
+        let r = Retrying(self);
+        match p.intent {
+            Some(m) => {
+                let change = teamops::Intent::Change(m)
+                    .change()?
+                    .ok_or_else(|| client_err("bad change"))?;
+                teamops::change(&self.api, &self.merkle, &self.signer(&me), &t, &r, &change)
+                    .await?;
+            }
+            None => {
+                teamops::leave(&self.api, &self.merkle, &self.signer(&me), &t, &r).await?;
+                self.teams.invalidate(&t.id);
+                return Ok(());
+            }
+        }
+        self.teams.invalidate(&t.id);
+        self.merkle.expire();
+        let t = self.load_created_team(&t.id).await?;
+        self.store.update(|d| pin_team(d, &t)).await?;
+        Ok(())
     }
 }
 
@@ -216,6 +301,9 @@ impl Online {
             failed_change: self
                 .store
                 .read(|d| d.pending_links.get(&t.id).is_some_and(|p| p.failed)),
+            pending_change: self
+                .store
+                .read(|d| d.pending_links.get(&t.id).is_some_and(|p| !p.failed)),
             members: members
                 .into_iter()
                 .map(|(r, username)| TeamMember {
@@ -745,6 +833,13 @@ impl Client {
         .await
     }
 
+    /// Rebuild our unconfirmed membership change of `team` (see [`TeamInfo::pending_change`])
+    /// with fresh recipients, boxes and lease at the same point of the chain.
+    pub async fn retry_change(&self, team: &str) -> Result<()> {
+        self.team_op("retry change", async |o| o.retry_change(team).await)
+            .await
+    }
+
     /// Leave team `team` (stepping down to writer first if we are an admin or owner).
     pub async fn leave_team(&self, team: &str) -> Result<()> {
         self.team_op("leave team", async |o| o.leave_team(team).await)
@@ -839,6 +934,7 @@ mod tests {
             at: 0,
             failed,
             payload: payload.into(),
+            ..Default::default()
         }
     }
 
@@ -884,5 +980,69 @@ mod tests {
         t.links.push([3; 32]);
         assert!(reconcile_pending(&mut d, &t));
         assert!(send_barrier(&d, &t).is_ok());
+    }
+
+    #[test]
+    fn retries_add_attempts_and_either_attempt_resolves() {
+        let mut d = VaultState::default();
+        let first = pending(3, false, "{original}");
+        assert!(record_pending(&mut d, "t", first.clone(), false).unwrap());
+        // A second first attempt is refused while this one is unresolved.
+        assert!(record_pending(&mut d, "t", pending(3, false, "{x}"), false).is_err());
+        // A retry at another seqno is refused; at the same seqno it is added.
+        assert!(record_pending(&mut d, "t", pending(4, false, "{r}"), true).is_err());
+        let mut retry = pending(3, false, "{retry}");
+        retry.hash = hex::encode([0xaa_u8; 32]);
+        assert!(record_pending(&mut d, "t", retry.clone(), true).unwrap());
+        assert_eq!(d.pending_links["t"].retries.len(), 1);
+        // A refused retry drops only itself: the original barrier stays.
+        assert!(forget_rejected(&mut d, "t", &retry.hash));
+        assert!(d.pending_links["t"].retries.is_empty());
+        assert_eq!(d.pending_links["t"].hash, first.hash);
+        // While a retry is recorded, a refusal of the original keeps everything.
+        assert!(record_pending(&mut d, "t", retry.clone(), true).unwrap());
+        assert!(!forget_rejected(&mut d, "t", &first.hash));
+        assert!(d.pending_links.contains_key("t"));
+
+        let mut t = Team::default();
+        t.id = "t".into();
+        t.links = vec![[1; 32], [2; 32]];
+        assert!(send_barrier(&d, &t).is_err());
+        // The chain holds the retry: resolved as applied, sends allowed.
+        let mut won = Team::default();
+        won.id = "t".into();
+        won.links = vec![[1; 32], [2; 32], [0xaa; 32]];
+        assert!(send_barrier(&d, &won).is_ok());
+        let mut d2 = d.clone();
+        assert!(reconcile_pending(&mut d2, &won));
+        assert!(!d2.pending_links.contains_key("t"));
+        // The chain holds the original: also resolved as applied.
+        let mut orig = Team::default();
+        orig.id = "t".into();
+        orig.links = vec![[1; 32], [2; 32], [3; 32]];
+        let mut d3 = d.clone();
+        assert!(reconcile_pending(&mut d3, &orig));
+        assert!(!d3.pending_links.contains_key("t"));
+        // Neither: failed, sends stay blocked.
+        let mut other = Team::default();
+        other.id = "t".into();
+        other.links = vec![[1; 32], [2; 32], [0x77; 32]];
+        assert!(reconcile_pending(&mut d, &other));
+        assert!(d.pending_links["t"].failed);
+        assert!(send_barrier(&d, &other).is_err());
+    }
+
+    #[test]
+    fn intents_round_trip() {
+        let c = Change {
+            set: [
+                ("a%1".to_string(), Role::None),
+                ("b%1".to_string(), Role::Admin),
+            ]
+            .into(),
+        };
+        let i = teamops::Intent::of(&c);
+        assert_eq!(i.change().unwrap().unwrap().set, c.set);
+        assert!(teamops::Intent::Leave.change().unwrap().is_none());
     }
 }

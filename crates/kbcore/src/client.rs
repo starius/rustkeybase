@@ -618,13 +618,62 @@ fn reconcile_pending(d: &mut VaultState, t: &Team) -> bool {
     else {
         return false;
     };
-    if hex::encode(link) == p.hash {
+    if p.is_ours(&hex::encode(link)) {
         d.pending_links.remove(&t.id);
         return true;
     }
     let changed = !p.failed;
     p.failed = true;
     changed
+}
+
+/// Record our link as pending before posting it. A first attempt never replaces an
+/// unresolved one (a later rejection would erase its barrier; a failed one is replaced by the
+/// user's redo). A retry (`retry`) is added as another attempt at the same seqno of the
+/// unresolved one.
+fn record_pending(
+    d: &mut VaultState,
+    team_id: &str,
+    new: crate::vault::PendingLink,
+    retry: bool,
+) -> Result<bool> {
+    let cur = d.pending_links.get_mut(team_id);
+    match (cur, retry) {
+        (Some(p), false) if !p.failed => Err(Error::Team(
+            "an earlier change to this team is not confirmed yet".into(),
+        )),
+        (_, false) => {
+            d.pending_links.insert(team_id.to_string(), new);
+            Ok(true)
+        }
+        (Some(p), true) if !p.failed && p.seqno == new.seqno => {
+            p.retries.push(crate::vault::RetryAttempt {
+                hash: new.hash,
+                payload: new.payload,
+            });
+            Ok(true)
+        }
+        (_, true) => Err(Error::Team(
+            "nothing to retry: no unconfirmed change at this point of the team's chain".into(),
+        )),
+    }
+}
+
+/// The server refused attempt `hash` (hex): a first attempt is forgotten (nothing was done);
+/// a refused retry is dropped and the original barrier stays.
+fn forget_rejected(d: &mut VaultState, team_id: &str, hash: &str) -> bool {
+    let Some(p) = d.pending_links.get_mut(team_id) else {
+        return false;
+    };
+    if let Some(i) = p.retries.iter().position(|r| r.hash == hash) {
+        p.retries.remove(i);
+        return true;
+    }
+    if p.hash == hash && p.retries.is_empty() {
+        d.pending_links.remove(team_id);
+        return true;
+    }
+    false
 }
 
 /// May we send to team `t` with this (possibly cached) snapshot? Not while a link of ours is
@@ -646,12 +695,18 @@ fn send_barrier(d: &VaultState, t: &Team) -> Result<()> {
             t.name
         )));
     }
+    let holds_ours = |p: &crate::vault::PendingLink| {
+        (p.seqno as usize)
+            .checked_sub(1)
+            .and_then(|i| t.links.get(i))
+            .is_some_and(|l| p.is_ours(&hex::encode(l)))
+    };
     if let Some(p) = d.pending_links.get(&t.id)
-        && !holds(p.seqno, &p.hash)
+        && !holds_ours(p)
     {
         return Err(Error::Team(format!(
             "a membership change of {} is not confirmed by the server yet; not sending with \
-             the team's older keys (redo the change to re-send it, or dismiss it)",
+             the team's older keys (redo the change to re-send it, or retry it)",
             t.name
         )));
     }
@@ -2475,6 +2530,7 @@ mod tests {
                 at: 0,
                 failed: false,
                 payload: String::new(),
+                ..Default::default()
             },
         );
         // A chain without it: still pending, no sending.
@@ -2508,6 +2564,7 @@ mod tests {
                 at: 0,
                 failed: false,
                 payload: String::new(),
+                ..Default::default()
             },
         );
         assert!(send_barrier(&d, &newer).is_err());

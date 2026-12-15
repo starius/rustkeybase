@@ -36,6 +36,7 @@
 //!   kbcli team-leave <team>                leave a team
 //!   kbcli team-desc <team> <text>          set the team description ("" clears it)
 //!   kbcli team-dismiss <team>              forget a change of ours that did not apply
+//!   kbcli team-retry <team>                rebuild our unconfirmed change (fresh boxes/lease)
 //!   kbcli channels <team>                  list the team's channels (joined or not)
 //!   kbcli channel-create <team> <name> [description]
 //!   kbcli channel-join <team> <name>       join a channel
@@ -498,6 +499,11 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
             let t = c.team_info(&arg(1, "team-info <team>")?).await.map_err(e)?;
             println!("team {} ({}), you are {}", t.name, t.id, t.my_role);
             println!("description: {:?}", t.description);
+            if t.pending_change {
+                println!(
+                    "WARNING: a membership change of yours is not confirmed yet; sending is paused (wait, redo it, or team-retry)"
+                );
+            }
             if t.failed_change {
                 println!(
                     "WARNING: a membership change of yours did not apply; sending is paused (redo it, or team-dismiss)"
@@ -539,6 +545,12 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
                 .await
                 .map_err(e)?;
             println!("left");
+        }
+        "team-retry" => {
+            c.retry_change(&arg(1, "team-retry <team>")?)
+                .await
+                .map_err(e)?;
+            println!("retried");
         }
         "team-dismiss" => {
             c.dismiss_failed_change(&arg(1, "team-dismiss <team>")?)
@@ -618,7 +630,7 @@ async fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some(
             cmd @ ("team-info" | "team-create" | "team-add" | "team-rm" | "team-role"
-            | "team-leave" | "team-desc" | "team-dismiss" | "channels" | "channel-create" | "channel-join"
+            | "team-leave" | "team-desc" | "team-dismiss" | "team-retry" | "channels" | "channel-create" | "channel-join"
             | "channel-leave" | "headline" | "mute" | "hide" | "convs"),
         ) => run_app(cmd, args).await,
         Some("provision") => {

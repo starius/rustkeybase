@@ -726,6 +726,10 @@ against the official CLI (team show/list-members, chat read, `audit box --attemp
     whatever the answer, only the chain resolves it). A rejection of the *original* post (per
     `ApiStatus::is_rejection`) forgets it; HTTP 5xx and transport errors keep it. Dismiss works
     only for a change the chain proves failed (another link at its seqno).
+    If the re-send is refused and the chain has not moved, "Retry change" (`team-retry`)
+    rebuilds the recorded intent at the same seqno/prev with fresh recipients, boxes and lease;
+    it is recorded as another attempt (a refusal drops only it, keeping the original barrier),
+    and either attempt appearing on the anchored chain resolves the change.
     Otherwise a new change is refused while an earlier one is unresolved; the team's write lock is taken
     before the team is loaded and checked.
 - **leave (type 37)**: section `{id, ratchets?}`, payload `permanent: false`. An admin/owner first

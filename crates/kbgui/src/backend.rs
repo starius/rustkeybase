@@ -212,6 +212,8 @@ pub struct TeamInfo {
     /// A membership change of ours did not apply; sending to the team is paused until it is
     /// redone or dismissed.
     pub failed_change: bool,
+    /// A membership change of ours is not confirmed yet; sending to the team is paused.
+    pub pending_change: bool,
 }
 
 impl TeamInfo {
@@ -325,6 +327,8 @@ pub trait Backend: Send + Sync + 'static {
     fn leave_team(&self, team: String) -> BoxFuture<()>;
     /// Forget a membership change of ours that did not apply.
     fn dismiss_failed_change(&self, team: String) -> BoxFuture<()>;
+    /// Rebuild our unconfirmed membership change (fresh boxes and lease, same chain point).
+    fn retry_change(&self, team: String) -> BoxFuture<()>;
     fn set_team_description(&self, team: String, text: String) -> BoxFuture<()>;
     /// All channels of the team, joined or not.
     fn channels(&self, team: String) -> BoxFuture<Vec<ChannelInfo>>;

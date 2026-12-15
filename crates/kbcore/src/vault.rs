@@ -66,6 +66,28 @@ pub struct PendingLink {
     /// reached the server (the same signed link: the server takes it at most once).
     #[serde(default)]
     pub payload: String,
+    /// What the change does (`uv -> role`; `None` for a leave), to rebuild it on "Retry".
+    #[serde(default)]
+    pub intent: Option<BTreeMap<String, String>>,
+    /// Rebuilt attempts at the same seqno (after the original's re-send was refused): any of
+    /// them, or the original, may be the one the chain holds.
+    #[serde(default)]
+    pub retries: Vec<RetryAttempt>,
+}
+
+/// A rebuilt attempt of a pending team link (same seqno and prev, fresh boxes and lease).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryAttempt {
+    /// Hex link id.
+    pub hash: String,
+    pub payload: String,
+}
+
+impl PendingLink {
+    /// Whether `hash` (hex) is one of our attempts at this seqno.
+    pub fn is_ours(&self, hash: &str) -> bool {
+        self.hash == hash || self.retries.iter().any(|r| r.hash == hash)
+    }
 }
 
 /// Everything rustkeybase keeps on disk. Chat messages are never stored.

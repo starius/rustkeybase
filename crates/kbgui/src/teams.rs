@@ -87,6 +87,8 @@ pub enum TeamMsg {
     Open(ConvId),
     /// Forget our membership change that did not apply.
     Dismiss,
+    /// Rebuild our unconfirmed membership change.
+    Retry,
     Mute(bool),
     Hide(bool),
     Dialog(Option<DialogKind>),
@@ -265,6 +267,11 @@ impl App {
             TeamMsg::Dismiss => {
                 let Some((_, team)) = self.begin() else { return Task::none() };
                 let fut = self.backend.dismiss_failed_change(team);
+                return self.spawn(fut, |r| team_data(TeamData::Changed(r)));
+            }
+            TeamMsg::Retry => {
+                let Some((_, team)) = self.begin() else { return Task::none() };
+                let fut = self.backend.retry_change(team);
                 return self.spawn(fut, |r| team_data(TeamData::Changed(r)));
             }
             TeamMsg::Join(conv) => {
@@ -485,6 +492,7 @@ mod tests {
             my_role: "owner".into(),
             members: vec![],
             failed_change: false,
+            pending_change: false,
         };
         let _ = a.team_data(TeamData::Info(old, Ok(info.clone())));
         assert!(a.info.as_ref().unwrap().team_info.is_none());

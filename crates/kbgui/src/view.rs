@@ -1457,6 +1457,25 @@ impl App {
         let admin = ti.can_admin();
         let idle = !info.busy;
         let mut col = Column::new().spacing(10);
+        if ti.pending_change {
+            col = col.push(
+                container(
+                    column![
+                        t(
+                            "Your last membership change is not confirmed by the server yet. Sending to this team is paused until it is. If it stays stuck, retry it (rebuilt with fresh keys).",
+                            13.0,
+                            style::REGULAR,
+                            p.brown_75,
+                        ),
+                        self.small_btn("Retry change", Btn::Secondary, idle.then_some(Msg::Team(TeamMsg::Retry))),
+                    ]
+                    .spacing(8),
+                )
+                .padding(10)
+                .width(Fill)
+                .style(style::rounded(p.yellow, 6.0, None)),
+            );
+        }
         if ti.failed_change {
             col = col.push(
                 container(
