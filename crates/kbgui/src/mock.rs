@@ -196,6 +196,10 @@ impl Backend for MockBackend {
         })
     }
 
+    fn finish_login(&self) -> BoxFuture<Option<Account>> {
+        self.call(|st| Ok(st.account.clone()))
+    }
+
     fn login(&self, username: String, paper_key: Secret, device_name: Option<String>) -> BoxFuture<Account> {
         self.call(move |st| {
             if let Some(n) = &device_name

@@ -222,6 +222,7 @@ impl App {
             Screen::Unlock(f) => self.unlock_view(f),
             Screen::Login(f) => self.login_view(f),
             Screen::DeviceLink(pg) => self.device_link_view(pg),
+            Screen::Finishing { busy, error } => self.finishing_view(*busy, error.as_deref()),
             Screen::Main => self.main_view(),
         };
         container(body).width(Fill).height(Fill).style(style::bg(p.white)).into()

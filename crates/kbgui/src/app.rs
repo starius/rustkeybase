@@ -96,6 +96,8 @@ pub enum Screen {
     Login(Form),
     /// Logging in with another device: the secret phrase page.
     DeviceLink(LinkPage),
+    /// After unlocking: finishing an interrupted login (busy), or why it is not finished yet.
+    Finishing { busy: bool, error: Option<String> },
     Main,
 }
 
@@ -986,7 +988,7 @@ impl App {
                 Err(e) => self.fail_form(e),
             },
             Msg::Unlocked(r) => match r {
-                Ok(Some(acct)) => return self.enter_main(acct),
+                Ok(Some(_)) => return self.link_update(LinkMsg::Finish),
                 Ok(None) => {
                     self.screen = Screen::Login(Form::login());
                     return operation::focus(FIRST_FIELD);

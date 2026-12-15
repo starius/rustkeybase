@@ -54,6 +54,41 @@ impl App {
         self.card("Log in", subtitle.into(), fields, f, "Continue")
     }
 
+    /// After unlocking: an interrupted login is being finished, or is not confirmed yet.
+    pub(super) fn finishing_view<'a>(&self, busy: bool, error: Option<&'a str>) -> El<'a> {
+        let p = self.pal();
+        let mut col = column![
+            container(icon(Icon::Lock, 40.0, p.blue)).padding(4),
+            t("Finishing login…", 22.0, style::BOLD, p.black),
+        ]
+        .spacing(14)
+        .align_x(Alignment::Center)
+        .max_width(460);
+        if busy {
+            col = col.push(t("Checking your account for this computer…", 14.0, style::REGULAR, p.black_50));
+        }
+        if let Some(e) = error {
+            col = col
+                .push(t(e, 14.0, style::REGULAR, p.black).align_x(Alignment::Center))
+                .push(
+                    t(
+                        "A login of this computer was interrupted after it was sent. Its keys stay in this vault until Keybase shows this computer on your account (then the app opens) or shows it can no longer be added (then you log in again).",
+                        13.0,
+                        style::REGULAR,
+                        p.black_50,
+                    )
+                    .align_x(Alignment::Center),
+                )
+                .push(
+                    button(t("Retry", 13.0, style::SEMIBOLD, Color::WHITE))
+                        .padding([8, 20])
+                        .on_press(Msg::Link(LinkMsg::Finish))
+                        .style(style::btn(p, Btn::Primary)),
+                );
+        }
+        container(col).center(Fill).padding(24).into()
+    }
+
     /// The code page: our phrase and QR code, and a field for the other device's phrase.
     pub(super) fn device_link_view<'a>(&'a self, pg: &'a LinkPage) -> El<'a> {
         let p = self.pal();

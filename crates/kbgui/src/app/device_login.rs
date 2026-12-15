@@ -29,6 +29,9 @@ pub enum LinkMsg {
     Entered(u64, Res<()>),
     Cancel,
     Done(u64, Res<Account>),
+    /// After unlocking (or Retry): settle an interrupted login, then show the account.
+    Finish,
+    Finished(Res<Option<Account>>),
 }
 
 /// Device login attempts, numbered from 1.
@@ -176,6 +179,14 @@ impl App {
                     return operation::focus(FIRST_FIELD);
                 }
             }
+            LinkMsg::Finish => {
+                if !matches!(self.screen, Screen::Finishing { busy: true, .. }) {
+                    self.screen = Screen::Finishing { busy: true, error: None };
+                    let fut = self.backend.finish_login();
+                    return Task::perform(fut, |r| Msg::Link(LinkMsg::Finished(r)));
+                }
+            }
+            LinkMsg::Finished(r) => return self.finished(r),
             LinkMsg::Done(n, r) => {
                 let current = matches!(&self.screen, Screen::DeviceLink(p) if p.attempt == n);
                 let at_login = matches!(self.screen, Screen::Login(_) | Screen::DeviceLink(_));
@@ -195,6 +206,28 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    fn finished(&mut self, r: Res<Option<Account>>) -> Task<Msg> {
+        if !matches!(self.screen, Screen::Finishing { busy: true, .. }) {
+            return Task::none();
+        }
+        match r {
+            Ok(Some(acct)) => self.enter_main(acct),
+            Ok(None) => {
+                let mut f = Form::login();
+                f.error = Some(
+                    "The earlier login was interrupted before this computer was added to your account. Please log in again."
+                        .into(),
+                );
+                self.screen = Screen::Login(f);
+                operation::focus(FIRST_FIELD)
+            }
+            Err(e) => {
+                self.screen = Screen::Finishing { busy: false, error: Some(clean(e)) };
+                Task::none()
+            }
+        }
     }
 
     /// Login form in device mode: start the exchange.
@@ -277,6 +310,29 @@ mod tests {
         let Screen::Login(f) = &a.screen else { panic!("not back at the form") };
         assert!(f.device && f.a == "alice" && f.error.as_deref().unwrap().starts_with("the other device"));
         assert!(fake.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn an_interrupted_login_is_finished_or_explained() {
+        let mut a = app();
+        let acct = || Account { username: "alice".into() };
+        let _ = a.update(Msg::Unlocked(Ok(Some(acct()))));
+        assert!(matches!(a.screen, Screen::Finishing { busy: true, error: None }));
+        // Not confirmed yet: explained, with Retry.
+        let _ = a.link_update(LinkMsg::Finished(Err(BackendError("login: not on the account yet".into()))));
+        assert!(matches!(&a.screen, Screen::Finishing { busy: false, error: Some(e) } if e == "not on the account yet"));
+        let _ = a.link_update(LinkMsg::Finish);
+        assert!(matches!(a.screen, Screen::Finishing { busy: true, error: None }));
+        // It can no longer be added: back to the login form, saying why.
+        let _ = a.link_update(LinkMsg::Finished(Ok(None)));
+        assert!(matches!(&a.screen, Screen::Login(f) if f.error.as_deref().is_some_and(|e| e.contains("log in again"))));
+        // A stale result does not leave the form.
+        let _ = a.link_update(LinkMsg::Finished(Ok(Some(acct()))));
+        assert!(matches!(a.screen, Screen::Login(_)));
+        // Confirmed: the app opens.
+        let _ = a.link_update(LinkMsg::Finish);
+        let _ = a.link_update(LinkMsg::Finished(Ok(Some(acct()))));
+        assert!(matches!(a.screen, Screen::Main));
     }
 
     #[test]

@@ -5,7 +5,6 @@
 use super::*;
 use crate::kex2::provisionee::Provisionee;
 use crate::kex2::{self as k, ApiRouter, Channel, Secret, SecretType};
-use crate::merkle::FRESHNESS;
 use crate::vault::{Kex2Staged, StoredLks};
 use tokio::time::Instant as TokioInstant;
 
@@ -13,9 +12,6 @@ use tokio::time::Instant as TokioInstant;
 const CONNECT_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How long we wait for its counter signature once it said hello.
 const COUNTERSIGN_WAIT: Duration = Duration::from_secs(5 * 60);
-/// A `key/multi` request not on the chain this long after it was sent never will be (requests
-/// time out within a minute or two, and roots are published within seconds of a commit).
-const SETTLE_SECS: i64 = 10 * 60;
 
 /// What the other device is: it decides which kind of phrase we make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,6 +391,27 @@ enum Settled {
     Discarded,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Added,
+    Discard,
+    Keep,
+}
+
+/// A posted device against our Merkle-anchored chain (`chain_len` links): on it if our signing
+/// key is. The other device signed our link for `seqno`: once another link holds that seqno,
+/// ours can never be added. Until then the request may still apply (absence at some time
+/// proves nothing, however long ago it was sent), so the keys are kept.
+fn decide(has_our_key: bool, chain_len: u64, seqno: u64) -> Decision {
+    if has_our_key {
+        Decision::Added
+    } else if chain_len >= seqno {
+        Decision::Discard
+    } else {
+        Decision::Keep
+    }
+}
+
 /// Finish a device staged by an interrupted device login (caller holds the provisioning lock):
 /// log in as it if the other device's link made it to our sigchain; discard it (the vault is
 /// left without an account) if it never was sent or can no longer be added; else keep it
@@ -425,10 +442,10 @@ async fn settle(
     dev: &StoredDevice,
     staged: &Kex2Staged,
 ) -> Result<Settled> {
-    let Some(posted) = staged.posted else {
+    if staged.posted.is_none() {
         unstage(store, one, &dev.id, Account0::empty()).await?;
         return Ok(Settled::Discarded);
-    };
+    }
     let new = provision::NewDevice {
         id: dev.id.clone(),
         name: dev.name.clone(),
@@ -437,22 +454,24 @@ async fn settle(
     let uid = store.read(|d| d.uid.clone());
     let pin = pinned_eldest(store, &uid)?;
     let (api, merkle) = (Api::new()?, store.merkle());
-    // A root at least this new anchors the chain loaded next.
-    let root = merkle.root(&api, FRESHNESS).await?;
     let user = user::load_user(&api, &merkle, UserRef::Uid(&uid), pin.as_ref()).await?;
-    if user.keys.contains_key(&new.keys.sig.kid()) {
-        let li = finish_provisioning(&user, &new, merkle, PROVISION_POLLS).await?;
-        return Ok(Settled::Added(Box::new(li)));
-    }
-    // The other device signed our link for one seqno: once another link holds it, ours can
-    // never be added. Nor can a request that a root long after it does not show.
-    let taken = user.link_ids.len() as u64 >= staged.seqno;
-    if taken || root.ctime >= posted + SETTLE_SECS {
-        unstage(store, one, &dev.id, Account0::empty()).await?;
-        return Ok(Settled::Discarded);
+    match decide(
+        user.keys.contains_key(&new.keys.sig.kid()),
+        user.link_ids.len() as u64,
+        staged.seqno,
+    ) {
+        Decision::Added => {
+            let li = finish_provisioning(&user, &new, merkle, PROVISION_POLLS).await?;
+            return Ok(Settled::Added(Box::new(li)));
+        }
+        Decision::Discard => {
+            unstage(store, one, &dev.id, Account0::empty()).await?;
+            return Ok(Settled::Discarded);
+        }
+        Decision::Keep => {}
     }
     Err(client_err(
-        "the device login may not have completed; it is checked again on the next start",
+        "Keybase does not show this computer on your account yet. Your other device may still add it; the keys are kept until the account shows it, or shows it can no longer be added.",
     ))
 }
 
@@ -493,6 +512,16 @@ mod tests {
             rx: Mutex::new(Some(rx)),
             cancel: watch::channel(false).0,
         }))
+    }
+
+    #[test]
+    fn a_sent_device_is_dropped_only_when_its_seqno_is_taken() {
+        assert_eq!(decide(true, 10, 9), Decision::Added);
+        // Not on the chain, and the chain has not reached our seqno: kept, however old.
+        assert_eq!(decide(false, 8, 9), Decision::Keep);
+        // Another link holds our seqno (or a later one exists): it can never apply.
+        assert_eq!(decide(false, 9, 9), Decision::Discard);
+        assert_eq!(decide(false, 12, 9), Decision::Discard);
     }
 
     #[tokio::test]

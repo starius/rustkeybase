@@ -455,6 +455,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Start logging in with another device of the account (a computer, or a phone if
     /// `phone`): this computer becomes a new device named `device_name`.
     fn device_login(&self, username: String, device_name: String, phone: bool) -> BoxFuture<DeviceLogin>;
+    /// After unlocking: the account once usable. An interrupted provisioning is settled first;
+    /// `Ok(None)` if it never added this computer (log in again). An error keeps it pending.
+    fn finish_login(&self) -> BoxFuture<Option<Account>>;
     /// The device this app acts as.
     fn device(&self) -> BoxFuture<DeviceInfo>;
     /// Paper-key-only login: provision this computer as a new device named `name`.

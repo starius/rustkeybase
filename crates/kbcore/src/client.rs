@@ -2775,6 +2775,32 @@ impl Client {
         self.install(&store, epoch, &one, o, |_, _| Ok(())).await
     }
 
+    /// The vault's account once usable: a device whose provisioning was interrupted (pending)
+    /// is settled first. `Ok(None)`: no account (any more: an interrupted device login that
+    /// never added this computer was discarded). An error keeps a pending device for a retry.
+    pub async fn finish_pending(&self) -> Result<Option<Account>> {
+        let (store, _, _) = self.current().await?;
+        let (username, pending) = store.read(|d| {
+            (d.username.clone(), d.device.as_ref().is_some_and(|x| x.pending))
+        });
+        if username.is_empty() {
+            return Ok(None);
+        }
+        if !pending {
+            return Ok(Some(Account { username }));
+        }
+        match self.online().await {
+            Ok(o) => Ok(Some(Account {
+                username: o.me().user.username.clone(),
+            })),
+            Err(_) if store.read(|d| d.username.is_empty()) => Ok(None),
+            Err(e) => {
+                crate::log::failed(module_path!(), "finishing an interrupted login", &e);
+                Err(e)
+            }
+        }
+    }
+
     /// The device this vault acts as.
     pub async fn device(&self) -> Result<DeviceInfo> {
         let (store, _, _) = self.current().await?;

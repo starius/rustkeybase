@@ -167,9 +167,12 @@ and `X-CSRF-Token`. Go does *not* call `MerkleCheckPostedUserSig` here.
   alone (on failure, cancel, or the next start), reusing the staged keys:
   - never posted: discarded (the vault is left without an account);
   - our signing key on our Merkle-anchored chain: finished as usual;
-  - another link holds our seqno (our link can never be added), or a Merkle root at least 10
-    minutes newer than the post does not show our keys: discarded;
-  - otherwise kept pending and checked again on the next start.
+  - another link holds our seqno on our Merkle-anchored chain (our link can never be added):
+    discarded;
+  - otherwise kept pending, however long ago it was sent: absence from the chain at some time
+    does not prove the request cannot still apply, and deleting the keys could orphan a device
+    added later. The app shows "Finishing login…" with the reason and a Retry button; it is
+    also checked again on every start.
 - After posting we poll our **Merkle-anchored** sigchain until it contains our sibkey link (by
   link id) at the expected seqno and shows the new device's signing and encryption keys as active
   (`MerkleCheckPostedUserSig`, which Go skips here), then log in as the new device as usual.
