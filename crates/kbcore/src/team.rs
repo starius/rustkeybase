@@ -551,7 +551,10 @@ impl Team {
         }
         // Implicit admins of a subteam get its seeds (to manage it) but no reader key masks
         // (`checkReaderKeyMaskCoverage`): they cannot read its chats.
-        if !chat_keys.contains_key(&latest) && self.members.contains_key(&format!("{}%{}", me.uid, me.subchain_start)) {
+        let my_uv = format!("{}%{}", me.uid, me.subchain_start);
+        let implicit_admin_only = !self.members.contains_key(&my_uv)
+            && self.implicit_admins().iter().any(|(uv, _, _)| *uv == my_uv);
+        if !chat_keys.contains_key(&latest) && !implicit_admin_only {
             return Err(team_err(format!(
                 "no chat reader key mask for generation {latest}"
             )));
@@ -1004,7 +1007,9 @@ pub async fn subteam_id_of(api: &Api, name: &str) -> Result<String> {
 }
 
 /// Look up and load a private implicit team by display name (`alice,bob`) and check that the
-/// verified chain's members produce exactly that name (teams.md §4.2).
+/// verified chain's members produce exactly that name (teams.md §4.2). A name with a conflict
+/// suffix (`alice,bob (conflicted copy 2017-03-04 #1)`) selects that conflicted copy among the
+/// ones the server lists for the name (`attemptLoadImpteamAndConflict`).
 pub async fn load_implicit(
     api: &Api,
     merkle: &Merkle,
@@ -1012,7 +1017,8 @@ pub async fn load_implicit(
     me: Option<(&User, &PukRing)>,
     users: &impl UserSource,
 ) -> Result<Team> {
-    let want = normalize_display_name(display_name)?;
+    let (base, conflict) = split_conflict(display_name)?;
+    let want = normalize_display_name(&base)?;
     let r = api
         .get_json(
             "team/implicit",
@@ -1021,7 +1027,20 @@ pub async fn load_implicit(
             &[SC_OK],
         )
         .await?;
-    let id = jstr(&r, "team_id")?.to_string();
+    let id = match &conflict {
+        None => jstr(&r, "team_id")?.to_string(),
+        Some(c) => r["conflicts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|x| {
+                x["conflict_date"].as_str() == Some(c.date.as_str())
+                    && ju64(&x["generation"]) == Some(c.generation)
+            })
+            .and_then(|x| x["team_id"].as_str())
+            .ok_or_else(|| team_err(format!("no conflicted copy {display_name:?}")))?
+            .to_lowercase(),
+    };
     let team = load(api, merkle, &id, me, users).await?;
     if !team.implicit || team.public {
         return Err(team_err(format!("{id} is not a private implicit team")));
@@ -1033,6 +1052,108 @@ pub async fn load_implicit(
         )));
     }
     Ok(team)
+}
+
+/// A conflicted implicit team (`ImplicitTeamConflictInfo`): two implicit teams came to have
+/// the same members (e.g. a social assertion resolved to a user already in the other); the
+/// later is shown as a "conflicted copy". Server data: the members are verified, the suffix
+/// only tells the copies apart.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConflictInfo {
+    pub generation: u64,
+    /// `YYYY-MM-DD` (UTC).
+    pub date: String,
+}
+
+impl ConflictInfo {
+    /// `(conflicted copy 2017-03-04 #1)` (`FormatImplicitTeamDisplayNameSuffix`).
+    pub fn suffix(&self) -> String {
+        format!("(conflicted copy {} #{})", self.date, self.generation)
+    }
+}
+
+/// Split a display name into its members part and conflict suffix
+/// (`ParseImplicitTeamDisplayName`: `^\(conflicted copy (\d{4}-\d{2}-\d{2})( #(\d+))?\)$`,
+/// generation 1 by default).
+pub fn split_conflict(name: &str) -> Result<(String, Option<ConflictInfo>)> {
+    let name = name.trim().to_lowercase();
+    let Some((base, suffix)) = name.split_once(' ') else {
+        return Ok((name, None));
+    };
+    let bad = || team_err(format!("bad conflict suffix {suffix:?}"));
+    let inner = suffix
+        .strip_prefix("(conflicted copy ")
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(bad)?;
+    let (date, generation) = match inner.split_once(" #") {
+        Some((d, g)) if !g.is_empty() && g.bytes().all(|c| c.is_ascii_digit()) => {
+            (d, g.parse::<u64>().map_err(|_| bad())?)
+        }
+        Some(_) => return Err(bad()),
+        None => (inner, 1),
+    };
+    let b = date.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !digits(0..4) || !digits(5..7) || !digits(8..10)
+        || generation == 0
+    {
+        return Err(bad());
+    }
+    Ok((
+        base.to_string(),
+        Some(ConflictInfo {
+            generation,
+            date: date.to_string(),
+        }),
+    ))
+}
+
+/// `YYYY-MM-DD` of a Unix time in ms (UTC).
+fn utc_date(ms: i64) -> String {
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Whether an implicit team is a conflicted copy (`GetConflictInfo`: `team/conflict_info`
+/// with its display name). Server data, for display only.
+pub async fn conflict_info(api: &Api, t: &Team) -> Result<Option<ConflictInfo>> {
+    let name = t.implicit_display_name()?;
+    let r = api
+        .get_json(
+            "team/conflict_info",
+            &[
+                ("tid", t.id.as_str()),
+                ("display_name", name.as_str()),
+                ("public", if t.public { "1" } else { "0" }),
+            ],
+            if t.public {
+                Auth::Optional
+            } else {
+                Auth::Required
+            },
+            &[SC_OK],
+        )
+        .await?;
+    Ok(parse_conflict_info(&r["conflict_info"]))
+}
+
+/// `{generation, time}` (`time` in ms); generation 0 means no conflict (`IsConflict`).
+fn parse_conflict_info(c: &Json) -> Option<ConflictInfo> {
+    let generation = ju64(&c["generation"]).filter(|&g| g > 0)?;
+    let time = c["time"].as_i64()?;
+    Some(ConflictInfo {
+        generation,
+        date: utc_date(time),
+    })
 }
 
 /// Uids whose verified sigchains the verification needs: signers of visible and hidden links, and
@@ -2431,6 +2552,38 @@ mod tests {
         assert_eq!(normalize_display_name("b,a#c,a").unwrap(), "a,b#c");
         assert!(normalize_display_name("#a").is_err());
         assert!(normalize_display_name("a,b (conflicted copy 2017-03-04 #1)").is_err());
+    }
+
+    #[test]
+    fn conflict_suffixes() {
+        let c = |date: &str, generation| ConflictInfo {
+            generation,
+            date: date.into(),
+        };
+        assert_eq!(split_conflict("Bob,alice").unwrap(), ("bob,alice".into(), None));
+        assert_eq!(
+            split_conflict("a,b (conflicted copy 2017-03-04 #2)").unwrap(),
+            ("a,b".into(), Some(c("2017-03-04", 2)))
+        );
+        assert_eq!(
+            split_conflict("a,b (Conflicted copy 2017-03-04)").unwrap().1,
+            Some(c("2017-03-04", 1))
+        );
+        for bad in [
+            "a,b (conflicted copy 2017-3-04 #1)",
+            "a,b (conflicted copy 2017-03-04 #0)",
+            "a,b (conflicted copy 2017-03-04 #)",
+            "a,b (copy 2017-03-04 #1)",
+            "a,b x",
+        ] {
+            assert!(split_conflict(bad).is_err(), "{bad}");
+        }
+        assert_eq!(c("2017-03-04", 1).suffix(), "(conflicted copy 2017-03-04 #1)");
+        // 2019-05-07 13:59:10 UTC.
+        let info = serde_json::json!({"generation": 3, "time": 1_557_237_550_000_i64});
+        assert_eq!(parse_conflict_info(&info), Some(c("2019-05-07", 3)));
+        assert_eq!(parse_conflict_info(&serde_json::json!({"generation": 0, "time": 1})), None);
+        assert_eq!(parse_conflict_info(&Json::Null), None);
     }
 
     #[test]

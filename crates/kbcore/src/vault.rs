@@ -125,6 +125,9 @@ pub struct VaultState {
     /// A device revocation of ours recorded before posting and not yet settled by our
     /// Merkle-anchored chain: until it is, no keys are published (see `devices::Settled`).
     pub pending_revoke: Option<PendingRevoke>,
+    /// Implicit team id -> its conflict info (`None`: not a conflicted copy). Only final
+    /// answers are kept: conflicts, and teams without pending invites (Go's conflict cache).
+    pub team_conflicts: BTreeMap<String, Option<crate::team::ConflictInfo>>,
 }
 
 /// A device revocation about to be posted, or posted without a definitive answer.
