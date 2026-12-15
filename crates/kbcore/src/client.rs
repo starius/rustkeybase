@@ -396,7 +396,8 @@ struct Store {
     cancel: watch::Sender<bool>,
     /// The one Merkle client of this state (see [`Store::merkle`]).
     merkle: OnceLock<Arc<Merkle>>,
-    /// Held while staging, posting or resuming a device provisioning: at most one per vault.
+    /// Held while logging in, staging, posting or resuming a device provisioning: at most one
+    /// per vault. Vault writes made under it keep it (see [`Store::update_holding`]).
     provisioning: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -434,6 +435,16 @@ impl Store {
         self: &Arc<Self>,
         f: impl FnOnce(&mut VaultState) -> Result<bool>,
     ) -> Result<()> {
+        self.update_holding((), f).await
+    }
+
+    /// [`Store::update`], keeping `hold` (e.g. the [`Provisioning`] lock) alive until the write
+    /// is done, even if the caller is cancelled.
+    async fn update_holding<H: Send + 'static>(
+        self: &Arc<Self>,
+        hold: H,
+        f: impl FnOnce(&mut VaultState) -> Result<bool>,
+    ) -> Result<()> {
         let w = self.writer.clone().lock_owned().await;
         if self.closed() {
             return Err(locked());
@@ -447,6 +458,7 @@ impl Store {
         let s = self.clone();
         tokio::spawn(async move {
             let _w = w;
+            let _hold = hold;
             let (vault, snapshot) = (s.vault.clone(), next.clone());
             blocking(move || vault.lock().unwrap().save(&snapshot)).await?;
             *s.data.lock().unwrap() = next;
@@ -454,6 +466,14 @@ impl Store {
         })
         .await
         .map_err(client_err)?
+    }
+
+    /// Take the vault's provisioning lock: logins (both modes), provisioning and resuming a
+    /// pending device run under it, from their first read of the vault through installation.
+    async fn provisioning(&self) -> Result<Provisioning> {
+        let lock = self.provisioning.clone();
+        let g = self.guard(async { Ok(lock.lock_owned().await) }).await?;
+        Ok(Arc::new(g))
     }
 
     fn read<T>(&self, f: impl FnOnce(&VaultState) -> T) -> T {
@@ -1427,18 +1447,31 @@ async fn start_paper(
 /// and start a session as it. The device's keys are saved to the vault (pending) before they are
 /// posted, so an interrupted provisioning is finished (or retried) on the next start; once the
 /// device is on our Merkle-anchored sigchain the paper phrase is removed from the vault.
+/// The held provisioning lock of a vault (shared with in-flight vault writes).
+type Provisioning = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
+/// Make sure the vault's pending device is still `id` right before posting it.
+async fn still_pending(store: &Arc<Store>, one: &Provisioning, id: &str) -> Result<()> {
+    store
+        .update_holding(one.clone(), |d| match &d.device {
+            Some(x) if x.id == id && x.pending => Ok(false),
+            _ => Err(client_err("the vault's pending device changed")),
+        })
+        .await
+}
+
 async fn start_provision(
     events: broadcast::Sender<Event>,
     store: Arc<Store>,
+    one: &Provisioning,
     username: &str,
     phrase: &str,
     name: &str,
 ) -> Result<Arc<Online>> {
-    let _one = store.provisioning.clone().lock_owned().await;
     // An interrupted provisioning is finished first, never replaced by another device.
     if let Some(dev) = store.read(|d| d.device.clone()) {
         if dev.pending {
-            return resume_pending(events, store, dev).await;
+            return resume_pending(events, store, one, dev).await;
         }
         return Err(client_err("this vault already has its own device"));
     }
@@ -1454,7 +1487,7 @@ async fn start_provision(
     let (username, uid) = (paper.user.username.clone(), paper.user.uid.clone());
     let mut before = None;
     store
-        .update(|d| {
+        .update_holding(one.clone(), |d| {
             if d.device.is_some() {
                 return Err(client_err(
                     "another provisioning of this vault is in progress",
@@ -1480,13 +1513,16 @@ async fn start_provision(
     )
     .await;
     let sent = match &prepared {
-        Ok(p) => provision::send_device(&paper.api, p).await,
+        Ok(p) => match still_pending(&store, one, &dev.id).await {
+            Ok(()) => provision::send_device(&paper.api, p).await,
+            Err(e) => return Err(e),
+        },
         Err(_) => Ok(()),
     };
     match (prepared, sent) {
         // Nothing was sent.
         (Err(e), _) => {
-            unstage(&store, &dev.id, before).await?;
+            unstage(&store, one, &dev.id, before).await?;
             return Err(e);
         }
         (Ok(_), Ok(())) => {}
@@ -1495,11 +1531,11 @@ async fn start_provision(
         (Ok(_), Err(e)) => {
             match finish_provisioning(&paper.user, &dev, store.merkle(), RECONCILE_POLLS).await {
                 Ok(li) => {
-                    provisioned(&store, &li).await?;
+                    provisioned(&store, one, &li).await?;
                     return open_session(events, store, li).await;
                 }
                 Err(_) if provision::is_rejection(&e) => {
-                    unstage(&store, &dev.id, before).await?;
+                    unstage(&store, one, &dev.id, before).await?;
                     return Err(e);
                 }
                 Err(_) => {
@@ -1511,7 +1547,7 @@ async fn start_provision(
         }
     }
     let li = finish_provisioning(&paper.user, &dev, store.merkle(), PROVISION_POLLS).await?;
-    provisioned(&store, &li).await?;
+    provisioned(&store, one, &li).await?;
     open_session(events, store, li).await
 }
 
@@ -1540,9 +1576,9 @@ impl Account0 {
 /// The server refused our staged device `id` (or it was never sent): put the vault back as it
 /// was before staging (a fresh login leaves no account, so nothing turns into a paper-key
 /// login). Leaves any other device alone.
-async fn unstage(store: &Arc<Store>, id: &str, before: Account0) -> Result<()> {
+async fn unstage(store: &Arc<Store>, one: &Provisioning, id: &str, before: Account0) -> Result<()> {
     store
-        .update(|d| {
+        .update_holding(one.clone(), |d| {
             if d.device.as_ref().is_none_or(|x| x.id != id || !x.pending) {
                 return Ok(false);
             }
@@ -1557,10 +1593,10 @@ async fn unstage(store: &Arc<Store>, id: &str, before: Account0) -> Result<()> {
 }
 
 /// The device is on the chain and works: drop the pending flag and the paper phrase.
-async fn provisioned(store: &Arc<Store>, li: &LoggedIn) -> Result<()> {
+async fn provisioned(store: &Arc<Store>, one: &Provisioning, li: &LoggedIn) -> Result<()> {
     let id = li.device_id.clone();
     store
-        .update(|d| {
+        .update_holding(one.clone(), |d| {
             pin_user(d, &li.user)?;
             let dev = d
                 .device
@@ -1586,9 +1622,9 @@ async fn start_device(
     if !dev.pending {
         return login_stored(events, store, dev).await;
     }
-    let _one = store.provisioning.clone().lock_owned().await;
+    let one = store.provisioning().await?;
     match store.read(|d| d.device.clone()) {
-        Some(d) if d.pending => resume_pending(events, store, d).await,
+        Some(d) if d.pending => resume_pending(events, store, &one, d).await,
         Some(d) => login_stored(events, store, d).await,
         None => Err(client_err("not logged in")),
     }
@@ -1612,6 +1648,7 @@ async fn login_stored(
 async fn resume_pending(
     events: broadcast::Sender<Event>,
     store: Arc<Store>,
+    one: &Provisioning,
     dev: StoredDevice,
 ) -> Result<Arc<Online>> {
     let (uid, username, phrase) = store.read(|d| {
@@ -1637,13 +1674,14 @@ async fn resume_pending(
             if paper.user.keys.contains_key(&new.keys.sig.kid()) {
                 finish_provisioning(&paper.user, &new, store.merkle(), PROVISION_POLLS).await?
             } else {
+                still_pending(&store, one, &new.id).await?;
                 provision_with(&paper, &new).await?
             }
         }
         Err(e) => return Err(e),
     };
     check_account(&store, &li.user)?;
-    provisioned(&store, &li).await?;
+    provisioned(&store, one, &li).await?;
     open_session(events, store, li).await
 }
 
@@ -1810,6 +1848,8 @@ impl Client {
     pub async fn login(&self, username: &str, paper_key: &str, mode: LoginMode) -> Result<Account> {
         let (store, _, epoch) = self.current().await?;
         let ev = self.events.clone();
+        // Both modes run under the provisioning lock until the account is installed.
+        let one = store.provisioning().await?;
         // A vault that already holds a device (an interrupted provisioning, whose keys may
         // already be on the account) is resolved first, whatever the mode.
         let staged = store.read(|d| d.device.is_some());
@@ -1827,7 +1867,7 @@ impl Client {
                     LoginMode::Provision(n) => n.as_str(),
                     LoginMode::PaperOnly => "",
                 };
-                let f = start_provision(ev, store.clone(), username, paper_key, name);
+                let f = start_provision(ev, store.clone(), &one, username, paper_key, name);
                 store
                     .guard(timed_for("provisioning", PROVISION_TIMEOUT, f))
                     .await?
@@ -1835,7 +1875,7 @@ impl Client {
         };
         let phrase = SecretString::new(paper_key.trim().to_string());
         let paper_only = mode == LoginMode::PaperOnly && !staged;
-        self.install(&store, epoch, o, move |d, o| {
+        self.install(&store, epoch, &one, o, move |d, o| {
             if paper_only {
                 if d.device.is_some() {
                     return Err(client_err("a device was provisioned meanwhile"));
@@ -1855,6 +1895,7 @@ impl Client {
     /// an interrupted provisioning.
     pub async fn provision(&self, name: &str) -> Result<Account> {
         let (store, _, epoch) = self.current().await?;
+        let one = store.provisioning().await?;
         let (username, phrase, has_device) = store.read(|d| {
             let phrase = Zeroizing::new(d.paper_phrase.expose().to_string());
             (d.username.clone(), phrase, d.device.is_some())
@@ -1865,11 +1906,18 @@ impl Client {
                 "only a paper-key login can provision this computer",
             ));
         }
-        let f = start_provision(self.events.clone(), store.clone(), &username, &phrase, name);
+        let f = start_provision(
+            self.events.clone(),
+            store.clone(),
+            &one,
+            &username,
+            &phrase,
+            name,
+        );
         let o = store
             .guard(timed_for("provisioning", PROVISION_TIMEOUT, f))
             .await?;
-        self.install(&store, epoch, o, |_, _| Ok(())).await
+        self.install(&store, epoch, &one, o, |_, _| Ok(())).await
     }
 
     /// The device this vault acts as.
@@ -1895,6 +1943,7 @@ impl Client {
         &self,
         store: &Arc<Store>,
         epoch: u64,
+        one: &Provisioning,
         o: Arc<Online>,
         record: impl FnOnce(&mut VaultState, &Online) -> Result<()>,
     ) -> Result<Account> {
@@ -1904,7 +1953,7 @@ impl Client {
                 return Err(client_err("login superseded by a lock or another login"));
             }
             store
-                .update(|d| {
+                .update_holding(one.clone(), |d| {
                     record(d, &o)?;
                     Ok(true)
                 })
@@ -2260,6 +2309,48 @@ mod tests {
         );
         let (_, data) = Vault::open(&path, "password1").unwrap();
         assert_eq!(data.username, "c");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn provisioning_lock_outlives_a_cancelled_write() {
+        let dir = std::env::temp_dir().join(format!("kbcore-prov-{}", std::process::id()));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let vault = Vault::create_with(&path, "password1", &VaultState::default(), fast).unwrap();
+        let store = Store::new(vault, VaultState::default());
+        let one = store.provisioning().await.unwrap();
+        // Hold the writer so the write below is still in flight when its caller is dropped.
+        let w = store.writer.clone().lock_owned().await;
+        let write = store.update_holding(one.clone(), |d| {
+            d.username = "a".into();
+            Ok(true)
+        });
+        drop(one);
+        let started = tokio::time::timeout(Duration::from_millis(50), write).await;
+        assert!(started.is_err(), "the write waits for the writer");
+        // The write was cancelled before it began: the lock is free again.
+        assert!(store.provisioning.try_lock().is_ok());
+        drop(w);
+
+        // Once the write has begun, cancelling its caller keeps the lock until it is saved.
+        let one = store.provisioning().await.unwrap();
+        let s = store.clone();
+        let h = tokio::spawn(async move {
+            s.update_holding(one, |d| {
+                d.username = "b".into();
+                Ok(true)
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        h.abort();
+        let _g = store.provisioning().await.unwrap();
+        assert_eq!(store.read(|d| d.username.clone()), "b");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
