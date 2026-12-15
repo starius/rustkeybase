@@ -102,7 +102,9 @@ impl Online {
             .entry(t.id.clone())
             .or_default()
             .clone();
-        let _held = lock.lock().await;
+        // Owned: the vault write below finishes even if this audit is cancelled, and the
+        // team's next audit waits for it.
+        let held = lock.lock_owned().await;
         let now = crate::provision::unix_now();
         let state = self
             .store
@@ -180,7 +182,7 @@ impl Online {
         if next != state {
             let id = t.id.clone();
             self.store
-                .update(move |d| {
+                .update_holding(held, move |d| {
                     d.team_audits.insert(id, next);
                     Ok(true)
                 })
