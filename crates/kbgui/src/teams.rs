@@ -495,9 +495,7 @@ mod tests {
             name: "t".into(),
             description: String::new(),
             my_role: "owner".into(),
-            members: vec![],
-            failed_change: false,
-            pending_change: false,
+            ..Default::default()
         };
         let _ = a.team_data(TeamData::Info(old, Ok(info.clone())));
         assert!(a.info.as_ref().unwrap().team_info.is_none());

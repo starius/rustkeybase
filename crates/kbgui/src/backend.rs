@@ -251,7 +251,7 @@ pub struct TeamMember {
 }
 
 /// A team's members and description, as its info panel shows them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TeamInfo {
     pub name: String,
     pub description: String,
@@ -263,12 +263,23 @@ pub struct TeamInfo {
     pub failed_change: bool,
     /// A membership change of ours is not confirmed yet; sending to the team is paused.
     pub pending_change: bool,
+    /// Subteams (full names).
+    pub subteams: Vec<String>,
+    /// We admin this subteam as an admin of a parent team.
+    pub implicit_admin: bool,
+    /// A failed team audit, to show on the team.
+    pub warning: Option<String>,
 }
 
 impl TeamInfo {
     /// We may add, remove and change members.
     pub fn can_admin(&self) -> bool {
-        matches!(self.my_role.as_str(), "owner" | "admin")
+        self.implicit_admin || matches!(self.my_role.as_str(), "owner" | "admin")
+    }
+
+    /// Subteams have no owners.
+    pub fn is_subteam(&self) -> bool {
+        self.name.contains('.')
     }
 }
 
@@ -381,6 +392,8 @@ pub enum Event {
     Connection(Connection),
     /// Events were lost (the receiver lagged): refetch the inbox and threads.
     Resync,
+    /// A team audit failed: a warning to show.
+    TeamWarning(String),
 }
 
 pub trait Backend: Send + Sync + 'static {

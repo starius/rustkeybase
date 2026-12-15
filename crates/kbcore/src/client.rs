@@ -364,6 +364,8 @@ pub enum Event {
         username: String,
         typing: bool,
     },
+    /// A team audit failed (S4): the message to show (team name, message).
+    TeamWarning { team: String, message: String },
 }
 
 fn client_err(m: impl std::fmt::Display) -> Error {
@@ -757,7 +759,9 @@ fn send_barrier(d: &VaultState, t: &Team) -> Result<()> {
 
 use crate::user::LinkId;
 
+mod audits;
 mod ephemeral;
+pub use audits::TeamAudits;
 pub use ephemeral::PAPER_ONLY as EXPLODING_PAPER_ONLY;
 
 /// Our own verified user and per-user key secrets (refreshed when a team needs newer ones).
@@ -788,6 +792,8 @@ struct Online {
     subteam_ids: Mutex<HashMap<String, String>>,
     /// Conflict answers that may still change (teams with pending invites), for the session.
     conflicts: Mutex<HashMap<String, Option<crate::team::ConflictInfo>>>,
+    /// Background team audits.
+    auditor: audits::Auditor,
     /// Team ids of KBFS TLFs (`team/id`; server data, checked against the loaded team's chain).
     tlf_teams: Mutex<HashMap<Vec<u8>, String>>,
     /// Per conversation: hashes claimed by the messages verified so far (prev/replay checks
@@ -925,7 +931,9 @@ impl Online {
                 self.store
                     .update(|d| Ok(reconcile_pending(d, &t) | pin_team(d, &t)?))
                     .await?;
-                Ok(Arc::new(t))
+                let t = Arc::new(t);
+                self.queue_audit(&t);
+                Ok(t)
             })
             .await
     }
@@ -2327,6 +2335,7 @@ async fn open_session(
         tlf_teams: Default::default(),
         subteam_ids: Default::default(),
         conflicts: Default::default(),
+        auditor: Default::default(),
         team_locks: Default::default(),
         bot_commands: Default::default(),
         teambot_keys: Default::default(),
@@ -2341,6 +2350,7 @@ async fn open_session(
     });
     spawn_dispatcher(&o, rx);
     ephemeral::spawn_ephemeral(&o);
+    audits::spawn_auditor(&o);
     Ok(o)
 }
 

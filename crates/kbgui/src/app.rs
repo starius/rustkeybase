@@ -1726,6 +1726,7 @@ impl App {
             Event::ConvUpdated(s) => self.apply_summary(s),
             // Events were lost: refetch.
             Event::Resync => return self.resync(),
+            Event::TeamWarning(w) => self.banner = Some(w),
         }
         self.mark_read()
     }

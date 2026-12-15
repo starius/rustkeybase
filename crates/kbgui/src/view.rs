@@ -1620,6 +1620,14 @@ impl App {
         let admin = ti.can_admin();
         let idle = !info.busy;
         let mut col = Column::new().spacing(10);
+        if let Some(w) = &ti.warning {
+            col = col.push(
+                container(t(w.clone(), 13.0, style::SEMIBOLD, Color::WHITE))
+                    .padding(10)
+                    .width(Fill)
+                    .style(style::rounded(p.red_dark, 6.0, None)),
+            );
+        }
         if ti.pending_change {
             col = col.push(
                 container(
@@ -1691,10 +1699,19 @@ impl App {
                 col = col.push(r);
             }
         }
-        col = col.push(small(format!("{} members · you are {}", ti.members.len(), ti.my_role)));
-        // Only owners make or change owners (as the team player enforces).
+        let you = if ti.implicit_admin && !matches!(ti.my_role.as_str(), "owner" | "admin") {
+            "an admin of a parent team".to_string()
+        } else {
+            ti.my_role.clone()
+        };
+        col = col.push(small(format!("{} members · you are {you}", ti.members.len())));
+        // Only owners make or change owners (as the team player enforces); subteams have none.
         let owner = ti.my_role == "owner";
-        let roles: Vec<String> = ROLES.iter().filter(|r| owner || **r != "owner").map(|r| r.to_string()).collect();
+        let roles: Vec<String> = ROLES
+            .iter()
+            .filter(|r| (owner && !ti.is_subteam()) || **r != "owner")
+            .map(|r| r.to_string())
+            .collect();
         if admin {
             col = col.push(
                 row![
@@ -1743,6 +1760,13 @@ impl App {
                     format!("Remove {} from {}? The team key is rotated so they can't read new messages.", m.username, ti.name),
                     "Remove",
                 ));
+            }
+        }
+        if !ti.subteams.is_empty() {
+            col = col.push(hline(p.black_10));
+            col = col.push(small("Subteams".into()));
+            for s in &ti.subteams {
+                col = col.push(t(s.clone(), 14.0, style::SEMIBOLD, p.black));
             }
         }
         col.into()

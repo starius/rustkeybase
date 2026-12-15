@@ -128,6 +128,8 @@ pub struct VaultState {
     /// Implicit team id -> its conflict info (`None`: not a conflicted copy). Only final
     /// answers are kept: conflicts, and teams without pending invites (Go's conflict cache).
     pub team_conflicts: BTreeMap<String, Option<crate::team::ConflictInfo>>,
+    /// Team id -> Merkle and box audit state (S4).
+    pub team_audits: BTreeMap<String, crate::client::TeamAudits>,
 }
 
 /// A device revocation about to be posted, or posted without a definitive answer.

@@ -144,6 +144,8 @@ pub struct Team {
     /// are implicit admins of its descendants, whose keys we do not box, so admin/owner grants
     /// are refused.
     pub has_subteams: bool,
+    /// Anyone may join (`team.settings` open): no box audit.
+    pub open: bool,
     /// A subteam's parent (from `team.subteam_head`, checked against the parent's chain).
     pub parent_id: Option<String>,
     /// A subteam's verified ancestors, parent first (loaded as subteam readers when we are not
@@ -169,6 +171,9 @@ pub struct Team {
     /// Ordering proofs the load must still check against the Merkle tree: links signed by
     /// implicit admins who were demoted in the ancestor afterwards.
     pub(crate) proofs: Vec<HappensBefore>,
+    /// The Merkle root seqno the load checked the chain tail against (0: not anchored, e.g.
+    /// built offline). Audits probe up to it.
+    pub merkle_seqno: u64,
     /// Verified usernames of the users loaded for this team (signers, implicit-team members).
     pub usernames: BTreeMap<String, String>,
     /// Hidden chain links pinned by ratchets in visible links: seqno -> link id.
@@ -871,6 +876,7 @@ where
         loaded.extend(got.into_iter().map(|u| (u.uid.clone(), u)));
         let mut team = verify_team_in(&raw, id, public, &loaded, &ancestors)?;
         check_merkle_leaf(&team, &leaf, api.session().is_some() && !reader)?;
+        team.merkle_seqno = leaf.root_seqno;
         // Links by implicit admins who were later demoted in the ancestor must predate the
         // demotion (Go's happens-before proofs).
         for p in std::mem::take(&mut team.proofs) {
@@ -1730,6 +1736,13 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
     }
     if present("bot_settings") {
         apply_bot_settings(t, &team["bot_settings"])?;
+    }
+    if let Some(open) = team["settings"]["open"].as_object() {
+        // `parseTeamSettings`: only the open flag matters here (box audits skip open teams).
+        if t.implicit {
+            return Err(team_err("an implicit team cannot be open"));
+        }
+        t.open = open.get("enabled").and_then(Json::as_bool).unwrap_or(false);
     }
     if present("kbfs") {
         apply_kbfs(t, &team["kbfs"])?;

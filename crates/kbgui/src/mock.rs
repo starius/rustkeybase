@@ -250,7 +250,7 @@ impl Backend for MockBackend {
                 t.members.iter().map(|(u, r)| TeamMember { username: u.clone(), role: r.clone() }).collect();
             let rank = |r: &str| ROLES.iter().position(|x| *x == r).unwrap_or(9);
             members.sort_by(|a, b| rank(&a.role).cmp(&rank(&b.role)).then(a.username.cmp(&b.username)));
-            Ok(TeamInfo { name: team, description: t.description.clone(), my_role, members, failed_change: false, pending_change: false })
+            Ok(TeamInfo { name: team, description: t.description.clone(), my_role, members, ..Default::default() })
         })
     }
 

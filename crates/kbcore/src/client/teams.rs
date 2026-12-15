@@ -34,6 +34,8 @@ pub struct TeamInfo {
     pub subteams: Vec<String>,
     /// An admin of an ancestor of this subteam: we may manage it, without being a member.
     pub implicit_admin: bool,
+    /// A failed team audit (S4), in the official client's words.
+    pub audit_warning: Option<String>,
     /// A membership change of ours did not apply (another change landed first); sending to
     /// the team is paused until it is redone or dismissed.
     pub failed_change: bool,
@@ -306,6 +308,7 @@ impl Online {
             my_role: role_str(t.role(&my_uv)),
             subteams: t.subteams().into_iter().map(|(_, n)| n).collect(),
             implicit_admin: t.implicit_admins().iter().any(|(uv, _, _)| *uv == my_uv),
+            audit_warning: self.audit_warning(&t.id),
             failed_change: self
                 .store
                 .read(|d| d.pending_links.get(&t.id).is_some_and(|p| p.failed)),
@@ -866,6 +869,16 @@ impl Client {
     pub async fn team_info(&self, name: &str) -> Result<TeamInfo> {
         self.team_op("team", async |o| o.team_info(name).await)
             .await
+    }
+
+    /// Run the team's audits now (as the background auditor would, if due; with `force`, a
+    /// Merkle audit and a box audit regardless of their schedule) and return their state.
+    pub async fn audit_team(&self, name: &str, force: bool) -> Result<super::TeamAudits> {
+        self.team_op("audit", async |o| {
+            let t = o.named_team(name, true).await?;
+            o.audit_now(&t, force).await
+        })
+        .await
     }
 
     /// Create team `name` with us as its owner, and its #general channel (returned).

@@ -42,6 +42,7 @@
 //!
 //! Teams and channels (KB_VAULT only: they run through the app's client, as the GUI does):
 //!   kbcli team-info <team>                 members, roles and description
+//!   kbcli team-audit <team> [force]        run the team's Merkle and box audits now (S4)
 //!   kbcli team-create <team>               create a team (and its #general channel)
 //!   kbcli team-add <team> <user> <role>    add a member (owner, admin, writer, reader)
 //!   kbcli team-rm <team> <user>            remove a member (rotates the team key)
@@ -589,8 +590,35 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
             if t.implicit_admin {
                 println!("you are an implicit admin (an admin of a parent team)");
             }
+            if let Some(w) = &t.audit_warning {
+                println!("WARNING: {w}");
+            }
             for sub in &t.subteams {
                 println!("subteam: {sub}");
+            }
+        }
+        "team-audit" => {
+            let u = "team-audit <team> [force]";
+            let force = args.get(2).is_some_and(|a| a == "force");
+            let a = c.audit_team(&arg(1, u)?, force).await.map_err(e)?;
+            if let Some(h) = &a.merkle {
+                for x in &h.audits {
+                    println!(
+                        "merkle audit at root {}: chain to {} (hidden {}), max probe {}",
+                        x.max_merkle_seqno, x.max_chain_seqno, x.max_hidden_seqno, x.max_merkle_probe
+                    );
+                }
+                println!("{} post-probes recorded", h.post_probes.len());
+            }
+            if let Some(f) = &a.merkle_failure {
+                println!("MERKLE AUDIT FAILED: {f}");
+            }
+            println!(
+                "box audit: {} failed attempts, last {:?}",
+                a.boxes.failed_attempts, a.boxes.last_error
+            );
+            if let Some(w) = a.warning() {
+                println!("WARNING: {w}");
             }
         }
         "team-create" => {
@@ -903,7 +931,7 @@ async fn identify_cli(
 async fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some(
-            cmd @ ("team-info" | "team-create" | "team-add" | "team-rm" | "team-role"
+            cmd @ ("team-info" | "team-audit" | "team-create" | "team-add" | "team-rm" | "team-role"
             | "team-leave" | "team-desc" | "team-dismiss" | "team-retry" | "channels" | "channel-create" | "channel-join"
             | "channel-leave" | "headline" | "mute" | "hide" | "convs" | "search"
             | "bot-commands" | "say"),

@@ -383,6 +383,8 @@ pub struct TeamLeaf {
 pub struct GenericLeaf {
     pub public: Option<Triple>,
     pub private: Option<Triple>,
+    /// A user's eldest KID then (v2 user leaves; `None` for teams, v1 leaves, reset users).
+    pub eldest: Option<Kid>,
 }
 
 /// Which historical root to look up a leaf at.
@@ -404,7 +406,7 @@ fn parse_generic_leaf(leaf: &Json) -> Result<GenericLeaf> {
     if a[1].is_string() {
         return Ok(GenericLeaf {
             public: parse_triple(leaf)?,
-            private: None,
+            ..Default::default()
         });
     }
     if a[0].as_i64() != Some(2) {
@@ -413,6 +415,11 @@ fn parse_generic_leaf(leaf: &Json) -> Result<GenericLeaf> {
     Ok(GenericLeaf {
         public: parse_triple(&a[1])?,
         private: a.get(2).map(parse_triple).transpose()?.flatten(),
+        // Only users carry it; the caller knows which kind of leaf it asked for.
+        eldest: a
+            .get(3)
+            .and_then(Json::as_str)
+            .and_then(|k| Kid::from_hex(k).ok()),
     })
 }
 

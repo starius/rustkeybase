@@ -387,6 +387,9 @@ impl Backend for RealBackend {
                 my_role: t.my_role,
                 failed_change: t.failed_change,
                 pending_change: t.pending_change,
+                subteams: t.subteams,
+                implicit_admin: t.implicit_admin,
+                warning: t.audit_warning,
                 members: t.members.into_iter().map(|m| TeamMember { username: m.username, role: m.role }).collect(),
             })
         })
@@ -509,6 +512,7 @@ impl Backend for RealBackend {
                 Ok(kc::Event::Typing { conv, username, typing }) => Event::Typing(ConvId(conv), username, typing),
                 Ok(kc::Event::ConvUpdated(s)) => Event::ConvUpdated(summary(s)),
                 Ok(kc::Event::Connection(s)) => Event::Connection(conn(s)),
+                Ok(kc::Event::TeamWarning { team, message }) => Event::TeamWarning(format!("{team}: {message}")),
                 Err(RecvError::Lagged(_)) => Event::Resync,
                 Err(RecvError::Closed) => return None,
             };
