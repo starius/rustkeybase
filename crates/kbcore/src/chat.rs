@@ -17,6 +17,8 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 pub const TOPIC_CHAT: i64 = 1;
+/// `TopicType_DEV`: bot command advertisements live in such conversations.
+pub const TOPIC_DEV: i64 = 2;
 pub const MEMBERS_TEAM: i64 = 1;
 pub const MEMBERS_IMPTEAM: i64 = 2;
 pub const VISIBILITY_PUBLIC: i64 = 1;
@@ -25,6 +27,8 @@ const HEADER_KEY_REASON: &str = "Keybase-Chat-Message-1";
 const SIGNENCRYPT_PREFIX: &[u8] = b"Keybase-Chat-2";
 pub(crate) const CHUNK: usize = 1 << 20;
 pub(crate) const PACKET: usize = CHUNK + 16 + 64;
+/// `keybase1.TeamApplication_CHAT`.
+pub(crate) const TEAM_APP_CHAT: u8 = 2;
 const INBOX_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub const MT_TEXT: i64 = 1;
@@ -226,7 +230,23 @@ pub async fn get_inbox(rpc: &Rpc, conv_ids: &[Vec<u8>]) -> Result<Vec<Conversati
             Value::Array(conv_ids.iter().map(|c| msgpack::bin(c.clone())).collect()),
         )
     });
-    query_inbox(rpc, ids.into_iter().collect()).await
+    query_inbox(rpc, TOPIC_CHAT, ids.into_iter().collect()).await
+}
+
+/// Conversations `conv_ids` of topic type `topic` (e.g. [`TOPIC_DEV`]), any membership status.
+pub async fn get_inbox_topic(
+    rpc: &Rpc,
+    conv_ids: &[Vec<u8>],
+    topic: i64,
+) -> Result<Vec<Conversation>> {
+    let ids = Value::Array(conv_ids.iter().map(|c| msgpack::bin(c.clone())).collect());
+    let statuses = Value::Array((0..=5).map(Value::from).collect());
+    query_inbox(
+        rpc,
+        topic,
+        vec![("convIDs", ids), ("memberStatus", statuses)],
+    )
+    .await
 }
 
 /// The private implicit-team chat conversations of TLF (team) `tlfid` (Go's `findExisting` for a
@@ -234,6 +254,7 @@ pub async fn get_inbox(rpc: &Rpc, conv_ids: &[Vec<u8>]) -> Result<Vec<Conversati
 pub async fn find_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<Conversation>> {
     let convs = query_inbox(
         rpc,
+        TOPIC_CHAT,
         vec![
             ("tlfID", msgpack::bin(tlfid.to_vec())),
             ("tlfVisibility", Value::from(VISIBILITY_PRIVATE)),
@@ -257,7 +278,11 @@ pub async fn find_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<Conversat
 }
 
 /// `getInboxRemote` (paged) for chat conversations with extra query fields.
-async fn query_inbox(rpc: &Rpc, extra: Vec<(&str, Value)>) -> Result<Vec<Conversation>> {
+async fn query_inbox(
+    rpc: &Rpc,
+    topic: i64,
+    extra: Vec<(&str, Value)>,
+) -> Result<Vec<Conversation>> {
     let mut out = Vec::new();
     let mut next: Option<Vec<u8>> = None;
     loop {
@@ -271,7 +296,7 @@ async fn query_inbox(rpc: &Rpc, extra: Vec<(&str, Value)>) -> Result<Vec<Convers
                 "query",
                 msgpack::map(
                     [
-                        ("topicType", Value::from(TOPIC_CHAT)),
+                        ("topicType", Value::from(topic)),
                         ("computeActiveList", true.into()),
                         ("summarizeMaxMsgs", true.into()),
                     ]
@@ -330,6 +355,32 @@ pub async fn get_thread(
         .map(|p| bytes(p, "next"))
         .filter(|n| !n.is_empty());
     Ok((list(thread, "messages").to_vec(), more))
+}
+
+/// The newest `num` messages of the given types (`GetThreadQuery.messageTypes`), newest first.
+pub async fn get_thread_typed(
+    rpc: &Rpc,
+    conv_id: &[u8],
+    num: u32,
+    types: &[i64],
+) -> Result<Vec<Value>> {
+    let arg = msgpack::map([
+        ("conversationID", msgpack::bin(conv_id.to_vec())),
+        ("reason", Value::from(0)),
+        (
+            "query",
+            msgpack::map([(
+                "messageTypes",
+                Value::Array(types.iter().map(|&t| Value::from(t)).collect()),
+            )]),
+        ),
+        ("pagination", msgpack::map([("num", Value::from(num))])),
+    ]);
+    let res = rpc
+        .call("chat.1.remote.getThreadRemote", arg, CALL_TIMEOUT)
+        .await?;
+    let thread = field(&res, "thread").ok_or_else(|| chat_err("no thread in reply"))?;
+    Ok(list(thread, "messages").to_vec())
 }
 
 /// Up to `num` messages older than `before` (`ThreadPager`: the cursor is the msgpack-encoded id of
@@ -448,11 +499,14 @@ pub async fn get_messages(rpc: &Rpc, conv_id: &[u8], ids: &[u64]) -> Result<Vec<
 }
 
 /// Uids of the (claimed) senders of boxed messages: the users to load before unboxing.
+/// The uids to load for unboxing and showing `boxed`: senders, and the restricted bots messages
+/// were keyed for (shown as "encrypted for @bot").
 pub fn sender_uids(boxed: &[Value]) -> BTreeSet<String> {
     boxed
         .iter()
         .filter_map(|m| field(m, "clientHeader"))
-        .map(|h| hex::encode(bytes(h, "sender")))
+        .flat_map(|h| [bytes(h, "sender"), bytes(h, "b")])
+        .map(hex::encode)
         .filter(|u| u.len() == 32)
         .collect()
 }
@@ -610,6 +664,8 @@ pub struct Message {
     pub prev: Vec<(u64, [u8; 32])>,
     /// Client-chosen outbox id (signed), used to recognise our own retried sends.
     pub outbox_id: Vec<u8>,
+    /// Hex uid of the restricted bot this message was also encrypted for (signed `botUID`).
+    pub bot_uid: Option<String>,
 }
 
 /// A thread entry: a verified message or the reason it could not be unboxed.
@@ -801,8 +857,16 @@ fn unbox_inner(
         return Err(chat_err("exploding message in a V2 box"));
     }
     let macs = pairwise_macs(ch)?;
-    if field(ch, "b").is_some() {
-        return Err(chat_err("bot messages are not supported"));
+    // Keyed for a restricted bot (`botUID`): encrypted with the teambot key of that bot, which
+    // every member derives from the team's chat key. Go signs it in the header of every version
+    // (`boxV2orV3orV4`) but compares it only from V3; we compare it always (below).
+    let bot_uid = bytes(ch, "b");
+    if !bot_uid.is_empty() && bot_uid.len() != 16 {
+        return Err(chat_err("malformed bot uid"));
+    }
+    // Exploding messages for a restricted bot use teambot EKs, which we do not derive.
+    if !bot_uid.is_empty() && explode.is_some() {
+        return Err(chat_err("exploding messages for bots are not supported"));
     }
     let hc = field(boxed, "headerCiphertext").ok_or_else(|| chat_err("no header ciphertext"))?;
     let header_hash = sealed_hash(hc, 16)?;
@@ -825,7 +889,12 @@ fn unbox_inner(
             if field(ch, "kbfsCryptKeysUsed").and_then(Value::as_bool) == Some(true) {
                 return Err(chat_err("legacy KBFS-keyed message"));
             }
-            Zeroizing::new(*t.chat_key(generation)?)
+            let app = t.chat_key(generation)?;
+            if bot_uid.is_empty() {
+                Zeroizing::new(*app)
+            } else {
+                crate::crypto::teambot_key(app, &bot_uid, TEAM_APP_CHAT)
+            }
         }
     };
     if matches!(keys, Keys::Public) && generation != 1 {
@@ -913,9 +982,10 @@ fn unbox_inner(
         "merkleRoot",
         "outboxID",
         "outboxInfo",
+        "b",
     ]
     .into_iter()
-    .chain((version > 2).then_some(["em", "b"]).into_iter().flatten())
+    .chain((version > 2).then_some("em"))
     {
         if norm(field(ch, k)) != norm(field(hv, k)) {
             return Err(chat_err(format!(
@@ -955,6 +1025,7 @@ fn unbox_inner(
             header_hash,
             body_hash,
             outbox_id: bytes(hv, "outboxID"),
+            bot_uid: (!bot_uid.is_empty()).then(|| hex::encode(&bot_uid)),
             prev: list(hv, "prev")
                 .iter()
                 .map(|p| {
@@ -1536,6 +1607,8 @@ pub struct Outgoing<'a> {
     /// the parent of a reply) and the ids a delete removes.
     pub supersedes: u64,
     pub deletes: &'a [u64],
+    /// The restricted bot the message is keyed for (`key` is then its teambot key).
+    pub bot_uid: Option<&'a [u8]>,
 }
 
 /// A message to send: type, body and the unsigned supersede hints (see [`Outgoing`]).
@@ -1550,6 +1623,8 @@ pub struct Draft {
     pub mentions: Vec<(String, Vec<u8>)>,
     /// `postRemote`'s `channelMention`: `CHANNEL_MENTION_*`.
     pub channel: i64,
+    /// Key the message for this restricted bot (16-byte uid; Go's `applyTeamBotSettings`).
+    pub bot_uid: Option<Vec<u8>>,
 }
 
 pub const CHANNEL_MENTION_NONE: i64 = 0;
@@ -1650,6 +1725,7 @@ impl Draft {
             deletes: vec![],
             mentions,
             channel: CHANNEL_MENTION_NONE,
+            bot_uid: None,
         })
     }
 
@@ -1665,6 +1741,7 @@ impl Draft {
             deletes: vec![],
             mentions: vec![],
             channel: CHANNEL_MENTION_NONE,
+            bot_uid: None,
         }
     }
 
@@ -1681,6 +1758,7 @@ impl Draft {
             deletes: ids,
             mentions: vec![],
             channel: CHANNEL_MENTION_NONE,
+            bot_uid: None,
         }
     }
 
@@ -1701,6 +1779,7 @@ impl Draft {
             deletes: vec![],
             mentions: vec![],
             channel: CHANNEL_MENTION_NONE,
+            bot_uid: None,
         })
     }
 
@@ -1713,6 +1792,7 @@ impl Draft {
             deletes: vec![],
             mentions: vec![],
             channel: CHANNEL_MENTION_NONE,
+            bot_uid: None,
         }
     }
 
@@ -1887,6 +1967,9 @@ pub fn box_message_with(o: &Outgoing, typ: i64, body: Value, ek: Option<&BoxEk>)
             ]),
         ));
     }
+    if let Some(b) = o.bot_uid {
+        common.push(("b", msgpack::bin(b.to_vec())));
+    }
     let mut hv = common.clone();
     hv.push(("bodyHash", msgpack::bin(body_hash.to_vec())));
     let hp = msgpack::encode(&msgpack::map([
@@ -2040,6 +2123,7 @@ pub async fn new_conversation(
             max_msgid: 0,
             supersedes: 0,
             deletes: &[],
+            bot_uid: None,
         };
         let boxed = box_message(
             &o,
@@ -2190,6 +2274,9 @@ pub async fn send_with(
     draft: Draft,
     ek: Option<&EkSend<'_>>,
 ) -> Result<Item> {
+    if ek.is_some() && draft.bot_uid.is_some() {
+        return Err(chat_err("exploding messages for bots are not supported"));
+    }
     let ek_keys = match ek {
         None => EkKeys::none(),
         Some(e) => {
@@ -2214,7 +2301,12 @@ pub async fn send_with(
             } else {
                 t.name.clone()
             };
-            (Keys::Team(t), Zeroizing::new(*t.chat_key(g)?), g, name)
+            let app = t.chat_key(g)?;
+            let key = match &draft.bot_uid {
+                Some(b) => crate::crypto::teambot_key(app, b, TEAM_APP_CHAT),
+                None => Zeroizing::new(*app),
+            };
+            (Keys::Team(t), key, g, name)
         }
         None if cx.conv.public() => {
             return Err(chat_err("sending to public conversations is not supported"));
@@ -2256,6 +2348,7 @@ pub async fn send_with(
         max_msgid,
         supersedes: draft.supersedes,
         deletes: &draft.deletes,
+        bot_uid: draft.bot_uid.as_deref(),
     };
     let mut at: Vec<Vec<u8>> = Vec::new();
     for (_, uid) in &draft.mentions {
@@ -2450,6 +2543,10 @@ pub struct Shown {
     pub attachment: Option<crate::attachments::AttachmentMeta>,
     /// An exploding message: when it explodes, and whether it has (then `text` is empty).
     pub explode: Option<Exploding>,
+    /// The sender is a bot or restricted bot of the conversation's team (verified chain role).
+    pub sender_is_bot: bool,
+    /// Username of the restricted bot the message was also encrypted for (if not the sender).
+    pub bot: Option<String>,
 }
 
 /// The explosion state of a shown message.
@@ -2533,6 +2630,8 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                 warnings,
                 attachment: None,
                 explode,
+                sender_is_bot: false,
+                bot: None,
             });
             continue;
         }
@@ -2579,6 +2678,14 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                 _ => None,
             }),
             explode,
+            sender_is_bot: m.is_some_and(|m| team.is_some_and(|t| t.is_bot(&m.sender_uid))),
+            bot: m
+                .and_then(|m| m.bot_uid.as_ref().filter(|b| **b != m.sender_uid))
+                .map(|b| {
+                    users
+                        .get(b)
+                        .map_or_else(|| b.clone(), |u| u.username.clone())
+                }),
         });
     }
     for it in &items {
@@ -3294,6 +3401,7 @@ mod tests {
             outbox_id: &[7; 16],
             max_msgid: 1,
             supersedes: 0,
+            bot_uid: None,
             deletes: &[],
         };
         let mut b = box_message(&o, MT_TEXT, text_body("two")).unwrap();
@@ -3368,6 +3476,7 @@ mod tests {
             max_msgid: 1,
             supersedes: 0,
             deletes: &[],
+            bot_uid: None,
         };
         let seed = Zeroizing::new([1u8; 32]);
         let recipients = [ours.kid(), sender_dh.kid()];

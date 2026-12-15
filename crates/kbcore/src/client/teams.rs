@@ -594,6 +594,7 @@ impl Online {
             deletes: vec![],
             mentions: vec![],
             channel: chat::CHANNEL_MENTION_NONE,
+            bot_uid: None,
         };
         let outbox: [u8; 16] = crate::crypto::random_bytes();
         let item = self.post(&conv, &u, &outbox, draft, None).await?;

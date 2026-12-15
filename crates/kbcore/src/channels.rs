@@ -289,6 +289,7 @@ pub async fn new_team_conversation(
             max_msgid: 0,
             supersedes: 0,
             deletes: &[],
+            bot_uid: None,
         };
         let boxed = chat::box_message(&o, MT_METADATA, metadata_body(&topic))?;
         let arg = msgpack::map([

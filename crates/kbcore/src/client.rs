@@ -210,6 +210,8 @@ const THREAD_PAGE: u32 = 50;
 const SEARCH_RESULTS: usize = 20;
 /// Pages of 100 searched back for the history of a changed message.
 const HISTORY_PAGES: usize = 10;
+/// Advertised bot commands are refetched after this long (Go refreshes on every listing).
+const BOT_COMMANDS_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VaultPresence {
@@ -308,6 +310,10 @@ pub struct ChatMessage {
     pub reply_to: Option<ReplyRef>,
     /// Exploding message: when it explodes (local clock, ms).
     pub explode: Option<i64>,
+    /// The sender is a bot member of the team (the official "bot" label).
+    pub sender_is_bot: bool,
+    /// The restricted bot this message was also encrypted for ("Encrypted for @bot").
+    pub bot: Option<String>,
 }
 
 impl ChatMessage {
@@ -748,6 +754,9 @@ struct Me {
 
 /// A logged-in session. Closed on lock: its operations are cancelled, its connection stopped,
 /// its events and vault writes fenced.
+/// Bot commands of a conversation and when they were fetched.
+type BotCommandsAt = (Instant, Arc<crate::bots::BotCommands>);
+
 struct Online {
     api: Api,
     device_id: String,
@@ -772,6 +781,10 @@ struct Online {
     /// Per team: sends hold it shared while boxing and posting, membership changes exclusively
     /// while recording and posting their link (so no send straddles a key rotation).
     team_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
+    /// Advertised bot commands per conversation (refetched after [`BOT_COMMANDS_TTL`]).
+    bot_commands: Mutex<HashMap<Vec<u8>, BotCommandsAt>>,
+    /// Teambot keys posted this session: (team, bot uid, generation).
+    teambot_keys: Mutex<std::collections::HashSet<(String, String, u32)>>,
     events: broadcast::Sender<Event>,
     closed: watch::Sender<bool>,
     /// Acting as a paper key (no device of our own, hence no ephemeral keys).
@@ -1400,6 +1413,13 @@ impl Online {
             merkle: &self.merkle,
         };
         chat::resolve_mentions(&self.api, &cx, self, &mut draft).await;
+        // Exploding messages would need teambot EKs, which we do not derive: not keyed.
+        if draft.bot_uid.is_none() && lifetime.is_none() {
+            draft.bot_uid = self.keyed_bot(conv, u, &draft).await?;
+        }
+        if let Some(b) = &draft.bot_uid {
+            self.ensure_teambot_key(&u.team, &hex::encode(b)).await?;
+        }
         let lock = self.team_lock(&u.team.id);
         let _fence = lock.read().await;
         self.store.read(|d| send_barrier(d, &u.team))?;
@@ -1417,6 +1437,166 @@ impl Online {
             None => None,
         };
         chat::send_with(&rpc, &self.api, &cx, &newest, outbox_id, draft, ek.as_ref()).await
+    }
+
+    /// The restricted bot `draft` must be keyed for (Go's `applyTeamBotSettings`): a supersede
+    /// (edit, delete, reaction) takes its target's; anything else is matched against the team's
+    /// signed bot settings (mentions, triggers, advertised `!`commands).
+    async fn keyed_bot(
+        &self,
+        conv: &Conversation,
+        u: &Unboxed,
+        draft: &chat::Draft,
+    ) -> Result<Option<Vec<u8>>> {
+        if u.team.bot_settings.is_empty() {
+            return Ok(None);
+        }
+        let reply = draft.typ == chat::MT_TEXT;
+        if draft.supersedes > 0 && !reply {
+            let target = u.items.iter().find(|i| i.id == draft.supersedes);
+            let bot = target.and_then(|i| i.msg.as_ref().ok()?.bot_uid.clone());
+            return bot.map(|b| hex::decode(b).map_err(client_err)).transpose();
+        }
+        let text = draft.text_of().unwrap_or_default();
+        let wants_cmds = u.team.bot_settings.values().any(|s| s.cmds);
+        let commands = if wants_cmds && text.starts_with('!') {
+            Some(self.bot_commands(conv).await?)
+        } else {
+            None
+        };
+        let mentions: Vec<Vec<u8>> = draft.mentions.iter().map(|(_, uid)| uid.clone()).collect();
+        let o = crate::bots::Outgoing {
+            conv_hex: &conv.id_hex(),
+            typ: draft.typ,
+            text,
+            mentions: &mentions,
+        };
+        crate::bots::keyed_bot(&u.team, &o, commands.as_deref())
+            .map(|b| hex::decode(b).map_err(client_err))
+            .transpose()
+    }
+
+    /// Post the teambot key of `bot` for the team's latest generation (once per session), so
+    /// the restricted bot can read what we key for it (`GetOrCreateTeambotKey`). The key is
+    /// boxed for the bot's per-user key from a fresh, Merkle-anchored load of its current
+    /// incarnation, which must be a restricted bot member.
+    async fn ensure_teambot_key(&self, team: &Team, bot: &str) -> Result<()> {
+        let g = team.latest_generation();
+        let id = (team.id.clone(), bot.to_string(), g);
+        if self.teambot_keys.lock().unwrap().contains(&id) {
+            return Ok(());
+        }
+        let uv = team
+            .members
+            .iter()
+            .find(|(uv, r)| {
+                uv.split('%').next() == Some(bot) && **r == crate::team::Role::RestrictedBot
+            })
+            .map(|(uv, _)| uv.clone())
+            .ok_or_else(|| client_err("the bot is not a restricted bot of this team"))?;
+        let cached = self.user(bot).await?;
+        let fresh = crate::impteam::Directory::fresh(self, &cached.username).await?;
+        if fresh.uid != bot {
+            return Err(client_err("bot user mismatch"));
+        }
+        let puk = user::box_recipient(&fresh, &uv)?;
+        let seed = team
+            .seed(g)
+            .ok_or_else(|| client_err("no team key to sign the teambot key"))?;
+        let signer = crate::crypto::SigningKey::from_seed(&crate::crypto::team_derive(
+            seed,
+            crate::team::CTX_EDDSA,
+        ));
+        if team.ptks.get(&g).map(|p| &p.sig_kid) != Some(&signer.kid()) {
+            return Err(client_err("team signing key does not match the chain"));
+        }
+        let (sig, boxed) = crate::bots::teambot_key_box(team.chat_key(g)?, g, bot, puk, &signer)?;
+        crate::bots::post_teambot_key(&self.api, &team.id, &sig, &boxed).await?;
+        self.teambot_keys.lock().unwrap().insert(id);
+        Ok(())
+    }
+
+    /// The bot commands advertised into `conv` (cached for a while), with the bots that may
+    /// not hear commands here marked (`disabled`).
+    async fn bot_commands(&self, conv: &Conversation) -> Result<Arc<crate::bots::BotCommands>> {
+        if let Some((at, c)) = self.bot_commands.lock().unwrap().get(&conv.id)
+            && at.elapsed() < BOT_COMMANDS_TTL
+        {
+            return Ok(c.clone());
+        }
+        let rpc = self.rpc().await?;
+        let convs = crate::bots::get_bot_info(&rpc, &conv.id).await?;
+        let ads = futures_util::future::join_all(convs.iter().map(|cc| async move {
+            tokio::time::timeout(CONV_TIMEOUT, self.advertisement(cc))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        }))
+        .await;
+        let mut cmds = crate::bots::merge(ads.into_iter().flatten().collect());
+        if let Ok(team) = self.conv_team(conv, 0).await {
+            let listening = crate::bots::listening(&team, &conv.id_hex());
+            cmds.disabled = cmds
+                .commands
+                .iter()
+                .filter(|c| listening.get(&c.bot_uid) == Some(&false))
+                .map(|c| c.bot.clone())
+                .collect();
+        }
+        let cmds = Arc::new(cmds);
+        self.bot_commands
+            .lock()
+            .unwrap()
+            .insert(conv.id.clone(), (Instant::now(), cmds.clone()));
+        Ok(cmds)
+    }
+
+    /// The newest advertisement in command conversation `cc`, if it is a text signed by the bot
+    /// the server named (`getConvAdvertisement`).
+    async fn advertisement(
+        &self,
+        cc: &crate::bots::CommandConv,
+    ) -> Result<Option<crate::bots::Advertisement>> {
+        let rpc = self.rpc().await?;
+        let conv = chat::get_inbox_topic(&rpc, std::slice::from_ref(&cc.conv_id), chat::TOPIC_DEV)
+            .await?
+            .into_iter()
+            .find(|c| c.id == cc.conv_id)
+            .ok_or_else(|| client_err("command conversation not found"))?;
+        let boxed = chat::get_thread_typed(&rpc, &conv.id, 1, &[chat::MT_TEXT]).await?;
+        let bot = self.user(&cc.uid).await?;
+        let users = HashMap::from([(bot.uid.clone(), bot)]);
+        let team;
+        let keys = if conv.public() {
+            chat::Keys::Public
+        } else {
+            let need = boxed
+                .iter()
+                .filter_map(|b| crate::msgpack::get(b, "keyGeneration").and_then(Value::as_u64))
+                .max()
+                .unwrap_or(0);
+            team = self.conv_team(&conv, need as u32).await?;
+            chat::Keys::Team(&team)
+        };
+        let newest = boxed
+            .iter()
+            .map(|b| chat::unbox(b, &conv, &keys, &users))
+            .max_by_key(|i| i.id);
+        Ok(match newest.map(|i| i.msg) {
+            Some(Ok(chat::Message {
+                sender_uid,
+                sender_name,
+                body: chat::Body::Text { body, .. },
+                ..
+            })) if sender_uid == cc.uid => Some(crate::bots::parse_advertisement(
+                &sender_name,
+                &cc.uid,
+                cc.typ,
+                &body,
+            )?),
+            _ => None,
+        })
     }
 
     /// Edit, delete or react to message `target`: build the draft from the verified thread
@@ -1574,6 +1754,8 @@ impl Online {
                     reactions: vec![],
                     reply_to: None,
                     explode: None,
+                    sender_is_bot: false,
+                    bot: None,
                 })
             })
             .collect())
@@ -1718,6 +1900,8 @@ fn to_chat_message(s: chat::Shown) -> ChatMessage {
         reactions: s.reactions.into_iter().collect(),
         reply_to: None,
         explode: s.explode.map(|x| x.etime),
+        sender_is_bot: s.sender_is_bot,
+        bot: s.bot,
     }
 }
 
@@ -2030,6 +2214,8 @@ async fn open_session(
         teams: Cache::new(),
         convs: Default::default(),
         team_locks: Default::default(),
+        bot_commands: Default::default(),
+        teambot_keys: Default::default(),
         index: Default::default(),
         loaded: Default::default(),
         unread: Default::default(),
@@ -2596,6 +2782,18 @@ impl Client {
         let o = self.online().await?;
         o.guard(timed("new conversation", o.start_conversation(usernames)))
             .await
+    }
+
+    /// The bot commands advertised into a conversation (for `!` autocomplete), and the bots'
+    /// aliases.
+    pub async fn bot_commands(&self, conv: &str) -> Result<crate::bots::BotCommands> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let o = self.online().await?;
+        o.guard(timed("bot commands", async {
+            let conv = o.conversation(&id).await?;
+            Ok((*o.bot_commands(&conv).await?).clone())
+        }))
+        .await
     }
 
     pub async fn mark_read(&self, conv: &str, upto: u64) -> Result<()> {

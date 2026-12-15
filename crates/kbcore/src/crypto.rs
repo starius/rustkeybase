@@ -266,6 +266,14 @@ pub fn derive_symmetric_key(secret: &[u8; 32], reason: &str) -> Zeroizing<[u8; 3
     hmac256(reason.as_bytes(), secret)
 }
 
+/// The teambot key of `bot_uid` for a team application key (`deriveTeambotKeyFromAppKey`,
+/// `teambot/member_keyer.go`): HMAC-SHA256(key = app key, msg = uid || app || reason). Messages
+/// keyed for a restricted bot (`botUID` set) are encrypted with it instead of the app key.
+pub fn teambot_key(app_key: &[u8; 32], bot_uid: &[u8], application: u8) -> Zeroizing<[u8; 32]> {
+    let msg = [bot_uid, &[application], b"Keybase-Teambot-Key-1"].concat();
+    hmac256(app_key, &msg)
+}
+
 /// Team derivation (`teams/keys.go`): HMAC-SHA512(key = seed, msg = ctx) truncated to 32 bytes.
 pub fn team_derive(seed: &[u8; 32], ctx: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut m = <Hmac<Sha512> as Mac>::new_from_slice(seed).expect("hmac takes any key length");

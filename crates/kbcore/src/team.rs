@@ -84,6 +84,26 @@ pub struct PtkPublic {
     seed_check: Option<[u8; 32]>,
 }
 
+/// A restricted bot's settings (`keybase1.TeamBotSettings`): which messages are keyed for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BotSettings {
+    /// `!`-commands it advertises.
+    pub cmds: bool,
+    /// `@`-mentions of it.
+    pub mentions: bool,
+    /// Case-insensitive regular expressions (Go syntax).
+    pub triggers: Vec<String>,
+    /// Conversation ids (hex) it may use; empty means all.
+    pub convs: Vec<String>,
+}
+
+impl BotSettings {
+    /// `ConvIDAllowed`.
+    pub fn conv_allowed(&self, conv_hex: &str) -> bool {
+        self.convs.is_empty() || self.convs.iter().any(|c| c == conv_hex)
+    }
+}
+
 /// A pending invite (only what implicit-team display names need).
 #[derive(Clone, Debug)]
 pub struct Invite {
@@ -104,6 +124,9 @@ pub struct Team {
     pub members: BTreeMap<String, Role>,
     /// Active invites by id.
     pub invites: BTreeMap<String, Invite>,
+    /// What each restricted bot member (by UV) receives (`team.bot_settings` links; Go's
+    /// `TeamSigChainState.Bots`): dropped when the bot's role changes.
+    pub bot_settings: BTreeMap<String, BotSettings>,
     pub ptks: BTreeMap<u32, PtkPublic>,
     /// Link ids of the visible chain, index = seqno - 1.
     pub links: Vec<LinkId>,
@@ -142,6 +165,13 @@ impl Team {
     }
     pub fn role(&self, uv: &str) -> Role {
         self.members.get(uv).copied().unwrap_or(Role::None)
+    }
+    /// `uid` (any incarnation) is currently a bot or restricted bot member (the official
+    /// client's "bot" label: `authorRoleInTeam === 'bot' || 'restrictedbot'`).
+    pub fn is_bot(&self, uid: &str) -> bool {
+        self.members
+            .iter()
+            .any(|(uv, r)| uv_uid(uv) == uid && matches!(r, Role::Bot | Role::RestrictedBot))
     }
     /// The CHAT application key of a generation (seed-derived secret XOR reader key mask).
     pub fn chat_key(&self, generation: u32) -> Result<&[u8; 32]> {
@@ -1045,6 +1075,9 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
     if present("invites") {
         apply_invites(t, &team["invites"])?;
     }
+    if present("bot_settings") {
+        apply_bot_settings(t, &team["bot_settings"])?;
+    }
     if let Some(done) = team["completed_invites"].as_object() {
         for id in done.keys() {
             t.invites.remove(id);
@@ -1182,8 +1215,52 @@ fn check_ratchets(t: &Team) -> Result<()> {
     Ok(())
 }
 
+/// `parseTeamBotSettings`: `[{bot: {uid, eldest_seqno}, cmds, mentions, triggers?, convs?}]`,
+/// each for a current restricted bot.
+fn apply_bot_settings(t: &mut Team, v: &Json) -> Result<()> {
+    let strings = |j: &Json| -> Result<Vec<String>> {
+        match j {
+            Json::Null => Ok(vec![]),
+            Json::Array(a) => a
+                .iter()
+                .map(|s| {
+                    s.as_str()
+                        .map(String::from)
+                        .ok_or_else(|| team_err("bad bot settings"))
+                })
+                .collect(),
+            _ => Err(team_err("bad bot settings")),
+        }
+    };
+    for b in v
+        .as_array()
+        .ok_or_else(|| team_err("bot settings are not a list"))?
+    {
+        let uid = jstr(&b["bot"], "uid")?;
+        let eldest = ju64(&b["bot"]["eldest_seqno"]).ok_or_else(|| team_err("bad bot uv"))?;
+        let uv = format!("{uid}%{eldest}");
+        if t.role(&uv) != Role::RestrictedBot {
+            return Err(team_err(format!(
+                "bot settings for {uv}, not a restricted bot"
+            )));
+        }
+        let settings = BotSettings {
+            cmds: b["cmds"].as_bool().unwrap_or(false),
+            mentions: b["mentions"].as_bool().unwrap_or(false),
+            triggers: strings(&b["triggers"])?,
+            convs: strings(&b["convs"])?,
+        };
+        t.bot_settings.insert(uv, settings);
+    }
+    Ok(())
+}
+
 fn set_role(t: &mut Team, uv: &str, role: Role, seqno: u64) {
     t.log.entry(uv.into()).or_default().push((seqno, role));
+    // Go's `inform`: settings only apply to a restricted bot.
+    if role != Role::RestrictedBot {
+        t.bot_settings.remove(uv);
+    }
     if role == Role::None {
         t.members.remove(uv);
     } else {

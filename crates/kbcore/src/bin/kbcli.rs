@@ -22,7 +22,7 @@
 //!   kbcli typing <conv> on|off       send a typing indicator
 //!   kbcli mark-read <conv>      mark everything read
 //!   kbcli watch                 print pushed messages (reconnects on its own)
-//!   kbcli search <query>        search Keybase users (username, full name)
+//!   kbcli users <query>         search Keybase users (username, full name)
 //!   kbcli newconv <a,b,...>     open the chat with these users, creating the implicit team
 //!                               and/or the conversation if needed (we are always included)
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
@@ -45,6 +45,11 @@
 //!   kbcli mute <conv> on|off               mute or unmute a conversation
 //!   kbcli hide <conv> on|off               hide or unhide a conversation
 //!   kbcli convs                            the app's inbox (with hidden/muted flags)
+//!   kbcli search <conv> <query>            search a conversation's history (verified pages;
+//!                                          from:@user to:@user before:/after:YYYY-MM-DD text)
+//!   kbcli bot-commands <conv>              the bot commands advertised into a conversation
+//!   kbcli say <conv> <text>                send as the app does (keyed for restricted bots
+//!                                          when their settings ask for it)
 
 use kbcore::api::Api;
 use kbcore::attachments;
@@ -451,15 +456,16 @@ fn fmt_time(ms: i64) -> String {
 }
 
 /// The app's client on the vault `KB_VAULT` (unlocked; the session starts on first use).
-async fn app_client() -> Result<kbcore::client::Client, String> {
+async fn app_client() -> Result<(kbcore::client::Client, String), String> {
     let (path, pw) =
         vault_args()?.ok_or("set KB_VAULT (team and channel commands use the vault's device)")?;
     let c = kbcore::client::Client::new(path);
-    c.unlock(&pw)
+    let a = c
+        .unlock(&pw)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("the vault holds no account")?;
-    Ok(c)
+    Ok((c, a.username))
 }
 
 /// A conversation of the app's inbox by id prefix or name (`a,b`, `team#channel`).
@@ -534,7 +540,7 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
             .cloned()
             .ok_or_else(|| format!("usage: kbcli {usage}"))
     };
-    let c = app_client().await?;
+    let (c, me) = app_client().await?;
     match cmd {
         "team-info" => {
             let t = c.team_info(&arg(1, "team-info <team>")?).await.map_err(e)?;
@@ -661,6 +667,79 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
                 print_conv(&s);
             }
         }
+        "search" => {
+            let u = "search <conv> <query>";
+            let s = app_conv(&c, &arg(1, u)?).await?;
+            let q = kbcore::search::Query::parse(&args[2..].join(" "), &me);
+            if q.is_empty() {
+                return Err(format!("usage: kbcli {u}"));
+            }
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let progress = |p: &kbcore::search::Progress| {
+                eprintln!(
+                    "  … {} hits in {} messages{}",
+                    p.hits,
+                    p.scanned,
+                    p.oldest
+                        .map_or(String::new(), |o| format!(", back to {}", fmt_time(o)))
+                );
+            };
+            let (hits, p) = kbcore::search::search_history(&c, &s.id, &q, 50, &stop, &progress)
+                .await
+                .map_err(e)?;
+            for m in &hits {
+                let text = kbcore::search::searchable_text(&m.body).unwrap_or_default();
+                println!("#{:<4} {} {}: {text}", m.id, fmt_time(m.ts), m.sender);
+            }
+            println!(
+                "{} hits{}",
+                hits.len(),
+                if p.done {
+                    " (searched to the beginning)"
+                } else {
+                    ""
+                }
+            );
+        }
+        "bot-commands" => {
+            let s = app_conv(&c, &arg(1, "bot-commands <conv>")?).await?;
+            let b = c.bot_commands(&s.id).await.map_err(e)?;
+            for cmd in &b.commands {
+                let alias = b
+                    .aliases
+                    .get(&cmd.bot)
+                    .map_or(String::new(), |a| format!(" ({a})"));
+                let off = if b.disabled.contains(&cmd.bot) {
+                    "  [bot disabled from listening]"
+                } else {
+                    ""
+                };
+                println!(
+                    "!{} {}  — {}  [@{}{alias}]{off}",
+                    cmd.name, cmd.usage, cmd.description, cmd.bot
+                );
+                if let Some((title, body)) = &cmd.extended {
+                    println!("    {title}: {body}");
+                }
+            }
+            if b.commands.is_empty() {
+                println!("no bot commands");
+            }
+        }
+        "say" => {
+            let u = "say <conv> <text>";
+            let s = app_conv(&c, &arg(1, u)?).await?;
+            let m = c
+                .send(&s.id, kbcore::crypto::random_bytes(), &arg(2, u)?, None)
+                .await
+                .map_err(e)?;
+            println!(
+                "sent #{}{}",
+                m.id,
+                m.bot
+                    .map_or(String::new(), |b| format!(" (encrypted for @{b})"))
+            );
+        }
         _ => unreachable!(),
     }
     c.lock().await;
@@ -672,7 +751,8 @@ async fn run(args: &[String]) -> Result<(), String> {
         Some(
             cmd @ ("team-info" | "team-create" | "team-add" | "team-rm" | "team-role"
             | "team-leave" | "team-desc" | "team-dismiss" | "team-retry" | "channels" | "channel-create" | "channel-join"
-            | "channel-leave" | "headline" | "mute" | "hide" | "convs"),
+            | "channel-leave" | "headline" | "mute" | "hide" | "convs" | "search"
+            | "bot-commands" | "say"),
         ) => run_app(cmd, args).await,
         Some("provision") => {
             let name = args.get(1).ok_or("usage: kbcli provision <device name>")?;
@@ -808,7 +888,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             // With a vault, read as the app does: exploding messages are opened with the
             // vault's ephemeral keys and shown with their countdowns.
             let want = args.get(1).ok_or("usage: kbcli read <conv id prefix | name>")?;
-            let c = app_client().await?;
+            let (c, _) = app_client().await?;
             let id = app_conv(&c, want).await?.id;
             let page = c.thread_page(&id).await.map_err(|e| e.to_string());
             c.lock().await;
@@ -827,7 +907,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             };
             let lifetime = kbcore::ephemeral::parse_lifetime(life)
                 .ok_or("the lifetime must be 30s..7d (e.g. 30s, 5m, 1h, 1d)")?;
-            let c = app_client().await?;
+            let (c, _) = app_client().await?;
             let id = app_conv(&c, want).await?.id;
             let outbox = kbcore::crypto::random_bytes::<16>();
             let m = c
@@ -863,7 +943,9 @@ async fn run(args: &[String]) -> Result<(), String> {
                     },
                     _ => m.text.unwrap_or_else(|e| format!("<unable to decrypt: {e}>")),
                 };
-                println!("#{:<4} {} {} [{}]: {text}{edited}", m.id, fmt_time(m.ctime), m.sender, m.device);
+                let bot = if m.sender_is_bot { " (bot)" } else { "" };
+                let for_bot = m.bot.as_ref().map_or(String::new(), |b| format!(" [encrypted for @{b}]"));
+                println!("#{:<4} {} {}{bot} [{}]: {text}{edited}{for_bot}", m.id, fmt_time(m.ctime), m.sender, m.device);
                 for (emoji, who) in &m.reactions {
                     println!("        {emoji} by {}", who.join(", "));
                 }
@@ -969,7 +1051,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             else {
                 return Err(usage.into());
             };
-            let c = app_client().await?;
+            let (c, _) = app_client().await?;
             let conv = app_conv(&c, want).await?.id;
             let progress = |_: u64, _: u64| {};
             let r = c
@@ -1035,7 +1117,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             let (Some(want), Some(target)) = (args.get(1), args.get(2).and_then(|i| i.parse::<u64>().ok())) else {
                 return Err(usage.into());
             };
-            let c = app_client().await?;
+            let (c, _) = app_client().await?;
             let conv = app_conv(&c, want).await?.id;
             let r = match (cmd, args.get(3)) {
                 ("edit", Some(text)) => c.edit(&conv, target, text).await,
@@ -1181,10 +1263,10 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        Some("search") => {
+        Some("users") => {
             let q = args[1..].join(" ");
             if q.trim().is_empty() {
-                return Err("usage: kbcli search <query>".into());
+                return Err("usage: kbcli users <query>".into());
             }
             let api = Api::new().map_err(|e| e.to_string())?;
             for h in user::search(&api, &q, 20).await.map_err(|e| e.to_string())? {
