@@ -500,6 +500,7 @@ impl App {
                 };
                 let dir = downloads_dir();
                 if let Err(e) = std::fs::create_dir_all(&dir) {
+                    kbcore::log_warn!("creating the downloads folder failed: io: {:?}", e.kind());
                     self.files.downloads.insert(
                         (conv, id),
                         Download::Failed(format!("{}: {e}", dir.display())),
