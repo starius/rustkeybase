@@ -278,6 +278,11 @@ pub struct ConvSummary {
     pub reset: Vec<String>,
     /// A public conversation (anyone can read it).
     pub public: bool,
+    /// A KBFS-era conversation closed because this user reset (server data), and the hex ids
+    /// of the conversation that replaced it and of the one it replaced.
+    pub finalized_by: Option<String>,
+    pub superseded_by: Option<String>,
+    pub supersedes: Option<String>,
     /// Set when this conversation could not be verified; it is still listed.
     pub error: Option<String>,
 }
@@ -1241,6 +1246,9 @@ impl Online {
             participants: vec![],
             reset: vec![],
             public: conv.public(),
+            finalized_by: conv.finalized_by.clone(),
+            superseded_by: conv.superseded_by.first().map(hex::encode),
+            supersedes: conv.supersedes.first().map(hex::encode),
             error: None,
         };
         match tokio::time::timeout(CONV_TIMEOUT, self.fill_summary(conv, &mut s)).await {

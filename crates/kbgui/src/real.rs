@@ -59,6 +59,9 @@ fn summary(s: kc::ConvSummary) -> ConvSummary {
         participants: s.participants,
         reset: s.reset,
         public: s.public,
+        finalized_by: s.finalized_by,
+        superseded_by: s.superseded_by.map(ConvId),
+        supersedes: s.supersedes.map(ConvId),
         error: s.error,
     }
 }

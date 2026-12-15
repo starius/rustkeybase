@@ -98,6 +98,9 @@ impl State {
             participants: vec![],
             reset: vec![],
             public: false,
+            finalized_by: None,
+            superseded_by: None,
+            supersedes: None,
             error: None,
         };
         self.convs.insert(id, Conv { summary: summary.clone(), msgs: Vec::new() });
@@ -582,6 +585,9 @@ impl Backend for MockBackend {
                 participants: parts,
                 reset: vec![],
                 public: false,
+                finalized_by: None,
+                superseded_by: None,
+                supersedes: None,
                 error: None,
             };
             st.convs.insert(id, Conv { summary: summary.clone(), msgs: Vec::new() });
@@ -979,6 +985,9 @@ fn seed(st: &mut State) {
             participants: parts.iter().map(|s| s.to_string()).collect(),
             reset: vec![],
             public: false,
+            finalized_by: None,
+            superseded_by: None,
+            supersedes: None,
             error: None,
         };
         st.convs.insert(id.into(), Conv { summary, msgs });

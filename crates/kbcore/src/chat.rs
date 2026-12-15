@@ -170,6 +170,13 @@ pub struct Conversation {
     /// Members who reset their accounts and wait to be let back in (`metadata.resetList`, hex
     /// uids; server data, unverified).
     pub reset_uids: Vec<String>,
+    /// A KBFS-era conversation finalized because this user reset (`finalizeInfo.resetUser`;
+    /// server data).
+    pub finalized_by: Option<String>,
+    /// The conversations this one replaced after a reset, and those that replaced it
+    /// (`supersedes`, `supersededBy`; server data).
+    pub supersedes: Vec<Vec<u8>>,
+    pub superseded_by: Vec<Vec<u8>>,
 }
 
 impl Conversation {
@@ -204,6 +211,17 @@ impl Conversation {
                 .filter_map(|u| msgpack::as_bytes(u).ok())
                 .filter(|u| u.len() == 16)
                 .map(hex::encode)
+                .collect(),
+            finalized_by: field(md, "finalizeInfo")
+                .map(|f| string(f, "resetUser"))
+                .filter(|u| !u.is_empty()),
+            supersedes: list(md, "supersedes")
+                .iter()
+                .map(|m| bytes(m, "conversationID"))
+                .collect(),
+            superseded_by: list(md, "supersededBy")
+                .iter()
+                .map(|m| bytes(m, "conversationID"))
                 .collect(),
         };
         if !derivable(&conv.tlfid, conv.topic_type, &conv.topic_id, &conv.id) {
@@ -2233,6 +2251,9 @@ pub async fn new_conversation(
             mtime: 0,
             summaries: Vec::new(),
             reset_uids: Vec::new(),
+            finalized_by: None,
+            supersedes: Vec::new(),
+            superseded_by: Vec::new(),
         };
         let root = merkle_root(api, me.merkle).await?;
         let outbox_id = crate::crypto::random_bytes::<8>();
@@ -3109,6 +3130,9 @@ mod tests {
             mtime: 0,
             summaries: vec![],
             reset_uids: vec![],
+            finalized_by: None,
+            supersedes: vec![],
+            superseded_by: vec![],
         };
         let signer = SigningKey::from_seed(&[5; 32]);
         let mut u = User {
@@ -3320,6 +3344,50 @@ mod tests {
         } else {
             set(e, &path[1..], x);
         }
+    }
+
+    #[test]
+    fn conversation_metadata() {
+        let (tlf, topic) = (vec![1u8; 16], vec![2u8; 16]);
+        let id = sha256(&[&tlf[..], &topic, b"1"].concat()).to_vec();
+        let md = |extra: Vec<(&str, Value)>| {
+            let mut m = vec![
+                ("conversationID", msgpack::bin(id.clone())),
+                (
+                    "idTriple",
+                    msgpack::map([
+                        ("tlfid", msgpack::bin(tlf.clone())),
+                        ("topicType", Value::from(1)),
+                        ("topicID", msgpack::bin(topic.clone())),
+                    ]),
+                ),
+                ("membersType", Value::from(MEMBERS_IMPTEAMUPGRADE)),
+                ("visibility", Value::from(VISIBILITY_PRIVATE)),
+            ];
+            m.extend(extra);
+            msgpack::map([("metadata", msgpack::map(m))])
+        };
+        let c = Conversation::from_value(&md(vec![
+            (
+                "resetList",
+                Value::Array(vec![msgpack::bin(vec![0xaa; 16]), msgpack::bin(vec![1])]),
+            ),
+            ("finalizeInfo", msgpack::map([("resetUser", Value::from("bob"))])),
+            (
+                "supersededBy",
+                Value::Array(vec![msgpack::map([(
+                    "conversationID",
+                    msgpack::bin(vec![9; 32]),
+                )])]),
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(c.reset_uids, ["aa".repeat(16)]);
+        assert_eq!(c.finalized_by.as_deref(), Some("bob"));
+        assert_eq!(c.superseded_by, [vec![9; 32]]);
+        assert!(c.supersedes.is_empty());
+        let plain = Conversation::from_value(&md(vec![])).unwrap();
+        assert!(plain.finalized_by.is_none() && plain.reset_uids.is_empty());
     }
 
     #[test]

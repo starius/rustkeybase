@@ -937,10 +937,12 @@ impl App {
                         .padding([4, 16]),
                     );
                 }
-                let bottom = match conv.and_then(|c| c.reset.first()) {
-                    // As the official client: no composer while someone waits to be let back in.
-                    Some(who) => reset_banner(p, who),
-                    None => self.composer(id, conv),
+                let bottom = match (conv.and_then(|c| c.reset.first()), conv.and_then(|c| c.finalized_by.as_ref())) {
+                    // As the official client: no composer while someone waits to be let back in,
+                    // or in a conversation closed by a reset.
+                    (Some(who), _) => reset_banner(p, who),
+                    (None, Some(who)) => finalized_notice(p, who, conv.and_then(|c| c.superseded_by.clone())),
+                    (None, None) => self.composer(id, conv),
                 };
                 col.push(self.thread_view(id, msgs, outbox, *new_after)).push(bottom).into()
             }
@@ -983,6 +985,24 @@ impl App {
             };
             if let Some(n) = note {
                 col = col.push(container(n).center_x(Fill).padding([4, 0]));
+            }
+            // The official top notice of a conversation that replaced one closed by a reset.
+            if let Some((older, c)) = self.conv(id).and_then(|c| c.supersedes.clone().map(|o| (o, c))).filter(|_| !th.more) {
+                let who = c.finalized_by.clone().unwrap_or_else(|| "Someone".into());
+                col = col.push(
+                    container(
+                        column![
+                            t(format!("{who} reset their profile"), 12.0, style::SEMIBOLD, p.black_50),
+                            button(t("View older conversation", 12.0, style::SEMIBOLD, p.blue_dark))
+                                .padding(0)
+                                .on_press(Msg::Select(older))
+                                .style(style::plain(None)),
+                        ]
+                        .align_x(Alignment::Center),
+                    )
+                    .center_x(Fill)
+                    .padding([4, 0]),
+                );
             }
         }
         let mut prev: Option<&ChatMessage> = None;
@@ -1954,4 +1974,19 @@ fn reset_banner<'a>(p: Pal, who: &'a str) -> El<'a> {
     .center_x(Fill)
     .style(style::rounded(p.red, 0.0, None))
     .into()
+}
+
+/// The official notice of a conversation closed because `who` reset
+/// (`system-old-profile-reset-notice`), in place of the composer.
+fn finalized_notice<'a>(p: Pal, who: &'a str, newer: Option<ConvId>) -> El<'a> {
+    let mut col = column![
+        t(format!("{who} reset their profile"), 13.0, style::SEMIBOLD, Color::WHITE),
+        t("Their encryption keys were replaced with new ones.", 12.0, style::REGULAR, Color::WHITE),
+    ]
+    .spacing(4)
+    .align_x(Alignment::Center);
+    if let Some(n) = newer {
+        col = col.push(button(t("Jump to new conversation", 12.0, style::BOLD, Color::WHITE)).padding(0).on_press(Msg::Select(n)).style(style::plain(None)));
+    }
+    container(col).padding(12).width(Fill).center_x(Fill).style(style::rounded(p.blue, 0.0, None)).into()
 }

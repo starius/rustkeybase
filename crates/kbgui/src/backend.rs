@@ -100,6 +100,11 @@ pub struct ConvSummary {
     pub reset: Vec<String>,
     /// A public conversation.
     pub public: bool,
+    /// Closed because this user reset (KBFS-era conversations); the conversation that replaced
+    /// it, and the one it replaced.
+    pub finalized_by: Option<String>,
+    pub superseded_by: Option<ConvId>,
+    pub supersedes: Option<ConvId>,
     /// Set when the conversation could not be verified/loaded; it is still listed.
     pub error: Option<String>,
 }

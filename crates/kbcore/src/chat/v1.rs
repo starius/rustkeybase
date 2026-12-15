@@ -355,6 +355,9 @@ mod tests {
             mtime: 0,
             summaries: vec![],
             reset_uids: vec![],
+            finalized_by: None,
+            supersedes: vec![],
+            superseded_by: vec![],
         }
     }
 

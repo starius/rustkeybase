@@ -586,6 +586,9 @@ mod tests {
             participants: vec!["you".into(), "bob".into(), "carol".into()],
             reset: vec![],
             public: false,
+            finalized_by: None,
+            superseded_by: None,
+            supersedes: None,
             error: None,
         };
         assert_eq!(

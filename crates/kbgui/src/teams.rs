@@ -472,6 +472,9 @@ mod tests {
             participants: vec![],
             reset: vec![],
             public: false,
+            finalized_by: None,
+            superseded_by: None,
+            supersedes: None,
             error: None,
         }
     }

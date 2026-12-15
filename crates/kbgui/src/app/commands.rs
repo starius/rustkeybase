@@ -474,6 +474,9 @@ mod tests {
                 participants: parts.iter().map(|s| s.to_string()).collect(),
                 reset: vec![],
                 public: false,
+                finalized_by: None,
+                superseded_by: None,
+                supersedes: None,
                 error: None,
             };
         a.inbox.data = Some(vec![
