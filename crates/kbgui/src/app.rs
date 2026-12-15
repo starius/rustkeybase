@@ -304,12 +304,28 @@ pub struct Thread {
     /// Pushed changes of messages older than the loaded window: they win over the page that
     /// later brings those messages (which may have been fetched before the change).
     below: HashMap<MsgId, ChatMessage>,
+    /// Pushes (changes and new messages) that arrived while a page around a message or a newer
+    /// page was being fetched: that page may predate them, so they win when it is installed.
+    during: HashMap<MsgId, ChatMessage>,
 }
 
 impl Thread {
+    /// A window request (around a message, or a newer page) is in flight.
+    fn fetching_window(&self) -> bool {
+        self.around.is_some() || self.newer_loading
+    }
+
+    /// Keep push `m` for the window request in flight, if any.
+    fn note_during(&mut self, m: &ChatMessage) {
+        if self.fetching_window() {
+            self.during.insert(m.id, m.clone());
+        }
+    }
+
     /// A pushed change of a message: applied, or kept for when its page is loaded (a newer
     /// page brings its current state anyway).
     fn change(&mut self, m: ChatMessage) {
+        self.note_during(&m);
         let first = self.msgs.data.as_ref().and_then(|d| d.first()).map(|f| f.id);
         let last = self.msgs.data.as_ref().and_then(|d| d.last()).map(|f| f.id);
         match (first, last) {
@@ -382,6 +398,9 @@ pub struct App {
     /// Messages seen exploded (by time or early by a delete), kept apart from threads (which a
     /// resync may drop): late results for them are dropped.
     exploded: std::collections::HashSet<(ConvId, MsgId)>,
+    /// Messages seen deleted, likewise kept apart from threads: a page fetched before the
+    /// delete does not bring them back.
+    deleted: std::collections::HashSet<(ConvId, MsgId)>,
     /// Emoji picker for a message, and its search text.
     pub picker: Option<(ConvId, MsgId)>,
     pub picker_query: String,
@@ -462,7 +481,7 @@ pub enum Data {
     Done,
     ReadMarker(ConvId, ReadMarker, Res<()>),
     /// A page of the running thread search (of scan generation `scan`), or its end.
-    Search(u64, Option<Res<SearchPage>>),
+    Search(ConvId, u64, Option<Res<SearchPage>>),
 }
 
 #[derive(Debug, Clone)]
@@ -626,6 +645,7 @@ impl App {
             failed_edit: HashMap::new(),
             edit_deadlines: HashMap::new(),
             exploded: std::collections::HashSet::new(),
+            deleted: std::collections::HashSet::new(),
             picker: None,
             picker_query: String::new(),
             confirm_delete: None,
@@ -760,7 +780,17 @@ impl App {
     /// Everything the UI still holds of an exploded message goes: its edit in the composer
     /// (the editor gets back what was put aside), failed edits waiting to be reopened, a reply
     /// to it being composed, and its decoded preview.
+    /// A pushed or returned change of message `m` of `conv`: deletes are remembered apart from
+    /// threads, and the search hits follow it.
+    fn changed(&mut self, conv: &ConvId, m: &ChatMessage) {
+        if matches!(m.body, Body::Deleted) {
+            self.deleted.insert((conv.clone(), m.id));
+        }
+        self.search_follow(conv, m);
+    }
+
     fn purge_exploded(&mut self, conv: &ConvId, id: MsgId) {
+        self.search_gone(conv, id);
         self.edit_deadlines.remove(&(conv.clone(), id));
         self.exploded.insert((conv.clone(), id));
         match self.compose.get(conv) {
@@ -882,11 +912,17 @@ impl App {
         Task::batch(tasks)
     }
 
+    #[cfg(test)]
+    pub(crate) fn load_older_for_test(&mut self, id: &ConvId) -> Task<Msg> {
+        self.load_older(id.clone())
+    }
+
     fn load_older(&mut self, id: ConvId) -> Task<Msg> {
         let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
         let first = t.msgs.data.as_ref().and_then(|d| d.first()).map(|m| m.id);
         let Some(before) = t.cursor.or(first) else { return Task::none() };
-        if !t.more || t.older_loading || t.msgs.loading() {
+        // While the window is being replaced (a jump), its old cursor means nothing.
+        if !t.more || t.older_loading || t.msgs.loading() || t.around.is_some() {
             return Task::none();
         }
         t.older_loading = true;
@@ -1530,7 +1566,7 @@ impl App {
 
     fn on_data(&mut self, d: Data) -> Task<Msg> {
         match d {
-            Data::Search(scan, page) => return self.search_page(scan, page),
+            Data::Search(conv, scan, page) => return self.search_page(conv, scan, page),
             Data::SearchDue(req) => {
                 let Some(n) = &self.new_chat else { return Task::none() };
                 if n.search_req != req {
@@ -1635,11 +1671,17 @@ impl App {
                         if !fenced {
                             (t.new_after, t.marked_unread) = (None, false);
                         }
-                        t.msgs.push(m);
+                        t.note_during(&m);
+                        if t.newer {
+                            t.msgs.push_pending(m);
+                        } else {
+                            t.msgs.push(m);
+                        }
                     }
                     if !fenced {
                         self.kept_unread.take_if(|(k, _)| *k == id);
                     }
+                    return self.bound(&id);
                 }
                 Err(e) => {
                     if let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) {
@@ -1659,6 +1701,8 @@ impl App {
                         // Paging goes on by the raw cursor even if this page showed nothing.
                         t.more = next.is_some();
                         t.cursor = next;
+                        let msgs: Vec<ChatMessage> = msgs.into_iter().map(|m| settle(&self.exploded, &self.deleted, &id, m)).collect();
+                        let t = self.threads.get_mut(&id).expect("checked above");
                         if let Some(d) = &mut t.msgs.data {
                             for m in msgs {
                                 let m = t.below.remove(&m.id).unwrap_or(m);
@@ -1680,6 +1724,9 @@ impl App {
                 Ok(msgs) => {
                     let gone: Vec<MsgId> =
                         msgs.iter().filter(|m| matches!(m.body, Body::Exploded { .. })).map(|m| m.id).collect();
+                    for m in &msgs {
+                        self.changed(&id, m);
+                    }
                     if let Some(t) = self.threads.get_mut(&id) {
                         for m in msgs {
                             t.change(m);
@@ -1858,6 +1905,7 @@ impl App {
             Event::Connection(c) => return Task::batch([self.set_connection(c), self.mark_read()]),
             Event::Changed(id, m) => {
                 let gone = matches!(m.body, Body::Exploded { .. }).then_some(m.id);
+                self.changed(&id, &m);
                 if let Some(t) = self.threads.get_mut(&id) {
                     t.change(m);
                 }
@@ -1896,6 +1944,7 @@ impl App {
                 let new = m.id;
                 let mut task = Task::none();
                 if let Some(t) = self.threads.get_mut(&id) {
+                    t.note_during(&m);
                     if t.newer {
                         // Not after the loaded window: it comes with the newer pages.
                         t.msgs.push_pending(m);
@@ -1910,7 +1959,7 @@ impl App {
                     }
                     self.read_server_update(&id, Some(new));
                 }
-                return Task::batch([task, self.mark_read()]);
+                return Task::batch([task, self.bound(&id), self.mark_read()]);
             }
             Event::ConvUpdated(s) => self.apply_summary(s),
             // Events were lost: refetch.
@@ -1919,6 +1968,26 @@ impl App {
         }
         self.mark_read()
     }
+}
+
+/// `m` of `conv` as last seen: a message seen exploded or deleted stays so (and loses its
+/// plaintext) even if `m` was fetched before that.
+pub(crate) fn settle(
+    exploded: &std::collections::HashSet<(ConvId, MsgId)>,
+    deleted: &std::collections::HashSet<(ConvId, MsgId)>,
+    conv: &ConvId,
+    mut m: ChatMessage,
+) -> ChatMessage {
+    let key = (conv.clone(), m.id);
+    if exploded.contains(&key) && !matches!(m.body, Body::Exploded { .. }) {
+        window::wipe(&mut m);
+        m.body = Body::Exploded { by: None };
+        m.reactions.clear();
+    } else if deleted.contains(&key) && !matches!(m.body, Body::Deleted) {
+        window::wipe(&mut m);
+        m.body = Body::Deleted;
+    }
+    m
 }
 
 /// The thread is bottom-anchored, so offset 0 is the newest message.

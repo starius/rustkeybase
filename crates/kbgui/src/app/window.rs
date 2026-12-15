@@ -434,14 +434,15 @@ impl App {
             t.jump = Some(Jump { id: msg, from_top, at: -1.0 });
             return t.aim();
         }
-        if t.msgs.loading() {
+        if t.msgs.loading() || t.around.is_some_and(|(_, m)| m == msg) {
             return Task::none();
         }
         let req = self.req();
         let t = self.threads.get_mut(&conv).expect("checked above");
         t.around = Some((req, msg));
         t.jump = None;
-        // Pages in flight belong to the window being replaced.
+        t.during.clear();
+        // Pages in flight belong to the window being replaced; no others start meanwhile.
         (t.older_req, t.older_loading, t.newer_req, t.newer_loading) = (req, false, req, false);
         self.spawn(self.backend.around(conv.clone(), msg), move |r| Data::Around(conv, req, r))
     }
@@ -453,29 +454,62 @@ impl App {
         req: u64,
         r: Res<(Vec<ChatMessage>, Option<MsgId>, Option<MsgId>)>,
     ) -> Task<Msg> {
+        let me = self.me.clone();
         let Some(t) = self.threads.get_mut(&conv) else { return Task::none() };
-        let Some((want, msg)) = t.around.filter(|(q, _)| *q == req) else { return Task::none() };
+        let Some((_, msg)) = t.around.filter(|(q, _)| *q == req) else { return Task::none() };
         t.around = None;
         let (msgs, older, newer) = match r {
             Ok(x) => x,
             Err(e) => {
+                t.during.clear();
                 self.banner = Some(format!("Couldn't load that part of the conversation: {e}"));
                 return Task::none();
             }
         };
-        let _ = want;
+        // Nothing there (history deleted, or beyond what the server keeps): the window stays.
+        if msgs.is_empty() {
+            t.during.clear();
+            self.banner = Some("That message is not available.".into());
+            return Task::none();
+        }
+        let msgs = self.install(&conv, msgs, newer.is_none());
+        let t = self.threads.get_mut(&conv).expect("checked above");
         let ids: std::collections::HashSet<MsgId> = msgs.iter().map(|m| m.id).collect();
         let gone = t.drop_msgs(|id| !ids.contains(&id));
         t.msgs.data = Some(msgs);
         t.msgs.touch();
         t.below.clear();
+        // Paging restarts from the new window (any page of the old one is dropped).
+        let req = self.req();
+        let t = self.threads.get_mut(&conv).expect("checked above");
+        (t.older_req, t.newer_req, t.older_loading, t.newer_loading) = (req, req, false, false);
         (t.more, t.cursor, t.older_error) = (older.is_some(), older, None);
         (t.newer, t.newer_cursor, t.newer_error) = (newer.is_some(), newer, None);
+        // Aim at the message, or where it would be (it may be gone): never fetch again.
+        t.sync_rows(&me);
+        t.jump = Some(Jump { id: msg, from_top: None, at: -1.0 });
+        let aim = t.aim();
         for id in gone {
             self.drop_preview(&conv, id);
         }
         let trim = self.trim_backend(&conv);
-        Task::batch([self.jump_to(conv, msg, None), trim])
+        Task::batch([aim, trim])
+    }
+
+    /// A page for the window of `conv` as last seen: messages seen exploded or deleted stay so,
+    /// and the pushes that arrived while it was fetched win (and are added if they fall in it:
+    /// within it, or after it if it reaches the newest message).
+    fn install(&mut self, conv: &ConvId, msgs: Vec<ChatMessage>, reaches_newest: bool) -> Vec<ChatMessage> {
+        let (exploded, deleted) = (&self.exploded, &self.deleted);
+        let mut msgs: Vec<ChatMessage> = msgs.into_iter().map(|m| super::settle(exploded, deleted, conv, m)).collect();
+        let Some(t) = self.threads.get_mut(conv) else { return msgs };
+        let (first, last) = (msgs.first().map_or(0, |m| m.id), msgs.last().map_or(0, |m| m.id));
+        for (id, m) in t.during.drain() {
+            if (first..=last).contains(&id) || (reaches_newest && id > last) {
+                ChatMessage::merge(&mut msgs, super::settle(exploded, deleted, conv, m));
+            }
+        }
+        msgs
     }
 
     pub(super) fn load_newer(&mut self, conv: ConvId) -> Task<Msg> {
@@ -501,16 +535,17 @@ impl App {
         let (msgs, next) = match r {
             Ok(x) => x,
             Err(e) => {
+                t.during.clear();
                 t.newer_error = Some(e.0);
                 return Task::none();
             }
         };
         let last = t.first_last().map_or(0, |(_, b)| b);
+        let msgs = self.install(&conv, msgs, next.is_none());
+        let t = self.threads.get_mut(&conv).expect("checked above");
         if let Some(d) = &mut t.msgs.data {
             for m in msgs {
-                if d.binary_search_by_key(&m.id, |x| x.id).is_err() {
-                    ChatMessage::merge(d, m);
-                }
+                ChatMessage::merge(d, m);
             }
         }
         (t.newer, t.newer_cursor) = (next.is_some(), next);
@@ -575,6 +610,16 @@ impl App {
             self.drop_preview(conv, id);
         }
         Task::batch([task, self.trim_backend(conv)])
+    }
+
+    /// After a message was added to `conv` (pushed or sent): the open thread stays within
+    /// [`MAX_LOADED`], another within [`BACKGROUND_KEEP`].
+    pub(super) fn bound(&mut self, conv: &ConvId) -> Task<Msg> {
+        if self.selected.as_ref() == Some(conv) {
+            self.cap_window(conv, true)
+        } else {
+            self.background(conv.clone())
+        }
     }
 
     /// Tell the backend which messages of `conv` are still held.
@@ -776,5 +821,151 @@ mod tests {
         // Longer texts are estimated taller.
         let long = ChatMessage { body: Body::Text("word ".repeat(200)), ..m(7, "b", t0) };
         assert!(estimate(&long, &r[1], 680.0) > 4.0 * estimate(&msgs[1], &r[1], 680.0));
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::super::*;
+    use super::{BACKGROUND_KEEP, MAX_LOADED};
+    use crate::backend::{Body, ChatMessage, ConvId, MsgId, Verification};
+
+    fn msg(id: MsgId, text: &str) -> ChatMessage {
+        ChatMessage {
+            id,
+            sender: "alice".into(),
+            sender_device: String::new(),
+            ts: id as i64 * 1000,
+            body: Body::Text(text.into()),
+            edited: false,
+            verification: Verification::Verified,
+            reactions: vec![],
+            reply_to: None,
+            explode: None,
+            sender_is_bot: false,
+            bot: None,
+        }
+    }
+
+    /// The open thread `c` holding messages 900..=1000, with older history on the server.
+    fn app() -> (App, ConvId) {
+        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        let _ = a.enter_main(Account { username: "me".into() });
+        let conv = ConvId("c".into());
+        let mut t = Thread::default();
+        t.msgs.data = Some((900..=1000).map(|i| msg(i, "x")).collect());
+        (t.more, t.cursor) = (true, Some(900));
+        a.threads.insert(conv.clone(), t);
+        a.selected = Some(conv.clone());
+        (a, conv)
+    }
+
+    fn around_req(a: &App, conv: &ConvId) -> u64 {
+        a.threads[conv].around.expect("a jump in flight").0
+    }
+
+    fn ids(a: &App, conv: &ConvId) -> Vec<MsgId> {
+        a.threads[conv].msgs.data.as_ref().unwrap().iter().map(|m| m.id).collect()
+    }
+
+    #[test]
+    fn pushes_during_a_jump_win_over_its_page() {
+        let (mut a, conv) = app();
+        let _ = a.jump_to(conv.clone(), 50, None);
+        let req = around_req(&a, &conv);
+        // Meanwhile: 51 is edited, 52 deleted, 53 explodes, and a new message arrives.
+        let _ = a.on_event(Event::Changed(conv.clone(), msg(51, "edited")));
+        let mut del = msg(52, "");
+        del.body = Body::Deleted;
+        let _ = a.on_event(Event::Changed(conv.clone(), del));
+        a.purge_exploded(&conv, 53);
+        let _ = a.on_event(Event::NewMessage(conv.clone(), msg(1001, "new")));
+        // The page was fetched before all that, and reaches the newest message.
+        let page: Vec<ChatMessage> = (1..=100).map(|i| msg(i, "secret")).collect();
+        let _ = a.on_data(Data::Around(conv.clone(), req, Ok((page, None, None))));
+        let t = &a.threads[&conv];
+        let d = t.msgs.data.as_ref().unwrap();
+        let get = |id: MsgId| d.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(get(51).body, Body::Text("edited".into()));
+        assert_eq!(get(52).body, Body::Deleted);
+        assert_eq!(get(53).body, Body::Exploded { by: None });
+        // The new message is after the page, which reaches the newest message: it is added.
+        assert_eq!(d.last().unwrap().id, 1001);
+        assert!(t.during.is_empty());
+        // A later page of the same history (a newer page, an older page) cannot bring the
+        // deleted or exploded message back either.
+        let mut t2 = Thread::default();
+        t2.msgs.data = Some(vec![msg(200, "x")]);
+        t2.more = true;
+        a.threads.insert(conv.clone(), t2);
+        let _ = a.load_older_for_test(&conv);
+        let req = a.threads[&conv].older_req;
+        let _ = a.on_data(Data::Older(conv.clone(), req, Ok((vec![msg(52, "secret"), msg(53, "secret")], None))));
+        let d = a.threads[&conv].msgs.data.as_ref().unwrap();
+        assert_eq!(d[0].body, Body::Deleted);
+        assert_eq!(d[1].body, Body::Exploded { by: None });
+    }
+
+    #[test]
+    fn an_empty_jump_page_keeps_the_window_and_is_not_refetched() {
+        let (mut a, conv) = app();
+        let _ = a.jump_to(conv.clone(), 50, None);
+        let req = around_req(&a, &conv);
+        let _ = a.on_data(Data::Around(conv.clone(), req, Ok((vec![], None, None))));
+        let t = &a.threads[&conv];
+        assert!(t.around.is_none());
+        assert_eq!(ids(&a, &conv).len(), 101);
+        assert!(a.banner.as_deref().is_some_and(|b| b.contains("not available")));
+        // A page without the message itself (deleted): aimed at where it would be, no refetch.
+        let _ = a.jump_to(conv.clone(), 50, None);
+        let req = around_req(&a, &conv);
+        let page: Vec<ChatMessage> = (40..=60).filter(|&i| i != 50).map(|i| msg(i, "x")).collect();
+        let _ = a.on_data(Data::Around(conv.clone(), req, Ok((page, Some(40), Some(60)))));
+        assert!(a.threads[&conv].around.is_none());
+        let _ = a.jump_to(conv.clone(), 50, None);
+        assert!(a.threads[&conv].around.is_none(), "within the window: no new request");
+    }
+
+    #[test]
+    fn paging_waits_for_a_jump_and_old_pages_are_dropped() {
+        let (mut a, conv) = app();
+        // An older page of the old window is in flight when the jump starts.
+        let _ = a.load_older_for_test(&conv);
+        let stale = a.threads[&conv].older_req;
+        let _ = a.jump_to(conv.clone(), 50, None);
+        let req = around_req(&a, &conv);
+        // No paging while the window is being replaced.
+        let _ = a.load_older_for_test(&conv);
+        let _ = a.load_newer(conv.clone());
+        let t = &a.threads[&conv];
+        assert!(!t.older_loading && !t.newer_loading);
+        let page: Vec<ChatMessage> = (40..=60).map(|i| msg(i, "x")).collect();
+        let _ = a.on_data(Data::Around(conv.clone(), req, Ok((page, Some(40), Some(60)))));
+        // The old window's page arrives late: dropped, cursors untouched.
+        let _ = a.on_data(Data::Older(conv.clone(), stale, Ok((vec![msg(899, "old")], Some(800)))));
+        let t = &a.threads[&conv];
+        assert_eq!(t.cursor, Some(40));
+        assert_eq!(ids(&a, &conv), (40..=60).collect::<Vec<_>>());
+        // Paging goes on from the new window.
+        let _ = a.load_older_for_test(&conv);
+        assert!(a.threads[&conv].older_loading);
+    }
+
+    #[test]
+    fn pushes_keep_threads_bounded() {
+        let (mut a, conv) = app();
+        // A background thread keeps its newest messages only.
+        let bg = ConvId("bg".into());
+        let mut t = Thread::default();
+        t.msgs.data = Some((1..=BACKGROUND_KEEP as u64).map(|i| msg(i, "x")).collect());
+        a.threads.insert(bg.clone(), t);
+        let _ = a.on_event(Event::NewMessage(bg.clone(), msg(1000, "new")));
+        assert_eq!(ids(&a, &bg).len(), BACKGROUND_KEEP);
+        assert_eq!(*ids(&a, &bg).last().unwrap(), 1000);
+        // The open thread at its cap drops its oldest (far above the view) when one arrives.
+        let t = a.threads.get_mut(&conv).unwrap();
+        t.msgs.data = Some((1..=MAX_LOADED as u64).map(|i| msg(i, "x")).collect());
+        let _ = a.on_event(Event::NewMessage(conv.clone(), msg(5000, "new")));
+        assert!(ids(&a, &conv).len() <= MAX_LOADED);
     }
 }

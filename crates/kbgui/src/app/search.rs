@@ -7,7 +7,7 @@
 //! page in flight at once; a stopped (or capped) search can be continued from where it stopped.
 //! Selecting a hit scrolls the thread to it, loading the history around it if needed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use kbcore::search::Query;
 
@@ -58,8 +58,12 @@ pub struct Search {
     hits_at_start: usize,
     /// The running scan: dropping it stops it at once.
     run: Option<iced::task::Handle>,
-    /// Scan generation: pages of an earlier scan are dropped.
+    /// The running scan's request id (unique in the app; 0: none): pages of any other scan,
+    /// of this conversation or another, are dropped.
     scan: u64,
+    /// Messages of the conversation changed since the search started (`None`: deleted or
+    /// exploded): they win over the pages scanned, which may predate them.
+    changed: HashMap<MsgId, Option<ChatMessage>>,
     /// When the scan was (re)started (for the timing log).
     started: Option<std::time::Instant>,
 }
@@ -100,7 +104,28 @@ impl Search {
     /// Stop the scan (the page in flight is dropped).
     fn halt(&mut self) {
         self.run = None;
-        self.scan += 1;
+        self.scan = 0;
+    }
+
+    /// Drop hit `id` (keeping the selection on the same hit if it stays).
+    fn drop_hit(&mut self, id: MsgId) {
+        if !self.hit_ids.remove(&id) {
+            return;
+        }
+        let sel = self.selected_id();
+        self.hits.retain(|h| h.id != id);
+        self.selected = match sel {
+            Some(s) if s != id => self.hits.iter().position(|h| h.id == s),
+            _ => None,
+        };
+    }
+
+    /// Message `m` as last seen: changed since, or gone.
+    fn current(&self, m: ChatMessage) -> Option<ChatMessage> {
+        match self.changed.get(&m.id) {
+            Some(c) => c.clone(),
+            None => Some(m),
+        }
     }
 }
 
@@ -147,6 +172,7 @@ impl App {
                     hits_at_start: 0,
                     run: None,
                     scan: 0,
+                    changed: HashMap::new(),
                     started: None,
                 });
                 return operation::focus(SEARCH_ID);
@@ -238,7 +264,7 @@ impl App {
         };
         let held = t.msgs.data.as_deref().filter(|_| !t.newer && !t.msgs.loading());
         if let Some(msgs) = held {
-            for m in msgs.iter().rev().filter(|m| search_matches(q, m)) {
+            for m in msgs.iter().rev().filter(|m| shows(q, m)) {
                 if s.hit_ids.insert(m.id) {
                     s.hits.push(m.clone());
                 }
@@ -256,6 +282,35 @@ impl App {
         Task::batch([self.search_first(), scan])
     }
 
+    /// Message `m` of `conv` changed (pushed, or returned by an edit or delete): the hits follow.
+    pub(super) fn search_follow(&mut self, conv: &ConvId, m: &ChatMessage) {
+        let Some(s) = self.search.as_mut().filter(|s| &s.conv == conv) else { return };
+        let gone = matches!(m.body, Body::Deleted | Body::Exploded { .. });
+        s.changed.insert(m.id, (!gone).then(|| m.clone()));
+        let Some(q) = s.query.clone() else { return };
+        if !s.hit_ids.contains(&m.id) {
+            // Changed to match, in history already scanned: a hit now.
+            let scanned = s.status != SearchStatus::Idle && s.resume.is_none_or(|r| m.id >= r);
+            if !gone && scanned && shows(&q, m) {
+                s.add_hit(m.clone());
+            }
+            return;
+        }
+        if gone || !shows(&q, m) {
+            s.drop_hit(m.id);
+        } else if let Some(h) = s.hits.iter_mut().find(|h| h.id == m.id) {
+            *h = m.clone();
+        }
+    }
+
+    /// Message `id` of `conv` exploded: not a hit any more.
+    pub(super) fn search_gone(&mut self, conv: &ConvId, id: MsgId) {
+        if let Some(s) = self.search.as_mut().filter(|s| &s.conv == conv) {
+            s.changed.insert(id, None);
+            s.drop_hit(id);
+        }
+    }
+
     /// The first hit is selected as soon as there is one (as the official client does).
     fn search_first(&mut self) -> Task<Msg> {
         match &self.search {
@@ -268,6 +323,7 @@ impl App {
     fn search_scan(&mut self) -> Task<Msg> {
         let Some(sess) = &self.session else { return Task::none() };
         let g = sess.generation;
+        let id = self.req();
         let Some(s) = &mut self.search else {
             return Task::none();
         };
@@ -276,19 +332,22 @@ impl App {
         s.status = SearchStatus::Running;
         s.hits_at_start = s.hits.len();
         s.started = Some(std::time::Instant::now());
-        let scan = s.scan;
+        s.scan = id;
+        let (scan, conv) = (id, s.conv.clone());
         let stream = self.backend.search(s.conv.clone(), q, s.resume);
+        let end = conv.clone();
         let pages = stream
-            .map(move |p| Msg::Data(g, Box::new(Data::Search(scan, Some(p)))))
-            .chain(iced::futures::stream::once(async move { Msg::Data(g, Box::new(Data::Search(scan, None))) }));
+            .map(move |p| Msg::Data(g, Box::new(Data::Search(conv.clone(), scan, Some(p)))))
+            .chain(iced::futures::stream::once(async move { Msg::Data(g, Box::new(Data::Search(end, scan, None))) }));
         let (task, handle) = Task::stream(pages).abortable();
         s.run = Some(handle.abort_on_drop());
         task
     }
 
-    /// A scanned page (of scan generation `scan`), or the end of the scan (`None`).
-    pub(super) fn search_page(&mut self, scan: u64, page: Option<Result<SearchPage, BackendError>>) -> Task<Msg> {
-        let Some(s) = self.search.as_mut().filter(|s| s.scan == scan && s.status == SearchStatus::Running) else {
+    /// A scanned page of `conv` (of scan `scan`), or the end of the scan (`None`).
+    pub(super) fn search_page(&mut self, conv: ConvId, scan: u64, page: Option<Result<SearchPage, BackendError>>) -> Task<Msg> {
+        let live = |s: &&mut Search| s.conv == conv && s.scan == scan && scan != 0 && s.status == SearchStatus::Running;
+        let Some(s) = self.search.as_mut().filter(live) else {
             return Task::none();
         };
         let Some(q) = s.query.clone() else { return Task::none() };
@@ -307,9 +366,13 @@ impl App {
                 if let Some(o) = p.oldest {
                     s.oldest = Some(s.oldest.map_or(o, |x| x.min(o)));
                 }
-                // The scan comes back from the server: the thread's own state of a message
-                // wins (it follows pushes).
+                // The scan comes from the server, maybe before a change: what was seen since
+                // (pushes, explosions, deletes, the thread's own copy) wins.
+                let held = self.threads.get(&conv).and_then(|t| t.msgs.data.as_ref());
                 for m in p.hits {
+                    let m = super::settle(&self.exploded, &self.deleted, &conv, m);
+                    let m = held.and_then(|d| d.binary_search_by_key(&m.id, |x| x.id).ok().map(|i| d[i].clone())).unwrap_or(m);
+                    let Some(m) = s.current(m).filter(|m| shows(&q, m)) else { continue };
                     s.add_hit(m);
                 }
                 s.resume = p.next;
@@ -327,6 +390,11 @@ impl App {
         }
         self.search_first()
     }
+}
+
+/// Whether `m` is a hit of `q` (deleted and exploded messages never are).
+fn shows(q: &Query, m: &ChatMessage) -> bool {
+    !matches!(m.body, Body::Deleted | Body::Exploded { .. }) && search_matches(q, m)
 }
 
 #[cfg(test)]
@@ -375,7 +443,7 @@ mod tests {
         let scan = a.search.as_ref().unwrap().scan;
         let oldest = hits.first().map(|m| m.ts);
         let p = SearchPage { hits, scanned, oldest, next };
-        let _ = a.on_data(Data::Search(scan, Some(Ok(p))));
+        let _ = a.on_data(Data::Search(ConvId("c".into()), scan, Some(Ok(p))));
     }
 
     #[test]
@@ -394,7 +462,7 @@ mod tests {
         page(&mut a, vec![msg(2, "hello from the start")], 100, Some(1));
         assert_eq!(ids(&a), [7, 5, 2]);
         assert_eq!(a.search.as_ref().unwrap().scanned, 103);
-        let _ = a.on_data(Data::Search(a.search.as_ref().unwrap().scan, None));
+        let _ = a.on_data(Data::Search(conv.clone(), a.search.as_ref().unwrap().scan, None));
         let s = a.search.as_ref().unwrap();
         assert_eq!(s.status, SearchStatus::Done);
         assert_eq!(s.selected, Some(0));
@@ -432,7 +500,7 @@ mod tests {
         assert!(s.run.is_none() && s.can_continue());
         // A page of the stopped scan that still arrives is dropped.
         let p = SearchPage { hits: vec![msg(3, "x")], scanned: 100, oldest: None, next: Some(2) };
-        let _ = a.on_data(Data::Search(stale, Some(Ok(p))));
+        let _ = a.on_data(Data::Search(ConvId("c".into()), stale, Some(Ok(p))));
         assert_eq!(ids(&a).len(), 3);
         // Continue: from where it stopped.
         let _ = a.search_update(SearchMsg::Continue);
@@ -442,7 +510,7 @@ mod tests {
         assert_eq!(ids(&a), [7, 6, 5, 3]);
         // A failure ends the scan; it can be continued.
         let scan = a.search.as_ref().unwrap().scan;
-        let _ = a.on_data(Data::Search(scan, Some(Err(BackendError("offline".into())))));
+        let _ = a.on_data(Data::Search(ConvId("c".into()), scan, Some(Err(BackendError("offline".into())))));
         let s = a.search.as_ref().unwrap();
         assert_eq!(s.status, SearchStatus::Failed("offline".into()));
         assert!(s.can_continue());
@@ -454,5 +522,71 @@ mod tests {
         // Toggle closes it.
         let _ = a.search_update(SearchMsg::Toggle);
         assert!(a.search.is_none());
+    }
+
+    fn search(a: &mut App, text: &str) {
+        let _ = a.search_update(SearchMsg::Toggle);
+        let _ = a.search_update(SearchMsg::Input(text.into()));
+        let _ = a.search_update(SearchMsg::Submit);
+    }
+
+    #[test]
+    fn pages_of_another_search_or_conversation_are_dropped() {
+        let (mut a, conv) = app_with_thread(true);
+        search(&mut a, "hello");
+        let old = a.search.as_ref().unwrap().scan;
+        assert_ne!(old, 0);
+        // Closed and reopened (on another conversation, then this one again): a new scan id.
+        let _ = a.search_update(SearchMsg::Toggle);
+        let other = ConvId("d".into());
+        a.threads.insert(other.clone(), {
+            let mut t = Thread::default();
+            t.msgs.data = Some(vec![msg(1, "hello")]);
+            t.more = true;
+            t
+        });
+        a.selected = Some(other.clone());
+        search(&mut a, "hello");
+        let d_scan = a.search.as_ref().unwrap().scan;
+        assert_ne!(d_scan, old);
+        // The old scan of "c" (same id space) neither adds hits nor ends this one.
+        let p = SearchPage { hits: vec![msg(3, "hello")], scanned: 100, oldest: None, next: None };
+        let _ = a.on_data(Data::Search(conv.clone(), old, Some(Ok(p))));
+        let _ = a.on_data(Data::Search(conv.clone(), old, None));
+        // Nor does a page with this scan's id for another conversation.
+        let p = SearchPage { hits: vec![msg(4, "hello")], scanned: 100, oldest: None, next: None };
+        let _ = a.on_data(Data::Search(conv, d_scan, Some(Ok(p))));
+        let s = a.search.as_ref().unwrap();
+        assert_eq!(ids(&a), [1]);
+        assert_eq!(s.status, SearchStatus::Running);
+    }
+
+    #[test]
+    fn hits_follow_edits_deletes_and_explosions() {
+        let (mut a, conv) = app_with_thread(true);
+        search(&mut a, "hello");
+        assert_eq!(ids(&a), [7, 5]);
+        // An edit that keeps matching updates the hit; one that does not drops it.
+        let _ = a.on_event(Event::Changed(conv.clone(), msg(7, "hello, edited")));
+        assert_eq!(a.search.as_ref().unwrap().hits[0].body, Body::Text("hello, edited".into()));
+        let _ = a.on_event(Event::Changed(conv.clone(), msg(5, "bye")));
+        assert_eq!(ids(&a), [7]);
+        // Deleted and exploded messages are no hits; pages fetched before do not bring them back.
+        let mut del = msg(7, "");
+        del.body = Body::Deleted;
+        let _ = a.on_event(Event::Changed(conv.clone(), del));
+        assert!(ids(&a).is_empty());
+        a.purge_exploded(&conv, 3);
+        page(&mut a, vec![msg(3, "hello boom"), msg(2, "hello old"), msg(1, "hello")], 100, Some(1));
+        assert_eq!(ids(&a), [2, 1]);
+        // A stale page with the deleted message 7 (and an edit since seen) shows the latest.
+        let _ = a.on_event(Event::Changed(conv.clone(), msg(1, "hello, newer")));
+        assert_eq!(a.search.as_ref().unwrap().hits[1].body, Body::Text("hello, newer".into()));
+        page(&mut a, vec![msg(7, "hello again")], 100, Some(1));
+        assert_eq!(ids(&a), [2, 1]);
+        // Selection stays on its hit when another goes.
+        let _ = a.search_update(SearchMsg::Select(1));
+        let _ = a.on_event(Event::Changed(conv, msg(2, "nothing")));
+        assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(1));
     }
 }
