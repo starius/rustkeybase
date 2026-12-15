@@ -25,6 +25,9 @@ pub enum Error {
     Team(String),
     #[error("per-user key: {0}")]
     Puk(String),
+    /// An ephemeral (exploding-message) key is missing, expired or invalid.
+    #[error("{0}")]
+    Ephemeral(String),
     #[error("login: {0}")]
     Login(String),
     #[error("api {endpoint}: {status}")]

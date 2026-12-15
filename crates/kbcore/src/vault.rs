@@ -117,6 +117,9 @@ pub struct VaultState {
     pub notify: NotifyLevel,
     /// The newest verified Merkle root: later roots must link back to it (rollback protection).
     pub merkle: Option<crate::merkle::RootPin>,
+    /// Ephemeral keys for exploding messages: our device EK secrets and the user/team EKs boxed
+    /// for us, deleted on the official client's schedule.
+    pub ephemeral: crate::ephemeral::EkVault,
 }
 
 /// A device provisioned by this app: its secret keys live only here.

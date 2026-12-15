@@ -166,6 +166,14 @@ impl Team {
     pub fn last_role_change(&self, uv: &str) -> Option<(u64, Role)> {
         self.log.get(uv).and_then(|l| l.last()).copied()
     }
+    /// The signing key of the latest per-team key (`team.SigningKey`; signs team EK statements).
+    pub fn signing_key(&self) -> Result<SigningKey> {
+        let g = self.latest_generation();
+        let seed = self
+            .seed(g)
+            .ok_or_else(|| team_err(format!("{}: no key seed for generation {g}", self.id)))?;
+        Ok(SigningKey::from_seed(&team_derive(seed, CTX_EDDSA)))
+    }
     pub fn genesis(&self) -> Option<&LinkId> {
         self.links.first()
     }

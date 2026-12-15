@@ -7,6 +7,7 @@ pub mod chat;
 pub mod client;
 pub mod conn;
 pub mod crypto;
+pub mod ephemeral;
 pub mod error;
 pub mod impteam;
 pub mod merkle;

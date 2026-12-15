@@ -215,6 +215,22 @@ impl DhKey {
     pub fn box_seal(&self, recipient: &[u8; 32], nonce: &[u8; 24], msg: &[u8]) -> Vec<u8> {
         secretbox_seal(&self.box_key(recipient), nonce, msg)
     }
+    /// The chat pairwise MAC between our key and `other` over `input` (`makeOnePairwiseMAC`):
+    /// `HMAC-SHA256(DeriveFromSecret(box_beforenm(us, other), reason), input)`. Symmetric: the
+    /// sender (its secret, our public) and we (our secret, its public) compute the same MAC.
+    pub fn pairwise_mac(&self, other: &[u8; 32], input: &[u8]) -> [u8; 32] {
+        let k = derive_from_secret(&self.box_key(other), PAIRWISE_MAC_REASON);
+        *hmac256(&*k, input)
+    }
+}
+
+/// `DeriveReasonChatPairwiseMAC`.
+pub const PAIRWISE_MAC_REASON: &str = "Derived-Chat-Pairwise-HMAC-SHA256-1";
+
+/// The constant key that signs chat headers authenticated by pairwise MACs instead (Ed25519 from
+/// the all-zero seed, `dummySigningKey` in `chat/boxer.go`).
+pub fn dummy_signing_key() -> SigningKey {
+    SigningKey::from_seed(&[0; 32])
 }
 
 /// NaCl secretbox (XSalsa20-Poly1305), ciphertext is `tag(16) || data`.
