@@ -55,9 +55,13 @@ pub struct ChainTail {
 pub struct VaultState {
     pub username: String,
     pub uid: String,
-    /// The paper key's device id.
+    /// The device we act as: the provisioned device's id, or the paper key's in paper-only mode.
     pub device_id: String,
+    /// Paper-only mode (no `device`), or a provisioning that has not finished yet (`device` is
+    /// pending). Removed once this computer's own device is provisioned.
     pub paper_phrase: SecretString,
+    /// This computer's own device (F2 provisioning).
+    pub device: Option<StoredDevice>,
     /// TOFU pins: uid -> eldest KID (hex).
     pub user_pins: BTreeMap<String, String>,
     /// TOFU pins: team id -> hash of the team's seqno-1 link (hex).
@@ -70,6 +74,45 @@ pub struct VaultState {
     pub notify: NotifyLevel,
     /// The newest verified Merkle root: later roots must link back to it (rollback protection).
     pub merkle: Option<crate::merkle::RootPin>,
+}
+
+/// A device provisioned by this app: its secret keys live only here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredDevice {
+    pub id: String,
+    pub name: String,
+    /// Hex Ed25519 seed of the device's signing key (its sibkey).
+    pub sig_seed: SecretString,
+    /// Hex Curve25519 secret of the device's encryption key (its subkey).
+    pub dh_secret: SecretString,
+    /// Generated and saved before posting, but not yet seen in our Merkle-anchored sigchain.
+    pub pending: bool,
+}
+
+impl StoredDevice {
+    pub fn new(id: &str, name: &str, keys: &crate::crypto::DeviceKeys) -> StoredDevice {
+        StoredDevice {
+            id: id.into(),
+            name: name.into(),
+            sig_seed: SecretString::new(hex::encode(keys.sig.seed().as_ref())),
+            dh_secret: SecretString::new(hex::encode(keys.dh.secret().as_ref())),
+            pending: true,
+        }
+    }
+
+    pub fn keys(&self) -> Result<crate::crypto::DeviceKeys> {
+        let secret = |s: &SecretString| {
+            let b = zeroize::Zeroizing::new(
+                hex::decode(s.expose()).map_err(|_| Error::Vault("bad device key".into()))?,
+            );
+            crate::crypto::secret32(&b).ok_or_else(|| Error::Vault("bad device key".into()))
+        };
+        Ok(crate::crypto::DeviceKeys {
+            sig: crate::crypto::SigningKey::from_seed(&*secret(&self.sig_seed)?),
+            dh: crate::crypto::DhKey::from_secret(&*secret(&self.dh_secret)?),
+        })
+    }
 }
 
 /// Desktop notification privacy.

@@ -128,6 +128,14 @@ impl SigningKey {
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         SigningKey(ed25519_dalek::SigningKey::from_bytes(seed))
     }
+    /// A fresh random key (`GenerateNaclSigningKeyPair`).
+    pub fn generate() -> Self {
+        Self::from_seed(&Zeroizing::new(random_bytes::<32>()))
+    }
+    /// The 32-byte seed (the secret to store).
+    pub fn seed(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.0.to_bytes())
+    }
     pub fn public(&self) -> [u8; 32] {
         self.0.verifying_key().to_bytes()
     }
@@ -167,6 +175,14 @@ pub struct DhKey(x25519_dalek::StaticSecret);
 impl DhKey {
     pub fn from_secret(secret: &[u8; 32]) -> Self {
         DhKey(x25519_dalek::StaticSecret::from(*secret))
+    }
+    /// A fresh random key (`GenerateNaclDHKeyPair`: 32 random bytes, used raw).
+    pub fn generate() -> Self {
+        Self::from_secret(&Zeroizing::new(random_bytes::<32>()))
+    }
+    /// The raw 32-byte secret (the secret to store).
+    pub fn secret(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.0.to_bytes())
     }
     pub fn public(&self) -> [u8; 32] {
         x25519_dalek::PublicKey::from(&self.0).to_bytes()
@@ -270,12 +286,25 @@ impl PukKeys {
 // ---------------------------------------------------------------------------------------------
 // Paper keys
 
-/// Keys derived from a paper-key phrase (auth-keys.md §2).
+/// A device's key pair: the Ed25519 signing key (a sibkey) and the Curve25519 encryption key
+/// (its subkey). Derived from the phrase for a paper key (auth-keys.md §2), random otherwise.
 #[derive(Clone)]
-pub struct PaperKeys {
+pub struct DeviceKeys {
     pub sig: SigningKey,
     pub dh: DhKey,
 }
+
+impl DeviceKeys {
+    pub fn generate() -> Self {
+        DeviceKeys {
+            sig: SigningKey::generate(),
+            dh: DhKey::generate(),
+        }
+    }
+}
+
+/// Keys derived from a paper-key phrase.
+pub type PaperKeys = DeviceKeys;
 
 /// Trim, lowercase, collapse whitespace. Built in place so no unwiped copies of the phrase remain.
 pub fn normalize_paper_phrase(phrase: &str) -> Zeroizing<String> {

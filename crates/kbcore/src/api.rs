@@ -304,6 +304,21 @@ impl Api {
         self.send(endpoint, req, auth, allowed).await
     }
 
+    /// POST a JSON body (`PostJSON`).
+    pub async fn post_json(
+        &self,
+        endpoint: &str,
+        body: &serde_json::Value,
+        auth: Auth,
+        allowed: &[i64],
+    ) -> Result<serde_json::Value> {
+        let req = self
+            .http
+            .post(format!("{}{endpoint}.json", self.base))
+            .json(body);
+        self.send(endpoint, req, auth, allowed).await
+    }
+
     async fn send(
         &self,
         endpoint: &str,

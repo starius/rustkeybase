@@ -1,6 +1,12 @@
 //! Dev/test CLI for live end-to-end checks without the GUI.
 //!
 //!   kbcli login [--ephemeral]   username/paper key from KB_USER / KB_PAPERKEY, else stdin (two lines)
+//!   kbcli provision <name>      provision this computer as device <name> with the paper key, keeping
+//!                               its keys in the vault KB_VAULT (created if missing; password from
+//!                               KB_VAULT_PASSWORD or a prompt). The paper phrase is not stored.
+//!
+//! With KB_VAULT set, every command acts as the vault's device (or its paper key in paper-only
+//! mode) instead of reading KB_USER / KB_PAPERKEY.
 //!   kbcli user <name>           load and verify another user's sigchain
 //!   kbcli team <name | a,b>     load and verify a team (implicit if it has a comma), derive its chat key
 //!   kbcli inbox                 list chat conversations (verified names)
@@ -92,7 +98,56 @@ fn print_user(u: &user::User) {
     }
 }
 
+/// The vault named by `KB_VAULT`, if set: its path and password.
+fn vault_args() -> Result<Option<(std::path::PathBuf, Zeroizing<String>)>, String> {
+    let Ok(path) = std::env::var("KB_VAULT") else {
+        return Ok(None);
+    };
+    let pw = read_input("KB_VAULT_PASSWORD", "vault password", true)?;
+    Ok(Some((path.into(), pw)))
+}
+
 async fn login() -> Result<kbcore::client::LoggedIn, String> {
+    if let Some((path, pw)) = vault_args()? {
+        let (_, st) = kbcore::vault::Vault::open(&path, &pw).map_err(|e| e.to_string())?;
+        eprintln!(
+            "vault: device {:?}{}, paper key stored: {}",
+            st.device
+                .as_ref()
+                .map_or("(paper-only)", |d| d.name.as_str()),
+            if st.device.as_ref().is_some_and(|d| d.pending) {
+                " (pending)"
+            } else {
+                ""
+            },
+            if st.paper_phrase.expose().is_empty() {
+                "no"
+            } else {
+                "yes"
+            },
+        );
+        let merkle = std::sync::Arc::new(kbcore::merkle::Merkle::new(st.merkle.clone()));
+        let pin = st
+            .user_pins
+            .get(&st.uid)
+            .map(|k| kbcore::crypto::Kid::from_hex(k))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        return match &st.device {
+            Some(d) if !d.pending => {
+                let keys = d.keys().map_err(|e| e.to_string())?;
+                kbcore::client::login_device_with(&st.uid, &d.id, keys, merkle, pin.as_ref()).await
+            }
+            Some(_) => Err(kbcore::Error::Login(
+                "provisioning is pending; start the app (or kbcli provision) to finish it".into(),
+            )),
+            None => {
+                kbcore::client::login_paper_key_with(&st.username, st.paper_phrase.expose(), merkle)
+                    .await
+            }
+        }
+        .map_err(|e| e.to_string());
+    }
     let username = read_input("KB_USER", "username", false)?;
     let phrase = read_input("KB_PAPERKEY", "paper key", true)?;
     kbcore::client::login_paper_key(&username, &phrase)
@@ -275,7 +330,7 @@ impl Chat {
             team: self.teams.get(&hex::encode(&conv.tlfid)),
             me: &self.li.user,
             device_id: &self.li.device_id,
-            signer: &self.li.paper.sig,
+            signer: &self.li.keys.sig,
             users: &self.users,
             merkle: &self.li.merkle,
         };
@@ -328,8 +383,33 @@ fn fmt_time(ms: i64) -> String {
 
 async fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
+        Some("provision") => {
+            let name = args.get(1).ok_or("usage: kbcli provision <device name>")?;
+            let (path, pw) = vault_args()?.ok_or("set KB_VAULT to the vault to keep the device keys in")?;
+            let username = read_input("KB_USER", "username", false)?;
+            let phrase = read_input("KB_PAPERKEY", "paper key", true)?;
+            let c = kbcore::client::Client::new(path);
+            let e = |e: kbcore::Error| e.to_string();
+            match c.vault_state() {
+                kbcore::client::VaultPresence::Missing => c.create_vault(&pw).await.map_err(e)?,
+                kbcore::client::VaultPresence::Locked => {
+                    if c.unlock(&pw).await.map_err(e)?.is_some() {
+                        // An unfinished provisioning, or a paper-only login, of this vault.
+                        let a = c.provision(name).await.map_err(e)?;
+                        println!("provisioned {name:?} for {}", a.username);
+                        return Ok(());
+                    }
+                }
+            }
+            let mode = kbcore::client::LoginMode::Provision(name.clone());
+            let a = c.login(&username, &phrase, mode).await.map_err(e)?;
+            let d = c.device().await.map_err(e)?;
+            println!("provisioned device {:?} for {}; the paper key is not stored", d.name, a.username);
+            c.lock().await;
+            Ok(())
+        }
         Some("login") => {
-            // Only the ephemeral path exists for now: nothing is written to disk.
+            // Without KB_VAULT nothing is written to disk.
             let li = login().await?;
             println!("logged in (sesscheck OK)");
             print_user(&li.user);
@@ -479,7 +559,7 @@ async fn run(args: &[String]) -> Result<(), String> {
                 team: c.teams.get(&hex::encode(&conv.tlfid)),
                 me: &c.li.user,
                 device_id: &c.li.device_id,
-                signer: &c.li.paper.sig,
+                signer: &c.li.keys.sig,
                 users: &c.users,
                 merkle: &c.li.merkle,
             };

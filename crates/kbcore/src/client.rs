@@ -1,21 +1,22 @@
 //! Façade used by the GUI and `kbcli`.
 
 use crate::api::{Api, Auth, SC_OK, Session};
-use crate::crypto::{PaperKeys, derive_paper_keys};
+use crate::crypto::{DeviceKeys, PaperKeys, derive_paper_keys};
 use crate::error::{Error, Result};
 use crate::merkle::{Merkle, RootPin, RootStore};
+use crate::provision;
 use crate::puk::{self, PukRing};
 use crate::user::{self, User, UserRef};
 use std::sync::Arc;
 
-/// A logged-in paper-key device.
+/// A logged-in device: our own provisioned device, or the paper key itself (paper-only mode).
 pub struct LoggedIn {
-    /// Authenticated API handle (NIST signed by the paper key).
+    /// Authenticated API handle (NIST signed by the device's signing key).
     pub api: Api,
     pub user: User,
     pub device_id: String,
     pub device_name: String,
-    pub paper: PaperKeys,
+    pub keys: DeviceKeys,
     pub puks: PukRing,
     /// The Merkle client state the login verified against (keep using it: it holds the newest
     /// verified root).
@@ -30,16 +31,21 @@ pub async fn login_paper_key(username: &str, phrase: &str) -> Result<LoggedIn> {
     login_paper_key_with(username, phrase, Arc::new(Merkle::new(None))).await
 }
 
+/// Derive the paper keys off the async threads (scrypt).
+pub async fn paper_keys(phrase: &str) -> Result<PaperKeys> {
+    let phrase = zeroize::Zeroizing::new(phrase.to_string());
+    tokio::task::spawn_blocking(move || derive_paper_keys(&phrase))
+        .await
+        .map_err(|e| Error::Login(format!("key derivation task: {e}")))?
+}
+
 /// [`login_paper_key`] verifying against `merkle` (e.g. started from the vault's stored root).
 pub async fn login_paper_key_with(
     username: &str,
     phrase: &str,
     merkle: Arc<Merkle>,
 ) -> Result<LoggedIn> {
-    let phrase = zeroize::Zeroizing::new(phrase.to_string());
-    let paper = tokio::task::spawn_blocking(move || derive_paper_keys(&phrase))
-        .await
-        .map_err(|e| Error::Login(format!("key derivation task: {e}")))??;
+    let paper = paper_keys(phrase).await?;
     let api = Api::new()?;
     let user = user::load_user(&api, &merkle, UserRef::Name(username), None).await?;
 
@@ -63,22 +69,102 @@ pub async fn login_paper_key_with(
         ));
     }
     let (device_id, device_name) = (device.id.clone(), device.name.clone());
+    session_as(api, user, device_id, device_name, paper, merkle).await
+}
 
-    let session = Session::new(&user.uid, &device_id, paper.sig.clone())?;
+/// Operate as our own provisioned device `device_id` of user `uid`: its signing key must be a live
+/// sibkey and its encryption key a live subkey of that device in the Merkle-anchored sigchain
+/// (so a revoked device stops working), then `sesscheck` and the per-user keys.
+pub async fn login_device_with(
+    uid: &str,
+    device_id: &str,
+    keys: DeviceKeys,
+    merkle: Arc<Merkle>,
+    pinned_eldest: Option<&Kid>,
+) -> Result<LoggedIn> {
+    let api = Api::new()?;
+    let user = user::load_user(&api, &merkle, UserRef::Uid(uid), pinned_eldest).await?;
+    if !provision::device_is_active(&user, device_id, &keys) {
+        return Err(Error::Login(
+            "this device has been revoked (or is not on the sigchain); log out and log in again"
+                .into(),
+        ));
+    }
+    let name = user
+        .devices
+        .get(device_id)
+        .map(|d| d.name.clone())
+        .unwrap_or_default();
+    session_as(api, user, device_id.to_string(), name, keys, merkle).await
+}
+
+async fn session_as(
+    api: Api,
+    user: User,
+    device_id: String,
+    device_name: String,
+    keys: DeviceKeys,
+    merkle: Arc<Merkle>,
+) -> Result<LoggedIn> {
+    let session = Session::new(&user.uid, &device_id, keys.sig.clone())?;
     let api = api.with_session(Arc::new(session));
     api.get_json("sesscheck", &[], Auth::Required, &[SC_OK])
         .await?;
-
-    let puks = puk::fetch(&api, &user, &device_id, &paper.dh).await?;
+    let puks = puk::fetch(&api, &user, &device_id, &keys.dh).await?;
     Ok(LoggedIn {
         api,
         user,
         device_id,
         device_name,
-        paper,
+        keys,
         puks,
         merkle,
     })
+}
+
+/// Provision `dev` with the paper-key session `paper` (see [`provision`]), wait until the
+/// Merkle-anchored sigchain shows it, and log in as it.
+pub async fn provision_with(paper: &LoggedIn, dev: &provision::NewDevice) -> Result<LoggedIn> {
+    provision::post_device(
+        &paper.api,
+        &paper.merkle,
+        &paper.user,
+        &paper.puks,
+        &paper.keys,
+        dev,
+    )
+    .await?;
+    finish_provisioning(&paper.user, dev, paper.merkle.clone(), PROVISION_POLLS).await
+}
+
+/// Polls of our sigchain (2 s apart) for a just-posted device.
+const PROVISION_POLLS: usize = 20;
+
+async fn finish_provisioning(
+    me: &User,
+    dev: &provision::NewDevice,
+    merkle: Arc<Merkle>,
+    polls: usize,
+) -> Result<LoggedIn> {
+    let api = Api::new()?;
+    provision::wait_for_device(
+        &api,
+        &merkle,
+        &me.uid,
+        me.eldest.as_ref(),
+        &dev.id,
+        &dev.keys,
+        polls,
+    )
+    .await?;
+    login_device_with(
+        &me.uid,
+        &dev.id,
+        dev.keys.clone(),
+        merkle,
+        me.eldest.as_ref(),
+    )
+    .await
 }
 
 // =============================================================================================
@@ -91,7 +177,7 @@ use crate::msgpack::Value;
 use crate::rpc::Rpc;
 use crate::team::Team;
 use crate::user::UserSource;
-use crate::vault::{ChainTail, NotifyLevel, SecretString, Vault, VaultState};
+use crate::vault::{ChainTail, NotifyLevel, SecretString, StoredDevice, Vault, VaultState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -103,6 +189,8 @@ use zeroize::Zeroizing;
 
 /// Upper bound for every public operation.
 const OP_TIMEOUT: Duration = Duration::from_secs(90);
+/// Provisioning also waits for the new device to reach the Merkle tree.
+const PROVISION_TIMEOUT: Duration = Duration::from_secs(240);
 /// Bound for one conversation's inbox summary or push.
 const CONV_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an operation waits for the chat connection.
@@ -124,6 +212,26 @@ pub enum VaultPresence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub username: String,
+}
+
+/// How [`Client::login`] uses the paper key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginMode {
+    /// Provision this computer as a new device with this name (the normal login).
+    Provision(String),
+    /// Act as the paper key itself, keeping the phrase in the vault (explicit choice).
+    PaperOnly,
+}
+
+/// The device a vault acts as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Our provisioned device's name (empty in paper-only mode).
+    pub name: String,
+    /// Acting as the paper key (no device of our own).
+    pub paper_only: bool,
+    /// Provisioning was interrupted; it is finished on the next start.
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,7 +326,11 @@ fn locked() -> Error {
 }
 
 async fn timed<T>(what: &str, f: impl Future<Output = Result<T>>) -> Result<T> {
-    tokio::time::timeout(OP_TIMEOUT, f)
+    timed_for(what, OP_TIMEOUT, f).await
+}
+
+async fn timed_for<T>(what: &str, t: Duration, f: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(t, f)
         .await
         .map_err(|_| client_err(format!("{what} timed out")))?
 }
@@ -466,7 +578,7 @@ struct Me {
 struct Online {
     api: Api,
     device_id: String,
-    paper: PaperKeys,
+    keys: DeviceKeys,
     merkle: Arc<Merkle>,
     me: Mutex<Arc<Me>>,
     me_refreshed: tokio::sync::Mutex<Option<Instant>>,
@@ -547,7 +659,7 @@ impl Online {
         let user =
             user::load_user(&self.api, &self.merkle, UserRef::Uid(&uid), pin.as_ref()).await?;
         self.store.update(|d| pin_user(d, &user)).await?;
-        let puks = puk::fetch(&self.api, &user, &self.device_id, &self.paper.dh).await?;
+        let puks = puk::fetch(&self.api, &user, &self.device_id, &self.keys.dh).await?;
         *self.me.lock().unwrap() = Arc::new(Me { user, puks });
         Ok(true)
     }
@@ -978,7 +1090,7 @@ impl Online {
             team: Some(&u.team),
             me: &me.user,
             device_id: &self.device_id,
-            signer: &self.paper.sig,
+            signer: &self.keys.sig,
             users: &u.users,
             merkle: &self.merkle,
         };
@@ -1264,29 +1376,177 @@ fn to_chat_message(s: chat::Shown) -> ChatMessage {
     }
 }
 
-async fn start(
-    events: broadcast::Sender<Event>,
-    store: Arc<Store>,
-    username: &str,
-    phrase: &str,
-) -> Result<Arc<Online>> {
-    let merkle = store.merkle();
-    let li = login_paper_key_with(username, phrase, merkle).await?;
+/// Refuse a login for another account than the vault's, or with a changed eldest key.
+fn check_account(store: &Store, user: &User) -> Result<()> {
     let stored = store.read(|d| d.uid.clone());
-    if !stored.is_empty() && stored != li.user.uid {
+    if !stored.is_empty() && stored != user.uid {
         return Err(client_err(
             "the vault belongs to another account; log out first",
         ));
     }
     // Our own account is pinned like everyone else.
-    if let Some(pin) = store.read(|d| d.user_pins.get(&li.user.uid).cloned())
-        && li.user.eldest.as_ref().map(Kid::to_hex) != Some(pin)
+    if let Some(pin) = store.read(|d| d.user_pins.get(&user.uid).cloned())
+        && user.eldest.as_ref().map(Kid::to_hex) != Some(pin)
     {
         return Err(Error::PinMismatch(format!(
             "eldest key of {} changed",
-            li.user.username
+            user.username
         )));
     }
+    Ok(())
+}
+
+fn pinned_eldest(store: &Store, uid: &str) -> Result<Option<Kid>> {
+    store
+        .read(|d| d.user_pins.get(uid).cloned())
+        .map(|k| Kid::from_hex(&k))
+        .transpose()
+}
+
+/// Paper-only mode: act as the paper key itself (explicit choice at login).
+async fn start_paper(
+    events: broadcast::Sender<Event>,
+    store: Arc<Store>,
+    username: &str,
+    phrase: &str,
+) -> Result<Arc<Online>> {
+    let li = login_paper_key_with(username, phrase, store.merkle()).await?;
+    check_account(&store, &li.user)?;
+    open_session(events, store, li).await
+}
+
+/// Provision this computer as a new device named `name`, with the paper key as provisioner,
+/// and start a session as it. The device's keys are saved to the vault (pending) before they are
+/// posted, so an interrupted provisioning is finished (or retried) on the next start; once the
+/// device is on our Merkle-anchored sigchain the paper phrase is removed from the vault.
+async fn start_provision(
+    events: broadcast::Sender<Event>,
+    store: Arc<Store>,
+    username: &str,
+    phrase: &str,
+    name: &str,
+) -> Result<Arc<Online>> {
+    // An interrupted provisioning is finished first, never replaced by another device.
+    if let Some(dev) = store.read(|d| d.device.clone()) {
+        if dev.pending {
+            return start_device(events, store, dev).await;
+        }
+        return Err(client_err("this vault already has its own device"));
+    }
+    let paper = login_paper_key_with(username, phrase, store.merkle()).await?;
+    check_account(&store, &paper.user)?;
+    store.update(|d| pin_user(d, &paper.user)).await?;
+    let name = provision::check_new_device_name(&paper.api, &paper.user, name).await?;
+    let dev = provision::NewDevice::generate(&name);
+    let (stored, phrase) = (
+        StoredDevice::new(&dev.id, &dev.name, &dev.keys),
+        SecretString::new(phrase.trim().to_string()),
+    );
+    let (username, uid) = (paper.user.username.clone(), paper.user.uid.clone());
+    store
+        .update(|d| {
+            d.username = username;
+            d.uid = uid;
+            d.device_id = paper.device_id.clone();
+            d.paper_phrase = phrase;
+            d.device = Some(stored);
+            Ok(true)
+        })
+        .await?;
+    let posted = provision::post_device(
+        &paper.api,
+        &paper.merkle,
+        &paper.user,
+        &paper.puks,
+        &paper.keys,
+        &dev,
+    )
+    .await;
+    if let Err(e) = posted {
+        // A failed key/multi request may still have reached the server: then keep the pending
+        // device, the next start checks the sigchain. Anything else was refused before or by
+        // the server: forget the device.
+        if !matches!(&e, Error::Http { endpoint, .. } if endpoint == "key/multi") {
+            store.update(|d| Ok(d.device.take().is_some())).await?;
+        }
+        return Err(e);
+    }
+    let li = finish_provisioning(&paper.user, &dev, store.merkle(), PROVISION_POLLS).await?;
+    provisioned(&store, &li).await?;
+    open_session(events, store, li).await
+}
+
+/// The device is on the chain and works: drop the pending flag and the paper phrase.
+async fn provisioned(store: &Arc<Store>, li: &LoggedIn) -> Result<()> {
+    let id = li.device_id.clone();
+    store
+        .update(|d| {
+            pin_user(d, &li.user)?;
+            let dev = d
+                .device
+                .as_mut()
+                .filter(|s| s.id == id)
+                .ok_or_else(|| client_err("the vault's device changed"))?;
+            dev.pending = false;
+            d.device_id = id;
+            d.paper_phrase = SecretString::default();
+            Ok(true)
+        })
+        .await
+}
+
+/// Start the vault's own device. A pending device (provisioning interrupted after its keys
+/// were saved) is first looked for on the sigchain, and posted again with the stored paper key
+/// if it is not there.
+async fn start_device(
+    events: broadcast::Sender<Event>,
+    store: Arc<Store>,
+    dev: StoredDevice,
+) -> Result<Arc<Online>> {
+    let (uid, username, phrase) = store.read(|d| {
+        let phrase = Zeroizing::new(d.paper_phrase.expose().to_string());
+        (d.uid.clone(), d.username.clone(), phrase)
+    });
+    let pin = pinned_eldest(&store, &uid)?;
+    let keys = dev.keys()?;
+    if !dev.pending {
+        let li = login_device_with(&uid, &dev.id, keys, store.merkle(), pin.as_ref()).await?;
+        check_account(&store, &li.user)?;
+        return open_session(events, store, li).await;
+    }
+    let new = provision::NewDevice {
+        id: dev.id.clone(),
+        name: dev.name.clone(),
+        keys,
+    };
+    let me = User {
+        uid: uid.clone(),
+        eldest: pin.clone(),
+        ..Default::default()
+    };
+    let li = match finish_provisioning(&me, &new, store.merkle(), 3).await {
+        Ok(li) => li,
+        Err(_) if !phrase.is_empty() => {
+            let paper = login_paper_key_with(&username, &phrase, store.merkle()).await?;
+            check_account(&store, &paper.user)?;
+            if paper.user.keys.contains_key(&new.keys.sig.kid()) {
+                finish_provisioning(&paper.user, &new, store.merkle(), PROVISION_POLLS).await?
+            } else {
+                provision_with(&paper, &new).await?
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    check_account(&store, &li.user)?;
+    provisioned(&store, &li).await?;
+    open_session(events, store, li).await
+}
+
+async fn open_session(
+    events: broadcast::Sender<Event>,
+    store: Arc<Store>,
+    li: LoggedIn,
+) -> Result<Arc<Online>> {
     store.update(|d| pin_user(d, &li.user)).await?;
     let session = li
         .api
@@ -1297,7 +1557,7 @@ async fn start(
     let o = Arc::new(Online {
         api: li.api,
         device_id: li.device_id,
-        paper: li.paper,
+        keys: li.keys,
         merkle: li.merkle,
         me: Mutex::new(Arc::new(Me {
             user: li.user,
@@ -1346,7 +1606,7 @@ struct Shared {
     epoch: AtomicU64,
 }
 
-/// The GUI-facing client: a password vault holding one paper-key device, a self-reconnecting
+/// The GUI-facing client: a password vault holding one device (ours, or a paper key), a self-reconnecting
 /// chat connection and an event stream. Cheap to clone. Messages never touch the disk.
 #[derive(Clone)]
 pub struct Client {
@@ -1439,27 +1699,98 @@ impl Client {
         }
     }
 
-    /// Log in with a paper key and remember the device in the vault.
-    pub async fn login(&self, username: &str, paper_key: &str) -> Result<Account> {
+    /// Log in with a paper key. With [`LoginMode::Provision`] this computer becomes a new device
+    /// of the account (the paper key signs it in) and the paper phrase is not kept; with
+    /// [`LoginMode::PaperOnly`] the app acts as the paper key itself and keeps the phrase.
+    pub async fn login(&self, username: &str, paper_key: &str, mode: LoginMode) -> Result<Account> {
         let (store, _, epoch) = self.current().await?;
+        let ev = self.events.clone();
+        let o = match &mode {
+            LoginMode::PaperOnly => {
+                store
+                    .guard(timed(
+                        "login",
+                        start_paper(ev, store.clone(), username, paper_key),
+                    ))
+                    .await?
+            }
+            LoginMode::Provision(name) => {
+                let f = start_provision(ev, store.clone(), username, paper_key, name);
+                store
+                    .guard(timed_for("provisioning", PROVISION_TIMEOUT, f))
+                    .await?
+            }
+        };
+        let phrase = SecretString::new(paper_key.trim().to_string());
+        let paper_only = mode == LoginMode::PaperOnly;
+        self.install(&store, epoch, o, move |d, o| {
+            if paper_only {
+                d.username = o.me().user.username.clone();
+                d.uid = o.me().user.uid.clone();
+                d.device_id = o.device_id.clone();
+                d.paper_phrase = phrase;
+                d.device = None;
+            }
+        })
+        .await
+    }
+
+    /// Paper-only mode: provision this computer as a new device named `name` with the stored
+    /// paper key, then switch to it (the paper phrase is removed from the vault). Also finishes
+    /// an interrupted provisioning.
+    pub async fn provision(&self, name: &str) -> Result<Account> {
+        let (store, _, epoch) = self.current().await?;
+        let (username, phrase, has_device) = store.read(|d| {
+            let phrase = Zeroizing::new(d.paper_phrase.expose().to_string());
+            (d.username.clone(), phrase, d.device.is_some())
+        });
+        // (A pending device is resumed, a provisioned one refused, by `start_provision`.)
+        if username.is_empty() || (phrase.is_empty() && !has_device) {
+            return Err(client_err(
+                "only a paper-key login can provision this computer",
+            ));
+        }
+        let f = start_provision(self.events.clone(), store.clone(), &username, &phrase, name);
         let o = store
-            .guard(timed(
-                "login",
-                start(self.events.clone(), store.clone(), username, paper_key),
-            ))
+            .guard(timed_for("provisioning", PROVISION_TIMEOUT, f))
             .await?;
+        self.install(&store, epoch, o, |_, _| {}).await
+    }
+
+    /// The device this vault acts as.
+    pub async fn device(&self) -> Result<DeviceInfo> {
+        let (store, _, _) = self.current().await?;
+        Ok(store.read(|d| match &d.device {
+            Some(dev) => DeviceInfo {
+                name: dev.name.clone(),
+                paper_only: false,
+                pending: dev.pending,
+            },
+            None => DeviceInfo {
+                name: String::new(),
+                paper_only: !d.paper_phrase.expose().is_empty(),
+                pending: false,
+            },
+        }))
+    }
+
+    /// Make `o` the session (unless a lock or another login came first), after recording the
+    /// account in the vault with `record`.
+    async fn install(
+        &self,
+        store: &Arc<Store>,
+        epoch: u64,
+        o: Arc<Online>,
+        record: impl FnOnce(&mut VaultState, &Online),
+    ) -> Result<Account> {
         let commit = async {
             let mut st = self.shared.state.lock().await;
             if self.epoch() != epoch {
                 return Err(client_err("login superseded by a lock or another login"));
             }
-            let phrase = SecretString::new(paper_key.trim().to_string());
             store
                 .update(|d| {
-                    d.username = o.me().user.username.clone();
-                    d.uid = o.me().user.uid.clone();
-                    d.device_id = o.device_id.clone();
-                    d.paper_phrase = phrase;
+                    record(d, &o);
                     Ok(true)
                 })
                 .await?;
@@ -1488,19 +1819,31 @@ impl Client {
         if let Some(o) = cell.get() {
             return Ok(o.clone());
         }
-        let (username, phrase) = store.read(|d| {
+        let (username, phrase, device) = store.read(|d| {
             let phrase = Zeroizing::new(d.paper_phrase.expose().to_string());
-            (d.username.clone(), phrase)
+            (d.username.clone(), phrase, d.device.clone())
         });
         if username.is_empty() {
             return Err(client_err("not logged in"));
         }
         let o = cell
             .get_or_try_init(|| {
-                store.guard(timed(
-                    "login",
-                    start(self.events.clone(), store.clone(), &username, &phrase),
-                ))
+                let ev = self.events.clone();
+                store.guard(async {
+                    match device {
+                        Some(dev) => {
+                            let t = if dev.pending {
+                                PROVISION_TIMEOUT
+                            } else {
+                                OP_TIMEOUT
+                            };
+                            timed_for("login", t, start_device(ev, store.clone(), dev)).await
+                        }
+                        None => {
+                            timed("login", start_paper(ev, store.clone(), &username, &phrase)).await
+                        }
+                    }
+                })
             })
             .await?
             .clone();

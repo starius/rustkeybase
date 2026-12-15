@@ -33,10 +33,7 @@ async fn login_paper_key() {
     let li = kbcore::client::login_paper_key(&user, &phrase)
         .await
         .unwrap();
-    assert_eq!(
-        li.user.device_of(&li.paper.sig.kid()).unwrap().typ,
-        "backup"
-    );
+    assert_eq!(li.user.device_of(&li.keys.sig.kid()).unwrap().typ, "backup");
     assert!(li.puks.latest().is_some());
     // A wrong (but well-formed) phrase is not a device of the user.
     let wrong =
@@ -57,7 +54,9 @@ async fn client_facade() {
     let c = Client::new(dir.join("vault.bin"));
     assert_eq!(c.vault_state(), VaultPresence::Missing);
     c.create_vault("correct horse").await.unwrap();
-    c.login(&user, &phrase).await.unwrap();
+    c.login(&user, &phrase, kbcore::client::LoginMode::PaperOnly)
+        .await
+        .unwrap();
     let mut events = c.subscribe();
 
     let inbox = c.inbox().await.unwrap();
@@ -153,7 +152,9 @@ async fn client_watch_updates() {
     let dir = std::env::temp_dir().join(format!("kbcore-watch-{}", std::process::id()));
     let c = Client::new(dir.join("vault.bin"));
     c.create_vault("correct horse").await.unwrap();
-    c.login(&user, &phrase).await.unwrap();
+    c.login(&user, &phrase, kbcore::client::LoginMode::PaperOnly)
+        .await
+        .unwrap();
     let mut events = c.subscribe();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while let Ok(ev) = events.recv().await {

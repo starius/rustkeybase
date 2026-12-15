@@ -105,7 +105,7 @@ impl Backend for RealBackend {
 
     fn login(&self, username: String, paper_key: Secret) -> BoxFuture<Account> {
         self.with(|c| async move {
-            let a = c.login(&username, &paper_key).await?;
+            let a = c.login(&username, &paper_key, kbcore::client::LoginMode::PaperOnly).await?;
             Ok(Account { username: a.username })
         })
     }
