@@ -380,8 +380,7 @@ impl Backend for RealBackend {
         })
     }
 
-    fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf, replace: bool) -> TransferStream<std::path::PathBuf> {
-        let mode = if replace { kc::SaveMode::Replace } else { kc::SaveMode::Unique };
+    fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf, mode: SaveMode) -> TransferStream<std::path::PathBuf> {
         transfer(self.client.clone(), move |c, progress| async move {
             Ok(c.download_attachment(&conv.0, id, &dest, mode, &*progress).await?.1)
         })

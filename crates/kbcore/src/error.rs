@@ -49,8 +49,8 @@ pub enum Error {
 }
 
 impl Error {
-    /// What kind of error this is, safe to log at any level: no usernames, server texts,
-    /// paths or URLs.
+    /// What kind of error this is, for logs: built only from fixed names, numbers and an
+    /// allowlisted operation name, never from text of a server, the OS, a user or a path.
     pub fn kind(&self) -> String {
         match self {
             Error::Crypto(_) => "crypto".into(),
@@ -68,10 +68,9 @@ impl Error {
             Error::Identify(_) => "identify".into(),
             Error::Device(_) => "device".into(),
             Error::Api { endpoint, status } => format!(
-                "api {}: status {} {} (http {})",
-                api_path(endpoint),
+                "api {}: code {} (http {})",
+                op_name(endpoint),
                 status.code,
-                status.name,
                 status.http
             ),
             Error::Http { endpoint, source } => {
@@ -86,38 +85,23 @@ impl Error {
                 } else {
                     "request".into()
                 };
-                format!("http {}: {class}", api_path(endpoint))
+                format!("http {}: {class}", op_name(endpoint))
             }
             Error::Io(e) => format!("io: {:?}", e.kind()),
         }
     }
-
-    /// The full error for debug logs: may name users and teams, but never contains URLs
-    /// (signed S3 URLs carry credentials).
-    pub fn detail(&self) -> String {
-        match self {
-            Error::Http { source, .. } => {
-                let mut s = self.kind();
-                let mut src = std::error::Error::source(source);
-                while let Some(e) = src {
-                    s.push_str(&format!(": {e}"));
-                    src = e.source();
-                }
-                s
-            }
-            Error::Api { endpoint, status } => format!("api {}: {status}", api_path(endpoint)),
-            e => e.to_string(),
-        }
-    }
 }
 
-/// An endpoint name without any query string or host (those can carry identifiers).
-fn api_path(endpoint: &str) -> &str {
-    let e = endpoint.split(['?', '#']).next().unwrap_or_default();
-    match e.find("://") {
-        Some(i) => e[i + 3..].find('/').map_or("", |j| &e[i + 3 + j..]),
-        None => e,
-    }
+/// An operation name for logs: endpoints are fixed API paths and RPC method names; anything
+/// else (a URL, a query, an unexpected character) is not shown.
+fn op_name(endpoint: &str) -> &str {
+    let ok = !endpoint.is_empty()
+        && endpoint.len() <= 64
+        && endpoint
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/- ".contains(&b))
+        && !endpoint.contains("//");
+    if ok { endpoint } else { "(operation)" }
 }
 
 /// The `status` object of a Keybase API reply.
@@ -174,14 +158,16 @@ mod log_tests {
 
     #[test]
     fn log_kinds_hide_details() {
-        assert_eq!(api_path("https://s3.example/bucket/key?X-Amz-Signature=s"), "/bucket/key");
-        assert_eq!(api_path("user/lookup?username=alice"), "user/lookup");
+        assert_eq!(op_name("https://s3.example/bucket/key?X-Amz-Signature=s"), "(operation)");
+        assert_eq!(op_name("user/lookup?username=alice"), "(operation)");
+        assert_eq!(op_name("chat.1.remote.getInboxRemote"), "chat.1.remote.getInboxRemote");
+        assert_eq!(op_name("s3 PUT"), "s3 PUT");
         assert_eq!(Error::Team("alice is not a member".into()).kind(), "team");
         let e = Error::Api {
             endpoint: "user/lookup".into(),
             status: ApiStatus { code: 205, name: "NOT_FOUND".into(), desc: "alice".into(), http: 200 },
         };
-        assert_eq!(e.kind(), "api user/lookup: status 205 NOT_FOUND (http 200)");
+        assert_eq!(e.kind(), "api user/lookup: code 205 (http 200)");
         let e = Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "/home/x/secret.txt"));
         assert_eq!(e.kind(), "io: NotFound");
     }

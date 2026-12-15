@@ -68,7 +68,8 @@ pub struct FilePicker {
     pub error: Option<String>,
     /// The existing file the user is asked to replace.
     pub confirm: Option<PathBuf>,
-    /// Bumped per listing request: late listings of a directory we left are dropped.
+    /// The current listing request, unique across all pickers: late listings of a directory we
+    /// left, or of a picker that was closed, are dropped.
     request: u64,
 }
 
@@ -102,7 +103,8 @@ async fn use_portal() -> bool {
         Ok("builtin") => false,
         Ok("portal") => true,
         Ok(other) if !other.is_empty() => {
-            kbcore::log_warn!("RUSTKEYBASE_FILE_DIALOG={other:?} unknown (builtin|portal)");
+            let _ = other;
+            kbcore::log_warn!("RUSTKEYBASE_FILE_DIALOG: unknown value (builtin|portal)");
             portal_running().await
         }
         _ => portal_running().await,
@@ -113,15 +115,16 @@ async fn use_portal() -> bool {
 #[cfg(all(unix, not(target_os = "macos")))]
 async fn portal_running() -> bool {
     let probe = async {
-        let conn = zbus::Connection::session().await.map_err(|e| e.to_string())?;
-        let dbus = zbus::fdo::DBusProxy::new(&conn).await.map_err(|e| e.to_string())?;
+        // Fixed texts only: they are logged.
+        let conn = zbus::Connection::session().await.map_err(|_| "no session bus")?;
+        let dbus = zbus::fdo::DBusProxy::new(&conn).await.map_err(|_| "no bus daemon")?;
         const PORTAL: &str = "org.freedesktop.portal.Desktop";
-        let name = zbus::names::BusName::try_from(PORTAL).map_err(|e| e.to_string())?;
-        if dbus.name_has_owner(name).await.map_err(|e| e.to_string())? {
+        let name = zbus::names::BusName::try_from(PORTAL).map_err(|_| "bad bus name")?;
+        if dbus.name_has_owner(name).await.map_err(|_| "NameHasOwner failed")? {
             return Ok(true);
         }
-        let names = dbus.list_activatable_names().await.map_err(|e| e.to_string())?;
-        Ok::<_, String>(names.iter().any(|n| n.as_str() == PORTAL))
+        let names = dbus.list_activatable_names().await.map_err(|_| "ListActivatableNames failed")?;
+        Ok::<_, &'static str>(names.iter().any(|n| n.as_str() == PORTAL))
     };
     match tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
         Ok(Ok(true)) => true,
@@ -182,7 +185,8 @@ pub(super) async fn choose_save(conv: ConvId, id: MsgId, dir: PathBuf, name: Str
     if f.is_none() {
         kbcore::log_info!("the portal save dialog returned nothing (cancelled or failed)");
     }
-    AttachMsg::SaveTo(conv, id, f.map(|f| f.path().to_path_buf()))
+    // The portal's dialog asked before replacing an existing file.
+    AttachMsg::SaveTo(conv, id, f.map(|f| f.path().to_path_buf()), SaveMode::Replace)
 }
 
 /// Read `dir` (on the blocking pool): at most [`MAX_ENTRIES`] entries, hidden ones only with
@@ -294,7 +298,9 @@ impl FilePicker {
 
     /// Go to `dir` and list it.
     fn go(&mut self, dir: PathBuf) -> Task<Msg> {
-        self.request += 1;
+        // Process-wide: a closed picker's late listing never matches a new picker's request.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.dir = dir.clone();
         self.location = dir.display().to_string();
         self.listing = None;
@@ -451,12 +457,13 @@ impl App {
                             return Task::none();
                         }
                     }
-                    return self.picker_save(conv, id, dest);
+                    // Created atomically: never overwrites a file that appeared since.
+                    return self.picker_save(conv, id, dest, SaveMode::New);
                 }
             },
             PickerMsg::Replace => {
                 if let (Some(dest), PickMode::Save(conv, id)) = (p.confirm.take(), p.mode.clone()) {
-                    return self.picker_save(conv, id, dest);
+                    return self.picker_save(conv, id, dest, SaveMode::Replace);
                 }
             }
             PickerMsg::KeepFile => p.confirm = None,
@@ -465,10 +472,10 @@ impl App {
         Task::none()
     }
 
-    fn picker_save(&mut self, conv: ConvId, id: MsgId, dest: PathBuf) -> Task<Msg> {
+    fn picker_save(&mut self, conv: ConvId, id: MsgId, dest: PathBuf, mode: SaveMode) -> Task<Msg> {
         self.files.last_save_dir = dest.parent().map(Path::to_path_buf);
         self.files.picker = None;
-        Task::done(Msg::Attach(AttachMsg::SaveTo(conv, id, Some(dest))))
+        Task::done(Msg::Attach(AttachMsg::SaveTo(conv, id, Some(dest), mode)))
     }
 }
 
@@ -565,6 +572,24 @@ mod tests {
         assert!(a.files.picker.is_none());
         assert_eq!(a.files.last_dir.as_deref(), Some(d.as_path()));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_closed_pickers_late_listing_is_dropped() {
+        let (mut a, _) = App::new(crate::backend::Handle(std::sync::Arc::new(
+            crate::mock::MockBackend::new(),
+        )));
+        let dir = std::env::temp_dir();
+        let mut old = FilePicker::new(PickMode::Open, dir.clone(), String::new());
+        let _ = old.reload();
+        let stale = old.request;
+        let mut new = FilePicker::new(PickMode::Open, dir.clone(), String::new());
+        let _ = new.reload();
+        assert_ne!(stale, new.request);
+        a.files.picker = Some(new);
+        let other = Listing { entries: vec![], more: 7 };
+        let _ = a.on_picker(PickerMsg::Listed(stale, Ok(other)));
+        assert!(a.files.picker.as_ref().unwrap().listing.is_none());
     }
 
     #[test]

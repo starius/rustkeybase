@@ -30,7 +30,7 @@ Attaching and *Save as…* use the desktop's file dialog through the xdg-desktop
 
 The app and `kbcli` log failures to stderr, one line each: `2026-12-15T10:11:12.345Z WARN  kbcore::conn: chat server connection failed: io: ConnectionRefused`. `RUSTKEYBASE_LOG` sets the level: `off`, `error`, `warn` (the default), `info` or `debug`. Logged are failed network operations and backend calls, background work (chat pushes, key generation and rotation, team audits), messages that fail verification, file dialog, file manager and link problems, downloads and uploads, provisioning and team changes.
 
-Logs never contain message text, attachment names or contents, file paths, passwords, paper keys, keys or tokens (no URLs either: signed attachment URLs carry credentials). At `warn` an error is logged by its kind only (`team`, `io: NotFound`, `api user/lookup: status 205 NOT_FOUND`). Only `debug` adds the error's text, which can name users, teams and conversation IDs.
+Logs never contain message text, attachment names or contents, file paths, passwords, paper keys, keys or tokens. Errors are logged by fixed kinds and codes only (`team`, `io: NotFound`, `api user/lookup: code 205 (http 200)`, `http s3 PUT: timeout`), never with the text of an error from a server, the OS or D-Bus, which could echo URLs (signed attachment URLs carry credentials), paths or what was sent. `info` adds connection, reconnect and file dialog events.
 
 ## Logging in
 

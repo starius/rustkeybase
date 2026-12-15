@@ -2046,7 +2046,6 @@ fn to_chat_message(s: chat::Shown) -> ChatMessage {
     };
     if !warnings.is_empty() {
         crate::log_warn!("message {} did not verify ({} warnings)", s.id, warnings.len());
-        crate::log_debug!("message {} from {}: {}", s.id, s.sender, warnings.join("; "));
     }
     ChatMessage {
         id: s.id,

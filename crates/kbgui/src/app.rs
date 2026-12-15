@@ -1794,9 +1794,10 @@ impl Notifier {
                     match job {
                         NotifyJob::Show { generation, summary, body } => {
                             if generation == current.load(SeqCst)
-                                && let Err(e) = notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show()
+                                && notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show().is_err()
                             {
-                                kbcore::log_warn!("desktop notification failed: {e}");
+                                // Not the error's text: D-Bus errors can echo what was sent.
+                                kbcore::log_warn!("desktop notification failed");
                             }
                         }
                         NotifyJob::Fence(ack) => {

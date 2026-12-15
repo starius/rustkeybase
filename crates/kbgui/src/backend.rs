@@ -5,6 +5,7 @@
 //! (run as an `iced::Subscription`). `MockBackend` implements it with fake
 //! data; the kbcore client will implement the same trait.
 
+pub use kbcore::attachments::SaveMode;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -454,11 +455,11 @@ pub trait Backend: Send + Sync + 'static {
     fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary>;
     /// The decrypted and verified preview of an attachment, decoded. Memory only.
     fn attachment_preview(&self, conv: ConvId, id: MsgId) -> BoxFuture<Image>;
-    /// Download, verify and decrypt an attachment to `dest`: replacing it (`replace`, a path the
-    /// user chose), or else never overwriting (`name (n).ext` if taken). Written through a
-    /// temporary sibling; a failed or cancelled download removes only its own files. Yields
-    /// the path written.
-    fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf, replace: bool) -> TransferStream<std::path::PathBuf>;
+    /// Download, verify and decrypt an attachment to `dest`: replacing it (`Replace`, only with
+    /// the user's consent), creating exactly it (`New`, fails if it exists), or never
+    /// overwriting (`Unique`: `name (n).ext` if taken). Written through a temporary sibling; a
+    /// failed or cancelled download removes only its own files. Yields the path written.
+    fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf, mode: SaveMode) -> TransferStream<std::path::PathBuf>;
     /// Upload `path` with caption `title` and post it (the same `outbox_id` is a retry).
     fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String) -> TransferStream<ChatMessage>;
     /// Members, roles and description of named team `team`.

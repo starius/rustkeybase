@@ -866,7 +866,8 @@ impl<'a> Bucket<'a> {
         if let Some(b) = body {
             req = req.body(b);
         }
-        let what = format!("{method} {key}");
+        // Never the key: logs show this name.
+        let what = method.to_string();
         let resp = req.send().await.map_err(|e| http_err(&what, e))?;
         let status = resp.status();
         if !matches!(status.as_u16(), 200 | 204 | 206) {
@@ -1308,6 +1309,9 @@ pub enum SaveMode {
     Replace,
     /// Never overwrite: use the path, or `name (n).ext` next to it, reserved atomically.
     Unique,
+    /// Exactly this path, which must not exist yet (reserved atomically; fails with
+    /// `AlreadyExists` otherwise).
+    New,
 }
 
 /// A file this download created. Removed on drop unless kept, and only if it is still the
@@ -1405,6 +1409,12 @@ impl OutputFile {
         let mut placeholder = None;
         let target = match mode {
             SaveMode::Replace => dest.to_path_buf(),
+            SaveMode::New => {
+                let (o, _) = Owned::create(dest.to_path_buf()).await?;
+                let p = o.path.clone();
+                placeholder = Some(o);
+                p
+            }
             SaveMode::Unique => {
                 let mut n = 0;
                 loop {
@@ -2228,6 +2238,30 @@ mod tests {
         std::fs::rename(&other, &p).unwrap();
         drop(o);
         assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_mode_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb-new-{}",
+            hex::encode(crate::crypto::random_bytes::<6>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.txt");
+        // Two concurrent saves to the same new path: the second one fails at once.
+        let mut first = OutputFile::create(&p, SaveMode::New).await.unwrap();
+        let second = OutputFile::create(&p, SaveMode::New).await;
+        assert!(matches!(second, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists));
+        use tokio::io::AsyncWriteExt;
+        first.file().write_all(b"ours").await.unwrap();
+        assert_eq!(first.commit().await.unwrap(), p);
+        assert_eq!(std::fs::read(&p).unwrap(), b"ours");
+        assert!(OutputFile::create(&p, SaveMode::New).await.is_err());
+        // A cancelled one leaves nothing behind.
+        let q = dir.join("y.txt");
+        drop(OutputFile::create(&q, SaveMode::New).await.unwrap());
+        assert!(!q.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -59,15 +59,15 @@ async fn run_opener(target: &OsStr) -> Result<(), String> {
 }
 
 /// Run `c`. Fails if it cannot start or exits with an error within [`HANDOFF`]; one that is
-/// still running then is left alone (and reaped in the background).
-async fn run(mut c: Command, name: &str) -> Result<(), String> {
-    let name = name.to_string();
+/// still running then is left alone (and reaped in the background). `name` is a fixed label;
+/// errors carry only it, io error kinds and exit codes (they are logged).
+async fn run(mut c: Command, name: &'static str) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut child = match c.spawn() {
             Ok(ch) => ch,
             Err(e) => {
-                let _ = tx.send(Err(format!("couldn't start {name}: {e}")));
+                let _ = tx.send(Err(format!("couldn't start {name} ({:?})", e.kind())));
                 return;
             }
         };
@@ -80,7 +80,10 @@ async fn run(mut c: Command, name: &str) -> Result<(), String> {
                     let r = if st.success() || cfg!(windows) {
                         Ok(())
                     } else {
-                        Err(format!("{name} failed ({st})"))
+                        Err(match st.code() {
+                            Some(c) => format!("{name} failed (exit code {c})"),
+                            None => format!("{name} was stopped by a signal"),
+                        })
                     };
                     if let Some(tx) = tx.take() {
                         let _ = tx.send(r);
@@ -92,7 +95,7 @@ async fn run(mut c: Command, name: &str) -> Result<(), String> {
                 Ok(None) => {}
                 Err(e) => {
                     if let Some(tx) = tx.take() {
-                        let _ = tx.send(Err(format!("{name}: {e}")));
+                        let _ = tx.send(Err(format!("{name}: waiting failed ({:?})", e.kind())));
                     }
                     return;
                 }
@@ -122,18 +125,18 @@ pub async fn show_in_folder(file: std::path::PathBuf) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     match tokio::time::timeout(Duration::from_secs(5), show_items(&file)).await {
         Ok(Ok(())) => return Ok(()),
-        Ok(Err(e)) => kbcore::log_info!("FileManager1.ShowItems unavailable: {e}"),
+        Ok(Err(e)) => kbcore::log_info!("FileManager1.ShowItems: {e}"),
         Err(_) => kbcore::log_warn!("FileManager1.ShowItems timed out"),
     }
     let dir = file.parent().unwrap_or(Path::new("."));
     // xdg-open guesses the type of what it opens and, failing that (as on some minimal
     // desktops), hands folders to a web browser: start the folder handler ourselves.
     #[cfg(all(unix, not(target_os = "macos")))]
-    match folder_handler(dir) {
-        Some((argv, name)) => {
+    match folder_handler(dir.to_path_buf()).await {
+        Some(argv) => {
             let mut c = host_command(&argv[0]);
             c.args(&argv[1..]);
-            match run(c, &name).await {
+            match run(c, "the folder application").await {
                 Ok(()) => return Ok(()),
                 Err(e) => kbcore::log_warn!("default folder handler failed: {e}"),
             }
@@ -145,17 +148,18 @@ pub async fn show_in_folder(file: std::path::PathBuf) -> Result<(), String> {
     })
 }
 
+/// Errors are fixed texts (D-Bus error messages can echo what was sent, such as the path).
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn show_items(file: &Path) -> Result<(), String> {
+async fn show_items(file: &Path) -> Result<(), &'static str> {
     let conn = zbus::Connection::session()
         .await
-        .map_err(|e| format!("session bus: {e}"))?;
+        .map_err(|_| "no session bus")?;
     // Only a running or activatable file manager: never wait for a bus timeout.
     let dbus = zbus::fdo::DBusProxy::new(&conn)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "the bus daemon did not answer")?;
     let name = zbus::names::BusName::try_from("org.freedesktop.FileManager1")
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "bad bus name")?;
     let running = dbus.name_has_owner(name.clone()).await.unwrap_or(false);
     let activatable = || async {
         dbus.list_activatable_names()
@@ -164,7 +168,7 @@ async fn show_items(file: &Path) -> Result<(), String> {
             .unwrap_or(false)
     };
     if !running && !activatable().await {
-        return Err("no file manager service".into());
+        return Err("no file manager service");
     }
     conn.call_method(
         Some(name),
@@ -174,20 +178,45 @@ async fn show_items(file: &Path) -> Result<(), String> {
         &(vec![file_uri(file)], ""),
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|_| "the file manager refused ShowItems")?;
     Ok(())
 }
 
-/// The command line of the default application for folders (`inode/directory`) to open `dir`,
-/// and the application's desktop file ID.
+/// The command line of the default application for folders (`inode/directory`) to open `dir`
+/// (looked up on the blocking pool; `xdg-mime` gets [`HANDOFF`] and is killed after that).
 #[cfg(all(unix, not(target_os = "macos")))]
-fn folder_handler(dir: &Path) -> Option<(Vec<OsString>, String)> {
-    let out = host_command("xdg-mime")
+async fn folder_handler(dir: std::path::PathBuf) -> Option<Vec<OsString>> {
+    tokio::task::spawn_blocking(move || folder_handler_blocking(&dir))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn folder_handler_blocking(dir: &Path) -> Option<Vec<OsString>> {
+    use std::io::Read;
+    let mut child = host_command("xdg-mime")
         .args(["query", "default", "inode/directory"])
         .stdout(Stdio::piped())
-        .output()
+        .spawn()
+        .inspect_err(|e| kbcore::log_info!("couldn't start xdg-mime ({:?})", e.kind()))
         .ok()?;
-    let id = String::from_utf8(out.stdout).ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < HANDOFF => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                kbcore::log_warn!("xdg-mime did not answer in time");
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    child.stdout.take()?.take(4096).read_to_end(&mut out).ok()?;
+    let id = String::from_utf8(out).ok()?;
     let id = id.lines().next()?.trim();
     if !id.ends_with(".desktop") || id.contains('/') || id.starts_with('.') {
         return None;
@@ -195,8 +224,7 @@ fn folder_handler(dir: &Path) -> Option<(Vec<OsString>, String)> {
     let entry = desktop_dirs()
         .into_iter()
         .find_map(|d| std::fs::read_to_string(d.join("applications").join(id)).ok())?;
-    let argv = exec_argv(&desktop_exec(&entry)?, dir.as_os_str())?;
-    Some((argv, id.to_string()))
+    exec_argv(&desktop_exec(&entry)?, dir.as_os_str())
 }
 
 /// `$XDG_DATA_HOME` and `$XDG_DATA_DIRS`, with their defaults.

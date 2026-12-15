@@ -3,8 +3,8 @@
 //! The level comes from `RUSTKEYBASE_LOG` (`off`, `error`, `warn`, `info`, `debug`; default
 //! `warn`). Privacy rule for every call site: never log message text, attachment names or
 //! contents, file paths, passwords, paper keys, secrets or tokens. Usernames and conversation
-//! IDs only at debug level. Log errors with [`Error::kind`](crate::Error::kind) at warn/error
-//! level and [`Error::detail`](crate::Error::detail) at debug level.
+//! IDs only at debug level. Log errors with [`Error::kind`](crate::Error::kind), at every level:
+//! never the text of an error from a server, the OS or D-Bus.
 
 use std::fmt;
 use std::io::Write;
@@ -106,11 +106,9 @@ macro_rules! log_info { ($($a:tt)*) => { $crate::log_at!($crate::log::Level::Inf
 #[macro_export]
 macro_rules! log_debug { ($($a:tt)*) => { $crate::log_at!($crate::log::Level::Debug, $($a)*) }; }
 
-/// Log a failed operation: its kind at warn level, the full detail at debug level.
+/// Log a failed operation (at warn level) by its kind.
 pub fn failed(module: &str, what: &str, e: &crate::Error) {
-    if enabled(Level::Debug) {
-        write(Level::Warn, module, format_args!("{what} failed: {}", e.detail()));
-    } else if enabled(Level::Warn) {
+    if enabled(Level::Warn) {
         write(Level::Warn, module, format_args!("{what} failed: {}", e.kind()));
     }
 }

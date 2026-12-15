@@ -112,7 +112,9 @@ pub enum AttachMsg {
     Cancel,
     Download(MsgId),
     SaveAs(MsgId),
-    SaveTo(ConvId, MsgId, Option<PathBuf>),
+    /// Save to this path (`None`: cancelled). `Replace` only with the user's consent to
+    /// overwrite (the portal's dialog asks itself; ours asks when the file exists).
+    SaveTo(ConvId, MsgId, Option<PathBuf>, SaveMode),
     LocalPreview(PathBuf, Option<Image>),
     CancelDownload(ConvId, MsgId),
     DismissDownload(ConvId, MsgId),
@@ -212,7 +214,12 @@ fn pick_files(start: PathBuf) -> Task<Msg> {
 /// "Save as" dialog (or the test override).
 fn pick_save(conv: ConvId, id: MsgId, dir: PathBuf, name: String) -> Task<Msg> {
     if let Some(p) = std::env::var_os("RUSTKEYBASE_TEST_SAVE_PATH") {
-        return Task::done(wrap(AttachMsg::SaveTo(conv, id, Some(PathBuf::from(p)))));
+        return Task::done(wrap(AttachMsg::SaveTo(
+            conv,
+            id,
+            Some(PathBuf::from(p)),
+            SaveMode::Replace,
+        )));
     }
     Task::perform(picker::choose_save(conv, id, dir, name), wrap)
 }
@@ -284,7 +291,7 @@ impl App {
         conv: ConvId,
         id: MsgId,
         dest: PathBuf,
-        replace: bool,
+        mode: SaveMode,
     ) -> Task<Msg> {
         if matches!(
             self.files.downloads.get(&(conv.clone(), id)),
@@ -293,7 +300,7 @@ impl App {
             return Task::none();
         }
         let total = self.attachment(&conv, id).map_or(0, |a| a.size);
-        let s = self.backend.download(conv.clone(), id, dest, replace);
+        let s = self.backend.download(conv.clone(), id, dest, mode);
         let c = conv.clone();
         let (task, handle) = self.spawn_stream(s, move |t| AttachData::Download(c.clone(), id, t));
         if let Some(handle) = handle {
@@ -509,7 +516,7 @@ impl App {
                 }
                 // Never overwrites: the backend reserves a free name atomically.
                 let dest = dir.join(safe_filename(&a.filename));
-                return self.start_download(conv, id, dest, false);
+                return self.start_download(conv, id, dest, SaveMode::Unique);
             }
             AttachMsg::SaveAs(id) => {
                 let Some(conv) = self.selected.clone() else {
@@ -523,8 +530,8 @@ impl App {
                 return pick_save(conv, id, dir, name);
             }
             // The user chose (and confirmed) this path in the save dialog.
-            AttachMsg::SaveTo(conv, id, Some(dest)) => {
-                return self.start_download(conv, id, dest, true);
+            AttachMsg::SaveTo(conv, id, Some(dest), mode) => {
+                return self.start_download(conv, id, dest, mode);
             }
             AttachMsg::LocalPreview(p, img) => {
                 if let Some(d) = &mut self.files.dialog {
@@ -541,7 +548,7 @@ impl App {
                     }
                 }
             }
-            AttachMsg::SaveTo(_, _, None) => {}
+            AttachMsg::SaveTo(_, _, None, _) => {}
             AttachMsg::CancelDownload(conv, id) => {
                 if let Some(Download::Running { handle, .. }) =
                     self.files.downloads.remove(&(conv, id))
