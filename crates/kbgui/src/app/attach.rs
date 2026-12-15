@@ -16,6 +16,11 @@ use iced::widget::{image, operation};
 use super::*;
 
 pub const CAPTION_ID: &str = "attach-caption";
+/// Previews fetched and decoded at a time.
+const PREVIEWS_IN_FLIGHT: usize = 4;
+/// Decoded preview pixels kept in memory; beyond this, previews of other conversations are
+/// dropped (and fetched again when shown), then new ones are not shown.
+const MAX_PREVIEW_BYTES: u64 = 192 * 1024 * 1024;
 
 /// A preview image of an attachment message.
 #[derive(Debug, Clone)]
@@ -30,7 +35,6 @@ pub enum Download {
     Running {
         done: u64,
         total: u64,
-        dest: PathBuf,
         handle: iced::task::Handle,
     },
     Saved(PathBuf),
@@ -66,12 +70,17 @@ pub struct Dialog {
     /// A path typed by hand (when no file dialog is available).
     pub path: String,
     pub error: Option<String>,
+    /// Previews of the chosen images (decoded on the bounded pool); `None` while loading,
+    /// absent when there is none.
+    pub previews: HashMap<PathBuf, Option<image::Handle>>,
 }
 
 /// All attachment state of a session.
 #[derive(Debug, Default)]
 pub struct Files {
     pub previews: HashMap<(ConvId, MsgId), Preview>,
+    /// Decoded bytes held by `previews`.
+    preview_bytes: u64,
     pub downloads: HashMap<(ConvId, MsgId), Download>,
     pub uploads: HashMap<ConvId, Vec<Upload>>,
     pub dialog: Option<Dialog>,
@@ -94,6 +103,7 @@ pub enum AttachMsg {
     Download(MsgId),
     SaveAs(MsgId),
     SaveTo(ConvId, MsgId, Option<PathBuf>),
+    LocalPreview(PathBuf, Option<Image>),
     CancelDownload(ConvId, MsgId),
     DismissDownload(ConvId, MsgId),
     OpenFile(PathBuf),
@@ -105,7 +115,7 @@ pub enum AttachMsg {
 #[derive(Debug, Clone)]
 pub enum AttachData {
     Preview(ConvId, MsgId, Res<Image>),
-    Download(ConvId, MsgId, Transfer<u64>),
+    Download(ConvId, MsgId, Transfer<PathBuf>),
     Upload(ConvId, OutboxId, Box<Transfer<ChatMessage>>),
 }
 
@@ -113,38 +123,66 @@ fn wrap(m: AttachMsg) -> Msg {
     Msg::Attach(m)
 }
 
-/// A filename from a message, safe to create in a directory: no directories, no hidden
-/// or empty names.
+/// A filename from a message, safe to create in a directory on any platform: a single
+/// normal path component, no drive/stream prefixes (`:`), no characters Windows refuses,
+/// no reserved device names, not hidden or empty.
 pub fn safe_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let clean: String = base.chars().filter(|c| !c.is_control()).collect();
-    let clean = clean.trim().trim_start_matches('.').to_string();
-    if clean.is_empty() {
+    let clean: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut clean = clean
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    let stem = clean
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        clean.insert(0, '_');
+    }
+    let single = {
+        let mut c = Path::new(&clean).components();
+        matches!((c.next(), c.next()), (Some(std::path::Component::Normal(n)), None) if n == clean.as_str())
+    };
+    if clean.is_empty() || !single {
         "attachment".into()
     } else {
         clean
     }
 }
 
-/// `dir/name`, or `dir/stem (n).ext` if that exists.
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
+impl Dialog {
+    fn new(conv: ConvId) -> Dialog {
+        Dialog {
+            conv,
+            files: vec![],
+            index: 0,
+            path: String::new(),
+            error: None,
+            previews: HashMap::new(),
+        }
     }
-    let p = Path::new(name);
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let ext = p
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    (1..10_000)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-        .find(|p| !p.exists())
-        .unwrap_or(first)
+}
+
+/// Images the attach dialog previews (by extension; decoding sniffs the content).
+pub fn is_image(path: &Path) -> bool {
+    ["png", "jpg", "jpeg", "gif", "webp"]
+        .iter()
+        .any(|e| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e)))
 }
 
 fn downloads_dir() -> PathBuf {
@@ -219,11 +257,20 @@ impl App {
         let Some(msgs) = self.threads.get(&conv).and_then(|t| t.msgs.data.as_ref()) else {
             return Task::none();
         };
+        let in_flight = self
+            .files
+            .previews
+            .values()
+            .filter(|p| matches!(p, Preview::Loading))
+            .count();
+        // Newest first: those are on screen.
         let want: Vec<MsgId> = msgs
             .iter()
+            .rev()
             .filter(|m| matches!(&m.body, Body::Attachment(a) if a.ready && a.preview.is_some()))
             .map(|m| m.id)
             .filter(|id| !self.files.previews.contains_key(&(conv.clone(), *id)))
+            .take(PREVIEWS_IN_FLIGHT.saturating_sub(in_flight))
             .collect();
         let mut tasks = Vec::new();
         for id in want {
@@ -246,9 +293,21 @@ impl App {
         }
     }
 
-    fn start_download(&mut self, conv: ConvId, id: MsgId, dest: PathBuf) -> Task<Msg> {
+    fn start_download(
+        &mut self,
+        conv: ConvId,
+        id: MsgId,
+        dest: PathBuf,
+        replace: bool,
+    ) -> Task<Msg> {
+        if matches!(
+            self.files.downloads.get(&(conv.clone(), id)),
+            Some(Download::Running { .. })
+        ) {
+            return Task::none();
+        }
         let total = self.attachment(&conv, id).map_or(0, |a| a.size);
-        let s = self.backend.download(conv.clone(), id, dest.clone());
+        let s = self.backend.download(conv.clone(), id, dest, replace);
         let c = conv.clone();
         let (task, handle) = self.spawn_stream(s, move |t| AttachData::Download(c.clone(), id, t));
         if let Some(handle) = handle {
@@ -257,7 +316,6 @@ impl App {
                 Download::Running {
                     done: 0,
                     total,
-                    dest,
                     handle,
                 },
             );
@@ -294,22 +352,32 @@ impl App {
 
     /// Queue `files` for `conv`'s upload dialog (opening it).
     fn add_files(&mut self, conv: ConvId, paths: Vec<PathBuf>) -> Task<Msg> {
-        let d = self.files.dialog.get_or_insert_with(|| Dialog {
-            conv,
-            files: vec![],
-            index: 0,
-            path: String::new(),
-            error: None,
-        });
+        let d = self.files.dialog.get_or_insert_with(|| Dialog::new(conv));
+        let mut tasks = vec![operation::focus(CAPTION_ID)];
         for p in paths {
             if p.is_file() {
+                if is_image(&p) && !d.previews.contains_key(&p) {
+                    d.previews.insert(p.clone(), None);
+                    let q = p.clone();
+                    tasks.push(Task::perform(
+                        kbcore::attachments::decode_local_preview(p.clone()),
+                        move |r| {
+                            let img = r.ok().map(|(width, height, rgba)| Image {
+                                width,
+                                height,
+                                rgba,
+                            });
+                            wrap(AttachMsg::LocalPreview(q.clone(), img))
+                        },
+                    ));
+                }
                 d.files.push((p, String::new()));
                 d.error = None;
             } else {
                 d.error = Some(format!("Not a file: {}", p.display()));
             }
         }
-        operation::focus(CAPTION_ID)
+        Task::batch(tasks)
     }
 
     /// Start uploading the dialog's file `i`.
@@ -342,13 +410,7 @@ impl App {
                     return Task::none();
                 };
                 if self.files.dialog.is_none() {
-                    self.files.dialog = Some(Dialog {
-                        conv,
-                        files: vec![],
-                        index: 0,
-                        path: String::new(),
-                        error: None,
-                    });
+                    self.files.dialog = Some(Dialog::new(conv));
                 }
                 return pick_files();
             }
@@ -454,8 +516,9 @@ impl App {
                     );
                     return Task::none();
                 }
-                let dest = unique_path(&dir, &safe_filename(&a.filename));
-                return self.start_download(conv, id, dest);
+                // Never overwrites: the backend reserves a free name atomically.
+                let dest = dir.join(safe_filename(&a.filename));
+                return self.start_download(conv, id, dest, false);
             }
             AttachMsg::SaveAs(id) => {
                 let Some(conv) = self.selected.clone() else {
@@ -467,7 +530,25 @@ impl App {
                 let name = safe_filename(&a.filename);
                 return pick_save(conv, id, name);
             }
-            AttachMsg::SaveTo(conv, id, Some(dest)) => return self.start_download(conv, id, dest),
+            // The user chose (and confirmed) this path in the save dialog.
+            AttachMsg::SaveTo(conv, id, Some(dest)) => {
+                return self.start_download(conv, id, dest, true);
+            }
+            AttachMsg::LocalPreview(p, img) => {
+                if let Some(d) = &mut self.files.dialog {
+                    match img {
+                        Some(i) => {
+                            if let Some(slot) = d.previews.get_mut(&p) {
+                                *slot = Some(image::Handle::from_rgba(i.width, i.height, i.rgba));
+                            }
+                        }
+                        // No preview: the file icon.
+                        None => {
+                            d.previews.remove(&p);
+                        }
+                    }
+                }
+            }
             AttachMsg::SaveTo(_, _, None) => {}
             AttachMsg::CancelDownload(conv, id) => {
                 if let Some(Download::Running { handle, .. }) =
@@ -512,29 +593,39 @@ impl App {
     pub(super) fn on_attach_data(&mut self, d: AttachData) -> Task<Msg> {
         match d {
             AttachData::Preview(conv, id, r) => {
+                let key = (conv, id);
+                if !matches!(self.files.previews.get(&key), Some(Preview::Loading)) {
+                    return Task::none();
+                }
                 let p = match r {
-                    Ok(img) => Preview::Ready(
-                        image::Handle::from_rgba(img.width, img.height, img.rgba),
-                        img.width,
-                        img.height,
-                    ),
+                    Ok(img) => {
+                        let bytes = img.rgba.len() as u64;
+                        if self.make_room(&key.0, bytes) {
+                            self.files.preview_bytes += bytes;
+                            Preview::Ready(
+                                image::Handle::from_rgba(img.width, img.height, img.rgba),
+                                img.width,
+                                img.height,
+                            )
+                        } else {
+                            Preview::Failed
+                        }
+                    }
                     Err(_) => Preview::Failed,
                 };
-                self.files.previews.insert((conv, id), p);
+                self.files.previews.insert(key, p);
             }
             AttachData::Download(conv, id, t) => {
                 let key = (conv, id);
-                let Some(Download::Running {
-                    done, total, dest, ..
-                }) = self.files.downloads.get_mut(&key)
+                let Some(Download::Running { done, total, .. }) =
+                    self.files.downloads.get_mut(&key)
                 else {
                     return Task::none();
                 };
                 match t {
                     Transfer::Progress(d, t) => (*done, *total) = (d, t),
-                    Transfer::Done(Ok(_)) => {
-                        let dest = dest.clone();
-                        self.files.downloads.insert(key, Download::Saved(dest));
+                    Transfer::Done(Ok(path)) => {
+                        self.files.downloads.insert(key, Download::Saved(path));
                     }
                     Transfer::Done(Err(e)) => {
                         self.files.downloads.insert(key, Download::Failed(e.0));
@@ -585,6 +676,31 @@ impl App {
         Task::none()
     }
 
+    /// Free decoded previews of other conversations until `bytes` more fit the budget. False if
+    /// they still don't.
+    fn make_room(&mut self, keep: &ConvId, bytes: u64) -> bool {
+        if self.files.preview_bytes + bytes <= MAX_PREVIEW_BYTES {
+            return true;
+        }
+        let evict: Vec<(ConvId, MsgId)> = self
+            .files
+            .previews
+            .iter()
+            .filter(|((c, _), p)| c != keep && matches!(p, Preview::Ready(..)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in evict {
+            if let Some(Preview::Ready(_, w, h)) = self.files.previews.remove(&k) {
+                let freed = u64::from(w) * u64::from(h) * 4;
+                self.files.preview_bytes = self.files.preview_bytes.saturating_sub(freed);
+            }
+            if self.files.preview_bytes + bytes <= MAX_PREVIEW_BYTES {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Drop everything of the attachment UI (on lock): decrypted previews included.
     pub(super) fn clear_files(&mut self) {
         self.files = Files::default();
@@ -603,5 +719,11 @@ mod tests {
         assert_eq!(safe_filename(".."), "attachment");
         assert_eq!(safe_filename("x\u{7}y.png"), "xy.png");
         assert_eq!(safe_filename("photo.jpg"), "photo.jpg");
+        assert_eq!(safe_filename("C:evil.txt"), "C_evil.txt");
+        assert_eq!(safe_filename("C:\\Windows\\x.dll"), "x.dll");
+        assert_eq!(safe_filename("file.txt:stream"), "file.txt_stream");
+        assert_eq!(safe_filename("nul.txt"), "_nul.txt");
+        assert_eq!(safe_filename("COM1"), "_COM1");
+        assert_eq!(safe_filename("a?b*.png "), "a_b_.png");
     }
 }

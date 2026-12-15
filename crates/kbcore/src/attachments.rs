@@ -49,6 +49,8 @@ const MAX_IMAGE_SIDE: u32 = 16384;
 const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
 /// Decoded previews for display are scaled down to fit this box.
 const MAX_DISPLAY_SIDE: u32 = 1280;
+/// Pixel memory for decoding one received image for display (previews are at most 640x640).
+pub const MAX_DISPLAY_ALLOC: u64 = 64 * 1024 * 1024;
 
 const S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// No progress for this long fails a transfer.
@@ -587,24 +589,38 @@ async fn s3_sign(rpc: &Rpc, payload: &str) -> Result<String> {
 /// asset comes from the (verified) sender, so a hostile sender could otherwise make us sign and
 /// send requests with our temporary credentials to a host of their choice.
 fn check_endpoint(url: &str) -> Result<()> {
-    let host = url
-        .strip_prefix("https://")
-        .ok_or_else(|| att_err(format!("S3 endpoint is not https: {url}")))?;
-    let host = host.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = host
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let u = check_url(url)?;
+    if !matches!(u.path(), "" | "/") || u.query().is_some() || u.fragment().is_some() {
+        return Err(att_err(format!("refusing S3 endpoint {url}")));
+    }
+    Ok(())
+}
+
+/// Parse `url` and require https to an S3 host of AWS, on the default port, without
+/// userinfo. Checked on the endpoints and again on every final request URL, before the
+/// request (with its credentials) is sent.
+fn check_url(url: &str) -> Result<reqwest::Url> {
+    let refuse = || att_err(format!("refusing S3 endpoint {url}"));
+    let u = reqwest::Url::parse(url).map_err(|_| refuse())?;
+    if u.scheme() != "https" {
+        return Err(att_err(format!("S3 endpoint is not https: {url}")));
+    }
+    if !u.username().is_empty() || u.password().is_some() || u.port().is_some_and(|p| p != 443) {
+        return Err(refuse());
+    }
+    let Some(url::Host::Domain(host)) = u.host() else {
+        return Err(refuse());
+    };
+    let host = host.to_ascii_lowercase();
     let ok = host == "s3.amazonaws.com"
         || (host.ends_with(".amazonaws.com")
             && host
                 .split('.')
                 .any(|l| l == "s3" || l.starts_with("s3-") || l == "s3-accelerate"));
-    if ok && !host.contains("..") && !host.contains('@') {
-        Ok(())
+    if ok && !host.split('.').any(str::is_empty) {
+        Ok(u)
     } else {
-        Err(att_err(format!("refusing S3 endpoint {url}")))
+        Err(refuse())
     }
 }
 
@@ -839,7 +855,8 @@ impl<'a> Bucket<'a> {
                     .join("&"),
             );
         }
-        let mut req = self.http.request(method.clone(), &url);
+        let url = check_url(&url)?;
+        let mut req = self.http.request(method.clone(), url);
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -1283,6 +1300,29 @@ pub async fn upload_file(
 // ---------------------------------------------------------------------------------------------
 // Download (S3Store.DownloadAsset / DecryptAsset)
 
+/// Delete `assets` of conversation `conv_id` from S3 after their messages were deleted (Go's
+/// `deleteAssets`). Best effort, like Go: every asset is tried; the first error is returned.
+pub async fn delete_assets(rpc: &Rpc, conv_id: &[u8], assets: &[Asset]) -> Result<()> {
+    if assets.is_empty() {
+        return Ok(());
+    }
+    let params = get_s3_params(rpc, conv_id).await?;
+    let mut first = None;
+    for a in assets.iter().filter(|a| !a.path.is_empty()) {
+        let r = match Bucket::for_asset(rpc, &params, a) {
+            Ok(b) => b
+                .request_retry(reqwest::Method::DELETE, &a.path, &[], vec![], None, None)
+                .await
+                .map(drop),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = r {
+            first.get_or_insert(e);
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
 /// Fetch `asset` (of conversation `conv_id`), verify and decrypt it into `out`. On error the
 /// sink may hold a verified prefix of the plaintext: callers must discard it. Returns the
 /// plaintext size.
@@ -1490,24 +1530,36 @@ fn preview_dims(w: u32, h: u32) -> (u32, u32) {
     (nw as u32, nh as u32)
 }
 
-fn limits() -> image::Limits {
+fn limits(budget: u64) -> image::Limits {
     let mut l = image::Limits::default();
     l.max_image_width = Some(MAX_IMAGE_SIDE);
     l.max_image_height = Some(MAX_IMAGE_SIDE);
-    l.max_alloc = Some(MAX_IMAGE_ALLOC);
+    l.max_alloc = Some(budget);
     l
 }
 
 /// Decode a still image (the first frame of a GIF), applying the EXIF orientation as Go's
 /// camlistore decoder does.
-fn decode(data: &[u8]) -> Result<image::DynamicImage> {
+/// At most `budget` bytes are allocated for pixels.
+fn decode(data: &[u8], budget: u64) -> Result<image::DynamicImage> {
     use image::ImageDecoder;
     let mut r = image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
         .map_err(|e| att_err(format!("image: {e}")))?;
-    r.limits(limits());
+    r.limits(limits(budget));
     let mut dec = r
         .into_decoder()
+        .map_err(|e| att_err(format!("image: {e}")))?;
+    // The decoder's own buffer plus one 8-bit RGBA copy (previews and display convert to
+    // it) must fit the budget: `from_decoder` does not check `max_alloc` by itself.
+    let (w, h) = dec.dimensions();
+    let need = dec
+        .total_bytes()
+        .saturating_add(u64::from(w) * u64::from(h) * 4);
+    let mut l = limits(budget);
+    l.reserve(need)
+        .map_err(|e| att_err(format!("image: {e}")))?;
+    dec.set_limits(l)
         .map_err(|e| att_err(format!("image: {e}")))?;
     let orientation = dec.orientation().ok();
     let mut img =
@@ -1543,7 +1595,7 @@ fn encode(img: &image::DynamicImage, format: image::ImageFormat) -> Result<Vec<u
 
 /// `previewImage`: resized with a bicubic filter; PNG for PNG and icons, JPEG (q90) otherwise.
 fn preview_image(data: &[u8], mime: &str) -> Result<(Metadata, Preview)> {
-    let img = decode(data)?;
+    let img = decode(data, MAX_IMAGE_ALLOC)?;
     let (w, h) = (img.width(), img.height());
     let (pw, ph) = preview_dims(w, h);
     let small = if (pw, ph) == (w, h) {
@@ -1579,7 +1631,7 @@ fn preview_gif(data: &[u8]) -> Result<(Metadata, Preview)> {
     use image::AnimationDecoder;
     let mut dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(data))
         .map_err(|e| att_err(format!("gif: {e}")))?;
-    image::ImageDecoder::set_limits(&mut dec, limits())
+    image::ImageDecoder::set_limits(&mut dec, limits(MAX_IMAGE_ALLOC))
         .map_err(|e| att_err(format!("gif: {e}")))?;
     let (w, h) = image::ImageDecoder::dimensions(&dec);
     let mut frames = 0u32;
@@ -1711,7 +1763,10 @@ pub fn preprocess(path: &Path) -> Result<Prepared> {
 /// A received preview (or image) decoded for display: RGBA pixels, scaled down to a sane size.
 /// Size and allocation limits guard against decompression bombs.
 pub fn decode_for_display(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    let mut img = decode(data)?;
+    if data.len() as i64 > MAX_PREVIEW_BYTES {
+        return Err(att_err("image too large"));
+    }
+    let mut img = decode(data, MAX_DISPLAY_ALLOC)?;
     if img.width() > MAX_DISPLAY_SIDE || img.height() > MAX_DISPLAY_SIDE {
         img = img.resize(
             MAX_DISPLAY_SIDE,
@@ -1721,6 +1776,51 @@ pub fn decode_for_display(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     }
     let rgba = img.to_rgba8();
     Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+/// Images decoded for display at a time: each may take up to its allocation budget.
+static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// A local file larger than this gets no preview in the attach dialog.
+const MAX_LOCAL_PREVIEW_FILE: u64 = 64 * 1024 * 1024;
+/// Pixel memory for decoding one local image for the attach dialog.
+const MAX_LOCAL_PREVIEW_ALLOC: u64 = 256 * 1024 * 1024;
+
+async fn bounded<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let _permit = DECODERS
+        .acquire()
+        .await
+        .map_err(|_| att_err("image decoder closed"))?;
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| att_err(format!("image decoder: {e}")))?
+}
+
+/// `decode_for_display` on the shared, bounded decoder pool (off the async threads).
+pub async fn decode_preview(data: Zeroizing<Vec<u8>>) -> Result<(u32, u32, Vec<u8>)> {
+    bounded(move || decode_for_display(&data)).await
+}
+
+/// A preview of a local image for the attach dialog, on the same bounded pool: the file is
+/// size-checked, decoded within a budget and scaled to at most 640x640.
+pub async fn decode_local_preview(path: std::path::PathBuf) -> Result<(u32, u32, Vec<u8>)> {
+    bounded(move || {
+        let len = std::fs::metadata(&path)?.len();
+        if len > MAX_LOCAL_PREVIEW_FILE {
+            return Err(att_err("too large for a preview"));
+        }
+        let data = Zeroizing::new(std::fs::read(&path)?);
+        let mut img = decode(&data, MAX_LOCAL_PREVIEW_ALLOC)?;
+        if img.width() > PREVIEW_SIZE || img.height() > PREVIEW_SIZE {
+            img = img.resize(
+                PREVIEW_SIZE,
+                PREVIEW_SIZE,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+        let rgba = img.to_rgba8();
+        Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1911,6 +2011,26 @@ mod tests {
         assert!(check_endpoint("https://evil.com").is_err());
         assert!(check_endpoint("https://s3.amazonaws.com.evil.com").is_err());
         assert!(check_endpoint("https://ec2.amazonaws.com").is_err());
+        assert!(check_endpoint("https://evil.com:@s3.amazonaws.com").is_err());
+        assert!(check_endpoint("https://s3.amazonaws.com:x@evil.com").is_err());
+        assert!(check_endpoint("https://s3.amazonaws.com@evil.com").is_err());
+        assert!(check_endpoint("https://user@s3.amazonaws.com").is_err());
+        assert!(check_endpoint("https://s3.amazonaws.com:8443").is_err());
+        assert!(check_endpoint("https://s3.amazonaws.com/x").is_err());
+        assert!(check_endpoint("https://s3.amazonaws.com\\@evil.com").is_err());
+        assert!(check_url("https://kb-chat.s3.amazonaws.com/a/b?uploads=").is_ok());
+        assert!(check_url("https://evil.com/x.s3.amazonaws.com").is_err());
+    }
+
+    #[test]
+    fn decoding_is_bounded_by_the_budget() {
+        // 16-bit RGBA: 8 bytes per pixel, plus the 8-bit copy.
+        let img = image::DynamicImage::ImageRgba16(image::ImageBuffer::new(200, 100));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        assert!(decode(&png, 200 * 100 * 12).is_ok());
+        assert!(decode(&png, 200 * 100 * 8).is_err());
     }
 
     #[test]

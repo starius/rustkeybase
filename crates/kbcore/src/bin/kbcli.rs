@@ -647,16 +647,15 @@ async fn run(args: &[String]) -> Result<(), String> {
             let preview = args.get(4).is_some_and(|a| a == "preview");
             let mut c = Chat::connect().await?;
             let conv = c.find(want).await?;
-            let boxed = chat::get_messages(&c.rpc, &conv.id, &[id]).await.map_err(|e| e.to_string())?;
-            let items = c.unbox_all(&conv, &boxed).await?;
-            let m = items
-                .into_iter()
+            // The same resolution as the app: the body plus the sender's latest upload.
+            let items = c.history(&conv, id).await?;
+            let a = chat::resolve_attachment(&items, id).map_err(|e| e.to_string())?;
+            let sender = items
+                .iter()
                 .find(|i| i.id == id)
-                .ok_or("message not found")?
-                .msg?;
-            let chat::Body::Attachment(a) = m.body else {
-                return Err("not an attachment".into());
-            };
+                .and_then(|i| i.msg.as_ref().ok())
+                .map(|m| m.sender_name.clone())
+                .unwrap_or_default();
             let asset = if preview {
                 a.preview_asset().ok_or("no preview")?
             } else {
@@ -677,7 +676,7 @@ async fn run(args: &[String]) -> Result<(), String> {
                 Ok(n) => {
                     println!(
                         "saved {n} bytes of {:?} ({}) from {} to {out}",
-                        asset.filename, asset.mime_type, m.sender_name
+                        asset.filename, asset.mime_type, sender
                     );
                     Ok(())
                 }
@@ -699,19 +698,33 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             let arg = arg.unwrap_or_default();
             let mut c = Chat::connect().await?;
+            let assets = std::cell::RefCell::new(Vec::new());
             c.post(want, target, |items, me| match cmd {
                 "reply" => chat::Draft::text(&arg, Some((target, &chat::target_sender(items, target)?))),
                 "edit" => {
                     chat::check_editable(items, target, me)?;
                     Ok(chat::Draft::edit(target, &arg))
                 }
-                "delete" => Ok(chat::Draft::delete(chat::delete_ids(items, target, me)?)),
+                "delete" => {
+                    let ids = chat::delete_ids(items, target, me)?;
+                    *assets.borrow_mut() = chat::assets_of(items, &ids);
+                    Ok(chat::Draft::delete(ids))
+                }
                 _ => match chat::own_reaction(items, target, &arg, me) {
                     Some(r) => Ok(chat::Draft::delete(vec![r])),
                     None => chat::Draft::reaction(target, &arg, &chat::target_sender(items, target)?),
                 },
             })
-            .await
+            .await?;
+            let assets = assets.into_inner();
+            if !assets.is_empty() {
+                let conv = c.find(want).await?;
+                match attachments::delete_assets(&c.rpc, &conv.id, &assets).await {
+                    Ok(()) => println!("deleted {} attachment object(s) from S3", assets.len()),
+                    Err(e) => eprintln!("could not delete the attachment from S3: {e}"),
+                }
+            }
+            Ok(())
         }
         Some("typing") => {
             let (Some(want), Some(on)) = (args.get(1), args.get(2)) else {

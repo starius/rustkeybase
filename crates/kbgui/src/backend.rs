@@ -262,9 +262,11 @@ pub trait Backend: Send + Sync + 'static {
     fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary>;
     /// The decrypted and verified preview of an attachment, decoded. Memory only.
     fn attachment_preview(&self, conv: ConvId, id: MsgId) -> BoxFuture<Image>;
-    /// Download, verify and decrypt an attachment into `dest` (nothing else is written; a
-    /// failed or cancelled download removes the file). Yields the plaintext size.
-    fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf) -> TransferStream<u64>;
+    /// Download, verify and decrypt an attachment to `dest`: replacing it (`replace`, a path the
+    /// user chose), or else never overwriting (`name (n).ext` if taken). Written through a
+    /// temporary sibling; a failed or cancelled download removes only its own files. Yields
+    /// the path written.
+    fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf, replace: bool) -> TransferStream<std::path::PathBuf>;
     /// Upload `path` with caption `title` and post it (the same `outbox_id` is a retry).
     fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String) -> TransferStream<ChatMessage>;
     /// Push events. Called once after login; the stream should live forever.

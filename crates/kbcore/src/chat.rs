@@ -997,8 +997,79 @@ pub fn check_editable(items: &[Item], target: u64, me: &str) -> Result<()> {
     }
 }
 
+/// The latest verified ATTACHMENTUPLOADED by the original sender that replaces the assets of
+/// attachment `target` (legacy two-phase uploads; Go's supersedes).
+fn uploaded_for<'a>(
+    items: &'a [Item],
+    target: &Message,
+) -> Option<(&'a Message, &'a crate::attachments::Attachment)> {
+    items
+        .iter()
+        .filter_map(|i| i.msg.as_ref().ok())
+        .filter(|m| m.sender_uid == target.sender_uid && m.id > target.id)
+        .filter_map(|m| match &m.body {
+            Body::AttachmentUploaded {
+                target: t,
+                attachment,
+            } if *t == target.id => Some((m, &**attachment)),
+            _ => None,
+        })
+        .max_by_key(|(m, _)| m.id)
+}
+
+/// The attachment of message `target` as shown: its verified body with the assets of the
+/// original sender's latest upload applied. The one resolver for rendering and transfers.
+pub fn resolve_attachment(items: &[Item], target: u64) -> Result<crate::attachments::Attachment> {
+    let m = verified(items, target).ok_or_else(|| chat_err("message not found or not verified"))?;
+    let Body::Attachment(a) = &m.body else {
+        return Err(chat_err("not an attachment"));
+    };
+    if is_removed(items, target) {
+        return Err(chat_err("the attachment was deleted"));
+    }
+    let mut a = (**a).clone();
+    if let Some((_, up)) = uploaded_for(items, m) {
+        let title = std::mem::take(&mut a.object.title);
+        a = up.clone();
+        a.uploaded = true;
+        if a.object.title.is_empty() {
+            a.object.title = title;
+        }
+    }
+    Ok(a)
+}
+
+/// The S3 assets of the messages in `ids` (attachments and their uploads), which a delete
+/// should remove from S3 as Go's `AssetsForMessage` lists them.
+pub fn assets_of(items: &[Item], ids: &[u64]) -> Vec<crate::attachments::Asset> {
+    let mut out = Vec::new();
+    for m in items
+        .iter()
+        .filter_map(|i| i.msg.as_ref().ok())
+        .filter(|m| ids.contains(&m.id))
+    {
+        match &m.body {
+            Body::Attachment(a) => {
+                if !a.object.path.is_empty() {
+                    out.push(a.object.clone());
+                }
+                out.extend(a.preview.clone());
+                out.extend(a.previews.iter().cloned());
+            }
+            Body::AttachmentUploaded { attachment: a, .. } => {
+                if !a.object.path.is_empty() {
+                    out.push(a.object.clone());
+                }
+                out.extend(a.previews.iter().cloned());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Ids a delete of our message `target` removes (Go's `getAllDeletedEdits`): the target, then
-/// its verified edits and reactions.
+/// its verified edits, attachment uploads and reactions.
 pub fn delete_ids(items: &[Item], target: u64, me: &str) -> Result<Vec<u64>> {
     let m = verified(items, target).ok_or_else(|| chat_err("message not found or not verified"))?;
     if m.sender_uid != me {
@@ -1010,7 +1081,9 @@ pub fn delete_ids(items: &[Item], target: u64, me: &str) -> Result<Vec<u64>> {
     }
     let mut ids = vec![target];
     for o in items.iter().filter_map(|i| i.msg.as_ref().ok()) {
-        if let Body::Edit { target: t, .. } | Body::Reaction { target: t, .. } = &o.body
+        if let Body::Edit { target: t, .. }
+        | Body::Reaction { target: t, .. }
+        | Body::AttachmentUploaded { target: t, .. } = &o.body
             && *t == target
             && !ids.contains(&o.id)
         {
@@ -1909,8 +1982,8 @@ pub fn attachment_text(title: &str, filename: &str) -> String {
 
 /// Apply supersedes by the ids in the *signed* bodies. Edits must come from the author; deletes
 /// from the author or (in named teams) an admin. Messages are returned oldest first.
-pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>) -> Vec<Shown> {
-    let mut items: Vec<&Item> = items.iter().collect();
+pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) -> Vec<Shown> {
+    let mut items: Vec<&Item> = all.iter().collect();
     items.sort_by_key(|i| i.id);
     let by_id: HashMap<u64, &Message> = items
         .iter()
@@ -2021,39 +2094,41 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
                     a.title = body.clone();
                     out[i].text = Ok(attachment_text(&a.title, &a.filename));
                     out[i].edited = true;
+                    attribute(&mut out[i], m, "edited");
                 } else if author.is_some_and(|t| matches!(t.body, Body::Text { .. })) {
                     out[i].text = Ok(body.clone());
                     out[i].edited = true;
-                    if m.device_name != out[i].device {
-                        out[i].device = format!("{}, edited on {}", out[i].device, m.device_name);
-                    }
-                    if m.revoked_later {
-                        out[i]
-                            .warnings
-                            .push("edited from a device that has since been revoked".into());
-                    }
+                    attribute(&mut out[i], m, "edited");
                 } else {
                     out[i]
                         .warnings
                         .push(format!("unauthorized edit by {} ignored", m.sender_name));
                 }
             }
-            Body::AttachmentUploaded { target, attachment } => {
+            Body::AttachmentUploaded { target, .. } => {
                 let Some(&i) = index.get(target) else {
                     continue;
                 };
-                if by_id.get(target).is_some_and(|t| {
+                let original = by_id.get(target).filter(|t| {
                     t.sender_uid == m.sender_uid && matches!(t.body, Body::Attachment(_))
-                }) {
-                    let mut meta = attachment.meta();
-                    if meta.title.is_empty() {
-                        meta.title = out[i]
-                            .attachment
-                            .take()
-                            .map(|a| a.title)
-                            .unwrap_or_default();
+                });
+                if let Some(t) = original {
+                    // Only the latest upload applies (the same rule as for transfers).
+                    if uploaded_for(all, t).is_some_and(|(u, _)| u.id == m.id)
+                        && let Ok(a) = resolve_attachment(all, *target)
+                    {
+                        let edited_title = out[i].attachment.as_ref().map(|a| a.title.clone());
+                        let mut meta = a.meta();
+                        // A caption edit applies on top of the upload.
+                        if out[i].edited
+                            && let Some(t) = edited_title
+                        {
+                            meta.title = t;
+                        }
+                        out[i].text = Ok(attachment_text(&meta.title, &meta.filename));
+                        out[i].attachment = Some(meta);
                     }
-                    out[i].attachment = Some(meta);
+                    attribute(&mut out[i], m, "uploaded");
                 } else {
                     out[i]
                         .warnings
@@ -2073,6 +2148,17 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
         }
     }
     out
+}
+
+/// Attribute a change (edit, upload) to its device, and warn if that device was revoked later.
+fn attribute(s: &mut Shown, m: &Message, what: &str) {
+    if m.device_name != s.device && !s.device.contains(&format!("{what} on {}", m.device_name)) {
+        s.device = format!("{}, {what} on {}", s.device, m.device_name);
+    }
+    let w = format!("{what} from a device that has since been revoked");
+    if m.revoked_later && !s.warnings.contains(&w) {
+        s.warnings.push(w);
+    }
 }
 
 #[cfg(test)]
@@ -2490,6 +2576,19 @@ mod tests {
         assert_eq!(a.preview.as_ref().unwrap().dims, Some((640, 400)));
         assert_eq!(shown[0].text.as_deref(), Ok("[attachment: a dog]"));
         assert!(shown[0].edited);
+        // Transfers resolve the same assets as shown.
+        let r = resolve_attachment(&items, 1).unwrap();
+        assert_eq!(r.object.path, "obj");
+        assert!(r.uploaded);
+        // Deleting it also deletes the upload message, and lists every asset for S3.
+        let me = items[0].msg.as_ref().unwrap().sender_uid.clone();
+        let ids = delete_ids(&items, 1, &me).unwrap();
+        assert_eq!(ids, [1, 2, 3]);
+        let paths: Vec<String> = assets_of(&items, &ids)
+            .into_iter()
+            .map(|a| a.path)
+            .collect();
+        assert_eq!(paths, ["obj", "obj50"]);
         // The caption is what mentions are parsed from.
         let d = Draft::attachment(attachment_body(&placeholder, None));
         assert_eq!(d.text_of(), Some("a cat"));

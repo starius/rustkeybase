@@ -316,21 +316,23 @@ impl App {
                     .file_name()
                     .map(|f| f.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let is_image = ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
-                    .iter()
-                    .any(|e| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e)));
-                let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= 10_000_000);
-                let preview: El<'a> = if is_image && small {
-                    image(image::Handle::from_path(path))
+                // Decoded on the bounded pool (never by the renderer from the raw file).
+                let preview: El<'a> = match d.previews.get(path) {
+                    Some(Some(h)) => image(h.clone())
                         .width(Fill)
                         .height(240)
                         .content_fit(ContentFit::Contain)
-                        .into()
-                } else {
-                    container(icon(Icon::File, 48.0, p.black_20))
+                        .into(),
+                    Some(None) => {
+                        container(t("Loading preview…", 12.0, style::REGULAR, p.black_35))
+                            .center_x(Fill)
+                            .height(120)
+                            .into()
+                    }
+                    None => container(icon(Icon::File, 48.0, p.black_20))
                         .center_x(Fill)
                         .height(120)
-                        .into()
+                        .into(),
                 };
                 col = col.push(
                     container(preview)

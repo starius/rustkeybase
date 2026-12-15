@@ -260,16 +260,15 @@ impl Backend for RealBackend {
     fn attachment_preview(&self, conv: ConvId, id: MsgId) -> BoxFuture<Image> {
         self.with(move |c| async move {
             let data = c.attachment_preview(&conv.0, id).await?;
-            let (width, height, rgba) = tokio::task::spawn_blocking(move || kbcore::attachments::decode_for_display(&data))
-                .await
-                .map_err(|e| kbcore::Error::Io(std::io::Error::other(e)))??;
+            let (width, height, rgba) = kbcore::attachments::decode_preview(data).await?;
             Ok(Image { width, height, rgba })
         })
     }
 
-    fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf) -> TransferStream<u64> {
+    fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf, replace: bool) -> TransferStream<std::path::PathBuf> {
+        let mode = if replace { kc::SaveMode::Replace } else { kc::SaveMode::Unique };
         transfer(self.client.clone(), move |c, progress| async move {
-            c.download_attachment(&conv.0, id, &dest, &*progress).await
+            Ok(c.download_attachment(&conv.0, id, &dest, mode, &*progress).await?.1)
         })
     }
 

@@ -34,6 +34,7 @@ zeroize = { version = "1", features = ["derive"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 webpki-roots = "1.0.12"
 md-5 = "0.10"
+url = "2.5"
 
 
 [[bin]]

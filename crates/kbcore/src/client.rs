@@ -10,6 +10,7 @@ use crate::user::{self, User, UserRef};
 use std::sync::Arc;
 
 mod attach;
+pub use attach::SaveMode;
 
 /// A logged-in device: our own provisioned device, or the paper key itself (paper-only mode).
 pub struct LoggedIn {
@@ -1259,9 +1260,11 @@ impl Online {
             let u = self.unbox(&conv, std::slice::from_ref(&boxed)).await?;
             self.remember(&conv_id, &u, false);
             let targets = match u.items.first().map(|i| i.msg.as_ref().map(|m| &m.body)) {
-                Some(Ok(Body::Edit { target, .. } | Body::Reaction { target, .. })) => {
-                    vec![*target]
-                }
+                Some(Ok(
+                    Body::Edit { target, .. }
+                    | Body::Reaction { target, .. }
+                    | Body::AttachmentUploaded { target, .. },
+                )) => vec![*target],
                 Some(Ok(Body::Delete { targets })) => targets.clone(),
                 Some(Ok(Body::DeleteHistory { .. })) => vec![], // refetched on ConvUpdated
                 _ => {
@@ -2218,15 +2221,30 @@ impl Client {
         o.guard(timed("edit", o.supersede(&id, target, make))).await
     }
 
-    /// Delete our message `target` with its edits and reactions.
+    /// Delete our message `target` with its edits, attachment uploads and reactions; then,
+    /// as Go does, delete the deleted attachments' assets from S3 (best effort).
     pub async fn delete(&self, conv: &str, target: u64) -> Result<Vec<ChatMessage>> {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
+        let assets = std::sync::Mutex::new(Vec::new());
         let make = |items: &[Item], me: &str| {
-            Ok(chat::Draft::delete(chat::delete_ids(items, target, me)?))
+            let ids = chat::delete_ids(items, target, me)?;
+            *assets.lock().unwrap() = chat::assets_of(items, &ids);
+            Ok(chat::Draft::delete(ids))
         };
-        o.guard(timed("delete", o.supersede(&id, target, make)))
-            .await
+        let shown = o
+            .guard(timed("delete", o.supersede(&id, target, make)))
+            .await?;
+        let assets = assets.into_inner().unwrap_or_default();
+        if !assets.is_empty() {
+            // Like Go, a failure here only strands the (encrypted) objects on S3.
+            let _ = o
+                .guard(timed("delete attachment", async {
+                    crate::attachments::delete_assets(&o.rpc().await?, &id, &assets).await
+                }))
+                .await;
+        }
+        Ok(shown)
     }
 
     /// Toggle our reaction `emoji` (a shortcode such as `:+1:`) on `target`: add it, or remove

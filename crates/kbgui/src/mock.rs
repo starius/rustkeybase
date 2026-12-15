@@ -370,7 +370,7 @@ impl Backend for MockBackend {
         })
     }
 
-    fn download(&self, _conv: ConvId, _id: MsgId, dest: std::path::PathBuf) -> TransferStream<u64> {
+    fn download(&self, _conv: ConvId, _id: MsgId, dest: std::path::PathBuf, replace: bool) -> TransferStream<std::path::PathBuf> {
         const TOTAL: u64 = 1_000_000;
         let steps = stream::iter(0..=10u64).then(|i| async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -378,7 +378,13 @@ impl Backend for MockBackend {
         });
         let done = stream::once(async move {
             let data = b"mock attachment\n";
-            Transfer::Done(std::fs::write(&dest, data).map(|_| data.len() as u64).map_err(BackendError::from))
+            let mut dest = dest;
+            let mut n = 0;
+            while !replace && dest.exists() {
+                n += 1;
+                dest.set_file_name(format!("mock ({n}).bin"));
+            }
+            Transfer::Done(std::fs::write(&dest, data).map(|_| dest).map_err(BackendError::from))
         });
         Box::pin(steps.chain(done))
     }
