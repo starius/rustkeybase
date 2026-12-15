@@ -1,0 +1,255 @@
+//! Logging in with another device (kex2), as the official "Authorize this computer" flow: the
+//! login form's device mode (username, this computer's name, the other device's type), then the
+//! code page: this computer's secret phrase and its QR code for the other device, and a field for
+//! the phrase the other device shows (either works).
+
+use iced::widget::image;
+use kbcore::qr::{Ecc, QrCode};
+
+use super::*;
+
+/// The phrase typed here: one field on the code page.
+pub const PHRASE_ID: &str = "kex2-phrase";
+/// QR module size in pixels, and the quiet zone in modules.
+const QR_SCALE: usize = 6;
+const QR_QUIET: usize = 4;
+
+#[derive(Debug, Clone)]
+pub enum LinkMsg {
+    /// Login form: use another device instead of a paper key (or back).
+    Toggle,
+    /// Login form: the other device is a phone (or a computer).
+    Phone(bool),
+    Started(Res<DeviceLogin>),
+    /// Code page: the other device's phrase being typed.
+    Input(String),
+    Submit,
+    Entered(Res<()>),
+    Cancel,
+    Done(Res<Account>),
+}
+
+/// The code page.
+#[derive(Debug)]
+pub struct LinkPage {
+    pub login: DeviceLogin,
+    /// The login form, kept to go back to.
+    pub form: Form,
+    pub qr: Option<image::Handle>,
+    /// The other device's phrase, as typed here.
+    pub input: String,
+    pub error: Option<String>,
+    pub busy: bool,
+    /// A phrase typed here was accepted: connecting to the other device.
+    pub entered: bool,
+}
+
+impl Drop for LinkPage {
+    fn drop(&mut self) {
+        // Leaving the page any way (cancel, lock, quit) stops the exchange.
+        self.login.0.cancel();
+        self.input.zeroize();
+    }
+}
+
+/// The phrase as a QR code image (dark on white, whatever the theme), as the official app
+/// draws it: version 4, error correction L.
+pub fn qr_image(phrase: &str) -> Option<image::Handle> {
+    let q = QrCode::encode_with(phrase.as_bytes(), Ecc::Low, 4, None)?;
+    let n = (q.size + 2 * QR_QUIET) * QR_SCALE;
+    let mut px = Zeroizing::new(Vec::with_capacity(n * n * 4));
+    for y in 0..n {
+        for x in 0..n {
+            let (mx, my) = (x / QR_SCALE, y / QR_SCALE);
+            let dark = mx >= QR_QUIET && my >= QR_QUIET && q.get(mx - QR_QUIET, my - QR_QUIET);
+            let v = if dark { 0 } else { 255 };
+            px.extend([v, v, v, 255]);
+        }
+    }
+    Some(image::Handle::from_rgba(n as u32, n as u32, px.to_vec()))
+}
+
+fn clean(e: BackendError) -> String {
+    e.0.trim_start_matches("login: ").to_string()
+}
+
+impl App {
+    pub(super) fn link_update(&mut self, m: LinkMsg) -> Task<Msg> {
+        match m {
+            LinkMsg::Toggle => {
+                if let Screen::Login(f) = &mut self.screen
+                    && !f.busy
+                {
+                    f.device = !f.device;
+                    f.paper_only = false;
+                    f.error = None;
+                }
+            }
+            LinkMsg::Phone(p) => {
+                if let Screen::Login(f) = &mut self.screen
+                    && !f.busy
+                {
+                    f.phone = p;
+                }
+            }
+            LinkMsg::Started(Ok(login)) => {
+                if let Screen::Login(f) = &mut self.screen
+                    && f.busy
+                {
+                    let mut form = std::mem::take(f);
+                    form.busy = false;
+                    let qr = qr_image(login.0.phrase());
+                    let finish = login.0.finish();
+                    self.screen = Screen::DeviceLink(LinkPage {
+                        login,
+                        form,
+                        qr,
+                        input: String::new(),
+                        error: None,
+                        busy: false,
+                        entered: false,
+                    });
+                    return Task::perform(finish, |r| Msg::Link(LinkMsg::Done(r)));
+                }
+                login.0.cancel();
+            }
+            LinkMsg::Started(Err(e)) => {
+                if let Screen::Login(f) = &mut self.screen {
+                    f.busy = false;
+                    f.error = Some(clean(e));
+                }
+            }
+            LinkMsg::Input(s) => {
+                if let Screen::DeviceLink(p) = &mut self.screen
+                    && !p.busy
+                    && !p.entered
+                {
+                    set_secret(&mut p.input, s);
+                    p.error = None;
+                }
+            }
+            LinkMsg::Submit => {
+                if let Screen::DeviceLink(p) = &mut self.screen
+                    && !p.busy
+                    && !p.entered
+                    && !p.input.trim().is_empty()
+                {
+                    p.busy = true;
+                    let fut = p.login.0.enter_phrase(Zeroizing::new(p.input.clone()));
+                    return Task::perform(fut, |r| Msg::Link(LinkMsg::Entered(r)));
+                }
+            }
+            LinkMsg::Entered(r) => {
+                if let Screen::DeviceLink(p) = &mut self.screen {
+                    p.busy = false;
+                    match r {
+                        Ok(()) => {
+                            p.entered = true;
+                            p.input.zeroize();
+                            p.input.clear();
+                        }
+                        Err(e) => p.error = Some(clean(e)),
+                    }
+                }
+            }
+            LinkMsg::Cancel => {
+                if let Screen::DeviceLink(p) = &mut self.screen {
+                    self.screen = Screen::Login(std::mem::take(&mut p.form));
+                    return operation::focus(FIRST_FIELD);
+                }
+            }
+            LinkMsg::Done(r) => {
+                if !matches!(self.screen, Screen::DeviceLink(_)) {
+                    return Task::none();
+                }
+                match r {
+                    Ok(acct) => return self.enter_main(acct),
+                    Err(e) => {
+                        if let Screen::DeviceLink(p) = &mut self.screen {
+                            let mut form = std::mem::take(&mut p.form);
+                            form.error = Some(clean(e));
+                            self.screen = Screen::Login(form);
+                        }
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    /// Login form in device mode: start the exchange.
+    pub(super) fn submit_device_login(&mut self) -> Task<Msg> {
+        let b = self.backend.clone();
+        let Screen::Login(f) = &mut self.screen else {
+            return Task::none();
+        };
+        if f.busy {
+            return Task::none();
+        }
+        if f.a.trim().is_empty() {
+            f.error = Some("Please enter a username.".into());
+            return Task::none();
+        }
+        if let Err(e) = kbcore::provision::check_device_name(&f.c) {
+            f.error = Some(e.to_string().trim_start_matches("login: ").to_string());
+            return Task::none();
+        }
+        f.busy = true;
+        f.error = None;
+        let fut = b.device_login(f.a.trim().to_string(), f.c.trim().to_string(), f.phone);
+        Task::perform(fut, |r| Msg::Link(LinkMsg::Started(r)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake {
+        cancelled: std::sync::atomic::AtomicBool,
+    }
+
+    impl DeviceLoginOps for Fake {
+        fn phrase(&self) -> &str {
+            "abandon ability able about above absent absorb abstract"
+        }
+        fn enter_phrase(&self, _: Secret) -> BoxFuture<()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn finish(&self) -> BoxFuture<Account> {
+            Box::pin(std::future::pending())
+        }
+        fn cancel(&self) {
+            self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn app() -> App {
+        App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0
+    }
+
+    #[test]
+    fn code_page_round_trip() {
+        let mut a = app();
+        a.screen = Screen::Login(Form::login());
+        let _ = a.link_update(LinkMsg::Toggle);
+        let _ = a.update(Msg::FieldA("alice".into()));
+        let _ = a.link_update(LinkMsg::Phone(true));
+        let _ = a.submit();
+        assert!(matches!(&a.screen, Screen::Login(f) if f.busy && f.device && f.phone));
+        let fake = std::sync::Arc::new(Fake { cancelled: false.into() });
+        let _ = a.link_update(LinkMsg::Started(Ok(DeviceLogin(fake.clone()))));
+        let Screen::DeviceLink(pg) = &a.screen else { panic!("no code page") };
+        assert!(pg.qr.is_some() && !pg.form.busy);
+        let _ = a.link_update(LinkMsg::Input("zoo zoo".into()));
+        let _ = a.link_update(LinkMsg::Submit);
+        let _ = a.link_update(LinkMsg::Entered(Err(BackendError("login: Wrong secret phrase. Please try again.".into()))));
+        let Screen::DeviceLink(pg) = &a.screen else { panic!("no code page") };
+        assert_eq!(pg.error.as_deref(), Some("Wrong secret phrase. Please try again."));
+        // A failed exchange goes back to the form with the error; leaving the page cancels.
+        let _ = a.link_update(LinkMsg::Done(Err(BackendError("login: the other device is not an active device of this account".into()))));
+        let Screen::Login(f) = &a.screen else { panic!("not back at the form") };
+        assert!(f.device && f.a == "alice" && f.error.as_deref().unwrap().starts_with("the other device"));
+        assert!(fake.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}

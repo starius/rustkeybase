@@ -18,7 +18,7 @@ nix develop            # cargo, clippy, rust-analyzer; sets LD_LIBRARY_PATH for 
 cargo run -p kbgui     # inside nix develop
 ```
 
-Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `revoke`) run through the app's client and need `KB_VAULT`.
+Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|provision|provision-device|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `revoke`) run through the app's client and need `KB_VAULT`.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
@@ -41,6 +41,10 @@ Device names follow the official rules (3–64 characters, letters, digits, spac
 If you explicitly choose *Use the paper key without provisioning a device* on the login screen, the app acts as the paper key itself and keeps the phrase in the vault; nothing is written to your sigchain. Settings can provision such a login later. A revoked device (or paper key) stops working at the next start; there is no silent fallback to the paper key.
 
 `kbcli provision <name>` does the same from the command line (`KB_VAULT` names the vault to keep the device keys in; with `KB_VAULT` set, every `kbcli` command acts as that device).
+
+**Logging in with another device.** Instead of a paper key you can choose *Use another device instead of a paper key*, enter your username and a name for this computer, and say whether the other device is a computer or a phone. The app shows a secret phrase and its QR code. Type the phrase on the other device (Devices → Add a device → New computer; on the command line `keybase device add`), or type the phrase the other device shows into this computer. The two devices then run the official device-to-device protocol (kex2, `docs/protocol/kex2.md`). The other device signs this computer's new keys into your sigchain and boxes your per-user key for it. The result is the same as paper-key provisioning: same device-name rules, keys only in the vault. The phrase is never stored or logged. Before posting anything, the app checks that the other device is a current, non-revoked desktop or mobile device of the account you are logging into, verified against the Merkle tree. It also checks that the link it signs extends your sigchain's current tail and that the per-user key it receives matches the sigchain. Otherwise it refuses. After the post it checks that the new keys appear in your Merkle-anchored sigchain. `kbcli provision-device <name> [computer|phone]` does the same from the command line (`KB_USER`, `KB_VAULT`). It prints the phrase and QR code and reads the other device's phrase from stdin.
+
+Adding a new device *from* rustkeybase (this app as the approving side) is not supported. The protocol makes the approving device send its passphrase stream, which rustkeybase devices never have (`docs/protocol/kex2.md` §6).
 
 ## Security model (v1)
 
@@ -139,7 +143,7 @@ Known gaps, also shown in the app under *About security*:
   parent team (implicit admin). Not supported yet: creating, renaming or deleting subteams, and
   granting admin in a team that has subteams. Conflicted copies of implicit teams are shown with
   the official "(conflicted copy …)" name and can be read.
-- Not supported yet: team invites (email/phone/seitan), video/audio playback of attachments, and provisioning from another device (QR/secret phrase).
+- Not supported yet: team invites (email/phone/seitan), video/audio playback of attachments, and approving a new device from rustkeybase (logging in *with* another device works).
 - Legacy and edge cases (S3): V1 messages are verified byte-exactly (Go's canned vectors);
   KBFS-upgraded conversations read their pre-upgrade messages with the team's stored KBFS keys;
   public chats can be read and posted to; messages signed by a user's earlier incarnation are

@@ -17,6 +17,7 @@ use crate::style::{self, Btn, Icon, Pal, icon};
 use crate::teams::{ADD_MEMBER_ID, Confirm, DIALOG_NAME_ID, DialogKind, Info, InfoTab, TeamDialog, TeamMsg};
 
 mod attach;
+mod device_login;
 mod people;
 mod picker;
 mod search;
@@ -103,7 +104,7 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 const ABOUT: [&str; 7] = [
-    "At login this computer becomes a new device of your account, signed in by your paper key (its keys never leave the encrypted vault, and the paper key is not kept). Only if you choose so, the app acts as the paper key itself.",
+    "At login this computer becomes a new device of your account, signed in by your paper key or by another of your devices after the two exchange a one-time secret phrase (its keys never leave the encrypted vault; the paper key and the phrase are not kept). The other device must be a current device of your account in Keybase's signed Merkle tree. Only if you choose so, the app acts as the paper key itself.",
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Identity proofs are checked in the background as the official client does (PVL), and followed users whose proofs broke are flagged. Teams are audited in the background against the tree's history and for keys boxed to members' current keys, as the official client does; a failed audit is shown on the team, and keys are rotated when a box audit or the server asks for it. The hidden team chain's length is stated by the server, as in the official client.",
     "Chat messages are kept in memory only and never written to disk. The vault holds only your account, device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root and settings, encrypted with your password.",
     "Signatures of every message are verified; messages from later-revoked keys are flagged.",
@@ -220,6 +221,7 @@ impl App {
             Screen::Setup(f) => self.setup_view(f),
             Screen::Unlock(f) => self.unlock_view(f),
             Screen::Login(f) => self.login_view(f),
+            Screen::DeviceLink(pg) => self.device_link_view(pg),
             Screen::Main => self.main_view(),
         };
         container(body).width(Fill).height(Fill).style(style::bg(p.white)).into()
@@ -302,6 +304,9 @@ impl App {
     }
 
     fn login_view<'a>(&'a self, f: &'a Form) -> El<'a> {
+        if f.device {
+            return self.device_login_view(f);
+        }
         let p = self.pal();
         let link = |label: &'static str| -> El<'a> {
             button(t(label, 13.0, style::SEMIBOLD, p.blue_dark))
@@ -341,6 +346,7 @@ impl App {
                 .into(),
             );
             fields.push(link("Use the paper key without provisioning a device"));
+            fields.push(self.use_device_link(f));
             "Your paper key signs in this computer as a new device of your account. The paper key itself is not kept."
         };
         self.card("Log in", subtitle.into(), fields, f, "Log in")

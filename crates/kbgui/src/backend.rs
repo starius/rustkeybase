@@ -421,6 +421,28 @@ pub enum Event {
     TeamWarning(String),
 }
 
+/// A device-to-device login in progress (kex2): this computer shows its secret phrase (and QR
+/// code) for the other device, or takes the phrase the other device shows.
+pub trait DeviceLoginOps: Send + Sync {
+    /// This computer's secret phrase, for the other device (also what the QR code holds).
+    fn phrase(&self) -> &str;
+    /// The phrase shown by the other device.
+    fn enter_phrase(&self, phrase: Secret) -> BoxFuture<()>;
+    /// Runs until this computer is a device of the account, then logs in.
+    fn finish(&self) -> BoxFuture<Account>;
+    /// Stop: `finish` fails.
+    fn cancel(&self);
+}
+
+#[derive(Clone)]
+pub struct DeviceLogin(pub Arc<dyn DeviceLoginOps>);
+
+impl fmt::Debug for DeviceLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeviceLogin(..)")
+    }
+}
+
 pub trait Backend: Send + Sync + 'static {
     fn vault_state(&self) -> BoxFuture<VaultState>;
     /// First run: create the vault encrypted under `password`.
@@ -430,6 +452,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Log in with a paper key: with `device_name`, provision this computer as a new device
     /// (the phrase is not kept); with `None`, act as the paper key itself (explicit choice).
     fn login(&self, username: String, paper_key: Secret, device_name: Option<String>) -> BoxFuture<Account>;
+    /// Start logging in with another device of the account (a computer, or a phone if
+    /// `phone`): this computer becomes a new device named `device_name`.
+    fn device_login(&self, username: String, device_name: String, phone: bool) -> BoxFuture<DeviceLogin>;
     /// The device this app acts as.
     fn device(&self) -> BoxFuture<DeviceInfo>;
     /// Paper-key-only login: provision this computer as a new device named `name`.

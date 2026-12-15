@@ -16,12 +16,14 @@ use crate::teams::{Info, TeamData, TeamDialog, TeamMsg};
 
 mod attach;
 mod commands;
+mod device_login;
 mod people;
 mod picker;
 mod search;
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, Files, Preview};
 pub use picker::{FILENAME_ID, FilePicker, Kind, LOCATION_ID, PickMode, PickerMsg};
 pub use commands::{CommandDone, SuggestMsg, Suggestion};
+pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus, msg_widget_id};
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
 
@@ -52,6 +54,10 @@ pub struct Form {
     /// explicit choice to act as the paper key itself instead.
     pub c: String,
     pub paper_only: bool,
+    /// Login screen only: log in with another device (kex2) instead of a paper key, and
+    /// whether that device is a phone.
+    pub device: bool,
+    pub phone: bool,
 }
 
 impl Form {
@@ -86,6 +92,8 @@ pub enum Screen {
     Unlock(Form),
     /// Username (a), paper key (b) and the new device's name (c).
     Login(Form),
+    /// Logging in with another device: the secret phrase page.
+    DeviceLink(LinkPage),
     Main,
 }
 
@@ -400,6 +408,8 @@ pub enum Msg {
     FieldC(String),
     /// Login: act as the paper key instead of provisioning a device.
     TogglePaperOnly,
+    /// Login with another device (kex2).
+    Link(LinkMsg),
     ToggleReveal,
     Submit,
     SetupDone(Res<()>),
@@ -965,6 +975,7 @@ impl App {
                 }
             }
             Msg::Submit => return self.submit(),
+            Msg::Link(m) => return self.link_update(m),
             Msg::SetupDone(r) => match r {
                 Ok(()) => {
                     self.screen = Screen::Login(Form::login());
@@ -1689,6 +1700,7 @@ impl App {
                 f.busy = true;
                 return Task::perform(b.unlock(Zeroizing::new(std::mem::take(&mut f.a))), Msg::Unlocked);
             }
+            Screen::Login(f) if !f.busy && f.device => return self.submit_device_login(),
             Screen::Login(f) if !f.busy => {
                 let device = if f.paper_only {
                     None

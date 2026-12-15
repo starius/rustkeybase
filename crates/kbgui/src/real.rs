@@ -1,5 +1,7 @@
 //! [`Backend`] on top of `kbcore::client::Client`.
 
+use std::sync::Arc;
+
 use iced::futures::stream;
 use kbcore::client as kc;
 use kbcore::conn::ConnState;
@@ -236,6 +238,14 @@ impl Backend for RealBackend {
             };
             let a = c.login(&username, &paper_key, mode).await?;
             Ok(Account { username: a.username })
+        })
+    }
+
+    fn device_login(&self, username: String, device_name: String, phone: bool) -> BoxFuture<DeviceLogin> {
+        self.with(move |c| async move {
+            let other = if phone { kc::OtherDevice::Phone } else { kc::OtherDevice::Computer };
+            let dl = c.start_device_login(&username, &device_name, other).await?;
+            Ok(DeviceLogin(Arc::new(RealDeviceLogin { c, dl })))
         })
     }
 
@@ -533,5 +543,33 @@ impl Backend for RealBackend {
             };
             Some((ev, rx))
         }))
+    }
+}
+
+struct RealDeviceLogin {
+    c: kc::Client,
+    dl: kc::DeviceLogin,
+}
+
+impl DeviceLoginOps for RealDeviceLogin {
+    fn phrase(&self) -> &str {
+        self.dl.phrase()
+    }
+
+    fn enter_phrase(&self, phrase: Secret) -> BoxFuture<()> {
+        let dl = self.dl.clone();
+        Box::pin(async move { dl.enter_phrase(&phrase).await.map_err(|e| BackendError(e.to_string())) })
+    }
+
+    fn finish(&self) -> BoxFuture<Account> {
+        let (c, dl) = (self.c.clone(), self.dl.clone());
+        Box::pin(async move {
+            let a = c.finish_device_login(&dl).await.map_err(|e| BackendError(e.to_string()))?;
+            Ok(Account { username: a.username })
+        })
+    }
+
+    fn cancel(&self) {
+        self.dl.cancel()
     }
 }

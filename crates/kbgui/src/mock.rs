@@ -218,6 +218,26 @@ impl Backend for MockBackend {
         })
     }
 
+    fn device_login(&self, username: String, device_name: String, phone: bool) -> BoxFuture<DeviceLogin> {
+        let st = self.st.clone();
+        self.call(move |_| {
+            let name = kbcore::provision::check_device_name(&device_name).map_err(|e| BackendError(e.to_string()))?;
+            let username = username.trim().to_lowercase();
+            if username.is_empty() {
+                return fail("Please enter a username.");
+            }
+            let t = kbcore::kex2::SecretType::for_devices(phone);
+            let (done, _) = tokio::sync::watch::channel(None);
+            Ok(DeviceLogin(Arc::new(MockDeviceLogin {
+                st,
+                username,
+                name,
+                phrase: kbcore::kex2::generate_phrase(t),
+                done,
+            })))
+        })
+    }
+
     fn device(&self) -> BoxFuture<DeviceInfo> {
         self.call(|st| {
             Ok(DeviceInfo { name: st.device.clone().unwrap_or_default(), paper_only: st.device.is_none() })
@@ -1105,5 +1125,53 @@ impl MockBackend {
             st.sent.insert(outbox_id, msg.clone());
             Ok(msg)
         })
+    }
+}
+
+/// The other device "types" our phrase after a while, or we type its phrase.
+struct MockDeviceLogin {
+    st: Arc<Mutex<State>>,
+    username: String,
+    name: String,
+    phrase: Secret,
+    /// `Some(true)` done, `Some(false)` cancelled.
+    done: tokio::sync::watch::Sender<Option<bool>>,
+}
+
+impl DeviceLoginOps for MockDeviceLogin {
+    fn phrase(&self) -> &str {
+        &self.phrase
+    }
+
+    fn enter_phrase(&self, phrase: Secret) -> BoxFuture<()> {
+        let done = self.done.clone();
+        Box::pin(async move {
+            tokio::time::sleep(LATENCY).await;
+            let p = kbcore::kex2::normalize_phrase(&phrase);
+            kbcore::kex2::phrase_type(&p).map_err(|_| BackendError(kbcore::kex2::BAD_PHRASE.into()))?;
+            done.send_replace(Some(true));
+            Ok(())
+        })
+    }
+
+    fn finish(&self) -> BoxFuture<Account> {
+        let (st, done, username, name) = (self.st.clone(), self.done.clone(), self.username.clone(), self.name.clone());
+        Box::pin(async move {
+            let mut rx = done.subscribe();
+            let r = tokio::time::timeout(Duration::from_secs(20), rx.wait_for(|d| d.is_some())).await;
+            if let Some(Some(false)) = r.ok().and_then(|r| r.ok().map(|d| *d)) {
+                return fail("cancelled");
+            }
+            let mut st = st.lock().unwrap();
+            st.device = Some(name);
+            let acct = Account { username };
+            st.account = Some(acct.clone());
+            seed(&mut st);
+            Ok(acct)
+        })
+    }
+
+    fn cancel(&self) {
+        self.done.send_replace(Some(false));
     }
 }
