@@ -1,0 +1,715 @@
+//! The Keybase Merkle tree (docs/protocol/merkle.md): signed roots, skip sequences between roots,
+//! and paths from a root to user and team leaves.
+//!
+//! [`Merkle`] holds the last verified root. Every newer root must link back to it by skip
+//! pointers. Before any root has been stored, the hard-coded checkpoint plays that role (stricter
+//! than Go, which trusts its first root on the signature alone). Callers persist [`Merkle::pin`]
+//! (the vault does), so a server cannot roll the tree back across restarts either.
+//!
+//! The pure parts ([`Root::from_reply`], [`verify_skip_sequence`], [`check_user_reply`],
+//! [`check_team_reply`]) are separate from the fetching so they can be tested offline on
+//! recorded replies.
+
+use crate::api::{Api, Auth, SC_OK};
+use crate::crypto::{Kid, NaclSigInfo, sha256, sha512};
+use crate::error::{Error, Result};
+use crate::user::{LinkId, uid_from_username};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The Ed25519 production key that signs roots (`MerkleProdKIDs`, `libkb/constants.go:171-174`;
+/// the other one is PGP and is not used by current roots).
+pub const MERKLE_KID: &str =
+    "01209ec31411b9b287f62630c2486005af27548ba62a59bbc802e656b888991a20230a";
+
+/// The production checkpoint (`libkb/merkle_checkpoint.go:27-30`): no root may be older, and
+/// without a stored root, new roots must link back to it.
+pub const CHECKPOINT_SEQNO: u64 = 5323658;
+const CHECKPOINT_HASH_META: &str =
+    "fcaedac1f83bd44afa9b536d119c7936a66c938029c29b7e93d49980029873b1";
+const CHECKPOINT_CTIME: i64 = 1557254350;
+
+/// A root is reused for lookups for this long after it was fetched (`DefaultMerkleRootFreshness`).
+pub const FRESHNESS: Duration = Duration::from_secs(60);
+/// Roots older than this by the local clock are refused (Go has no such bound; roots are normally
+/// minutes old).
+pub const MAX_ROOT_AGE_SECS: i64 = 7 * 24 * 3600;
+/// Backwards ctime drift allowed per skip step and in total (`SkipSequence.verify`).
+const MAX_DRIFT_SECS: i64 = 300;
+/// `merkle/path` status asking for a newer root (`SCMerkleUpdateRoot`).
+const SC_MERKLE_UPDATE_ROOT: i64 = 300;
+const NODE_TYPE_INTERIOR: i64 = 1;
+const NODE_TYPE_LEAF: i64 = 2;
+const MAX_PATH_RETRIES: usize = 5;
+
+fn merkle_err(m: impl std::fmt::Display) -> Error {
+    Error::Merkle(m.to_string())
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn hex_fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
+    hex::decode(s)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| merkle_err(format!("bad {N}-byte hex {s:?}")))
+}
+
+/// The last verified root as stored in the vault: enough to check the skip pointer to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootPin {
+    pub seqno: u64,
+    /// Hex `SHA256(payload_json)`.
+    pub hash_meta: String,
+    pub ctime: i64,
+}
+
+impl RootPin {
+    pub fn checkpoint() -> RootPin {
+        RootPin {
+            seqno: CHECKPOINT_SEQNO,
+            hash_meta: CHECKPOINT_HASH_META.into(),
+            ctime: CHECKPOINT_CTIME,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Roots
+
+/// A parsed root payload (`payload_json`); signature-checked only if it came from [`Root::from_reply`].
+#[derive(Clone, Debug)]
+pub struct Root {
+    pub seqno: u64,
+    /// `SHA256(payload_json)`: what skip pointers and `merkle_root` link fields refer to.
+    pub hash_meta: [u8; 32],
+    pub ctime: i64,
+    /// `body.root`: SHA-512 of the top node of the main tree (also the chat header's `hash`).
+    pub root_hash: [u8; 64],
+    /// `body.legacy_uid_root`: SHA-256 of the top node of the username -> uid tree.
+    pub legacy_uid_root: Option<[u8; 32]>,
+    pub skips: BTreeMap<u64, [u8; 32]>,
+}
+
+impl Root {
+    /// Parse a `payload_json` string (not signature-checked).
+    pub fn parse_payload(payload: &str) -> Result<Root> {
+        let p: Json = serde_json::from_str(payload)?;
+        let b = &p["body"];
+        if b["type"] != "merkle_root" {
+            return Err(merkle_err("payload is not a merkle_root"));
+        }
+        let seqno = b["seqno"]
+            .as_u64()
+            .ok_or_else(|| merkle_err("root without seqno"))?;
+        let skips = b["skips"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| {
+                let s = k
+                    .parse()
+                    .map_err(|_| merkle_err(format!("bad skip index {k:?}")))?;
+                Ok((s, hex_fixed(v.as_str().unwrap_or(""))?))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Root {
+            seqno,
+            hash_meta: sha256(payload.as_bytes()),
+            ctime: p["ctime"]
+                .as_i64()
+                .ok_or_else(|| merkle_err("root without ctime"))?,
+            root_hash: hex_fixed(b["root"].as_str().unwrap_or(""))?,
+            legacy_uid_root: b["legacy_uid_root"].as_str().map(hex_fixed).transpose()?,
+            skips,
+        })
+    }
+
+    /// Parse and verify a root as served by `merkle/root` (or embedded in `merkle/path`): the
+    /// signature by [`MERKLE_KID`] over the exact `payload_json`, the skip table shape, and the
+    /// checkpoint lower bound.
+    pub fn from_reply(r: &Json) -> Result<Root> {
+        let payload = r["payload_json"]
+            .as_str()
+            .ok_or_else(|| merkle_err("root without payload_json"))?;
+        let sig = r["sigs"][MERKLE_KID]["sig"]
+            .as_str()
+            .ok_or_else(|| merkle_err("root not signed by the pinned Merkle key"))?;
+        let si = NaclSigInfo::from_armored(sig)?;
+        if si.kid.to_hex() != MERKLE_KID {
+            return Err(merkle_err("root signature made by the wrong key"));
+        }
+        // NaclVerifyWithPayload: an embedded payload must be the payload; detached sigs carry none.
+        let mut si = si;
+        if !si.payload.is_empty() && si.payload != payload.as_bytes() {
+            return Err(merkle_err("root signature is over another payload"));
+        }
+        si.payload = payload.as_bytes().to_vec();
+        if !matches!(si.version, 0 | 1) {
+            return Err(merkle_err("unexpected root signature version"));
+        }
+        si.verify().map_err(|_| merkle_err("bad root signature"))?;
+        let root = Root::parse_payload(payload)?;
+        if r["seqno"].as_u64().is_some_and(|s| s != root.seqno) {
+            return Err(merkle_err("reply seqno is not the signed seqno"));
+        }
+        if root.seqno < CHECKPOINT_SEQNO {
+            return Err(merkle_err(format!(
+                "root {} is older than the checkpoint {CHECKPOINT_SEQNO}",
+                root.seqno
+            )));
+        }
+        let want = expected_root_skips(root.seqno);
+        if root.skips.keys().copied().ne(want.iter().rev().copied()) {
+            return Err(merkle_err(format!(
+                "root {} has the wrong skip table",
+                root.seqno
+            )));
+        }
+        Ok(root)
+    }
+
+    pub fn pin(&self) -> RootPin {
+        RootPin {
+            seqno: self.seqno,
+            hash_meta: hex::encode(self.hash_meta),
+            ctime: self.ctime,
+        }
+    }
+}
+
+/// Skip table keys of a root at `seqno` (`computeExpectedRootSkips`): `seqno - 2^i` for
+/// `0 <= i < ceil(log2 seqno)`, in decreasing order.
+pub fn expected_root_skips(seqno: u64) -> Vec<u64> {
+    if seqno <= 1 {
+        return Vec::new();
+    }
+    let high = 64 - (seqno - 1).leading_zeros();
+    (0..high).map(|i| seqno - (1u64 << i)).collect()
+}
+
+/// Intermediate roots of the skip sequence from `new` down to `last`
+/// (`computeLogPatternMerkleSkips`): subtract the set bits of `new - last` from the highest,
+/// leaving out the lowest.
+pub fn expected_skip_sequence(last: u64, new: u64) -> Vec<u64> {
+    let d = new.saturating_sub(last);
+    let bits: Vec<u64> = (0..64).map(|i| 1u64 << i).filter(|b| d & b != 0).collect();
+    let mut cur = new;
+    bits.iter()
+        .skip(1)
+        .rev()
+        .map(|b| {
+            cur -= b;
+            cur
+        })
+        .collect()
+}
+
+/// Check that `new` links back to `last` through `skips` (the reply's `skips`: intermediate
+/// payload strings, newest first) as `SkipSequence.verify` does.
+pub fn verify_skip_sequence(new: &Root, skips: &[String], last: &RootPin) -> Result<()> {
+    if new.seqno <= last.seqno {
+        return Err(merkle_err("skip sequence must go back in time"));
+    }
+    let want = expected_skip_sequence(last.seqno, new.seqno);
+    let mids = skips
+        .iter()
+        .map(|s| Root::parse_payload(s))
+        .collect::<Result<Vec<_>>>()?;
+    if mids.iter().map(|r| r.seqno).ne(want.iter().copied()) {
+        return Err(merkle_err(format!(
+            "wrong skip sequence from {} to {}",
+            new.seqno, last.seqno
+        )));
+    }
+    let last_hash: [u8; 32] = hex_fixed(&last.hash_meta)?;
+    let mut drift = 0;
+    for (i, r) in std::iter::once(new).chain(&mids).enumerate() {
+        let (next_seqno, next_hash, next_ctime) = match mids.get(i) {
+            Some(m) => (m.seqno, m.hash_meta, m.ctime),
+            None => (last.seqno, last_hash, last.ctime),
+        };
+        if r.skips.get(&next_seqno) != Some(&next_hash) {
+            return Err(merkle_err(format!(
+                "skip pointer mismatch at {} -> {next_seqno}",
+                r.seqno
+            )));
+        }
+        if next_ctime > r.ctime {
+            let d = next_ctime - r.ctime;
+            if d > MAX_DRIFT_SECS {
+                return Err(merkle_err(format!("out of order ctimes at {}", r.seqno)));
+            }
+            drift += d;
+        }
+    }
+    if drift > MAX_DRIFT_SECS {
+        return Err(merkle_err("too much clock drift in the skip sequence"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paths and leaves
+
+/// `(seqno, link id)` of a chain tail as committed in a leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Triple {
+    pub seqno: u64,
+    pub link_id: LinkId,
+}
+
+/// Walk a `merkle/path` reply's `path` from `top` (`PathSteps.VerifyPath`) and return the leaf
+/// value stored under `id`. Unlike Go, a path that does not end in a leaf containing `id` is an
+/// error, not an absence: we only look up users and teams that must exist.
+pub fn verify_path(top: &[u8], id: &str, path: &Json) -> Result<Json> {
+    let steps = path
+        .as_array()
+        .ok_or_else(|| merkle_err("path is not a list"))?;
+    let mut curr = top.to_vec();
+    for (i, step) in steps.iter().enumerate() {
+        let val = step["node"]["val"]
+            .as_str()
+            .ok_or_else(|| merkle_err(format!("path step {i} without node")))?;
+        let h: Vec<u8> = match curr.len() {
+            64 => sha512(val.as_bytes()).to_vec(),
+            32 => sha256(val.as_bytes()).to_vec(),
+            _ => return Err(merkle_err("bad node hash length")),
+        };
+        if h != curr {
+            return Err(merkle_err(format!("node hash mismatch at level {i}")));
+        }
+        let node: Json = serde_json::from_str(val)?;
+        let prefix = step["prefix"].as_str().unwrap_or("");
+        if !id.starts_with(prefix) {
+            return Err(merkle_err(format!("path prefix mismatch at level {i}")));
+        }
+        match node["type"].as_i64() {
+            Some(NODE_TYPE_INTERIOR) if !prefix.is_empty() => {
+                curr = hex::decode(node["tab"][prefix].as_str().unwrap_or(""))
+                    .map_err(|_| merkle_err(format!("no child {prefix:?} at level {i}")))?;
+            }
+            Some(NODE_TYPE_LEAF) if i == steps.len() - 1 => {
+                let leaf = &node["tab"][id];
+                if leaf.is_null() {
+                    return Err(merkle_err(format!("{id} is not in the Merkle tree")));
+                }
+                return Ok(leaf.clone());
+            }
+            _ => return Err(merkle_err(format!("bad node at level {i}"))),
+        }
+    }
+    Err(merkle_err(format!("path for {id} does not end in a leaf")))
+}
+
+/// `[]` (absent) or `[seqno, link_id_hex, sig_id_hex?]` (`parseTriple`).
+fn parse_triple(v: &Json) -> Result<Option<Triple>> {
+    let a = match v {
+        Json::Null => return Ok(None),
+        Json::Array(a) if a.is_empty() => return Ok(None),
+        Json::Array(a) if (2..=3).contains(&a.len()) => a,
+        _ => return Err(merkle_err("bad leaf triple")),
+    };
+    Ok(Some(Triple {
+        seqno: a[0]
+            .as_u64()
+            .filter(|&s| s > 0)
+            .ok_or_else(|| merkle_err("bad triple seqno"))?,
+        link_id: hex_fixed(a[1].as_str().unwrap_or(""))?,
+    }))
+}
+
+/// One verified entry of a user's reset chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reset {
+    pub reset_seqno: u64,
+    /// `true` for an account deletion.
+    pub delete: bool,
+    /// The user's public chain seqno when the reset happened.
+    pub public_seqno: u64,
+    pub ctime: i64,
+}
+
+/// What the Merkle tree says about a user.
+#[derive(Clone, Debug)]
+pub struct UserLeaf {
+    pub uid: String,
+    /// Normalized (lowercase) username, bound to the uid.
+    pub username: String,
+    /// Sigchain tail; `None` for a user without links.
+    pub tail: Option<Triple>,
+    /// Eldest KID of the current subchain; `None` if the account was reset and has no new eldest
+    /// link (or never had one).
+    pub eldest: Option<Kid>,
+    pub resets: Vec<Reset>,
+    pub root_seqno: u64,
+}
+
+/// What the Merkle tree says about a team.
+#[derive(Clone, Debug)]
+pub struct TeamLeaf {
+    /// Visible chain tail (private triple for private teams, public for public ones).
+    pub tail: Option<Triple>,
+    /// Server-asserted (not committed) hidden chain length, if the server sent it.
+    pub last_hidden_seqno: Option<u64>,
+    pub root_seqno: u64,
+}
+
+/// Verify a user's reset chain (`MerkleResets.verifyAndLoad`) against the leaf's
+/// `[reset_seqno, sha512_hex]` tail.
+pub fn verify_reset_chain(tail: &Json, chain: &Json) -> Result<Vec<Reset>> {
+    let links: Vec<&str> = chain
+        .as_array()
+        .map(|a| a.iter().map(|s| s.as_str().unwrap_or("")).collect())
+        .unwrap_or_default();
+    let (count, mut want) = match tail {
+        Json::Null => (0, None),
+        Json::Array(a) if a.is_empty() => (0, None),
+        Json::Array(a) if a.len() == 2 => (
+            a[0].as_u64().ok_or_else(|| merkle_err("bad reset tail"))?,
+            Some(hex_fixed::<64>(a[1].as_str().unwrap_or(""))?),
+        ),
+        _ => return Err(merkle_err("bad reset chain tail")),
+    };
+    if count != links.len() as u64 {
+        return Err(merkle_err(format!(
+            "reset chain has {} links, the tree says {count}",
+            links.len()
+        )));
+    }
+    let mut out = Vec::new();
+    for (i, s) in links.iter().enumerate().rev() {
+        if want != Some(sha512(s.as_bytes())) {
+            return Err(merkle_err(format!(
+                "reset chain hash mismatch at {}",
+                i + 1
+            )));
+        }
+        let l: Json = serde_json::from_str(s)?;
+        if l["reset_seqno"].as_u64() != Some(i as u64 + 1) {
+            return Err(merkle_err(format!("wrong reset seqno at {}", i + 1)));
+        }
+        let typ = l["type"].as_i64().unwrap_or(0);
+        if !matches!(typ, 1 | 2) {
+            return Err(merkle_err(format!("unknown reset type {typ}")));
+        }
+        want = l["prev"]["reset"]
+            .as_str()
+            .map(hex_fixed::<64>)
+            .transpose()?;
+        out.push(Reset {
+            reset_seqno: i as u64 + 1,
+            delete: typ == 2,
+            public_seqno: l["prev"]["public_seqno"].as_u64().unwrap_or(0),
+            ctime: l["ctime"].as_i64().unwrap_or(0),
+        });
+    }
+    if want.is_some() {
+        return Err(merkle_err("first reset link has a prev"));
+    }
+    out.reverse();
+    if out.iter().any(|r| r.delete) && !out.last().is_some_and(|r| r.delete) {
+        return Err(merkle_err(
+            "a delete in the reset chain is not the last link",
+        ));
+    }
+    Ok(out)
+}
+
+/// Bind `username` to `uid` (`verifyUsername`): modern uids are derived from the name; legacy
+/// ones need a path in the username tree.
+fn verify_username(root: &Root, uid: &str, r: &Json) -> Result<String> {
+    let name = r["username"]
+        .as_str()
+        .ok_or_else(|| merkle_err("path reply without username"))?;
+    let cased = r["username_cased"].as_str().unwrap_or(name);
+    if uid_from_username(name) == uid
+        || (cased.to_lowercase() == name && uid_from_cased(cased) == uid)
+    {
+        return Ok(name.to_string());
+    }
+    let top = root
+        .legacy_uid_root
+        .ok_or_else(|| merkle_err("root without a legacy uid tree"))?;
+    let key = hex::encode(sha256(name.to_lowercase().as_bytes()));
+    let leaf = verify_path(&top, &key, &r["uid_proof_path"])?;
+    if leaf.as_str() != Some(uid) {
+        return Err(merkle_err(format!("{name} maps to {leaf}, not {uid}")));
+    }
+    Ok(name.to_string())
+}
+
+/// `checkUIDAgainstCasedUsername`: a few old accounts hash the name as cased.
+fn uid_from_cased(cased: &str) -> String {
+    format!("{}19", hex::encode(&sha256(cased.as_bytes())[..15]))
+}
+
+fn check_path_root(root: &Root, r: &Json) -> Result<()> {
+    if r["root"]["seqno"].as_u64() != Some(root.seqno) {
+        return Err(merkle_err(format!(
+            "path is for root {}, not {}",
+            r["root"]["seqno"], root.seqno
+        )));
+    }
+    Ok(())
+}
+
+/// Verify a user's `merkle/path` reply against `root`.
+pub fn check_user_reply(root: &Root, uid: &str, r: &Json) -> Result<UserLeaf> {
+    check_path_root(root, r)?;
+    if r["uid"].as_str() != Some(uid) {
+        return Err(merkle_err(format!(
+            "path reply is for {}, not {uid}",
+            r["uid"]
+        )));
+    }
+    let leaf = verify_path(&root.root_hash, uid, &r["path"])?;
+    let a = leaf
+        .as_array()
+        .filter(|a| a.len() >= 2)
+        .ok_or_else(|| merkle_err("bad user leaf"))?;
+    // Version 1 leaves are a bare triple (element 1 is the link id string).
+    let (tail, eldest, reset_tail) = if a[1].is_string() {
+        (parse_triple(&leaf)?, None, Json::Null)
+    } else {
+        if a[0].as_i64() != Some(2) {
+            return Err(merkle_err(format!("unknown user leaf version {}", a[0])));
+        }
+        let eldest = match a.get(3) {
+            Some(Json::String(k)) => Some(Kid::from_hex(k)?),
+            None | Some(Json::Null) => None,
+            Some(_) => return Err(merkle_err("bad eldest KID in leaf")),
+        };
+        (
+            parse_triple(&a[1])?,
+            eldest,
+            a.get(4).cloned().unwrap_or(Json::Null),
+        )
+    };
+    Ok(UserLeaf {
+        uid: uid.into(),
+        username: verify_username(root, uid, r)?,
+        tail,
+        eldest,
+        resets: verify_reset_chain(&reset_tail, &r["reset_chain"])?,
+        root_seqno: root.seqno,
+    })
+}
+
+/// Verify a team's `merkle/path` reply against `root`.
+pub fn check_team_reply(root: &Root, team_id: &str, public: bool, r: &Json) -> Result<TeamLeaf> {
+    check_path_root(root, r)?;
+    let leaf = verify_path(&root.root_hash, team_id, &r["path"])?;
+    let a = leaf
+        .as_array()
+        .filter(|a| a.len() >= 3 && a[0].as_i64() == Some(2))
+        .ok_or_else(|| merkle_err("bad team leaf"))?;
+    let tail = parse_triple(&a[if public { 1 } else { 2 }])?;
+    let last_hidden_seqno = match &r["last_hidden_seqno"] {
+        Json::Null => None,
+        Json::String(s) => Some(s.parse().map_err(|_| merkle_err("bad last_hidden_seqno"))?),
+        v => Some(
+            v.as_u64()
+                .ok_or_else(|| merkle_err("bad last_hidden_seqno"))?,
+        ),
+    };
+    Ok(TeamLeaf {
+        tail,
+        last_hidden_seqno,
+        root_seqno: root.seqno,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The client
+
+struct State {
+    /// The newest verified root (everything later must link back to it).
+    anchor: RootPin,
+    /// The newest verified root in full, and when it was fetched.
+    root: Option<(Root, Instant)>,
+}
+
+/// Merkle client state: the newest verified root. Shared by all loads of one session.
+pub struct Merkle {
+    state: Mutex<State>,
+    /// Only one root fetch at a time (`latestRootLock`).
+    fetching: tokio::sync::Mutex<()>,
+}
+
+impl Merkle {
+    /// Start from a stored root (`None`: from the checkpoint).
+    pub fn new(stored: Option<RootPin>) -> Merkle {
+        let anchor = stored
+            .filter(|p| p.seqno >= CHECKPOINT_SEQNO)
+            .unwrap_or_else(RootPin::checkpoint);
+        Merkle {
+            state: Mutex::new(State { anchor, root: None }),
+            fetching: Default::default(),
+        }
+    }
+
+    /// The newest verified root, to persist.
+    pub fn pin(&self) -> RootPin {
+        self.state.lock().unwrap().anchor.clone()
+    }
+
+    fn cached(&self, max_age: Duration) -> Option<Root> {
+        let st = self.state.lock().unwrap();
+        st.root
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < max_age)
+            .map(|(r, _)| r.clone())
+    }
+
+    /// A verified root fetched less than `max_age` ago (`FetchRootFromServer`).
+    pub async fn root(&self, api: &Api, max_age: Duration) -> Result<Root> {
+        if let Some(r) = self.cached(max_age) {
+            return Ok(r);
+        }
+        let _f = self.fetching.lock().await;
+        if let Some(r) = self.cached(max_age) {
+            return Ok(r);
+        }
+        let (anchor, have) = {
+            let st = self.state.lock().unwrap();
+            let have = st
+                .root
+                .as_ref()
+                .filter(|(r, _)| r.seqno == st.anchor.seqno)
+                .map(|(r, _)| r.clone());
+            (st.anchor.clone(), have)
+        };
+        let last = anchor.seqno.to_string();
+        let mut args = vec![("c", "1"), ("last", last.as_str())];
+        if have.is_some() {
+            args.push(("skip_last", "1"));
+        }
+        let r = api
+            .get_json("merkle/root", &args, Auth::None, &[SC_OK])
+            .await?;
+        let root = match (&have, r["seqno"].as_u64()) {
+            (Some(h), Some(s)) if s == h.seqno && r["payload_json"].is_null() => h.clone(),
+            _ => {
+                let root = Root::from_reply(&r)?;
+                let skips: Vec<String> = match &r["skips"] {
+                    Json::Null => Vec::new(),
+                    s => serde_json::from_value(s.clone())?,
+                };
+                check_advance(&root, &skips, &anchor)?;
+                root
+            }
+        };
+        if unix_now() - root.ctime > MAX_ROOT_AGE_SECS {
+            return Err(merkle_err(format!(
+                "the newest Merkle root ({}) is more than a week old",
+                root.seqno
+            )));
+        }
+        let mut st = self.state.lock().unwrap();
+        if root.seqno >= st.anchor.seqno {
+            st.anchor = root.pin();
+        }
+        st.root = Some((root.clone(), Instant::now()));
+        Ok(root)
+    }
+
+    /// GET `merkle/path` for the current root, refreshing the root when the server asks to
+    /// (`lookupLeafAndPathHelper`); returns the reply and the root it is for.
+    async fn path(&self, api: &Api, args: &[(&str, &str)]) -> Result<(Json, Root)> {
+        let mut max_age = FRESHNESS;
+        for _ in 0..MAX_PATH_RETRIES {
+            let root = self.root(api, max_age).await?;
+            let tail = root.seqno.to_string();
+            let mut q = vec![("c", "1"), ("poll", "10"), ("tail", tail.as_str())];
+            q.extend_from_slice(args);
+            let r = api
+                .get_json(
+                    "merkle/path",
+                    &q,
+                    Auth::Optional,
+                    &[SC_OK, SC_MERKLE_UPDATE_ROOT],
+                )
+                .await?;
+            if r["status"]["code"].as_i64() == Some(SC_MERKLE_UPDATE_ROOT) {
+                max_age = Duration::ZERO;
+                continue;
+            }
+            return Ok((r, root));
+        }
+        Err(merkle_err("too many Merkle root refreshes"))
+    }
+
+    /// The verified leaf of a user.
+    pub async fn lookup_user(&self, api: &Api, uid: &str) -> Result<UserLeaf> {
+        let args = [
+            ("uid", uid),
+            ("load_deleted", "1"),
+            ("load_reset_chain", "1"),
+        ];
+        let (r, root) = self.path(api, &args).await?;
+        check_user_reply(&root, uid, &r)
+    }
+
+    /// The verified leaf of a team. With a session, the reply also carries `last_hidden_seqno`.
+    pub async fn lookup_team(&self, api: &Api, team_id: &str, public: bool) -> Result<TeamLeaf> {
+        let (r, root) = self.path(api, &[("leaf_id", team_id)]).await?;
+        check_team_reply(&root, team_id, public, &r)
+    }
+
+    /// Forget the cached root, so the next lookup fetches a fresh one (the anchor stays).
+    pub fn expire(&self) {
+        self.state.lock().unwrap().root = None;
+    }
+}
+
+/// A newly fetched root must not be older than the anchor, must equal it at the same seqno, and
+/// must link back to it otherwise.
+pub fn check_advance(root: &Root, skips: &[String], anchor: &RootPin) -> Result<()> {
+    if root.seqno < anchor.seqno {
+        return Err(merkle_err(format!(
+            "server rolled back the Merkle tree: {} < {}",
+            root.seqno, anchor.seqno
+        )));
+    }
+    if root.seqno == anchor.seqno {
+        if hex::encode(root.hash_meta) != anchor.hash_meta {
+            return Err(merkle_err(format!(
+                "two different Merkle roots at seqno {}",
+                root.seqno
+            )));
+        }
+        return Ok(());
+    }
+    verify_skip_sequence(root, skips, anchor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_patterns() {
+        assert_eq!(expected_root_skips(1), Vec::<u64>::new());
+        assert_eq!(expected_root_skips(2), vec![1]);
+        assert_eq!(expected_root_skips(5), vec![4, 3, 1]);
+        assert_eq!(expected_root_skips(8), vec![7, 6, 4]);
+        // Live: from the checkpoint to root 27934487.
+        assert_eq!(
+            expected_skip_sequence(5323658, 27934487),
+            vec![
+                11157271, 6962967, 5914391, 5390103, 5324567, 5324055, 5323799, 5323671, 5323663,
+                5323659
+            ]
+        );
+        assert_eq!(expected_skip_sequence(7, 8), Vec::<u64>::new());
+        assert_eq!(expected_skip_sequence(1, 8), vec![4, 2]);
+    }
+}

@@ -6,6 +6,7 @@ pub mod client;
 pub mod conn;
 pub mod crypto;
 pub mod error;
+pub mod merkle;
 pub mod msgpack;
 pub mod puk;
 pub mod rpc;
