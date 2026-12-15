@@ -420,8 +420,12 @@ fn print_app_message(m: &kbcore::client::ChatMessage) {
     if let Some(r) = &m.reply_to {
         notes.push_str(&format!(" (reply to #{})", r.id));
     }
+    if let Some(b) = &m.bot {
+        notes.push_str(&format!(" [encrypted for @{b}]"));
+    }
+    let bot = if m.sender_is_bot { " (bot)" } else { "" };
     println!(
-        "#{:<4} {} {} [{}]: {text}{fuse}{notes}",
+        "#{:<4} {} {}{bot} [{}]: {text}{fuse}{notes}",
         m.id,
         fmt_time(m.ts),
         m.sender,
