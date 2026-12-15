@@ -56,6 +56,36 @@ pub fn parse(text: &str, channels: bool) -> Vec<Block> {
     out
 }
 
+/// At most this much of a message is rendered (bytes; the official client caps a message at
+/// 10000 characters, but received text is arbitrary).
+pub const MAX_RENDER_BYTES: usize = 16 * 1024;
+/// At most this many rendered items (blocks and inline spans) per message.
+pub const MAX_RENDER_ITEMS: usize = 2_000;
+
+/// [`parse`] with the rendering work bounded: a message over [`MAX_RENDER_BYTES`] or
+/// [`MAX_RENDER_ITEMS`] is shown as plain text, cut at [`MAX_RENDER_BYTES`]. The flag says the
+/// display was truncated or simplified.
+pub fn parse_bounded(text: &str, channels: bool) -> (Vec<Block>, bool) {
+    if text.len() <= MAX_RENDER_BYTES {
+        let blocks = parse(text, channels);
+        let items: usize = blocks
+            .iter()
+            .map(|b| match b {
+                Block::Para(i) | Block::Quote(i) => 1 + i.len(),
+                Block::Code(_) => 1,
+            })
+            .sum();
+        if items <= MAX_RENDER_ITEMS {
+            return (blocks, false);
+        }
+    }
+    let mut cut = text.len().min(MAX_RENDER_BYTES);
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (vec![Block::Para(vec![Inline::Text(text[..cut].to_string(), Style::default())])], true)
+}
+
 /// Lines: runs of `>` lines are quotes, other runs paragraphs.
 fn prose(text: &str, channels: bool, out: &mut Vec<Block>) {
     let text = text.trim_matches('\n');
@@ -151,17 +181,27 @@ pub fn shortcode_glyph(code: &str) -> Option<String> {
     emoji_at(code).filter(|(_, n)| *n == code.len()).map(|(e, _)| e)
 }
 
-/// URL at `s` (http/https), trailing punctuation excluded.
+/// URL at `s` (http/https), trailing punctuation excluded. Linear in the URL's length: the
+/// parentheses are counted once, then trimming only updates the counts.
 fn url_at(s: &str) -> Option<usize> {
     if !(s.starts_with("https://") || s.starts_with("http://")) {
         return None;
     }
     let mut end = s.find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '`').unwrap_or(s.len());
-    while end > 0 {
-        let last = s[..end].chars().next_back().unwrap();
-        let unbalanced_paren = last == ')' && s[..end].matches('(').count() < s[..end].matches(')').count();
+    let (mut open, mut close) = s[..end].chars().fold((0usize, 0usize), |(o, c), ch| match ch {
+        '(' => (o + 1, c),
+        ')' => (o, c + 1),
+        _ => (o, c),
+    });
+    while let Some(last) = s[..end].chars().next_back() {
+        let unbalanced_paren = last == ')' && open < close;
         if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '*' | '_' | '~') || unbalanced_paren {
             end -= last.len_utf8();
+            match last {
+                '(' => open -= 1,
+                ')' => close -= 1,
+                _ => {}
+            }
         } else {
             break;
         }
@@ -310,6 +350,44 @@ mod tests {
             shortcode_glyph(&t);
             x = x.wrapping_add(1);
         }
+    }
+
+    /// Hostile input must not freeze the UI: parsing is linear, and rendering is bounded.
+    #[test]
+    fn hostile_input_is_fast_and_bounded() {
+        let started = std::time::Instant::now();
+        // Trailing unbalanced parentheses used to be recounted at each trimmed character.
+        let parens = format!("http://a{}", ")".repeat(200_000));
+        assert_eq!(url_at(&parens), Some("http://a".len()));
+        for hostile in [
+            parens,
+            format!("http://a{}", ".)".repeat(100_000)),
+            "(http://a ".repeat(30_000),
+            "*a* _b_ ~c~ `d` :+1: @ab #cd ".repeat(10_000),
+            ":aaaa".repeat(50_000),
+            "*_~`".repeat(50_000),
+            "> q\n```\n".repeat(30_000),
+        ] {
+            parse(&hostile, true);
+            let (blocks, truncated) = parse_bounded(&hostile, true);
+            assert!(truncated);
+            let bytes: usize = blocks
+                .iter()
+                .map(|b| match b {
+                    Block::Para(i) | Block::Quote(i) => i.len(),
+                    Block::Code(c) => c.len(),
+                })
+                .sum();
+            assert!(blocks.len() == 1 && bytes == 1, "plain fallback");
+            let Block::Para(i) = &blocks[0] else { unreachable!() };
+            let Inline::Text(t, _) = &i[0] else { unreachable!() };
+            assert!(t.len() <= MAX_RENDER_BYTES);
+        }
+        // Many short items within the byte cap: plain text too.
+        let (_, truncated) = parse_bounded(&":+1:".repeat(MAX_RENDER_ITEMS + 1), false);
+        assert!(truncated);
+        assert_eq!(parse_bounded("a *b*", false), (parse("a *b*", false), false));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     fn t(s: &str, st: Style) -> Inline {

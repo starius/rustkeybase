@@ -1111,7 +1111,8 @@ impl App {
     /// `highlight`: lowercase search text whose matches get a yellow background.
     fn markdown<'a>(&self, src: &str, channels: bool, color: Color, edited: bool, highlight: Option<&str>) -> El<'a> {
         let p = self.pal();
-        let blocks = markdown::parse(src, channels);
+        // Bounded work per message: an oversized one is shown as (cut) plain text.
+        let (blocks, truncated) = markdown::parse_bounded(src, channels);
         let big = markdown::emoji_only(&blocks);
         let me = self.me.clone();
         let needle = highlight.filter(|h| !h.is_empty()).map(str::to_string);
@@ -1165,6 +1166,9 @@ impl App {
                 .height(Length::Shrink)
                 .into(),
             });
+        }
+        if truncated {
+            col = col.push(t("Message too long: display truncated.", 11.0, style::ITALIC, p.black_50));
         }
         if edited && !suffix_inline {
             col = col.push(rich_text(vec![edited_span()]));
