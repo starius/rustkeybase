@@ -119,12 +119,22 @@ pub fn outcome<T>(
     what: &str,
     r: &Result<crate::Result<T>, tokio::time::error::Elapsed>,
 ) {
+    if enabled(Level::Warn)
+        && let Some(m) = outcome_message(what, r)
+    {
+        write(Level::Warn, module, format_args!("{m}"));
+    }
+}
+
+/// The warning for a background operation's outcome, if it did not succeed.
+pub fn outcome_message<T>(
+    what: &str,
+    r: &Result<crate::Result<T>, tokio::time::error::Elapsed>,
+) -> Option<String> {
     match r {
-        Ok(Err(e)) => failed(module, what, e),
-        Err(_) if enabled(Level::Warn) => {
-            write(Level::Warn, module, format_args!("{what} timed out"))
-        }
-        _ => {}
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(format!("{what} failed: {}", e.kind())),
+        Err(_) => Some(format!("{what} timed out")),
     }
 }
 

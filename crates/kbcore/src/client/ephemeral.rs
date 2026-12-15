@@ -286,7 +286,7 @@ pub(super) fn spawn_ephemeral(o: &Arc<Online>) {
                 }
                 let Some(o) = weak.upgrade() else { return };
                 let r = tokio::time::timeout(OP_TIMEOUT, o.guard(o.ek().keygen_if_needed())).await;
-                crate::log::outcome(module_path!(), "ephemeral key generation", &r);
+                o.outcome(module_path!(), "ephemeral key generation", &r);
             }
         });
     }

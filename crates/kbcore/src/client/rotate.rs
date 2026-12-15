@@ -64,7 +64,7 @@ pub(super) fn spawn_rotator(o: &Arc<Online>) {
                 Job::Sync => match tokio::time::timeout(OP_TIMEOUT, o.guard(o.sync_rotate_requests())).await {
                     Ok(Ok(items)) => items,
                     r => {
-                        crate::log::outcome(module_path!(), "key rotation request sync", &r);
+                        o.outcome(module_path!(), "key rotation request sync", &r);
                         continue;
                     }
                 },
@@ -73,7 +73,7 @@ pub(super) fn spawn_rotator(o: &Arc<Online>) {
                 // A failure leaves the item for the next connect (or another member).
                 let r = tokio::time::timeout(2 * OP_TIMEOUT, o.guard(o.handle_rotate_request(&item)))
                     .await;
-                crate::log::outcome(module_path!(), "key rotation", &r);
+                o.outcome(module_path!(), "key rotation", &r);
             }
         }
     });

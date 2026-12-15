@@ -398,6 +398,18 @@ fn locked() -> Error {
     client_err("the vault is locked")
 }
 
+type Elapsed = tokio::time::error::Elapsed;
+
+/// The warning for a background operation of a session, if any: none once the session is
+/// closed, since closing cancels what was running (as [`locked`]).
+fn background_warning<T>(
+    closed: bool,
+    what: &str,
+    r: &std::result::Result<Result<T>, Elapsed>,
+) -> Option<String> {
+    if closed { None } else { crate::log::outcome_message(what, r) }
+}
+
 async fn timed<T>(what: &str, f: impl Future<Output = Result<T>>) -> Result<T> {
     timed_for(what, OP_TIMEOUT, f).await
 }
@@ -891,8 +903,24 @@ impl Online {
         self.conn.stop();
     }
 
+    /// Whether the session is closed (or its vault state locked).
+    fn is_closed(&self) -> bool {
+        *self.closed.borrow() || self.store.closed()
+    }
+
+    /// Log a background operation's outcome, except when closing the session (lock, logout,
+    /// kbcli exiting) cancelled it: that is not a failure, and the work runs again in the next
+    /// session.
+    fn outcome<T>(&self, module: &str, what: &str, r: &std::result::Result<Result<T>, Elapsed>) {
+        if crate::log::enabled(crate::log::Level::Warn)
+            && let Some(m) = background_warning(self.is_closed(), what, r)
+        {
+            crate::log::write(crate::log::Level::Warn, module, format_args!("{m}"));
+        }
+    }
+
     fn emit(&self, ev: Event) {
-        if !*self.closed.borrow() && !self.store.closed() {
+        if !self.is_closed() {
             let _ = self.events.send(ev);
         }
     }
@@ -2063,7 +2091,7 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                         let r =
                             tokio::time::timeout(CONV_TIMEOUT, o.on_typing(conv_id, uid, typing))
                                 .await;
-                        crate::log::outcome(module_path!(), "typing push", &r);
+                        o.outcome(module_path!(), "typing push", &r);
                     });
                     continue;
                 }
@@ -2096,7 +2124,7 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                                 o.on_activity(conv_id.clone(), boxed),
                             )
                             .await;
-                            crate::log::outcome(module_path!(), "chat push", &r);
+                            o.outcome(module_path!(), "chat push", &r);
                         }
                     });
                     tx
@@ -3202,6 +3230,26 @@ pub fn unread_marker(from: u64) -> Result<u64> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// Closing a session cancels its background work with `locked()` (kind "login"): that is
+    /// not logged as a failure, while the same error in an open session, other errors and
+    /// timeouts are.
+    #[tokio::test]
+    async fn background_work_cancelled_by_closing_is_not_a_failure() {
+        let what = "ephemeral key generation";
+        let cancelled: std::result::Result<Result<()>, Elapsed> = Ok(Err(locked()));
+        assert_eq!(background_warning(true, what, &cancelled), None);
+        assert_eq!(
+            background_warning(false, what, &cancelled).as_deref(),
+            Some("ephemeral key generation failed: login")
+        );
+        let other: std::result::Result<Result<()>, Elapsed> = Ok(Err(Error::Team("x".into())));
+        assert_eq!(background_warning(false, "team audit", &other).as_deref(), Some("team audit failed: team"));
+        assert_eq!(background_warning(false, what, &Ok(Ok(()))), None);
+        let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<Result<()>>()).await;
+        assert_eq!(background_warning(false, what, &elapsed).as_deref(), Some("ephemeral key generation timed out"));
+        assert_eq!(background_warning(true, what, &elapsed), None);
+    }
 
     #[test]
     fn unread_marker_is_just_before_the_first_unread_message() {
