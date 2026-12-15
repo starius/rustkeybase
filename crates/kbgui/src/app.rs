@@ -17,8 +17,10 @@ use crate::teams::{Info, TeamData, TeamDialog, TeamMsg};
 mod attach;
 mod commands;
 mod people;
+mod picker;
 mod search;
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, Files, Preview};
+pub use picker::{FILENAME_ID, FilePicker, Kind, LOCATION_ID, PickMode, PickerMsg};
 pub use commands::{CommandDone, SuggestMsg, Suggestion};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus, msg_widget_id};
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
@@ -1111,6 +1113,7 @@ impl App {
             }
             Msg::CancelCompose => {
                 if self.picker.take().is_some()
+                    || self.files.picker.take().is_some()
                     || std::mem::take(&mut self.explode_menu)
                     || self.confirm_delete.take().is_some()
                     || self.new_chat.take_if(|n| !n.starting).is_some()

@@ -22,6 +22,10 @@ Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|id|fo
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
+### Files
+
+Attaching and *Save as…* use the desktop's file dialog through the xdg-desktop-portal when one is running (or can be started) on the session bus. Without a portal (QubesOS AppVMs, bare window managers) the app has its own file browser: folders first, hidden files on request, symlinks marked, a path box (`~` works), and a question before replacing a file. `RUSTKEYBASE_FILE_DIALOG=builtin` or `=portal` forces one. Downloaded files are never opened by the app (they are untrusted). *Show in folder* asks the file manager over D-Bus (`org.freedesktop.FileManager1`), else starts the default folder application (`xdg-mime query default inode/directory`), else `xdg-open`. Programs the app starts get `LD_LIBRARY_PATH` without the libraries the nix wrapper adds (it records them in `RUSTKEYBASE_WRAPPER_LD_LIBRARY_PATH`); host programs fail to load with them.
+
 ### Logging
 
 The app and `kbcli` log failures to stderr, one line each: `2026-12-15T10:11:12.345Z WARN kbcore::conn: chat server connection failed: http …: connect`. `RUSTKEYBASE_LOG` sets the level: `off`, `error`, `warn` (the default), `info` or `debug`. Logged are failed network operations and backend calls, background work (chat pushes, key generation and rotation, team audits), messages that fail verification, file dialog, file manager and link problems, downloads and uploads, provisioning and team changes.

@@ -18,6 +18,7 @@ use crate::teams::{ADD_MEMBER_ID, Confirm, DIALOG_NAME_ID, DialogKind, Info, Inf
 
 mod attach;
 mod people;
+mod picker;
 mod search;
 use people::to_profile;
 
@@ -537,6 +538,9 @@ impl App {
         }
         if let Some(n) = &self.new_chat {
             return self.modal(main, self.new_chat_view(n), Msg::NewChat(false));
+        }
+        if let Some(f) = &self.files.picker {
+            return self.modal(main, self.file_picker(f), Msg::Attach(AttachMsg::Picker(PickerMsg::Cancel)));
         }
         if let Some(d) = &self.files.dialog {
             return self.modal(main, self.attach_dialog(d), Msg::Attach(AttachMsg::Cancel));

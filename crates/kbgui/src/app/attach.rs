@@ -1,10 +1,11 @@
 //! Attachments: inline previews, downloads, the attach dialog and uploads.
 //!
 //! Previews are decrypted and decoded in memory only (dropped on lock). Downloads go to the
-//! Downloads folder, or to a file chosen in the native save dialog; uploads come from the
-//! native file picker, a typed path, or files dropped onto the window. For tests without a
-//! portal, `RUSTKEYBASE_TEST_PICK_FILE` (paths separated by the OS path separator) replaces the
-//! open dialog and `RUSTKEYBASE_TEST_SAVE_PATH` the save dialog.
+//! Downloads folder, or to a file chosen in the save dialog; uploads come from the file
+//! dialog, a typed path, or files dropped onto the window. The dialogs are the desktop's
+//! (through the xdg-desktop-portal) or, without a portal, the built-in browser
+//! ([`super::picker`]). For tests, `RUSTKEYBASE_TEST_PICK_FILE` (paths separated by the OS
+//! path separator) replaces the open dialog and `RUSTKEYBASE_TEST_SAVE_PATH` the save dialog.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use iced::Task;
 use iced::futures::StreamExt;
 use iced::widget::{image, operation};
 
+use super::picker::{self, FilePicker, PickMode, PickerMsg};
 use super::*;
 
 pub const CAPTION_ID: &str = "attach-caption";
@@ -84,6 +86,11 @@ pub struct Files {
     pub downloads: HashMap<(ConvId, MsgId), Download>,
     pub uploads: HashMap<ConvId, Vec<Upload>>,
     pub dialog: Option<Dialog>,
+    /// The built-in file browser, when open.
+    pub picker: Option<FilePicker>,
+    /// Where the browser last attached from / saved to.
+    pub last_dir: Option<PathBuf>,
+    pub last_save_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +102,9 @@ pub enum AttachMsg {
     Path(String),
     AddPath,
     Browse,
+    /// Open the built-in file browser.
+    ShowPicker(PickMode),
+    Picker(PickerMsg),
     Caption(String),
     /// Send this file and go to the next (or close after the last).
     Next,
@@ -184,50 +194,27 @@ pub fn is_image(path: &Path) -> bool {
         .any(|e| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e)))
 }
 
-fn downloads_dir() -> PathBuf {
+pub(super) fn downloads_dir() -> PathBuf {
     dirs::download_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Native "open file(s)" dialog (or the test override).
-fn pick_files() -> Task<Msg> {
+/// "Open file(s)" dialog (or the test override).
+fn pick_files(start: PathBuf) -> Task<Msg> {
     if let Some(v) = std::env::var_os("RUSTKEYBASE_TEST_PICK_FILE") {
         let paths: Vec<PathBuf> = std::env::split_paths(&v).collect();
         return Task::done(wrap(AttachMsg::Picked(paths)));
     }
-    Task::perform(
-        rfd::AsyncFileDialog::new()
-            .set_title("Attach files")
-            .pick_files(),
-        |files| {
-            wrap(AttachMsg::Picked(
-                files
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|f| f.path().to_path_buf())
-                    .collect(),
-            ))
-        },
-    )
+    Task::perform(picker::choose_files(start), wrap)
 }
 
-/// Native "save as" dialog (or the test override).
-fn pick_save(conv: ConvId, id: MsgId, name: String) -> Task<Msg> {
+/// "Save as" dialog (or the test override).
+fn pick_save(conv: ConvId, id: MsgId, dir: PathBuf, name: String) -> Task<Msg> {
     if let Some(p) = std::env::var_os("RUSTKEYBASE_TEST_SAVE_PATH") {
         return Task::done(wrap(AttachMsg::SaveTo(conv, id, Some(PathBuf::from(p)))));
     }
-    let dialog = rfd::AsyncFileDialog::new()
-        .set_title("Save attachment")
-        .set_directory(downloads_dir())
-        .set_file_name(name);
-    Task::perform(dialog.save_file(), move |f| {
-        wrap(AttachMsg::SaveTo(
-            conv.clone(),
-            id,
-            f.map(|f| f.path().to_path_buf()),
-        ))
-    })
+    Task::perform(picker::choose_save(conv, id, dir, name), wrap)
 }
 
 impl App {
@@ -411,9 +398,13 @@ impl App {
                 if self.files.dialog.is_none() {
                     self.files.dialog = Some(Dialog::new(conv));
                 }
-                return pick_files();
+                return pick_files(self.files.last_dir.clone().unwrap_or_else(picker::home_dir));
             }
-            AttachMsg::Browse => return pick_files(),
+            AttachMsg::Browse => {
+                return pick_files(self.files.last_dir.clone().unwrap_or_else(picker::home_dir));
+            }
+            AttachMsg::ShowPicker(mode) => return self.show_picker(mode),
+            AttachMsg::Picker(m) => return self.on_picker(m),
             AttachMsg::Picked(paths) => {
                 let Some(conv) = self
                     .files
@@ -527,7 +518,8 @@ impl App {
                     return Task::none();
                 };
                 let name = safe_filename(&a.filename);
-                return pick_save(conv, id, name);
+                let dir = self.files.last_save_dir.clone().unwrap_or_else(downloads_dir);
+                return pick_save(conv, id, dir, name);
             }
             // The user chose (and confirmed) this path in the save dialog.
             AttachMsg::SaveTo(conv, id, Some(dest)) => {

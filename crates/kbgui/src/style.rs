@@ -45,6 +45,10 @@ pub enum Icon {
     Attachment = 0xe907,
     Download = 0xe918,
     File = 0xe975,
+    /// `iconfont-folder-open`, `iconfont-folder-up`, `iconfont-folder-downloads`.
+    Folder = 0xe923,
+    FolderUp = 0xe928,
+    FolderDownloads = 0xe920,
     /// `iconfont-timer` (exploding messages).
     Timer = 0xe963,
     /// `iconfont-boom` (an exploded message).
