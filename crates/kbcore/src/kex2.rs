@@ -184,23 +184,40 @@ const MAX_POLL: Duration = Duration::from_secs(5);
 /// The API server's `kex2/send` / `kex2/receive` (no session).
 pub struct ApiRouter(pub Api);
 
+/// Attempts per call on network errors (Go: 5 retries, `kexAPITimeout`).
+const ATTEMPTS: usize = 5;
+
+/// Run `f` until it succeeds, the server answers with an error status, or [`ATTEMPTS`] network
+/// failures (`kex2/send` is idempotent per seqno, `kex2/receive` is a read).
+async fn retrying<T, F: Future<Output = Result<T>>>(mut f: impl FnMut() -> F) -> Result<T> {
+    let mut i = 0;
+    loop {
+        match f().await {
+            Err(Error::Http { .. }) if i + 1 < ATTEMPTS => {
+                i += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            // The URL would carry the session id: leave it out of the message.
+            Err(Error::Http { endpoint, source }) => {
+                return Err(kex_err(format!(
+                    "network error talking to the server ({endpoint}): {}",
+                    source.without_url()
+                )));
+            }
+            r => return r,
+        }
+    }
+}
+
 impl Router for ApiRouter {
     fn post(&self, session: [u8; 32], sender: [u8; 16], seqno: u32, msg: Vec<u8>) -> BoxFut<'_, ()> {
         Box::pin(async move {
             let (i, s, n) = (hex::encode(session), hex::encode(sender), seqno.to_string());
             let m = base64::engine::general_purpose::STANDARD.encode(msg);
             let args = [("I", i.as_str()), ("sender", &s), ("seqno", &n), ("msg", &m)];
-            // A few retries, as `kexAPITimeout` (the server dedups by seqno).
-            let mut last = None;
-            for _ in 0..3 {
-                match self.0.post_form("kex2/send", &args, Auth::None, &[SC_OK]).await {
-                    Ok(_) => return Ok(()),
-                    Err(e @ Error::Api { .. }) => return Err(e),
-                    Err(e) => last = Some(e),
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            Err(last.expect("tried"))
+            retrying(|| self.0.post_form("kex2/send", &args, Auth::None, &[SC_OK]))
+                .await
+                .map(drop)
         })
     }
 
@@ -216,10 +233,7 @@ impl Router for ApiRouter {
             let (i, r, l) = (hex::encode(session), hex::encode(receiver), low.to_string());
             let p = poll.as_millis().to_string();
             let args = [("I", i.as_str()), ("receiver", &r), ("low", &l), ("poll", &p)];
-            let v = self
-                .0
-                .get_json("kex2/receive", &args, Auth::None, &[SC_OK])
-                .await?;
+            let v = retrying(|| self.0.get_json("kex2/receive", &args, Auth::None, &[SC_OK])).await?;
             v["msgs"]
                 .as_array()
                 .into_iter()
