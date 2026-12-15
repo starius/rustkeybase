@@ -461,6 +461,7 @@ mod tests {
                 id: ConvId(id.into()),
                 name: name.into(),
                 snippet: String::new(),
+                snippet_warning: None,
                 unread: false,
                 unread_count: 0,
                 muted: false,

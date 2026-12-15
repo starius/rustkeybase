@@ -573,6 +573,7 @@ mod tests {
             id: ConvId("c".into()),
             name: "bob,carol".into(),
             snippet: String::new(),
+            snippet_warning: None,
             unread: false,
             unread_count: 0,
             muted: false,

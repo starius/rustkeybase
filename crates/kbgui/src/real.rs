@@ -46,6 +46,7 @@ fn summary(s: kc::ConvSummary) -> ConvSummary {
         id: ConvId(s.id),
         name: s.name,
         snippet: s.snippet,
+        snippet_warning: s.snippet_warning,
         unread: s.unread,
         unread_count: s.unread_count,
         muted: s.muted,

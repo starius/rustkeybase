@@ -166,13 +166,24 @@ impl App {
                 false,
                 s.highlight(*id),
             );
+            // A warned message keeps its warning here too (icon, and the warning as tooltip).
+            let mut author = row![t(&m.sender, 12.0, style::BOLD, p.black)]
+                .spacing(4)
+                .align_y(Alignment::Center);
+            if let Verification::Warning(w) = &m.verification {
+                author = author.push(super::tip(
+                    p,
+                    icon(Icon::Exclamation, 11.0, p.brown_75),
+                    w.clone(),
+                ));
+                author = author.push(
+                    t(truncate(w, 80), 11.0, style::SEMIBOLD, p.brown_75)
+                        .wrapping(Wrapping::None),
+                );
+            }
             let line = row![
                 avatar(p, &m.sender, 24.0, false),
-                column![
-                    t(&m.sender, 12.0, style::BOLD, p.black),
-                    container(body).clip(true).max_height(40)
-                ]
-                .width(Fill),
+                column![author, container(body).clip(true).max_height(40)].width(Fill),
                 t(when, 11.0, style::REGULAR, p.black_35).wrapping(Wrapping::None),
             ]
             .spacing(8)

@@ -77,6 +77,8 @@ pub struct ConvSummary {
     /// Display name: team name, or comma-separated participants without self.
     pub name: String,
     pub snippet: String,
+    /// The snippet's message has a verification warning (its content is left out).
+    pub snippet_warning: Option<String>,
     pub unread: bool,
     /// Server-counted unread messages (badge); 0 if unknown.
     pub unread_count: u32,

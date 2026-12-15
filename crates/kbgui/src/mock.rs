@@ -85,6 +85,7 @@ impl State {
             id: ConvId(id.clone()),
             name: team.into(),
             snippet: String::new(),
+            snippet_warning: None,
             unread: false,
             unread_count: 0,
             muted: false,
@@ -572,6 +573,7 @@ impl Backend for MockBackend {
                 id: ConvId(id.clone()),
                 name,
                 snippet: String::new(),
+                snippet_warning: None,
                 unread: false,
                 unread_count: 0,
                 muted: false,
@@ -968,10 +970,16 @@ fn seed(st: &mut State) {
             Body::Exploded { .. } => "[exploded]".into(),
         };
         let snippet = if last.live_exploding() { format!("{}: [exploding message]", last.sender) } else { snippet };
+        let snippet_warning = match &last.verification {
+            Verification::Warning(w) => Some(w.clone()),
+            Verification::Verified => None,
+        };
+        let snippet = if snippet_warning.is_some() { format!("{}: {}", last.sender, kbcore::client::WARNED_SNIPPET) } else { snippet };
         let summary = ConvSummary {
             id: ConvId(id.into()),
             name: name.into(),
             snippet,
+            snippet_warning,
             unread: unread > 0,
             unread_count: unread as u32,
             muted: false,
@@ -1075,6 +1083,7 @@ impl MockBackend {
             };
             c.msgs.push(msg.clone());
             c.summary.snippet = if lifetime.is_some() { "[exploding message]".into() } else { text };
+            c.summary.snippet_warning = None;
             c.summary.last_ts = msg.ts;
             st.sent.insert(outbox_id, msg.clone());
             Ok(msg)

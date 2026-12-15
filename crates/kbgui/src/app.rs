@@ -879,13 +879,7 @@ impl App {
         if self.session.is_none() || m.sender == self.me || (self.focused && self.selected.as_ref() == Some(conv)) {
             return;
         }
-        let text = match &m.body {
-            // Exploding content never leaves the thread (as the official app).
-            Body::Text(_) | Body::Attachment(_) if m.explode.is_some() => "💣 exploding message.".to_string(),
-            Body::Text(t) => t.clone(),
-            Body::Attachment(a) => format!("[attachment: {}]", if a.title.is_empty() { &a.filename } else { &a.title }),
-            _ => return,
-        };
+        let Some(text) = notification_text(m) else { return };
         let Some(c) = self.conv(conv) else { return };
         if c.muted || c.read_upto >= m.id {
             return;
@@ -1443,8 +1437,13 @@ impl App {
                         // Exploding content stays in the thread (as the core's snippets).
                         if m.explode.is_some() {
                             c.snippet = format!("{}: [exploding message]", m.sender);
+                            c.snippet_warning = None;
+                        } else if let Verification::Warning(w) = &m.verification {
+                            c.snippet = format!("{}: {}", m.sender, kbcore::client::WARNED_SNIPPET);
+                            c.snippet_warning = Some(w.clone());
                         } else if let Body::Text(t) = &m.body {
                             c.snippet = t.clone();
+                            c.snippet_warning = None;
                         }
                         c.last_ts = c.last_ts.max(m.ts);
                     }
@@ -1814,9 +1813,93 @@ impl Notifier {
     }
 }
 
+/// The body of a new message's notification (full preview), if it is notified at all.
+fn notification_text(m: &ChatMessage) -> Option<String> {
+    Some(match &m.body {
+        // Exploding content never leaves the thread (as the official app).
+        Body::Text(_) | Body::Attachment(_) if m.explode.is_some() => "💣 exploding message.".to_string(),
+        // Nor does a warned message's: its warning is shown only next to it in the app.
+        Body::Text(_) | Body::Attachment(_) if matches!(m.verification, Verification::Warning(_)) => {
+            "Message with a verification warning.".to_string()
+        }
+        Body::Text(t) => t.clone(),
+        Body::Attachment(a) => format!("[attachment: {}]", if a.title.is_empty() { &a.filename } else { &a.title }),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warned_messages_are_notified_without_their_content() {
+        let mut m = ChatMessage {
+            id: 5,
+            sender: "alice".into(),
+            sender_device: "phone".into(),
+            ts: 0,
+            body: Body::Text("pay to 1234".into()),
+            edited: false,
+            verification: Verification::Verified,
+            reactions: Vec::new(),
+            reply_to: None,
+            explode: None,
+            sender_is_bot: false,
+            bot: None,
+        };
+        assert_eq!(notification_text(&m).as_deref(), Some("pay to 1234"));
+        m.verification = Verification::Warning("sent from a device that has since been revoked".into());
+        let text = notification_text(&m).unwrap();
+        assert!(!text.contains("1234"), "{text}");
+    }
+
+    #[test]
+    fn an_own_warned_send_keeps_its_content_out_of_the_snippet() {
+        let mut a = app();
+        let id = ConvId("c".into());
+        a.inbox.data = Some(vec![ConvSummary {
+            id: id.clone(),
+            name: "alice".into(),
+            snippet: String::new(),
+            snippet_warning: None,
+            unread: false,
+            unread_count: 0,
+            muted: false,
+            hidden: false,
+            left: false,
+            read_upto: 0,
+            last_ts: 0,
+            is_team: false,
+            channel: None,
+            headline: None,
+            participants: Vec::new(),
+            reset: Vec::new(),
+            public: false,
+            finalized_by: None,
+            superseded_by: None,
+            supersedes: None,
+            error: None,
+        }]);
+        let m = ChatMessage {
+            id: 5,
+            sender: "me".into(),
+            sender_device: "d".into(),
+            ts: 1,
+            body: Body::Text("secret plan".into()),
+            edited: false,
+            verification: Verification::Warning("w".into()),
+            reactions: Vec::new(),
+            reply_to: None,
+            explode: None,
+            sender_is_bot: false,
+            bot: None,
+        };
+        let _ = a.on_data(Data::Sent(id.clone(), OutboxId([0; 16]), Ok(m)));
+        let c = a.conv(&id).unwrap();
+        assert!(!c.snippet.contains("secret"), "{}", c.snippet);
+        assert_eq!(c.snippet_warning.as_deref(), Some("w"));
+    }
 
     fn hit(u: &str) -> UserHit {
         UserHit { username: u.into(), full_name: None }

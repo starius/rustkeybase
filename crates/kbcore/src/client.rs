@@ -253,6 +253,9 @@ pub struct ConvSummary {
     /// Verified team name, or the other participants (comma-separated) of an implicit team.
     pub name: String,
     pub snippet: String,
+    /// The snippet's message has a verification warning (signed by a since-revoked device, or
+    /// with keys from before its sender's reset): its content is left out of `snippet`.
+    pub snippet_warning: Option<String>,
     pub unread: bool,
     /// Server-counted unread messages (the badge), 0 if unknown.
     pub unread_count: u32,
@@ -1239,6 +1242,7 @@ impl Online {
             id: conv.id_hex(),
             name: conv.tlf_name_hint().to_string(),
             snippet: String::new(),
+            snippet_warning: None,
             unread: conv.unread(),
             unread_count: self
                 .unread
@@ -1384,6 +1388,11 @@ impl Online {
                 Ok(m) => match m.body {
                     Body::Metadata { title } => s.channel = Some(title),
                     Body::Headline { headline } => s.headline = Some(headline),
+                    // A warned message's content stays in the thread, next to its warning.
+                    Body::Text { .. } | Body::Attachment(_) if snippet_warning(&m).is_some() => {
+                        s.snippet = format!("{}: {WARNED_SNIPPET}", m.sender_name);
+                        s.snippet_warning = snippet_warning(&m);
+                    }
                     Body::Text { body, .. } => s.snippet = format!("{}: {body}", m.sender_name),
                     Body::Attachment(a) => {
                         let text = chat::attachment_text(&a.object.title, &a.object.filename);
@@ -1982,6 +1991,24 @@ struct Unboxed {
 struct Loaded {
     items: BTreeMap<u64, Item>,
     users: HashMap<String, User>,
+}
+
+/// What a snippet or notification shows instead of a warned message's content.
+pub const WARNED_SNIPPET: &str = "[message with a verification warning]";
+
+/// The verification warning of a snippet's message, if any (as the thread words it).
+fn snippet_warning(m: &chat::Message) -> Option<String> {
+    let mut w = Vec::new();
+    if m.revoked_later {
+        w.push("sent from a device that has since been revoked".to_string());
+    }
+    if m.past_incarnation {
+        w.push(format!(
+            "sent with keys from before {} reset their account",
+            m.sender_name
+        ));
+    }
+    (!w.is_empty()).then(|| w.join("; "))
 }
 
 fn to_chat_message(s: chat::Shown) -> ChatMessage {

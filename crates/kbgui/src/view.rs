@@ -761,7 +761,17 @@ impl App {
                     .align_y(Alignment::Center)
                     .into()
             }
-            None => t(truncate(&c.snippet, 60), 13.0, style::REGULAR, sub_c).wrapping(Wrapping::None).into(),
+            None => {
+                let text = t(truncate(&c.snippet, 60), 13.0, style::REGULAR, sub_c).wrapping(Wrapping::None);
+                match &c.snippet_warning {
+                    // A warned message: marked as in the thread, its content left out.
+                    Some(w) => {
+                        let fg = if selected { Color::WHITE } else { p.brown_75 };
+                        row![tip(p, icon(Icon::Exclamation, 12.0, fg), w.clone()), text].spacing(4).align_y(Alignment::Center).into()
+                    }
+                    None => text.into(),
+                }
+            }
         };
         let snippet = container(snippet).width(Fill).clip(true);
         let ava = if c.is_team {
