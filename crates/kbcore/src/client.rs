@@ -659,6 +659,11 @@ impl Online {
         let user =
             user::load_user(&self.api, &self.merkle, UserRef::Uid(&uid), pin.as_ref()).await?;
         self.store.update(|d| pin_user(d, &user)).await?;
+        if !provision::device_is_active(&user, &self.device_id, &self.keys) {
+            return Err(client_err(
+                "this device has been revoked; log out and log in again",
+            ));
+        }
         let puks = puk::fetch(&self.api, &user, &self.device_id, &self.keys.dh).await?;
         *self.me.lock().unwrap() = Arc::new(Me { user, puks });
         Ok(true)
