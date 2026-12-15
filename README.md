@@ -135,10 +135,10 @@ Known gaps, also shown in the app under *About security*:
 
   ```sh
   cargo deny check          # advisories (RustSec), licenses, bans, sources: must pass
-  cargo audit               # RustSec advisories over all of Cargo.lock
+  cargo audit               # RustSec advisories over all of Cargo.lock: must pass
   ```
 
-  `cargo deny` checks the Linux graph that is actually compiled. `Cargo.lock` lists a few more crates: Windows/macOS-only crates, and iced's wgpu renderer, which cargo locks because of a weak feature but never builds. `cargo audit` reads the whole lock file, so it also reports `lru` (RUSTSEC-2026-0253, unsound), which is only reachable through wgpu's text renderer and is not compiled here.
+  `cargo deny` checks the Linux graph that is actually compiled. `Cargo.lock` lists a few more crates: Windows/macOS-only crates, and iced's wgpu renderer, which cargo locks because of a weak feature but never builds. `cargo audit` reads the whole lock file, so it also sees `lru` (RUSTSEC-2026-0253, unsound), which is only reachable through wgpu's text renderer and is not compiled here; `.cargo/audit.toml` ignores it along with the four advisories below.
 - **Ignored advisories** (`deny.toml` gives each one's reason):
   - `RUSTSEC-2026-0620` (curve25519-dalek 4.1.3, AVX-512 backend bug): in 4.x the AVX-512 backend is compiled only when `build.rs` detects a nightly rustc. We build on stable (nixpkgs), which gets the unaffected serial/AVX2 backends. pgp 0.22 (latest) still requires 4.x.
   - `RUSTSEC-2023-0071` (rsa, Marvin timing attack) and `RUSTSEC-2026-0387` (crypto-bigint 0.5, timing): both come only through `pgp`. `kbcore` uses `pgp` only to parse public keys and verify signatures (`src/pgp.rs`). Nothing decrypts or signs, and no secret key exists outside a test, so these operations never handle secret data. pgp has no feature that drops RSA, X448 or the ECDSA curves.

@@ -1,0 +1,11 @@
+# cargo-audit reads all of Cargo.lock (every platform, and crates cargo locks but never
+# builds). The reasons for each ignore are in deny.toml and the README
+# ("Dependencies and supply chain"); keep the two lists in sync.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0620", # curve25519-dalek 4.x AVX-512 backend: nightly-only, we build on stable
+    "RUSTSEC-2026-0387", # crypto-bigint 0.5 timing: only via pgp, public-key verification only
+    "RUSTSEC-2023-0071", # rsa Marvin: only via pgp, no private-key operations
+    "RUSTSEC-2026-0192", # ttf-parser unmaintained: via iced/cosmic-text, local fonts only
+    "RUSTSEC-2026-0253", # lru 0.16 unsound: only via iced_wgpu/cryoglyph, locked but never compiled
+]
