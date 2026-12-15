@@ -178,6 +178,8 @@ pub struct Team {
     pub usernames: BTreeMap<String, String>,
     /// Hidden chain links pinned by ratchets in visible links: seqno -> link id.
     pub ratchets: BTreeMap<u64, LinkId>,
+    /// Hidden seqno -> the first visible link (seqno) whose ratchet pins it.
+    ratchet_links: BTreeMap<u64, u64>,
     /// Unblinded ratchets from `ratchet_blinding_keys`: ratchet -> (hidden seqno, link id).
     unblind: HashMap<[u8; 32], (u64, LinkId)>,
     /// Role history per UV: (seqno, role) points in chain order.
@@ -1852,6 +1854,9 @@ fn add_ratchets(t: &mut Team, ratchets: &Json) -> Result<()> {
         if seqno == 0 {
             return Err(team_err("ratchet to hidden seqno 0"));
         }
+        t.ratchet_links
+            .entry(seqno)
+            .or_insert(t.links.len() as u64 + 1);
         if *t.ratchets.entry(seqno).or_insert(id) != id {
             return Err(team_err(format!(
                 "ratchets disagree about hidden link {seqno}"
@@ -2305,6 +2310,71 @@ fn verify_sig3(kid: &Kid, outer: &[u8], sig: &[u8; 64]) -> Result<()> {
     kid.verify(&[SIG3_PREFIX, outer].concat(), sig)
 }
 
+
+/// May `uv` sign hidden link `hidden_links.len() + 1`, whose parent is visible seqno `pseq`?
+/// A writer at the parent position, or an admin at the location `admin` names (this team or
+/// an ancestor; Go does not check hidden signers, see teams.md §5.7). An implicit admin since
+/// demoted in the ancestor needs a happens-before proof, returned.
+fn check_hidden_signer(
+    t: &Team,
+    uv: &str,
+    pseq: u64,
+    admin: Option<&(String, u64)>,
+) -> Result<Option<HappensBefore>> {
+    match admin {
+        None if t.role_at(uv, pseq) >= Role::Writer => Ok(None),
+        None => Err(team_err(format!(
+            "hidden rotation by {uv}, not a writer at seqno {pseq}"
+        ))),
+        Some((id, s)) if *id == t.id => {
+            // An old promotion is not enough: the signer must still hold a role that may
+            // rotate at the parent position (not demoted to reader or removed since).
+            let s = *s;
+            if s == 0
+                || s > pseq
+                || t.role_at(uv, s) < Role::Admin
+                || t.role_at(uv, pseq) < Role::Writer
+            {
+                return Err(team_err(format!("hidden rotation by {uv}, not an admin")));
+            }
+            Ok(None)
+        }
+        Some((id, s)) => {
+            let anc = t
+                .ancestors
+                .iter()
+                .find(|x| x.id == *id)
+                .ok_or_else(|| team_err("hidden admin location not in an ancestor"))?;
+            let Some(demoted) = anc.became_admin_at(uv, *s)? else {
+                return Ok(None);
+            };
+            let root = anc.merkle_roots.get(&demoted).copied().ok_or_else(|| {
+                team_err(format!("no Merkle root for the demotion at {id}"))
+            })?;
+            // The hidden chain has no leaf of its own: the link must be pinned by a visible
+            // link's ratchet (at it or a later hidden link, which chains back to it), and that
+            // visible link must predate the demotion.
+            let hseq = t.hidden_links.len() as u64 + 1;
+            let v = t
+                .ratchet_links
+                .range(hseq..)
+                .map(|(_, &v)| v)
+                .min()
+                .ok_or_else(|| {
+                    team_err(format!(
+                        "hidden link {hseq} by {uv}, demoted in {id} since, is not committed \
+                         by any ratchet"
+                    ))
+                })?;
+            Ok(Some(HappensBefore {
+                team: t.id.clone(),
+                seqno: v,
+                link: t.links[v as usize - 1],
+                root,
+            }))
+        }
+    }
+}
 fn apply_hidden(t: &mut Team, h: &Json, users: &HashMap<String, User>) -> Result<()> {
     let seqno = t.hidden_links.len() as u64 + 1;
     let outer_raw = b64_decode(jstr(h, "o")?)?;
@@ -2379,42 +2449,16 @@ fn apply_hidden(t: &mut Team, h: &Json, users: &HashMap<String, User>) -> Result
     if mget(signer, "e")?.as_u64() != uv.split('%').nth(1).and_then(|e| e.parse().ok()) {
         return Err(team_err("signer eldest seqno mismatch"));
     }
-    // The signer is a writer at the parent position, or an admin of this team or an ancestor
-    // at the location it names (Go does not check hidden signers; see teams.md §5.7).
-    match admin {
-        None if t.role_at(&uv, pseq) >= Role::Writer => {}
-        None => {
-            return Err(team_err(format!(
-                "hidden rotation by {uv}, not a writer at seqno {pseq}"
-            )));
-        }
-        Some(a) => {
-            let id = hex::encode(msgpack::as_array::<16>(mget(a, "i")?)?);
-            let s = mget(a, "s")?.as_u64().unwrap_or(0);
-            if id == t.id {
-                if s == 0 || s > pseq || t.role_at(&uv, s) < Role::Admin {
-                    return Err(team_err(format!("hidden rotation by {uv}, not an admin")));
-                }
-            } else {
-                let anc = t
-                    .ancestors
-                    .iter()
-                    .find(|x| x.id == id)
-                    .cloned()
-                    .ok_or_else(|| team_err("hidden admin location not in an ancestor"))?;
-                if let Some(demoted) = anc.became_admin_at(&uv, s)? {
-                    let root = anc.merkle_roots.get(&demoted).copied().ok_or_else(|| {
-                        team_err(format!("no Merkle root for the demotion at {id}"))
-                    })?;
-                    t.proofs.push(HappensBefore {
-                        team: t.id.clone(),
-                        seqno: pseq,
-                        link: phash,
-                        root,
-                    });
-                }
-            }
-        }
+    let admin = admin
+        .map(|a| {
+            Ok::<_, Error>((
+                hex::encode(msgpack::as_array::<16>(mget(a, "i")?)?),
+                mget(a, "s")?.as_u64().unwrap_or(0),
+            ))
+        })
+        .transpose()?;
+    if let Some(p) = check_hidden_signer(t, &uv, pseq, admin.as_ref())? {
+        t.proofs.push(p);
     }
     if let Some(m) = msgpack::get(&inner, "m")
         && let (Some(s), Some(h)) = (msgpack::get(m, "s"), msgpack::get(m, "h"))
@@ -3083,6 +3127,50 @@ mod tests {
         let mut never = parent();
         never.log.get_mut(A).unwrap()[0].1 = Role::Writer;
         assert!(sub(never).is_err());
+    }
+
+    #[test]
+    fn hidden_link_signers() {
+        const A: &str = "87616a9b7d025881c505a97a8558f819%1";
+        let users = live_users();
+        let parent = || {
+            verify_team(
+                &fixture("team/sub_parent.json"),
+                "e9768fa927246a2025a48aca74dcd124",
+                false,
+                &users,
+            )
+            .unwrap()
+        };
+        let pid = "e9768fa927246a2025a48aca74dcd124".to_string();
+        // Own-team pointer: an old promotion does not cover a later demotion to reader.
+        let mut own = parent();
+        let own_loc = (pid.clone(), 2);
+        assert!(check_hidden_signer(&own, A, 3, Some(&own_loc)).unwrap().is_none());
+        own.log.get_mut(A).unwrap().push((3, Role::Reader));
+        assert!(check_hidden_signer(&own, A, 3, Some(&own_loc)).is_err());
+        assert!(check_hidden_signer(&own, A, 3, None).is_err());
+
+        // Ancestor pointer, demoted there since: the hidden link must be ratcheted by a
+        // visible link, which then needs the happens-before proof.
+        let mut demoted = parent();
+        demoted.log.get_mut(A).unwrap().push((6, Role::Writer));
+        let root = MerkleRef {
+            seqno: 27_934_999,
+            hash_meta: [9; 32],
+        };
+        demoted.merkle_roots.insert(6, root);
+        let mut sub = Team {
+            id: format!("{}25", "ab".repeat(15)),
+            links: vec![[1; 32], [2; 32], [3; 32]],
+            ancestors: vec![Arc::new(demoted)],
+            ..Default::default()
+        };
+        assert!(check_hidden_signer(&sub, A, 2, Some(&own_loc)).is_err());
+        sub.ratchet_links.insert(1, 3);
+        sub.ratchet_links.insert(2, 2);
+        let p = check_hidden_signer(&sub, A, 2, Some(&own_loc)).unwrap().unwrap();
+        assert_eq!((p.seqno, p.link, p.root), (2, [2; 32], root));
     }
 
     #[test]
