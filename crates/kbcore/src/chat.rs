@@ -3,7 +3,8 @@
 
 use crate::api::Session;
 use crate::crypto::{
-    KID_TYPE_ED25519, Kid, SigningKey, derive_symmetric_key, secretbox_open, sha256,
+    DhKey, KID_TYPE_DH, KID_TYPE_ED25519, Kid, SigningKey, derive_symmetric_key, dummy_signing_key,
+    secretbox_open, sha256,
 };
 use crate::error::{Error, Result, decode_err};
 use crate::msgpack::{self, Value};
@@ -576,6 +577,8 @@ pub enum Body {
     },
     /// Body removed by the server (deleted/expunged).
     Deleted,
+    /// An exploding message past its explosion time: not decrypted (or its body purged).
+    Exploded,
     /// A nil body (e.g. the TLFNAME message that starts a conversation).
     Empty,
     /// A system message (team created, new channel, member added, ...) as display text.
@@ -615,6 +618,111 @@ pub struct Item {
     pub id: u64,
     pub ctime: i64,
     pub msg: std::result::Result<Message, String>,
+    /// Set for exploding messages (from the header: signed, and verified if `msg` is `Ok`).
+    pub explode: Option<Explode>,
+}
+
+/// When an exploding message explodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Explode {
+    /// Signed lifetime (seconds).
+    pub lifetime: u64,
+    /// Team EK generation of the body key.
+    pub generation: u64,
+    /// Explosion time on the local clock (ms): `rtime + min(l, l - (server now - ctime))`
+    /// (`chat1.Etime`), `rtime` being when we received it.
+    pub etime: i64,
+}
+
+/// `ShowExplosionLifetime`: an exploded message's ash line stays this long (ms).
+pub const SHOW_EXPLOSION_MS: i64 = 7 * 86_400_000;
+
+/// The local clock (ms).
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Keys for exploding messages (docs/protocol/ephemeral.md §5).
+pub struct EkKeys<'a> {
+    /// Our device's encryption key: pairwise MACs addressed to us.
+    pub device_dh: Option<&'a DhKey>,
+    /// Team EK seeds by generation, or why a generation is not available to us.
+    pub team: HashMap<u64, std::result::Result<Zeroizing<[u8; 32]>, String>>,
+    /// The local time the messages are received at (`rtime`, ms).
+    pub now: i64,
+    /// When our device was added (ms), to explain messages from before it.
+    pub device_ctime: i64,
+}
+
+impl EkKeys<'_> {
+    /// No ephemeral keys: exploding messages are unavailable (but explode on time).
+    pub fn none() -> EkKeys<'static> {
+        EkKeys {
+            device_dh: None,
+            team: HashMap::new(),
+            now: now_ms(),
+            device_ctime: 0,
+        }
+    }
+
+    fn unavailable(&self, ctime: i64) -> Error {
+        let why = if self.device_dh.is_none() {
+            "on this device"
+        } else if ctime < self.device_ctime {
+            crate::ephemeral::DEVICE_AFTER
+        } else {
+            "to this device"
+        };
+        Error::Ephemeral(format!("{} {why}", crate::ephemeral::UNAVAILABLE))
+    }
+}
+
+/// The explosion time of a boxed message, if it is exploding (`em` in its client header).
+pub fn explode_of(boxed: &Value, now: i64) -> Option<Explode> {
+    let em = norm(field(boxed, "clientHeader").and_then(|ch| field(ch, "em")));
+    if em.is_nil() {
+        return None;
+    }
+    let sh = field(boxed, "serverHeader").cloned().unwrap_or(Value::Nil);
+    let lifetime = uint(&em, "l");
+    let life = (lifetime as i64).saturating_mul(1000);
+    let remaining = life.saturating_sub(int(&sh, "n").saturating_sub(int(&sh, "ctime")));
+    Some(Explode {
+        lifetime,
+        generation: uint(&em, "g"),
+        etime: now.saturating_add(remaining.min(life)),
+    })
+}
+
+/// The team EK generations needed to read the not yet exploded messages of `boxed`.
+pub fn ephemeral_generations(boxed: &[Value], now: i64) -> BTreeSet<u64> {
+    boxed
+        .iter()
+        .filter_map(|b| explode_of(b, now))
+        .filter(|x| x.etime > now)
+        .map(|x| x.generation)
+        .collect()
+}
+
+/// `pm`: device encryption KID (hex) -> MAC.
+fn pairwise_macs(ch: &Value) -> Result<Vec<(String, Vec<u8>)>> {
+    match norm(field(ch, "pm")) {
+        Value::Nil => Ok(vec![]),
+        Value::Map(m) => m
+            .iter()
+            .map(|(k, v)| {
+                let k = k.as_str().ok_or_else(|| chat_err("bad pairwise MAC key"))?;
+                Ok((k.to_lowercase(), msgpack::as_bytes(v)?))
+            })
+            .collect(),
+        _ => Err(chat_err("bad pairwise MACs")),
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Where conversation keys come from.
@@ -634,18 +742,32 @@ fn sealed_hash(d: &Value, nonce_len: usize) -> Result<[u8; 32]> {
     Ok(sha256(&[&v.to_be_bytes()[..], &n, &bytes(d, "e")].concat()))
 }
 
-/// Unbox one message of `conv` (any failure becomes the `Err` of the item).
+/// Unbox one message of `conv` (any failure becomes the `Err` of the item). Exploding messages
+/// are unavailable (see [`unbox_with`]).
 pub fn unbox(
     boxed: &Value,
     conv: &Conversation,
     keys: &Keys,
     users: &HashMap<String, User>,
 ) -> Item {
+    unbox_with(boxed, conv, keys, users, &EkKeys::none())
+}
+
+/// [`unbox`] with the keys for exploding messages (V3/V4 boxes, pairwise MACs).
+pub fn unbox_with(
+    boxed: &Value,
+    conv: &Conversation,
+    keys: &Keys,
+    users: &HashMap<String, User>,
+    ek: &EkKeys,
+) -> Item {
     let sh = field(boxed, "serverHeader").cloned().unwrap_or(Value::Nil);
+    let explode = explode_of(boxed, ek.now);
     Item {
         id: uint(&sh, "messageID"),
         ctime: int(&sh, "ctime"),
-        msg: unbox_inner(boxed, &sh, conv, keys, users).map_err(|e| e.to_string()),
+        msg: unbox_inner(boxed, &sh, conv, keys, users, ek, explode).map_err(|e| e.to_string()),
+        explode,
     }
 }
 
@@ -655,12 +777,14 @@ fn unbox_inner(
     conv: &Conversation,
     keys: &Keys,
     users: &HashMap<String, User>,
+    ek: &EkKeys,
+    explode: Option<Explode>,
 ) -> Result<Message> {
     if sh.is_nil() {
         return Err(chat_err("no server header"));
     }
     let version = int(boxed, "version");
-    if !matches!(version, 2 | 3) {
+    if !matches!(version, 2..=4) {
         return Err(chat_err(format!(
             "unsupported message box version {version}"
         )));
@@ -673,9 +797,10 @@ fn unbox_inner(
     {
         return Err(chat_err("public flag does not match the conversation"));
     }
-    if field(ch, "em").is_some() || !norm(field(ch, "pm")).is_nil() {
-        return Err(chat_err("exploding messages are not supported"));
+    if explode.is_some() && version < 3 {
+        return Err(chat_err("exploding message in a V2 box"));
     }
+    let macs = pairwise_macs(ch)?;
     if field(ch, "b").is_some() {
         return Err(chat_err("bot messages are not supported"));
     }
@@ -709,28 +834,57 @@ fn unbox_inner(
     let key = derive_symmetric_key(&base, HEADER_KEY_REASON);
 
     // Sender key: an Ed25519 sibkey of the claimed sender that belongs to the claimed device and
-    // was not revoked at or before the (server-supplied) ctime.
+    // was not revoked at or before the (server-supplied) ctime. With pairwise MACs (V4) the
+    // header is signed with the dummy key, and the MAC addressed to our device authenticates the
+    // sender device's encryption key instead (`validatePairwiseMAC`).
     let verify = Kid::from_bytes(bytes(boxed, "verifyKey"))?;
-    if verify.nacl_public(KID_TYPE_ED25519).is_none()
-        || verify == SigningKey::from_seed(&[0; 32]).kid()
-    {
+    if verify.nacl_public(KID_TYPE_ED25519).is_none() {
         return Err(chat_err("bad verify key"));
     }
+    let dummy = verify == dummy_signing_key().kid();
     let sender_uid = hex::encode(bytes(ch, "sender"));
     let sender_device = hex::encode(bytes(ch, "senderDevice"));
+    let ctime = int(sh, "ctime");
     let user = users
         .get(&sender_uid)
         .ok_or_else(|| chat_err(format!("sender {sender_uid} not loaded")))?;
+    let sender_key = if macs.is_empty() {
+        if dummy {
+            return Err(chat_err("dummy signing key without pairwise MACs"));
+        }
+        verify.clone()
+    } else {
+        if version != 3 && !dummy {
+            return Err(chat_err(
+                "pairwise-MAC'd message not signed with the dummy key",
+            ));
+        }
+        let ours = ek.device_dh.ok_or_else(|| ek.unavailable(ctime))?;
+        let mac = macs
+            .iter()
+            .find(|(k, _)| *k == ours.kid().to_hex())
+            .map(|(_, m)| m)
+            .ok_or_else(|| ek.unavailable(ctime))?;
+        let enc = user
+            .device_enc_kid(&sender_device)
+            .ok_or_else(|| chat_err("no encryption key for the sender device"))?;
+        let public = enc
+            .nacl_public(KID_TYPE_DH)
+            .ok_or_else(|| chat_err("sender device key is not a DH key"))?;
+        if !ct_eq(&ours.pairwise_mac(&public, &header_hash), mac) {
+            return Err(chat_err("invalid pairwise MAC"));
+        }
+        enc.clone()
+    };
     let ki = user
         .keys
-        .get(&verify)
-        .filter(|k| k.sibkey)
+        .get(&sender_key)
+        .filter(|k| k.sibkey == macs.is_empty())
         .ok_or_else(|| chat_err(format!("sender key not found for {}", user.username)))?;
     let device = user
-        .device_of(&verify)
+        .device_of(&sender_key)
         .filter(|d| d.id == sender_device)
-        .ok_or_else(|| chat_err("signing key does not belong to the sender device"))?;
-    let ctime = int(sh, "ctime");
+        .ok_or_else(|| chat_err("sender key does not belong to the sender device"))?;
     let revoked_later = match (ki.status, ki.revoked_at) {
         (KeyStatus::Active, _) => false,
         (KeyStatus::Revoked, Some((_, at))) if at.saturating_mul(1000) > ctime => true,
@@ -787,6 +941,33 @@ fn unbox_inner(
         return Err(chat_err("message belongs to another conversation"));
     }
     let typ = int(hv, "messageType");
+    let message = |body: Body, body_hash: Option<[u8; 32]>| -> Result<Message> {
+        Ok(Message {
+            id: uint(sh, "messageID"),
+            ctime,
+            typ,
+            sender_uid: sender_uid.clone(),
+            sender_device: sender_device.clone(),
+            sender_name: user.username.clone(),
+            device_name: device.name.clone(),
+            revoked_later,
+            body,
+            header_hash,
+            body_hash,
+            outbox_id: bytes(hv, "outboxID"),
+            prev: list(hv, "prev")
+                .iter()
+                .map(|p| {
+                    Ok((
+                        uint(p, "id"),
+                        bytes(p, "hash")
+                            .try_into()
+                            .map_err(|_| chat_err("bad prev hash"))?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+        })
+    };
 
     // Body.
     let bc = field(boxed, "bodyCiphertext")
@@ -795,14 +976,29 @@ fn unbox_inner(
     // The signed body hash is kept even when the server removed the body (replay detection).
     let signed_bh: Option<[u8; 32]> = bytes(hv, "bodyHash").try_into().ok();
     let (body, body_hash) = if bytes(&bc, "e").is_empty() {
-        (Body::Deleted, signed_bh)
+        let gone = if explode.is_some() {
+            Body::Exploded
+        } else {
+            Body::Deleted
+        };
+        (gone, signed_bh)
     } else {
         let bh = sealed_hash(&bc, 24)?;
         if bytes(hv, "bodyHash") != bh {
             return Err(chat_err("body hash mismatch"));
         }
+        // Exploding: the body key comes from the team EK; exploded bodies are not opened.
+        let body_key = match explode {
+            None => key.clone(),
+            Some(x) if x.etime <= ek.now => return message(Body::Exploded, Some(bh)),
+            Some(x) => match ek.team.get(&x.generation) {
+                Some(Ok(seed)) => crate::ephemeral::body_key(seed),
+                Some(Err(e)) => return Err(Error::Ephemeral(e.clone())),
+                None => return Err(ek.unavailable(ctime)),
+            },
+        };
         let bn: [u8; 24] = bytes(&bc, "n").try_into().unwrap();
-        let plain = secretbox_open(&key, &bn, &bytes(&bc, "e"))?;
+        let plain = secretbox_open(&body_key, &bn, &bytes(&bc, "e"))?;
         let bp = msgpack::decode(&plain)?;
         let mb = match int(&bp, "version") {
             1 => field(&bp, "v1"),
@@ -823,31 +1019,7 @@ fn unbox_inner(
         }
     };
 
-    Ok(Message {
-        id: uint(sh, "messageID"),
-        ctime,
-        typ,
-        sender_uid,
-        sender_device,
-        sender_name: user.username.clone(),
-        device_name: device.name.clone(),
-        revoked_later,
-        body,
-        header_hash,
-        body_hash,
-        outbox_id: bytes(hv, "outboxID"),
-        prev: list(hv, "prev")
-            .iter()
-            .map(|p| {
-                Ok((
-                    uint(p, "id"),
-                    bytes(p, "hash")
-                        .try_into()
-                        .map_err(|_| chat_err("bad prev hash"))?,
-                ))
-            })
-            .collect::<Result<_>>()?,
-    })
+    message(body, body_hash)
 }
 
 fn parse_body(mb: &Value, typ: i64) -> Body {
@@ -1037,11 +1209,21 @@ pub fn check_editable(items: &[Item], target: u64, me: &str) -> Result<()> {
 /// attachment `target` (legacy two-phase uploads; Go's supersedes).
 /// Messages removed by authorized deletes (and warnings for unauthorized ones): the one rule
 /// for rendering and for resolving attachments.
+/// What verified deletes remove.
+#[derive(Default)]
+struct Removals {
+    removed: BTreeSet<u64>,
+    /// Refused (unauthorized) deletes, by target.
+    warnings: BTreeMap<u64, Vec<String>>,
+    /// Who deleted each removed message (an exploding one explodes instead: "explode now").
+    deleted_by: BTreeMap<u64, String>,
+}
+
 fn removals(
     by_id: &HashMap<u64, &Message>,
     team: Option<&Team>,
     users: &HashMap<String, User>,
-) -> (BTreeSet<u64>, BTreeMap<u64, Vec<String>>) {
+) -> Removals {
     // Verified team role of a message's sender (by user version).
     let role = |m: &Message| {
         team.map_or(Role::None, |t| {
@@ -1056,6 +1238,7 @@ fn removals(
     // Deleting others' messages: admins of named teams.
     let is_admin = |m: &Message| team.is_some_and(|t| !t.implicit) && role(m) >= Role::Admin;
     let mut removed = BTreeSet::new();
+    let mut deleted_by = BTreeMap::new();
     let mut warnings: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     let mut all: Vec<&&Message> = by_id.values().collect();
     all.sort_by_key(|m| m.id);
@@ -1074,6 +1257,9 @@ fn removals(
             match by_id.get(&t) {
                 Some(target) if authorized || target.sender_uid == m.sender_uid => {
                     removed.insert(t);
+                    if matches!(m.body, Body::Delete { .. }) {
+                        deleted_by.insert(t, m.sender_name.clone());
+                    }
                 }
                 Some(_) => warnings
                     .entry(t)
@@ -1083,7 +1269,11 @@ fn removals(
             }
         }
     }
-    (removed, warnings)
+    Removals {
+        removed,
+        warnings,
+        deleted_by,
+    }
 }
 
 fn uploaded_for<'a>(
@@ -1120,7 +1310,7 @@ pub fn resolve_attachment(
         .filter_map(|i| i.msg.as_ref().ok())
         .map(|m| (m.id, m))
         .collect();
-    let (removed, _) = removals(&by_id, team, users);
+    let removed = removals(&by_id, team, users).removed;
     resolve_with(items, target, &removed)
 }
 
@@ -1215,6 +1405,7 @@ pub fn own_reaction(items: &[Item], target: u64, emoji: &str, me: &str) -> Optio
 /// The uid of the verified sender of a message we can react or reply to.
 pub fn target_sender(items: &[Item], target: u64) -> Result<String> {
     match verified(items, target) {
+        Some(m) if matches!(m.body, Body::Exploded) => Err(chat_err("this message has exploded")),
         Some(m) if !is_removed(items, target) => Ok(m.sender_uid.clone()),
         _ => Err(chat_err("message not found or not verified")),
     }
@@ -1246,7 +1437,17 @@ fn root_header(root: &crate::merkle::Root) -> Value {
 /// Prev pointers for a new message (`CheckPrevPointersAndGetUnpreved`): every valid message in the
 /// window that no other message in the window points to, with our locally computed header hash.
 pub fn unpreved(items: &[Item]) -> Vec<(u64, [u8; 32])> {
-    let valid: Vec<&Message> = items.iter().filter_map(|i| i.msg.as_ref().ok()).collect();
+    unpreved_for(items, false)
+}
+
+/// [`unpreved`] for a regular or an exploding message: the regular view does not see exploding
+/// messages at all (neither as targets nor as pointers), so they stay repudiable.
+pub fn unpreved_for(items: &[Item], exploding: bool) -> Vec<(u64, [u8; 32])> {
+    let valid: Vec<&Message> = items
+        .iter()
+        .filter(|i| exploding || i.explode.is_none())
+        .filter_map(|i| i.msg.as_ref().ok())
+        .collect();
     let pointed: BTreeSet<u64> = valid
         .iter()
         .flat_map(|m| m.prev.iter().map(|p| p.0))
@@ -1522,12 +1723,44 @@ pub fn text_body(text: &str) -> Value {
 
 /// Box a non-exploding message as MBv2 (serverHeader omitted, ready for `postRemote`).
 pub fn box_message(o: &Outgoing, typ: i64, body: Value) -> Result<Value> {
+    box_message_with(o, typ, body, None)
+}
+
+/// What makes a message exploding (`boxV2orV3orV4` with an ephemeral key).
+pub struct BoxEk<'a> {
+    /// Seconds.
+    pub lifetime: u64,
+    /// The team EK: its generation and seed.
+    pub generation: u64,
+    pub seed: &'a [u8; 32],
+    /// Pairwise MACs from our device key to these device encryption keys (V4, signed with the
+    /// dummy key); `None` for teams too large for them (V3, signed with our device key).
+    pub macs: Option<(&'a DhKey, &'a [Kid])>,
+}
+
+/// [`box_message`], exploding if `ek` is given (MBv3, or MBv4 with pairwise MACs).
+pub fn box_message_with(o: &Outgoing, typ: i64, body: Value, ek: Option<&BoxEk>) -> Result<Value> {
     // A conversation's first message (TLFNAME) has a zero body (`MessageBody.IsNil`).
     let first = typ == MT_TLFNAME && int(&body, "messageType") == 0;
     if int(&body, "messageType") != typ && !first {
         return Err(chat_err("body type does not match the message type"));
     }
     let key = derive_symmetric_key(o.key, HEADER_KEY_REASON);
+    let (version, body_key) = match ek {
+        None => (2, key.clone()),
+        Some(e) => (
+            if e.macs.is_some() { 4 } else { 3 },
+            crate::ephemeral::body_key(e.seed),
+        ),
+    };
+    let dummy;
+    let signer = match ek.and_then(|e| e.macs) {
+        Some(_) => {
+            dummy = dummy_signing_key();
+            &dummy
+        }
+        None => o.signer,
+    };
     let bp = msgpack::encode(&msgpack::map([
         ("version", Value::from(1)),
         ("v1", msgpack::map([("messageBody", body)])),
@@ -1537,7 +1770,7 @@ pub fn box_message(o: &Outgoing, typ: i64, body: Value) -> Result<Value> {
         ("v", Value::from(1)),
         (
             "e",
-            msgpack::bin(crate::crypto::secretbox_seal(&key, &bn, &bp)),
+            msgpack::bin(crate::crypto::secretbox_seal(&body_key, &bn, &bp)),
         ),
         ("n", msgpack::bin(bn.to_vec())),
     ]);
@@ -1589,6 +1822,16 @@ pub fn box_message(o: &Outgoing, typ: i64, body: Value) -> Result<Value> {
             ]),
         ),
     ];
+    let mut common = common;
+    if let Some(e) = ek {
+        common.push((
+            "em",
+            msgpack::map([
+                ("l", Value::from(e.lifetime)),
+                ("g", Value::from(e.generation)),
+            ]),
+        ));
+    }
     let mut hv = common.clone();
     hv.push(("bodyHash", msgpack::bin(body_hash.to_vec())));
     let hp = msgpack::encode(&msgpack::map([
@@ -1596,7 +1839,25 @@ pub fn box_message(o: &Outgoing, typ: i64, body: Value) -> Result<Value> {
         ("v1", msgpack::map(hv)),
     ]));
     let hn: [u8; 16] = crate::crypto::random_bytes();
-    let he = signencrypt_seal(&hp, &key, o.signer, SIGNENCRYPT_PREFIX, &hn);
+    let he = signencrypt_seal(&hp, &key, signer, SIGNENCRYPT_PREFIX, &hn);
+    // MACs over the sealed header's hash (`makeAllPairwiseMACs`), keyed by hex KID.
+    let pm = match ek.and_then(|e| e.macs) {
+        None => Value::Nil,
+        Some((ours, to)) => {
+            let hh = sha256(&[&1i32.to_be_bytes()[..], &hn, &he].concat());
+            let mut m = Vec::new();
+            for kid in to {
+                let public = kid
+                    .nacl_public(KID_TYPE_DH)
+                    .ok_or_else(|| chat_err("pairwise MAC recipient is not a DH key"))?;
+                m.push((
+                    Value::from(kid.to_hex()),
+                    msgpack::bin(ours.pairwise_mac(&public, &hh).to_vec()),
+                ));
+            }
+            Value::Map(m)
+        }
+    };
     let mut ch = common;
     let deletes = if o.deletes.is_empty() {
         Value::Nil
@@ -1606,10 +1867,10 @@ pub fn box_message(o: &Outgoing, typ: i64, body: Value) -> Result<Value> {
     ch.extend([
         ("supersedes", Value::from(o.supersedes)),
         ("deletes", deletes),
-        ("pm", Value::Nil),
+        ("pm", pm),
     ]);
     Ok(msgpack::map([
-        ("version", Value::from(2)),
+        ("version", Value::from(version)),
         ("clientHeader", msgpack::map(ch)),
         (
             "headerCiphertext",
@@ -1620,10 +1881,7 @@ pub fn box_message(o: &Outgoing, typ: i64, body: Value) -> Result<Value> {
             ]),
         ),
         ("bodyCiphertext", bc),
-        (
-            "verifyKey",
-            msgpack::bin(o.signer.kid().as_bytes().to_vec()),
-        ),
+        ("verifyKey", msgpack::bin(signer.kid().as_bytes().to_vec())),
         ("keyGeneration", Value::from(o.generation)),
     ]))
 }
@@ -1850,6 +2108,49 @@ pub async fn send(
     outbox_id: &[u8],
     draft: Draft,
 ) -> Result<Item> {
+    send_with(rpc, api, cx, recent, outbox_id, draft, None).await
+}
+
+/// The keys of an exploding send.
+pub struct EkSend<'a> {
+    /// Seconds ([`crate::ephemeral::MIN_LIFETIME`]..=[`crate::ephemeral::MAX_LIFETIME`]).
+    pub lifetime: u64,
+    /// The team's latest team EK.
+    pub generation: u64,
+    pub seed: Zeroizing<[u8; 32]>,
+    /// Our device's encryption key (pairwise MACs).
+    pub device_dh: &'a DhKey,
+    /// Every unrevoked device encryption key of the team's members; `None` if the team is too
+    /// large for pairwise MACs.
+    pub mac_recipients: Option<Vec<Kid>>,
+}
+
+/// [`send`], exploding if `ek` is given.
+pub async fn send_with(
+    rpc: &Rpc,
+    api: &crate::api::Api,
+    cx: &SendCtx<'_>,
+    recent: &[Item],
+    outbox_id: &[u8],
+    draft: Draft,
+    ek: Option<&EkSend<'_>>,
+) -> Result<Item> {
+    let ek_keys = match ek {
+        None => EkKeys::none(),
+        Some(e) => {
+            if !(crate::ephemeral::MIN_LIFETIME..=crate::ephemeral::MAX_LIFETIME)
+                .contains(&e.lifetime)
+            {
+                return Err(chat_err("exploding lifetime out of range"));
+            }
+            EkKeys {
+                device_dh: Some(e.device_dh),
+                team: HashMap::from([(e.generation, Ok(e.seed.clone()))]),
+                now: now_ms(),
+                device_ctime: 0,
+            }
+        }
+    };
     let (keys, key, generation, tlf_name) = match cx.team {
         Some(t) => {
             let g = t.latest_generation();
@@ -1880,7 +2181,7 @@ pub async fn send(
         return Ok(done);
     }
     let root = merkle_root(api, cx.merkle).await?;
-    let prev = unpreved(recent);
+    let prev = unpreved_for(recent, ek.is_some());
     let max_msgid = recent
         .iter()
         .map(|i| i.id)
@@ -1907,10 +2208,16 @@ pub async fn send(
             at.push(uid.clone());
         }
     }
-    let boxed = box_message(&o, draft.typ, draft.body)?;
+    let box_ek = ek.map(|e| BoxEk {
+        lifetime: e.lifetime,
+        generation: e.generation,
+        seed: &e.seed,
+        macs: e.mac_recipients.as_deref().map(|r| (e.device_dh, r)),
+    });
+    let boxed = box_message_with(&o, draft.typ, draft.body, box_ek.as_ref())?;
     match post(rpc, &cx.conv.id, boxed, &at, draft.channel).await {
         Ok(posted) => {
-            let item = unbox(&posted, cx.conv, &keys, cx.users);
+            let item = unbox_with(&posted, cx.conv, &keys, cx.users, &ek_keys);
             item.msg.as_ref().map_err(chat_err)?;
             Ok(item)
         }
@@ -1921,7 +2228,7 @@ pub async fn send(
                 let (page, n) = get_thread(rpc, &cx.conv.id, 100, next.as_deref()).await?;
                 let items: Vec<Item> = page
                     .iter()
-                    .map(|b| unbox(b, cx.conv, &keys, cx.users))
+                    .map(|b| unbox_with(b, cx.conv, &keys, cx.users, &ek_keys))
                     .collect();
                 if let Some(found) = ours(&items) {
                     return Ok(found);
@@ -2086,6 +2393,18 @@ pub struct Shown {
     pub warnings: Vec<String>,
     /// An attachment message's file (no keys).
     pub attachment: Option<crate::attachments::AttachmentMeta>,
+    /// An exploding message: when it explodes, and whether it has (then `text` is empty).
+    pub explode: Option<Exploding>,
+}
+
+/// The explosion state of a shown message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exploding {
+    /// Local clock (ms).
+    pub etime: i64,
+    pub exploded: bool,
+    /// Exploded early by this user's delete ("explode now").
+    pub exploded_by: Option<String>,
 }
 
 /// How an attachment is described in text (snippets, quotes): its caption, else its filename.
@@ -2104,10 +2423,57 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
         .filter_map(|i| i.msg.as_ref().ok())
         .map(|m| (m.id, m))
         .collect();
-    let (removed, mut warnings) = removals(&by_id, team, users);
+    let Removals {
+        removed,
+        mut warnings,
+        deleted_by: exploded_by,
+    } = removals(&by_id, team, users);
+    let now = now_ms();
     let mut out: Vec<Shown> = Vec::new();
     let mut index = HashMap::new();
     for it in &items {
+        // Exploding messages: an ash line once exploded (by time or by a delete), gone a week
+        // later (`HideExplosion`).
+        let explode = it.explode.map(|x| {
+            let by = exploded_by.get(&it.id).cloned();
+            let gone = matches!(&it.msg, Ok(m) if matches!(m.body, Body::Exploded | Body::Deleted));
+            Exploding {
+                etime: x.etime,
+                exploded: by.is_some() || gone || x.etime <= now,
+                exploded_by: by,
+            }
+        });
+        if let Some(x) = &explode
+            && x.exploded
+        {
+            if x.etime.saturating_add(SHOW_EXPLOSION_MS) < now {
+                continue;
+            }
+            let shown_type = match &it.msg {
+                Ok(m) => matches!(m.typ, MT_TEXT | MT_ATTACHMENT),
+                Err(_) => true,
+            };
+            if !shown_type {
+                continue;
+            }
+            let m = it.msg.as_ref().ok();
+            index.insert(it.id, out.len());
+            out.push(Shown {
+                id: it.id,
+                ctime: it.ctime,
+                sender: m.map_or(String::new(), |m| m.sender_name.clone()),
+                device: m.map_or(String::new(), |m| m.device_name.clone()),
+                text: Ok(String::new()),
+                placeholder: true,
+                edited: false,
+                reply_to: None,
+                reactions: BTreeMap::new(),
+                warnings: vec![],
+                attachment: None,
+                explode,
+            });
+            continue;
+        }
         let (text, m) = match &it.msg {
             Err(e) => (Err(e.clone()), None),
             Ok(m) if removed.contains(&m.id) => continue,
@@ -2150,11 +2516,12 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                 Body::Attachment(a) => Some(a.meta()),
                 _ => None,
             }),
+            explode,
         });
     }
     for it in &items {
         let Ok(m) = &it.msg else { continue };
-        if removed.contains(&m.id) {
+        if removed.contains(&m.id) || matches!(m.body, Body::Exploded) {
             continue;
         }
         match &m.body {
@@ -2162,6 +2529,9 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                 let Some(&i) = index.get(target) else {
                     continue;
                 };
+                if out[i].explode.as_ref().is_some_and(|x| x.exploded) {
+                    continue;
+                }
                 let author = by_id.get(target).filter(|t| t.sender_uid == m.sender_uid);
                 // Editing an attachment changes its caption (Go's supersedes.go).
                 if let (Some(t), Some(a)) = (author, out[i].attachment.as_mut())
@@ -2212,7 +2582,9 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                 }
             }
             Body::Reaction { target, emoji } => {
-                if let Some(&i) = index.get(target) {
+                if let Some(&i) = index.get(target)
+                    && !out[i].explode.as_ref().is_some_and(|x| x.exploded)
+                {
                     out[i]
                         .reactions
                         .entry(emoji.clone())
@@ -2884,6 +3256,244 @@ mod tests {
         check_thread(&mut items);
         assert!(items.iter().all(|i| i.msg.is_ok()));
         assert_eq!(unpreved(&items), vec![(2, m.header_hash)]);
+    }
+
+    #[test]
+    fn exploding_v3_v4_boxes_macs_and_explosion() {
+        let f = fixture();
+        let mut users = f.users.clone();
+        let sender_dh = DhKey::from_secret(&[6; 32]);
+        let ours = DhKey::from_secret(&[8; 32]);
+        let (uid, dev) = {
+            let u = users.values_mut().next().unwrap();
+            let dev = u.devices.keys().next().unwrap().clone();
+            u.keys.insert(
+                sender_dh.kid(),
+                crate::user::KeyInfo {
+                    kid: sender_dh.kid(),
+                    sibkey: false,
+                    status: KeyStatus::Active,
+                    parent: Some(f.signer.kid()),
+                    delegated_ctime: 0,
+                    revoked_at: None,
+                },
+            );
+            u.kid_to_device.insert(sender_dh.kid(), dev.clone());
+            (u.uid.clone(), dev)
+        };
+        let first = unbox(
+            &boxed(&f, 1, text("one"), MT_TEXT),
+            &f.conv,
+            &Keys::Public,
+            &users,
+        );
+        let root = msgpack::map([
+            ("seqno", Value::from(9)),
+            ("hash", msgpack::bin(vec![3; 64])),
+        ]);
+        let prev = unpreved(std::slice::from_ref(&first));
+        let o = Outgoing {
+            conv: &f.conv,
+            tlf_name: "alice",
+            sender_uid: &uid,
+            sender_device: &dev,
+            signer: &f.signer,
+            key: &[0; 32],
+            generation: 1,
+            prev: &prev,
+            merkle_root: &root,
+            outbox_id: &[7; 16],
+            max_msgid: 1,
+            supersedes: 0,
+            deletes: &[],
+        };
+        let seed = Zeroizing::new([1u8; 32]);
+        let recipients = [ours.kid(), sender_dh.kid()];
+        let posted = |ek: &BoxEk, id: u64, n: i64| {
+            let mut b = box_message_with(&o, MT_TEXT, text_body("boom"), Some(ek)).unwrap();
+            if let Value::Map(m) = &mut b {
+                m.push((
+                    "serverHeader".into(),
+                    msgpack::map([
+                        ("messageID", Value::from(id)),
+                        ("ctime", Value::from(1_000)),
+                        ("n", Value::from(n)),
+                    ]),
+                ));
+            }
+            b
+        };
+        let v4 = BoxEk {
+            lifetime: 300,
+            generation: 2,
+            seed: &seed,
+            macs: Some((&sender_dh, &recipients)),
+        };
+        let b4 = posted(&v4, 2, 1_000);
+        assert_eq!(int(&b4, "version"), 4);
+        assert_eq!(
+            bytes(&b4, "verifyKey"),
+            dummy_signing_key().kid().as_bytes()
+        );
+        let keys = |dh: Option<&'static DhKey>, with_seed: bool, now: i64| EkKeys {
+            device_dh: dh,
+            team: if with_seed {
+                HashMap::from([(2, Ok(seed.clone()))])
+            } else {
+                HashMap::new()
+            },
+            now,
+            device_ctime: 0,
+        };
+        let ours: &'static DhKey = Box::leak(Box::new(ours));
+        let it = unbox_with(
+            &b4,
+            &f.conv,
+            &Keys::Public,
+            &users,
+            &keys(Some(ours), true, 10_000),
+        );
+        let m = it.msg.clone().unwrap();
+        assert_eq!(
+            m.body,
+            Body::Text {
+                body: "boom".into(),
+                reply_to: None
+            }
+        );
+        assert_eq!(
+            it.explode,
+            Some(Explode {
+                lifetime: 300,
+                generation: 2,
+                etime: 310_000
+            })
+        );
+        // Not addressed to this device, no team EK, or a forged MAC: unavailable / refused.
+        let other: &'static DhKey = Box::leak(Box::new(DhKey::from_secret(&[9; 32])));
+        let e = unbox_with(
+            &b4,
+            &f.conv,
+            &Keys::Public,
+            &users,
+            &keys(Some(other), true, 0),
+        );
+        assert!(
+            e.msg
+                .unwrap_err()
+                .starts_with(crate::ephemeral::UNAVAILABLE)
+        );
+        let e = unbox_with(
+            &b4,
+            &f.conv,
+            &Keys::Public,
+            &users,
+            &keys(Some(ours), false, 0),
+        );
+        assert!(
+            e.msg
+                .unwrap_err()
+                .starts_with(crate::ephemeral::UNAVAILABLE)
+        );
+        let mut forged = b4.clone();
+        let entry = |m: &mut Vec<(Value, Value)>, k: &str| {
+            m.iter_mut().position(|(key, _)| key.as_str() == Some(k))
+        };
+        if let Value::Map(top) = &mut forged
+            && let Some(i) = entry(top, "clientHeader")
+            && let Value::Map(ch) = &mut top[i].1
+            && let Some(j) = entry(ch, "pm")
+            && let Value::Map(pm) = &mut ch[j].1
+        {
+            pm[0].1 = msgpack::bin(vec![0; 32]);
+        }
+        let e = unbox_with(
+            &forged,
+            &f.conv,
+            &Keys::Public,
+            &users,
+            &keys(Some(ours), true, 0),
+        );
+        assert!(e.msg.unwrap_err().contains("pairwise MAC"));
+        // The server says the lifetime is over: exploded, nothing to decrypt (no keys needed).
+        let late = posted(&v4, 3, 1_000 + 300_000);
+        let it = unbox_with(
+            &late,
+            &f.conv,
+            &Keys::Public,
+            &users,
+            &keys(Some(ours), false, 5),
+        );
+        assert_eq!(it.msg.as_ref().unwrap().body, Body::Exploded);
+        assert_eq!(it.explode.unwrap().etime, 5);
+
+        // V3: signed with the device key, no MACs needed to read.
+        let v3 = BoxEk { macs: None, ..v4 };
+        let b3 = posted(&v3, 4, 1_000);
+        assert_eq!(int(&b3, "version"), 3);
+        let third = unbox_with(&b3, &f.conv, &Keys::Public, &users, &keys(None, true, 0));
+        assert!(third.msg.is_ok());
+        // Without keys, V3/V4 bodies are unavailable but the explosion time is known.
+        assert!(unbox(&b3, &f.conv, &Keys::Public, &users).explode.is_some());
+
+        // Prev pointers: the regular view does not see exploding messages.
+        let second = unbox_with(
+            &b4,
+            &f.conv,
+            &Keys::Public,
+            &users,
+            &keys(Some(ours), true, 0),
+        );
+        let items = vec![first.clone(), second.clone()];
+        assert_eq!(unpreved_for(&items, false), prev);
+        assert_eq!(
+            unpreved_for(&items, true),
+            vec![(2, second.msg.as_ref().unwrap().header_hash)]
+        );
+
+        // Render: counting down, then "explode now" by the author's delete.
+        let fresh = |etime| Item {
+            explode: Some(Explode {
+                lifetime: 300,
+                generation: 2,
+                etime,
+            }),
+            ..second.clone()
+        };
+        let shown = render(&[first.clone(), fresh(i64::MAX)], None, &users);
+        assert_eq!(shown[1].text, Ok("boom".into()));
+        assert_eq!(shown[1].explode.as_ref().map(|x| x.exploded), Some(false));
+        let del = unbox(
+            &boxed(
+                &f,
+                5,
+                msgpack::map([
+                    ("messageType", Value::from(MT_DELETE)),
+                    (
+                        "delete",
+                        msgpack::map([("messageIDs", Value::Array(vec![2.into()]))]),
+                    ),
+                ]),
+                MT_DELETE,
+            ),
+            &f.conv,
+            &Keys::Public,
+            &users,
+        );
+        let shown = render(&[first.clone(), fresh(i64::MAX), del], None, &users);
+        let x = shown[1].explode.clone().unwrap();
+        assert!(x.exploded && x.exploded_by.as_deref() == Some("alice"));
+        assert_eq!(shown[1].text, Ok(String::new()));
+        // Exploded by time; ash lines disappear a week later.
+        let now = now_ms();
+        assert!(
+            render(&[fresh(now - 1)], None, &users)[0]
+                .explode
+                .as_ref()
+                .unwrap()
+                .exploded
+        );
+        assert!(render(&[fresh(now - SHOW_EXPLOSION_MS - 1000)], None, &users).is_empty());
     }
 
     #[test]
