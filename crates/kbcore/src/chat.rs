@@ -2505,6 +2505,39 @@ pub async fn send(
 pub const RETENTION_TIGHTENED: &str =
     "the conversation's retention policy changed while the message was prepared";
 
+/// The retention policy as known now, read by [`send_with`] right before boxing; when it
+/// refuses ([`RETENTION_TIGHTENED`]) it keeps the lifetime it saw, so the retry uses exactly
+/// that one (a second read could see the policy relaxed again).
+pub struct LivePolicy<'a> {
+    read: &'a (dyn Fn() -> Option<u64> + Sync),
+    refused_at: std::sync::Mutex<Option<u64>>,
+}
+
+impl<'a> LivePolicy<'a> {
+    pub fn new(read: &'a (dyn Fn() -> Option<u64> + Sync)) -> Self {
+        LivePolicy {
+            read,
+            refused_at: Default::default(),
+        }
+    }
+
+    /// Read the policy once: `false` (and the forced lifetime kept) if a message of type `typ`
+    /// sent with `lifetime` would outlive it.
+    pub fn allows(&self, typ: i64, lifetime: Option<u64>) -> bool {
+        let live = (self.read)();
+        if outlives_policy(typ, lifetime, live) {
+            *self.refused_at.lock().unwrap() = live;
+            return false;
+        }
+        true
+    }
+
+    /// The forced lifetime the refusal saw (`None` if nothing was refused).
+    pub fn refused_at(&self) -> Option<u64> {
+        *self.refused_at.lock().unwrap()
+    }
+}
+
 /// The live check right before boxing: whether a message of type `typ`, to be sent with
 /// `lifetime` (`None`: not exploding), would outlive the policy now in force (`live`).
 pub fn outlives_policy(typ: i64, lifetime: Option<u64>, live: Option<u64>) -> bool {
@@ -2538,7 +2571,7 @@ pub async fn send_with(
     ek: Option<&EkSend<'_>>,
     // The exploding lifetime the retention policy forces now (read again right before boxing,
     // after the last await); see [`RETENTION_TIGHTENED`].
-    live_forced: Option<&(dyn Fn() -> Option<u64> + Sync)>,
+    live_forced: Option<&LivePolicy<'_>>,
 ) -> Result<Item> {
     if ek.is_some() && draft.bot_uid.is_some() {
         return Err(chat_err("exploding messages for bots are not supported"));
@@ -2622,7 +2655,7 @@ pub async fn send_with(
     let root = merkle_root(api, cx.merkle).await?;
     // No await from here to the box: a stricter policy learned until now is honored.
     if let Some(live) = live_forced
-        && outlives_policy(draft.typ, ek.map(|e| e.lifetime), live())
+        && !live.allows(draft.typ, ek.map(|e| e.lifetime))
     {
         return Err(Error::Ephemeral(RETENTION_TIGHTENED.into()));
     }
@@ -4444,6 +4477,22 @@ mod tests {
         assert!(!outlives_policy(MT_EDIT, None, Some(300)));
         assert!(!outlives_policy(MT_REACTION, Some(3600), Some(300)));
         assert!(!outlives_policy(MT_JOIN, None, Some(300)));
+    }
+
+    #[test]
+    fn live_policy_keeps_what_the_refusal_saw() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // 0 = no policy.
+        let policy = AtomicU64::new(300);
+        let read = || Some(policy.load(Ordering::SeqCst)).filter(|f| *f > 0);
+        let live = LivePolicy::new(&read);
+        assert!(live.allows(MT_TEXT, Some(300)));
+        assert_eq!(live.refused_at(), None);
+        assert!(!live.allows(MT_TEXT, None));
+        // The policy relaxes after the refusal: the retry still gets what was refused at.
+        policy.store(0, Ordering::SeqCst);
+        assert_eq!(live.refused_at(), Some(300));
+        assert!(live.allows(MT_TEXT, None));
     }
 
     #[test]

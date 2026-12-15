@@ -1659,11 +1659,12 @@ impl Online {
         };
         // `send_with` reads the policy known locally again right before boxing (after its
         // last await): a stricter one learned meanwhile (a push) means preparing it again.
-        let live = || self.latest(conv).forced_lifetime();
+        let read = || self.latest(conv).forced_lifetime();
+        let live = chat::LivePolicy::new(&read);
         match chat::send_with(&rpc, &self.api, &cx, &newest, outbox_id, draft, ek.as_ref(), Some(&live)).await {
+            // Retried with the lifetime the refusal saw (not read again: it may relax).
             Err(Error::Ephemeral(m)) if m == chat::RETENTION_TIGHTENED => {
-                let tightened = self.latest(conv).forced_lifetime();
-                Ok(Err(shortest(lifetime, tightened)))
+                Ok(Err(shortest(lifetime, live.refused_at())))
             }
             r => r.map(Ok),
         }
