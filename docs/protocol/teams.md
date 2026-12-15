@@ -651,8 +651,10 @@ path, and verify:
   A loaded implicit team's own conflict info comes from `GET team/conflict_info tid=<id>
   display_name=<name without suffix> public=<0|1>` -> `conflict_info {generation, time (ms)}`
   (`generation` 0: not a conflict); Go caches it when final (a conflict, or no pending invites)
-  and shows `<name> (conflicted copy <UTC date of time> #<generation>)`. The suffix is server
-  data for display only: the members are verified as for any implicit team. Chat keeps using
+  and shows `<name> (conflicted copy <UTC date of time> #<generation>)`. The members are
+  verified as for any implicit team, and a lookup by name also requires the loaded team's
+  conflict info to equal the requested suffix (none for a plain name), as Go compares the full
+  display name. A failed conflict lookup is an error, never "no conflict". Chat keeps using
   `ImplicitTeamDisplayNameNoConflicts` for TLF names. Conflicted copies are never created.
 Then chat TLF ID = team ID hex (except IMPTEAMUPGRADE which uses an old KBFS TLF id from the chain's
 `kbfs.tlf.id`, first one; `chat/teams.go:632-670`).
@@ -776,7 +778,20 @@ against the official CLI (team show/list-members, chat read, `audit box --attemp
     before the team is loaded and checked.
 - **leave (type 37)**: section `{id, ratchets?}`, payload `permanent: false`. An admin/owner first
   steps down to writer (Go's `Leave` does). The server then queues a key rotation for the remaining
-  admins (CLKR), which the official clients perform; we do not process CLKR ourselves yet.
+  admins (CLKR), which the official clients perform, and so do we (below).
+- **rotate_key (type 36)** (Go's `Team.rotate`, `RotationType_VISIBLE`): section `{id,
+  is_implicit?, admin?, per_team_key, box_summary_hash, ratchets?}` (no `members`); a new
+  generation, prev seed sealed under it, boxed for every current member except restricted bots
+  plus a subteam's implicit admins (`rotateBoxes`), from fresh loads. Writers and up; admins add
+  their `admin` location. Recorded as a pending link like membership changes.
+- **CLKR** (`service/team_handler.go rotateTeam`, `teams/handler.go HandleRotateRequest`): gregor
+  items of category `team.clkr`, body JSON `{team_id, generation, score, reset_users}`
+  (untrusted). Load the team fresh; if its generation is still <= `generation`, rotate; then
+  dismiss the item (`gregor.1.incoming.consumeMessage` with a `stateUpdate.dismissal`). Pending
+  items come from `gregor.1.incoming.stateByCategoryPrefix {uid, deviceid, timeOrOffset,
+  categoryPrefix}` at every connect, new ones as `broadcastMessage` pushes. Go makes a hidden
+  rotation where the hidden chain is supported; rustkeybase always rotates visibly. Not done:
+  the open-team reset-user sweep that may accompany a CLKR.
 - **Ratchets**: when the team has a hidden chain, each new visible link carries
   `ratchets: [hex(HMAC-SHA512(k, msgpack{h,s,t:17})[:32])]` and the payload
   `ratchet_blinding_keys` = b64(msgpack[`{b:{h,s,t}, r:{k,r}, v:1}`]) for the newest hidden link.
@@ -851,13 +866,15 @@ be their keys now (otherwise someone rotated their PUK, e.g. revoked a device, a
 should be rotated). Summaries (`calculateSummaryAtMerkleSeqno`): for every current UV (and, in a
 subteam, every ancestor admin) a checkpoint root - the latest PTK link's `merkle_root` (visible
 or hidden link), or for the past summary the UV's latest role-change link's root if later; the
-user's leaf at that root gives their public chain seqno and eldest KID; the PUK of that
+user's leaf at that root gives their public chain seqno; the PUK of that
 incarnation with the highest seqno <= the chain seqno (none if the incarnation was reset by then:
-the leaf's eldest KID differs); table uid -> max PUK seqno. Past vs. current (at the current
+its reset's `merkle_root.seqno` from the verified reset chain is <= the root, even if the
+new incarnation reuses the eldest key); table uid -> max PUK seqno. Past vs. current (at the current
 root) must be equal. A last rotation before the checkpoint is not audited. Go retries a failed
 audit with a rotation (`team.Rotate`), and after 6 failed attempts jails the team (loads then
-fail with "Keybase had a problem loading a team..."). rustkeybase does not rotate: it re-audits
-daily (hourly while failing) and shows the warning after 6 failed attempts. Matches the
+fail with "Keybase had a problem loading a team..."). rustkeybase does the same: a retry
+that fails again rotates the team (visible `rotate_key`) and audits once more; audits run daily
+(hourly while failing); the warning shows after 6 failed attempts. One audit per team at a time. Matches the
 official client live (`keybase audit box --attempt`: FAILURE_RETRYABLE / OK_VERIFIED on the same
 teams).
 
@@ -868,9 +885,14 @@ rollback / "freeze"), and can't see rotations that removed someone. It cannot fo
 (2.6) is cheap and should be done: it ties new hidden gens to seeds you hold.
 
 ### 5.7 Signer validation of hidden links - recommended extra
-Go does not appear to verify that hidden-link signer KIDs belong to team members; you can add: signer
-UV (from `s.u,s.e` + KID in UPAK) must be a current writer+ at the parent-chain location `p`. Cheap
-once user loading exists.
+Go does not appear to verify that hidden-link signer KIDs belong to team members. rustkeybase
+(implemented): the signer UV (from `s.u,s.e` + KID) must be a writer+ at the parent-chain location
+`p`; with an admin pointer `a` into this team, also admin+ at that seqno (and still writer+ at
+`p`, so an old promotion does not cover a later demotion or removal); into an ancestor,
+`assertBecameAdminAt` there, and if demoted there since, the hidden link must be pinned by a
+visible link's ratchet (at it or a later hidden link) and that visible link must be in the
+team's Merkle leaf at the demotion's root (the hidden chain has no leaf of its own); otherwise
+the load fails.
 
 ### 5.8 Identify / peg / reset checks (user-level) - DEFER
 Resolving names and checking proofs/resets for each implicit-team member (`resolve.go:verifyResolveResult`,

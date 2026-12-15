@@ -147,7 +147,11 @@ for each step i:
 The `node.hash` field and the step `ctime` are not trusted. In Go, a path ending at an interior
 node, or a leaf node without `id`, is "not found". The caller then treats the leaf as empty
 (`mc:1649-1675`), so Go accepts a truncated path as proof of absence.
-**rustkeybase** requires the walk to end at a type-2 node that contains `id` for current lookups
+**rustkeybase** does not take the step `prefix` from the server: the tree branches on one hex
+digit per level, so the node at level `i` covers `id[..i]`, every key of an interior node must be
+`i + 1` digits starting with `id[..i]`, and the child followed is `id[..i + 1]` (the step's prefix
+must equal it); a leaf node's keys must all start with `id[..i]`. Absence is accepted only at the
+last step. It requires the walk to end at a type-2 node that contains `id` for current lookups
 (we only look up users and teams that must exist); historical lookups (§3.4) accept absence as
 Go does, since audits probe roots from before a team existed.
 

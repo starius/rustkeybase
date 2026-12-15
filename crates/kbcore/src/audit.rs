@@ -9,8 +9,8 @@
 //! * The **box audit** (`teams/box_audit.go`) checks that the team's latest key was boxed for
 //!   its members' current per-user keys: each member's PUK as of the latest rotation (or their
 //!   addition, if later) must still be their PUK now. A mismatch means the team should have
-//!   been rotated (a member rotated their PUK, e.g. revoked a device). Go then rotates the
-//!   team itself; we do not, and report the mismatch after repeated attempts as Go's jail does.
+//!   been rotated (a member rotated their PUK, e.g. revoked a device). As Go, a failing retry
+//!   rotates the team (in the client), and repeated failures are reported as Go's jail does.
 
 use std::collections::BTreeMap;
 use std::future::Future;
