@@ -9,29 +9,22 @@
 
 use crate::api::{Api, Auth, SC_OK};
 use crate::chat::{self, Conversation};
-use crate::crypto::{DeviceKeys, DhKey, SigningKey, b64_encode, random_bytes, sha256, team_derive};
+use crate::crypto::{DeviceKeys, DhKey, SigningKey, random_bytes};
 use crate::error::{Error, Result};
 use crate::merkle::{Merkle, Root};
-use crate::msgpack::{self, Value};
 use crate::puk::PukRing;
 use crate::rpc::Rpc;
-use crate::team::{CTX_DH, CTX_EDDSA, IMPLICIT_PREFIX, SEQTYPE_SEMIPRIVATE, root_team_id};
+use crate::team::{IMPLICIT_PREFIX, SEQTYPE_SEMIPRIVATE, root_team_id};
 use crate::team::{Team, load_implicit, normalize_display_name};
+use crate::teamops;
 use crate::user::{PukPublic, User, UserSource, box_recipient};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
-use zeroize::Zeroizing;
 
 /// `TeamMerkleFreshnessForAdmin`: the root in a team link is at most this old.
 pub const ADMIN_FRESHNESS: Duration = Duration::from_secs(30);
-/// `libkb.SigExpireIn`: 16 years.
-const SIG_EXPIRE_IN: i64 = 16 * 365 * 24 * 3600;
-/// Outer link type of `team.root` (`SigchainV2TypeTeamRoot`).
-const LINK_TYPE_TEAM_ROOT: i64 = 33;
-/// `SharedTeamKeyBoxVersion1`.
-const BOX_VERSION: u64 = 1;
 /// `SCTeamReadError` from `team/implicit`: no such implicit team.
 pub const SC_TEAM_READ_ERROR: i64 = 2623;
 /// `SCTeamProvisionalCanKey` / `SCTeamProvisionalCannotKey`: some member is an unresolved
@@ -100,150 +93,58 @@ pub fn members(me: &User, users: &[User]) -> Result<Vec<Member>> {
     Ok(out)
 }
 
-/// The Merkle root as a link's `body.merkle_root` (`MerkleRoot.ToSigJSON`).
-fn root_json(root: &Root) -> Json {
-    json!({
-        "ctime": root.ctime,
-        "hash": hex::encode(root.root_hash),
-        "hash_meta": hex::encode(root.hash_meta),
-        "seqno": root.seqno,
-    })
-}
-
 /// Build the `team.root` link of a new private implicit team whose owners are `members` (Go's
 /// `CreateImplicitTeam` with every member having a per-user key), signed at `ctime`.
 pub fn build_root(s: &Signer, root: &Root, members: &[Member], ctime: i64) -> Result<RootLink> {
-    let eldest =
-        s.me.eldest
-            .as_ref()
-            .ok_or_else(|| team_err("our account has no eldest key"))?;
-    if !s.me.is_active_sibkey(&s.sig.kid()) || !s.me.is_active_subkey(&s.dh.kid()) {
-        return Err(team_err("our device keys are not live keys of our account"));
-    }
     let name = format!("{IMPLICIT_PREFIX}{}", hex::encode(random_bytes::<16>()));
     let team_id = root_team_id(&name, false);
 
-    // Per-team key generation 1 (`NewTeamKeyManager`).
-    let seed = Zeroizing::new(random_bytes::<32>());
-    let ptk_sig = SigningKey::from_seed(&team_derive(&seed, CTX_EDDSA));
-    let ptk_enc = DhKey::from_secret(&team_derive(&seed, CTX_DH));
-
-    // Seed boxes (`SharedSecretBoxes`): one random 20-byte nonce prefix, counters from 1.
-    let prefix: [u8; 20] = random_bytes();
-    let mut boxes = serde_json::Map::new();
-    let mut summary = BTreeMap::new();
-    for (i, m) in members.iter().enumerate() {
-        let counter = i as u32 + 1;
-        let mut nonce = [0u8; 24];
-        nonce[..20].copy_from_slice(&prefix);
-        nonce[20..].copy_from_slice(&counter.to_be_bytes());
-        let recipient = m
-            .puk
-            .enc_kid
-            .nacl_public(crate::crypto::KID_TYPE_DH)
-            .ok_or_else(|| team_err("per-user key is not a DH key"))?;
-        let ctext = s.dh.box_seal(&recipient, &nonce, &seed[..]);
-        let b = Value::Array(vec![
-            BOX_VERSION.into(),
-            m.puk.seqno.into(),
-            counter.into(),
-            msgpack::bin(ctext),
-        ]);
-        let uid = m.uv.split('%').next().unwrap_or_default().to_string();
-        boxes.insert(uid.clone(), Json::from(b64_encode(&msgpack::encode(&b))));
-        summary.insert(uid, m.puk.seqno);
-    }
-    // Box public summary: canonical msgpack map uid -> PUK seqno; its hex sha256 goes in the
-    // link and its base64 into the post (`boxPublicSummary`).
-    let summary = msgpack::encode(&Value::Map(
-        summary
-            .into_iter()
-            .map(|(uid, seqno)| (Value::from(uid), Value::from(seqno)))
-            .collect(),
-    ));
-
+    // Per-team key generation 1 (`NewTeamKeyManager`), boxed for every member's latest PUK.
+    let key = teamops::NewKey::generate(1);
+    let recipients: BTreeMap<String, PukPublic> = members
+        .iter()
+        .map(|m| {
+            (
+                m.uv.split('%').next().unwrap_or_default().to_string(),
+                m.puk.clone(),
+            )
+        })
+        .collect();
+    let boxes = teamops::seal_boxes(s.dh, &key.seed, 1, &recipients, None)?;
     let owners: Vec<Json> = members.iter().map(|m| Json::from(m.uv.clone())).collect();
-    let mut link = json!({
-        "body": {
-            "key": {
-                "eldest_kid": eldest.to_hex(),
-                "host": "keybase.io",
-                "kid": s.sig.kid().to_hex(),
-                "uid": s.me.uid,
-                "username": s.me.username,
-            },
-            "merkle_root": root_json(root),
-            "team": {
-                "box_summary_hash": hex::encode(sha256(&summary)),
-                "id": team_id,
-                "invites": {},
-                "is_implicit": true,
-                "members": {
-                    "admin": [],
-                    "bot": [],
-                    "owner": owners,
-                    "reader": [],
-                    "restricted_bot": [],
-                    "writer": [],
-                },
-                "name": name,
-                "per_team_key": {
-                    "encryption_kid": ptk_enc.kid().to_hex(),
-                    "generation": 1,
-                    "reverse_sig": null,
-                    "signing_kid": ptk_sig.kid().to_hex(),
-                },
-            },
-            "type": "team.root",
-            "version": 2,
+    let section = json!({
+        "box_summary_hash": boxes.summary_hash,
+        "id": team_id,
+        "invites": {},
+        "is_implicit": true,
+        "members": {
+            "admin": [],
+            "bot": [],
+            "owner": owners,
+            "reader": [],
+            "restricted_bot": [],
+            "writer": [],
         },
-        "client": {"name": crate::CLIENT_NAME, "version": crate::version()},
-        "ctime": ctime,
-        "expire_in": SIG_EXPIRE_IN,
-        "prev": null,
-        "seq_type": SEQTYPE_SEMIPRIVATE,
-        "seqno": 1,
-        "tag": "signature",
+        "name": name,
+        "per_team_key": key.section(),
     });
-    // Reverse sig: the per-team signing key signs the link with `reverse_sig: null`.
-    let before = serde_json::to_string(&link)?;
-    let reverse = ptk_sig.sign_info_v0(before.as_bytes()).to_armored();
-    link["body"]["team"]["per_team_key"]["reverse_sig"] = Json::from(reverse);
-    let inner = serde_json::to_string(&link)?;
-
-    // Outer: [version, seqno, prev, curr, type, seqtype, ignore_if_unsupported].
-    let outer = msgpack::encode(&Value::Array(vec![
-        2.into(),
-        1.into(),
-        Value::Nil,
-        msgpack::bin(sha256(inner.as_bytes()).to_vec()),
-        LINK_TYPE_TEAM_ROOT.into(),
-        SEQTYPE_SEMIPRIVATE.into(),
-        false.into(),
-    ]));
-    let sig = s.sig.sign_info_v0(&outer).to_armored();
+    let link = teamops::link_json(s, root, ctime, "team.root", 1, None, section)?;
+    let signed = teamops::sign_link(s, link, Some(&key.sig), teamops::LINK_TYPE_TEAM_ROOT)?;
     let payload = json!({
         "sigs": [{
-            "sig": sig,
+            "sig": signed.sig,
             "signing_kid": s.sig.kid().to_hex(),
             "type": "team.root",
             "seq_type": SEQTYPE_SEMIPRIVATE,
-            "sig_inner": inner,
+            "sig_inner": signed.inner,
             "team_id": team_id,
             "public_keys": {
-                "encryption": ptk_enc.kid().to_hex(),
-                "signing": ptk_sig.kid().to_hex(),
+                "encryption": key.enc.kid().to_hex(),
+                "signing": key.sig.kid().to_hex(),
             },
             "version": 2,
         }],
-        "per_team_key": {
-            "generation": 1,
-            "encrypting_kid": s.dh.kid().to_hex(),
-            "nonce": b64_encode(&prefix),
-            "prev": null,
-            "boxes": boxes,
-            "public_summary": b64_encode(&summary),
-        },
+        "per_team_key": boxes.json,
     });
     Ok(RootLink {
         team_id,
@@ -496,7 +397,8 @@ async fn load_created(s: &Session<'_>, dir: &impl Directory, display: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{Kid, PukKeys, b64_decode};
+    use crate::crypto::{Kid, PukKeys, b64_decode, b64_encode, sha256};
+    use crate::msgpack;
     use crate::puk::PukRing;
     use crate::team::verify_team;
     use crate::user::{KeyInfo, KeyStatus};

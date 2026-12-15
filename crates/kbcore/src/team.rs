@@ -28,7 +28,7 @@ pub const APP_CHAT: u64 = 2;
 pub(crate) const IMPLICIT_PREFIX: &str = "__keybase_implicit_team__";
 const SEQTYPE_PUBLIC: i64 = 1;
 pub(crate) const SEQTYPE_SEMIPRIVATE: i64 = 3;
-const SEQTYPE_TEAM_HIDDEN: i64 = 17;
+pub(crate) const SEQTYPE_TEAM_HIDDEN: i64 = 17;
 const SIG3_PREFIX: &[u8] = b"Keybase-Sigchain-3\0";
 const LINK_TYPE_ROTATE_KEY: i64 = 81;
 pub(crate) const CTX_EDDSA: &[u8] = b"Keybase-Derived-Team-NaCl-EdDSA-1";
@@ -153,6 +153,14 @@ impl Team {
     }
     pub fn has_keys(&self) -> bool {
         !self.seeds.is_empty()
+    }
+    /// The verified per-team-key seed of a generation (only after [`Team::open_keys`]).
+    pub(crate) fn seed(&self, generation: u32) -> Option<&Zeroizing<[u8; 32]>> {
+        self.seeds.get(&generation)
+    }
+    /// The last role change of a UV: (visible seqno, role) (`GetUserLogPoint`).
+    pub fn last_role_change(&self, uv: &str) -> Option<(u64, Role)> {
+        self.log.get(uv).and_then(|l| l.last()).copied()
     }
     pub fn genesis(&self) -> Option<&LinkId> {
         self.links.first()
@@ -1104,7 +1112,7 @@ fn parse_blinding_keys(v: &Json) -> Result<HashMap<[u8; 32], (u64, LinkId)>> {
 }
 
 /// `HMAC-SHA512(key, msgpack({h, s, t}))[..32]` (`RatchetBlind.compute`).
-fn ratchet_of(key: &[u8; 32], (h, s, t): ([u8; 32], u64, i64)) -> [u8; 32] {
+pub(crate) fn ratchet_of(key: &[u8; 32], (h, s, t): ([u8; 32], u64, i64)) -> [u8; 32] {
     let tail = msgpack::map([
         ("h", msgpack::bin(h.to_vec())),
         ("s", Value::from(s)),

@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod attachments;
+pub mod channels;
 pub mod chat;
 pub mod client;
 pub mod conn;
@@ -14,6 +15,7 @@ pub mod provision;
 pub mod puk;
 pub mod rpc;
 pub mod team;
+pub mod teamops;
 pub mod user;
 pub mod vault;
 

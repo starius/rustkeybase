@@ -158,7 +158,7 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    fn from_value(c: &Value) -> Result<Conversation> {
+    pub(crate) fn from_value(c: &Value) -> Result<Conversation> {
         let md = field(c, "metadata").ok_or_else(|| chat_err("conversation without metadata"))?;
         let triple =
             field(md, "idTriple").ok_or_else(|| chat_err("conversation without idTriple"))?;

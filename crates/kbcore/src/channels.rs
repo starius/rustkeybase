@@ -1,0 +1,411 @@
+//! Team channels and conversation settings (docs/protocol/chat.md §3.8): listing a team's
+//! channels (`getTLFConversations`), creating one (`newConversationRemote2` with a METADATA
+//! first message and the topic name state, Go `newConversationHelper.create`), joining and
+//! leaving (`joinConversation` / a LEAVE message / `leaveConversation`), and the conversation
+//! status (mute, hide; `SetConversationStatus`).
+
+use crate::chat::{
+    self, Conversation, MEMBERS_TEAM, MT_HEADLINE, MT_JOIN, MT_LEAVE, MT_METADATA, MT_SYSTEM,
+    Outgoing, SC_CHAT_COLLISION, SC_CHAT_CONV_EXISTS, SC_CHAT_STALE_PREVIOUS_STATE, Sender,
+    TOPIC_CHAT, VISIBILITY_PRIVATE,
+};
+use crate::crypto::sha256;
+use crate::error::{Error, Result};
+use crate::msgpack::{self, Value};
+use crate::rpc::{CALL_TIMEOUT, Rpc};
+use crate::team::Team;
+use zeroize::Zeroizing;
+
+/// `globals.DefaultTeamTopic`.
+pub const DEFAULT_TOPIC: &str = "general";
+/// `msgchecker.TopicMaxLength`.
+const TOPIC_MAX: usize = 20;
+/// `msgchecker.HeadlineMaxLength`.
+pub const HEADLINE_MAX: usize = 280;
+/// `ChatTopicIDSuffix`.
+const TOPIC_ID_SUFFIX: u8 = 0x20;
+const NEW_CONV_ATTEMPTS: usize = 5;
+
+/// `ConversationStatus`.
+pub const STATUS_UNFILED: i64 = 0;
+pub const STATUS_IGNORED: i64 = 2;
+pub const STATUS_MUTED: i64 = 4;
+/// `ConversationMemberStatus`.
+pub const MEMBER_ACTIVE: i64 = 0;
+pub const MEMBER_LEFT: i64 = 2;
+pub const MEMBER_PREVIEW: i64 = 3;
+
+/// `MessageSystemType`.
+const SYSTEM_CREATETEAM: i64 = 3;
+const SYSTEM_NEWCHANNEL: i64 = 9;
+
+fn chat_err(m: impl std::fmt::Display) -> Error {
+    Error::Team(m.to_string())
+}
+
+/// Check a channel name (`SanitizeTopicName` + `validateTopicName`): a leading `#` is dropped;
+/// 1-20 letters, digits, `_` or `-`.
+pub fn check_topic_name(name: &str) -> Result<String> {
+    let n = name.trim().trim_start_matches('#');
+    if n.is_empty() || n.len() > TOPIC_MAX {
+        return Err(chat_err(
+            "invalid channel name length. Must be greater than 0 and less than or equal to 20",
+        ));
+    }
+    if !n
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(chat_err(
+            "invalid characters in channel name, please use alphanumeric, underscores, or dashes",
+        ));
+    }
+    Ok(n.to_string())
+}
+
+/// A conversation of a team's TLF and whether the server lists us as a reader of it.
+#[derive(Clone, Debug)]
+pub struct TlfConv {
+    pub conv: Conversation,
+    /// `readerInfo` is present: we are (or were) in it; see `conv.member_status`.
+    pub reader: bool,
+}
+
+impl TlfConv {
+    /// We are an active member.
+    pub fn joined(&self) -> bool {
+        self.reader && self.conv.member_status == MEMBER_ACTIVE
+    }
+}
+
+/// All chat channels of team `tlfid` (`getTLFConversations`, with message summaries), whether
+/// we are in them or not.
+pub async fn tlf_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<TlfConv>> {
+    let arg = msgpack::map([
+        ("tlfID", msgpack::bin(tlfid.to_vec())),
+        ("topicType", Value::from(TOPIC_CHAT)),
+        ("summarizeMaxMsgs", Value::from(true)),
+    ]);
+    let res = rpc
+        .call("chat.1.remote.getTLFConversations", arg, CALL_TIMEOUT)
+        .await?;
+    let mut out = Vec::new();
+    for c in msgpack::get(&res, "conversations")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let reader = msgpack::get(c, "readerInfo").is_some_and(|r| !r.is_nil());
+        let conv = Conversation::from_value(c)?;
+        if conv.tlfid != tlfid || conv.members_type != MEMBERS_TEAM || conv.topic_type != TOPIC_CHAT
+        {
+            return Err(chat_err(
+                "getTLFConversations returned another team's conversation",
+            ));
+        }
+        out.push(TlfConv { conv, reader });
+    }
+    Ok(out)
+}
+
+/// The newest METADATA message of each conversation, sorted by conversation id, hashed as Go's
+/// `GetTopicNameState` (`sha256(msgpack({pairs: [{convID, msgID}]}))`). The server refuses a
+/// new channel whose state is stale (someone else created or renamed one meanwhile).
+pub fn topic_name_state(convs: &[Conversation]) -> [u8; 32] {
+    let mut convs: Vec<&Conversation> = convs.iter().collect();
+    convs.sort_by(|a, b| a.id.cmp(&b.id));
+    let pairs: Vec<Value> = convs
+        .iter()
+        .filter_map(|c| {
+            let id = c
+                .summaries
+                .iter()
+                .filter(|s| s.typ == MT_METADATA)
+                .map(|s| s.msg_id)
+                .max()?;
+            Some(msgpack::map([
+                ("convID", msgpack::bin(c.id.clone())),
+                ("msgID", Value::from(id)),
+            ]))
+        })
+        .collect();
+    let pairs = if pairs.is_empty() {
+        Value::Nil
+    } else {
+        Value::Array(pairs)
+    };
+    sha256(&msgpack::encode(&msgpack::map([("pairs", pairs)])))
+}
+
+pub fn metadata_body(topic: &str) -> Value {
+    msgpack::map([
+        ("messageType", Value::from(MT_METADATA)),
+        (
+            "metadata",
+            msgpack::map([("conversationTitle", Value::from(topic))]),
+        ),
+    ])
+}
+
+pub fn headline_body(text: &str) -> Value {
+    msgpack::map([
+        ("messageType", Value::from(MT_HEADLINE)),
+        (
+            "headline",
+            msgpack::map([("headline", Value::from(text)), ("emojis", Value::Nil)]),
+        ),
+    ])
+}
+
+pub fn join_body() -> Value {
+    msgpack::map([
+        ("messageType", Value::from(MT_JOIN)),
+        (
+            "join",
+            msgpack::map([("joiners", Value::Nil), ("leavers", Value::Nil)]),
+        ),
+    ])
+}
+
+pub fn leave_body() -> Value {
+    msgpack::map([
+        ("messageType", Value::from(MT_LEAVE)),
+        ("leave", msgpack::map::<&str>([])),
+    ])
+}
+
+/// The `createteam` system message the creator posts into #general.
+pub fn system_create_team(team: &str, creator: &str) -> Value {
+    system_body(
+        SYSTEM_CREATETEAM,
+        "createteam",
+        msgpack::map([
+            ("team", Value::from(team)),
+            ("creator", Value::from(creator)),
+        ]),
+    )
+}
+
+/// The `newchannel` system message posted into #general for a new channel.
+pub fn system_new_channel(creator: &str, name: &str, conv_id: &[u8]) -> Value {
+    system_body(
+        SYSTEM_NEWCHANNEL,
+        "newchannel",
+        msgpack::map([
+            ("creator", Value::from(creator)),
+            ("nameAtCreation", Value::from(name)),
+            ("convID", msgpack::bin(conv_id.to_vec())),
+            ("convIDs", Value::Nil),
+        ]),
+    )
+}
+
+fn system_body(typ: i64, key: &str, v: Value) -> Value {
+    msgpack::map([
+        ("messageType", Value::from(MT_SYSTEM)),
+        (
+            "system",
+            msgpack::map([("systemType", Value::from(typ)), (key, v)]),
+        ),
+    ])
+}
+
+/// Create channel `topic` of named team `team` (Go `newConversationHelper.create` for a TEAM
+/// conversation): a random topic id, a METADATA first message with the channel name boxed with
+/// the team's CHAT key, and the current topic name state of the team's channels. `existing`
+/// are the team's channels as just listed. Returns the new conversation id; a name already in
+/// use is an error.
+pub async fn new_team_conversation(
+    rpc: &Rpc,
+    api: &crate::api::Api,
+    team: &Team,
+    me: &Sender<'_>,
+    topic: &str,
+    existing_names: &[String],
+) -> Result<Vec<u8>> {
+    if team.implicit || team.public {
+        return Err(chat_err("channels need a private named team"));
+    }
+    let topic = check_topic_name(topic)?;
+    if existing_names.contains(&topic) {
+        return Err(chat_err(format!("#{topic} already exists")));
+    }
+    let tlfid = hex::decode(&team.id).map_err(chat_err)?;
+    let generation = team.latest_generation();
+    let key = Zeroizing::new(*team.chat_key(generation)?);
+    let mut last = None;
+    for _ in 0..NEW_CONV_ATTEMPTS {
+        // The state must cover every channel the server knows of right now.
+        let convs: Vec<Conversation> = tlf_conversations(rpc, &tlfid)
+            .await?
+            .into_iter()
+            .map(|c| c.conv)
+            .collect();
+        let state = topic_name_state(&convs);
+        let mut topic_id = crate::crypto::random_bytes::<16>().to_vec();
+        topic_id[15] = TOPIC_ID_SUFFIX;
+        let conv = Conversation {
+            id: Vec::new(),
+            tlfid: tlfid.clone(),
+            topic_type: TOPIC_CHAT,
+            topic_id: topic_id.clone(),
+            members_type: MEMBERS_TEAM,
+            visibility: VISIBILITY_PRIVATE,
+            status: 0,
+            member_status: 0,
+            read_msgid: 0,
+            max_msgid: 0,
+            mtime: 0,
+            summaries: Vec::new(),
+        };
+        let root = chat::merkle_root(api, me.merkle).await?;
+        let outbox_id = crate::crypto::random_bytes::<8>();
+        let o = Outgoing {
+            conv: &conv,
+            tlf_name: &team.name,
+            sender_uid: &me.user.uid,
+            sender_device: me.device_id,
+            signer: me.signer,
+            key: &key,
+            generation,
+            prev: &[],
+            merkle_root: &root,
+            outbox_id: &outbox_id,
+            max_msgid: 0,
+            supersedes: 0,
+            deletes: &[],
+        };
+        let boxed = chat::box_message(&o, MT_METADATA, metadata_body(&topic))?;
+        let arg = msgpack::map([
+            (
+                "idTriple",
+                msgpack::map([
+                    ("tlfid", msgpack::bin(tlfid.clone())),
+                    ("topicType", Value::from(TOPIC_CHAT)),
+                    ("topicID", msgpack::bin(topic_id)),
+                ]),
+            ),
+            ("TLFMessage", boxed),
+            ("membersType", Value::from(MEMBERS_TEAM)),
+            ("topicNameState", msgpack::bin(state.to_vec())),
+            ("memberSourceConv", Value::Nil),
+            ("retentionPolicy", Value::Nil),
+        ]);
+        match rpc
+            .call("chat.1.remote.newConversationRemote2", arg, CALL_TIMEOUT)
+            .await
+        {
+            Ok(res) => {
+                let id = msgpack::get(&res, "convID")
+                    .and_then(|v| msgpack::as_bytes(v).ok())
+                    .unwrap_or_default();
+                if id.len() != 32 {
+                    return Err(chat_err("newConversationRemote2 without a conversation id"));
+                }
+                return Ok(id);
+            }
+            // Team conversations: any of these means "try again with a new topic id/state".
+            Err(Error::Api { status, endpoint })
+                if matches!(
+                    status.code,
+                    SC_CHAT_COLLISION | SC_CHAT_STALE_PREVIOUS_STATE | SC_CHAT_CONV_EXISTS
+                ) =>
+            {
+                last = Some(Error::Api { status, endpoint });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| chat_err("could not create the channel")))
+}
+
+/// `joinConversation` (we then post a JOIN message, as Go's `JoinConversation`).
+pub async fn join(rpc: &Rpc, conv_id: &[u8]) -> Result<()> {
+    let arg = msgpack::map([("convID", msgpack::bin(conv_id.to_vec()))]);
+    rpc.call("chat.1.remote.joinConversation", arg, CALL_TIMEOUT)
+        .await
+        .map(drop)
+}
+
+/// `leaveConversation`: leaving a channel we are not an active member of (Go leaves active
+/// memberships by posting a LEAVE message instead).
+pub async fn leave_remote(rpc: &Rpc, conv_id: &[u8]) -> Result<()> {
+    let arg = msgpack::map([("convID", msgpack::bin(conv_id.to_vec()))]);
+    rpc.call("chat.1.remote.leaveConversation", arg, CALL_TIMEOUT)
+        .await
+        .map(drop)
+}
+
+/// `SetConversationStatus` (mute: [`STATUS_MUTED`], hide: [`STATUS_IGNORED`], back to normal:
+/// [`STATUS_UNFILED`]).
+pub async fn set_status(rpc: &Rpc, conv_id: &[u8], status: i64) -> Result<()> {
+    let arg = msgpack::map([
+        ("conversationID", msgpack::bin(conv_id.to_vec())),
+        ("status", Value::from(status)),
+    ]);
+    rpc.call("chat.1.remote.SetConversationStatus", arg, CALL_TIMEOUT)
+        .await
+        .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topic_names() {
+        assert_eq!(check_topic_name("#Random-1_x").unwrap(), "Random-1_x");
+        for bad in ["", "#", "has space", "a.b", "abcdefghijklmnopqrstu"] {
+            assert!(check_topic_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn conv(id: u8, meta: Option<u64>) -> Conversation {
+        Conversation {
+            id: vec![id; 32],
+            tlfid: vec![],
+            topic_type: TOPIC_CHAT,
+            topic_id: vec![],
+            members_type: MEMBERS_TEAM,
+            visibility: VISIBILITY_PRIVATE,
+            status: 0,
+            member_status: 0,
+            read_msgid: 0,
+            max_msgid: 0,
+            mtime: 0,
+            summaries: meta
+                .into_iter()
+                .map(|m| chat::Summary {
+                    msg_id: m,
+                    typ: MT_METADATA,
+                    tlf_name: String::new(),
+                    ctime: 0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn topic_name_state_is_go_encoding() {
+        // go-codec: {"pairs": [{"convID": bin32, "msgID": uint}]} sorted by conv id.
+        let a = topic_name_state(&[conv(2, Some(1)), conv(1, Some(7)), conv(3, None)]);
+        let mut want = vec![0x81, 0xa5];
+        want.extend(b"pairs");
+        want.push(0x92);
+        for (id, m) in [(1u8, 7u8), (2, 1)] {
+            want.extend([0x82, 0xa6]);
+            want.extend(b"convID");
+            want.extend([0xc4, 32]);
+            want.extend([id; 32]);
+            want.extend([0xa5]);
+            want.extend(b"msgID");
+            want.push(m);
+        }
+        assert_eq!(a, sha256(&want));
+        // No named channels yet: a nil list (go-codec encodes a nil slice as nil).
+        let mut nil = vec![0x81, 0xa5];
+        nil.extend(b"pairs");
+        nil.push(0xc0);
+        assert_eq!(topic_name_state(&[]), sha256(&nil));
+    }
+}
