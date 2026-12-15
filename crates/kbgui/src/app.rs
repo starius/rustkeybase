@@ -154,7 +154,17 @@ pub struct Thread {
     pub msgs: Loadable<ChatMessage>,
     /// Messages after this id get the orange "new" line.
     pub new_after: Option<MsgId>,
+    /// Scroll position from the last viewport notification: distance from
+    /// the bottom (the scrollable is bottom-anchored) and content height.
+    pub from_bottom: f32,
+    content_h: f32,
+    /// Messages were appended while scrolled up: on the next layout, move the
+    /// offset by the growth so the visible messages stay put.
+    hold: bool,
 }
+
+/// Within this distance of the bottom, the thread follows new messages.
+const STICK_PX: f32 = 4.0;
 
 /// One unlocked session. Dropping it cancels all of its in-flight requests,
 /// and results tagged with an older generation are ignored.
@@ -214,6 +224,8 @@ pub enum Msg {
     Filter(String),
     Select(ConvId),
     RetryThread(ConvId),
+    /// The thread scrollable moved or its content changed size.
+    Scrolled(ConvId, scrollable::Viewport),
     Edit(text_editor::Action),
     Send,
     Resend(ConvId, OutboxId),
@@ -443,6 +455,9 @@ impl App {
                 if self.conv(&id).is_some_and(|c| c.error.is_some()) {
                     return Task::none(); // shown as an error; Retry resyncs
                 }
+                if let Some(t) = self.threads.get_mut(&id) {
+                    (t.from_bottom, t.content_h, t.hold) = (0.0, 0.0, false);
+                }
                 let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom()]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
@@ -451,6 +466,7 @@ impl App {
                 };
             }
             Msg::RetryThread(id) => return self.load_thread(id),
+            Msg::Scrolled(id, vp) => return self.scrolled(id, vp),
             Msg::Edit(action) => {
                 if let Some(c) = self.selected.as_ref().and_then(|id| self.drafts.get_mut(id)) {
                     c.perform(action);
@@ -559,6 +575,21 @@ impl App {
         Task::none()
     }
 
+    fn scrolled(&mut self, id: ConvId, vp: scrollable::Viewport) -> Task<Msg> {
+        let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+        let (h, from_bottom) = (vp.content_bounds().height, vp.absolute_offset().y);
+        let grown = h - t.content_h;
+        t.content_h = h;
+        let hold = std::mem::take(&mut t.hold);
+        if hold && grown > 0.0 && from_bottom > STICK_PX {
+            t.from_bottom = from_bottom + grown;
+            let to = scrollable::AbsoluteOffset { x: None, y: Some(t.from_bottom) };
+            return operation::scroll_to(THREAD_ID, to);
+        }
+        t.from_bottom = from_bottom;
+        Task::none()
+    }
+
     fn set_connection(&mut self, c: Connection) -> Task<Msg> {
         let reconnected = c == Connection::Connected && self.connection != c && self.was_connected;
         self.was_connected |= c == Connection::Connected;
@@ -606,7 +637,14 @@ impl App {
         match ev {
             Event::Connection(c) => return Task::batch([self.set_connection(c), self.mark_read()]),
             Event::NewMessage(id, m) => {
+                let open = self.selected.as_ref() == Some(&id);
                 if let Some(t) = self.threads.get_mut(&id) {
+                    let appended = t.msgs.data.as_ref().is_some_and(|d| d.last().is_none_or(|l| l.id < m.id));
+                    // Reading history: don't move the view (at the bottom,
+                    // the anchor follows the new message by itself).
+                    if open && appended && t.from_bottom > STICK_PX {
+                        t.hold = true;
+                    }
                     t.msgs.push(m);
                 }
             }

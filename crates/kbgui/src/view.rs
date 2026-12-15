@@ -129,8 +129,9 @@ fn error_panel<'a>(p: Pal, title: &'a str, detail: &'a str, retry: Msg) -> El<'a
     .into()
 }
 
-/// Thin, unobtrusive scrollbar like the Electron app's.
-fn thin_scroll<'a>(s: scrollable::Scrollable<'a, Msg>, p: Pal) -> El<'a> {
+/// Thin, unobtrusive scrollbar like the Electron app's. Note: `direction`
+/// replaces the scrollbar and with it the anchor, so anchor afterwards.
+fn thin_scroll<'a>(s: scrollable::Scrollable<'a, Msg>, p: Pal) -> scrollable::Scrollable<'a, Msg> {
     let bar = scrollable::Scrollbar::new().width(6).scroller_width(6).margin(2);
     s.direction(scrollable::Direction::Vertical(bar))
         .style(move |th, st| {
@@ -141,7 +142,6 @@ fn thin_scroll<'a>(s: scrollable::Scrollable<'a, Msg>, p: Pal) -> El<'a> {
             s.vertical_rail.scroller.border = iced::Border { radius: 3.0.into(), ..Default::default() };
             s
         })
-        .into()
 }
 
 fn display_name(c: &ConvSummary) -> String {
@@ -444,7 +444,7 @@ impl App {
         if small.is_empty() && big.is_empty() {
             col = col.push(container(t("No conversations.", 13.0, style::REGULAR, p.black_50)).padding(16));
         }
-        thin_scroll(scrollable(col).height(Fill), p)
+        thin_scroll(scrollable(col).height(Fill), p).into()
     }
 
     fn small_row<'a>(&'a self, c: &'a ConvSummary) -> El<'a> {
@@ -588,7 +588,7 @@ impl App {
         let outbox = self.outboxes.get(id).map_or(&[][..], |v| v.as_slice());
         let body: El<'_> = match (conv.and_then(|c| c.error.as_ref()), thread) {
             (Some(e), _) => error_panel(p, "This conversation couldn't be verified.", e, Msg::Resync),
-            (None, Some(Thread { msgs: Loadable { data: Some(msgs), error, .. }, new_after })) => {
+            (None, Some(Thread { msgs: Loadable { data: Some(msgs), error, .. }, new_after, .. })) => {
                 let mut col = Column::new();
                 if let Some(e) = error {
                     col = col.push(
@@ -669,7 +669,13 @@ impl App {
                 container(c).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).into()
             });
         }
-        thin_scroll(scrollable(col).id(THREAD_ID).anchor_bottom().height(Fill).width(Fill), p)
+        // Bottom-anchored: offset 0 is the newest message, and older pages
+        // prepended at the top do not move the view.
+        let conv = id.clone();
+        thin_scroll(scrollable(col).id(THREAD_ID).height(Fill).width(Fill), p)
+            .anchor_bottom()
+            .on_scroll(move |vp| Msg::Scrolled(conv.clone(), vp))
+            .into()
     }
 
     /// Avatar on the left; username + time on top of the first message body.
