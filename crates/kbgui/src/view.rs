@@ -1,7 +1,7 @@
 //! Views, laid out after the official desktop client (shared/chat/*,
 //! shared/router-v2/tab-bar.*).
 
-use chrono::{DateTime, Datelike, Local, TimeZone};
+use jiff::ZonedDateTime;
 use iced::widget::text::Wrapping;
 use iced::widget::text::Span;
 use iced::widget::{
@@ -49,34 +49,46 @@ fn avatar<'a>(p: Pal, name: &str, size: f32, square: bool) -> El<'a> {
         .into()
 }
 
-fn local(ts: Timestamp) -> DateTime<Local> {
-    Local.timestamp_millis_opt(ts).single().unwrap_or_default()
+/// `ts` in the system's local time zone.
+fn local(ts: Timestamp) -> ZonedDateTime {
+    jiff::Timestamp::from_millisecond(ts)
+        .unwrap_or_default()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+}
+
+/// Whole calendar days from `d` to `now` (local dates).
+fn days_ago(d: &ZonedDateTime, now: &ZonedDateTime) -> i32 {
+    d.date().until(now.date()).map_or(0, |s| s.get_days())
+}
+
+/// Milliseconds since the Unix epoch, now.
+pub(crate) fn now_ms() -> Timestamp {
+    jiff::Timestamp::now().as_millisecond()
 }
 
 fn clock(ts: Timestamp) -> String {
-    local(ts).format("%-I:%M %p").to_string()
+    local(ts).strftime("%-I:%M %p").to_string()
 }
 
 /// Inbox timestamp, like formatTimeForConversationList.
 fn inbox_time(ts: Timestamp) -> String {
-    let (d, now) = (local(ts), Local::now());
-    let days = (now.date_naive() - d.date_naive()).num_days();
-    match days {
+    let (d, now) = (local(ts), ZonedDateTime::now());
+    match days_ago(&d, &now) {
         0 => clock(ts),
-        1..=6 => d.format("%a").to_string(),
-        _ if d.year() == now.year() => d.format("%b %-d").to_string(),
-        _ => d.format("%b %-d, %Y").to_string(),
+        1..=6 => d.strftime("%a").to_string(),
+        _ if d.year() == now.year() => d.strftime("%b %-d").to_string(),
+        _ => d.strftime("%b %-d, %Y").to_string(),
     }
 }
 
 fn day_label(ts: Timestamp) -> String {
-    let (d, now) = (local(ts), Local::now());
-    match (now.date_naive() - d.date_naive()).num_days() {
+    let (d, now) = (local(ts), ZonedDateTime::now());
+    match days_ago(&d, &now) {
         0 => "Today".into(),
         1 => "Yesterday".into(),
-        2..=6 => d.format("%A").to_string(),
-        _ if d.year() == now.year() => d.format("%A, %B %-d").to_string(),
-        _ => d.format("%B %-d, %Y").to_string(),
+        2..=6 => d.strftime("%A").to_string(),
+        _ if d.year() == now.year() => d.strftime("%A, %B %-d").to_string(),
+        _ => d.strftime("%B %-d, %Y").to_string(),
     }
 }
 
@@ -1019,7 +1031,7 @@ impl App {
         let mut orange_done = false;
         // Deleted messages disappear, as in the official client.
         for m in msgs.iter().filter(|m| m.body != Body::Deleted) {
-            let new_day = prev.is_none_or(|q| local(q.ts).date_naive() != local(m.ts).date_naive());
+            let new_day = prev.is_none_or(|q| local(q.ts).date() != local(m.ts).date());
             if new_day {
                 col = col.push(
                     container(t(day_label(m.ts), 12.0, style::SEMIBOLD, p.black_50)).center_x(Fill).padding([8, 0]),
@@ -1067,7 +1079,7 @@ impl App {
                 );
             }
             col = col.push(if std::mem::take(&mut first) {
-                self.with_author(&self.me, false, Local::now().timestamp_millis(), c.into())
+                self.with_author(&self.me, false, now_ms(), c.into())
             } else {
                 container(c).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).into()
             });
@@ -1300,7 +1312,7 @@ impl App {
     fn explode_badge<'a>(&self, m: &ChatMessage) -> El<'a> {
         let p = self.pal();
         let Some(at) = m.explode.filter(|_| m.live_exploding()) else { return space().width(0).into() };
-        let left = at - Local::now().timestamp_millis();
+        let left = at - now_ms();
         let bgc = if left < 60_000 { p.red } else { p.black };
         container(
             container(t(kbcore::ephemeral::format_short(left), 9.0, style::BOLD, p.white))
@@ -2029,4 +2041,27 @@ fn finalized_notice<'a>(p: Pal, who: &'a str, newer: Option<ConvId>) -> El<'a> {
         col = col.push(button(t("Jump to new conversation", 12.0, style::BOLD, Color::WHITE)).padding(0).on_press(Msg::Select(n)).style(style::plain(None)));
     }
     container(col).padding(12).width(Fill).center_x(Fill).style(style::rounded(p.blue, 0.0, None)).into()
+}
+
+#[cfg(test)]
+mod time_tests {
+    /// The strftime patterns render like chrono's did.
+    #[test]
+    fn date_patterns() {
+        let d = jiff::Timestamp::from_millisecond(1_700_000_000_000)
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+        let f = |p: &str| d.strftime(p).to_string();
+        assert_eq!(f("%-I:%M %p"), "10:13 PM");
+        assert_eq!(f("%a"), "Tue");
+        assert_eq!(f("%A"), "Tuesday");
+        assert_eq!(f("%b %-d"), "Nov 14");
+        assert_eq!(f("%A, %B %-d"), "Tuesday, November 14");
+        assert_eq!(f("%B %-d, %Y"), "November 14, 2023");
+        let earlier = jiff::Timestamp::from_millisecond(1_699_000_000_000)
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+        assert_eq!(super::days_ago(&earlier, &d), 11);
+        assert!(super::now_ms() > 1_700_000_000_000);
+    }
 }

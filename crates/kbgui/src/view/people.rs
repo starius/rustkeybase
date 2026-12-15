@@ -34,7 +34,7 @@ fn crypto_icon(kind: &str) -> Icon {
 }
 
 fn date(ts: Timestamp) -> String {
-    local(ts).format("%b %-d, %Y").to_string()
+    local(ts).strftime("%b %-d, %Y").to_string()
 }
 
 /// A clickable username/avatar (opens the profile).

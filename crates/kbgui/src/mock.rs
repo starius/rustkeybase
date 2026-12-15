@@ -118,7 +118,7 @@ pub struct MockBackend {
 }
 
 fn now() -> Timestamp {
-    chrono::Utc::now().timestamp_millis()
+    crate::view::now_ms()
 }
 
 fn fail<T>(msg: &str) -> Result<T, BackendError> {

@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 
-use chrono::Local;
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, button, column, container, row, scrollable, text_input};
 use iced::{Alignment, Fill, Padding};
@@ -144,7 +143,7 @@ impl App {
             .iter()
             .map(|m| (m.id, m))
             .collect();
-        let today = Local::now().date_naive();
+        let today = jiff::ZonedDateTime::now().date();
         let rows = s.hits.iter().enumerate().filter_map(|(i, id)| {
             let m = msgs.get(id)?;
             let summary = match &m.body {
@@ -153,7 +152,7 @@ impl App {
                 Body::Attachment(a) => a.title.clone(),
                 _ => String::new(),
             };
-            let when = if super::local(m.ts).date_naive() == today {
+            let when = if super::local(m.ts).date() == today {
                 clock(m.ts)
             } else {
                 day_label(m.ts)

@@ -584,7 +584,7 @@ impl App {
 
     /// Explode loaded messages whose time has come: their text is wiped.
     fn explode_due(&mut self) {
-        let now = chrono::Local::now().timestamp_millis();
+        let now = crate::view::now_ms();
         let mut gone = Vec::new();
         for (conv, t) in self.threads.iter_mut() {
             for list in [t.msgs.data.as_mut(), Some(&mut t.msgs.pending)].into_iter().flatten() {
@@ -1506,7 +1506,7 @@ impl App {
                 // kept.
                 Err(_)
                     if self.is_exploded(&id, target)
-                        || deadline.is_some_and(|d| d <= chrono::Local::now().timestamp_millis()) =>
+                        || deadline.is_some_and(|d| d <= crate::view::now_ms()) =>
                 {
                     text.zeroize();
                     self.edit_deadlines.remove(&(id, target));
