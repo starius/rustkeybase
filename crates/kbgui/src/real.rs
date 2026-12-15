@@ -15,10 +15,15 @@ pub struct RealBackend {
 
 impl RealBackend {
     pub fn new() -> Self {
-        Self { client: kc::Client::with_default_vault().map_err(|e| e.to_string()) }
+        let client = kc::Client::with_default_vault().map_err(|e| {
+            kbcore::log::failed(module_path!(), "opening the data directory", &e);
+            e.to_string()
+        });
+        Self { client }
     }
 
-    /// Run `f` with a clone of the client, converting errors.
+    /// Run `f` with a clone of the client, converting (and logging) errors.
+    #[track_caller]
     fn with<T, F, Fut>(&self, f: F) -> BoxFuture<T>
     where
         T: Send + 'static,
@@ -26,11 +31,18 @@ impl RealBackend {
         Fut: Future<Output = kbcore::Result<T>> + Send + 'static,
     {
         let client = self.client.clone();
+        let at = std::panic::Location::caller();
         Box::pin(async move {
             let c = client.map_err(BackendError)?;
-            f(c).await.map_err(|e| BackendError(e.to_string()))
+            f(c).await.map_err(|e| backend_err(at, e))
         })
     }
+}
+
+/// Log a failed backend call (named by its line in this file) and convert the error.
+fn backend_err(at: &std::panic::Location, e: kbcore::Error) -> BackendError {
+    kbcore::log::failed(module_path!(), &format!("backend call at real.rs:{}", at.line()), &e);
+    BackendError(e.to_string())
 }
 
 fn conn(c: ConnState) -> Connection {
@@ -111,6 +123,7 @@ fn attachment(a: kbcore::attachments::AttachmentMeta) -> Attachment {
 
 /// Run a transfer: `f` gets a progress callback; its result ends the stream. Progress is
 /// reported per percent at most.
+#[track_caller]
 fn transfer<T, F, Fut>(client: Result<kc::Client, String>, f: F) -> TransferStream<T>
 where
     T: Send + 'static,
@@ -125,9 +138,10 @@ where
             let _ = tx.unbounded_send(Transfer::Progress(done, total));
         }
     });
+    let at = std::panic::Location::caller();
     let done = stream::once(async move {
         let r = match client {
-            Ok(c) => f(c, progress).await.map_err(|e| BackendError(e.to_string())),
+            Ok(c) => f(c, progress).await.map_err(|e| backend_err(at, e)),
             Err(e) => Err(BackendError(e)),
         };
         Transfer::Done(r)

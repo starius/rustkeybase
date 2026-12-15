@@ -22,6 +22,12 @@ Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|id|fo
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
+### Logging
+
+The app and `kbcli` log failures to stderr, one line each: `2026-12-15T10:11:12.345Z WARN kbcore::conn: chat server connection failed: http …: connect`. `RUSTKEYBASE_LOG` sets the level: `off`, `error`, `warn` (the default), `info` or `debug`. Logged are failed network operations and backend calls, background work (chat pushes, key generation and rotation, team audits), messages that fail verification, file dialog, file manager and link problems, downloads and uploads, provisioning and team changes.
+
+Logs never contain message text, attachment names or contents, file paths, passwords, paper keys, keys or tokens (no URLs either: signed attachment URLs carry credentials). At `warn` an error is logged by its kind only (`team`, `io: NotFound`, `api user/lookup: status 205 NOT_FOUND`). Only `debug` adds the error's text, which can name users, teams and conversation IDs.
+
 ## Logging in
 
 You log in with your **username + a paper key + a name for this computer**. The paper key signs in this computer as a new desktop device of your account, as the official client's paper-key provisioning does: a fresh signing key (sibkey, with its reverse signature) and encryption key (subkey) are added to your sigchain, and your current per-user key is boxed for the new device. The device keys live only in the vault; the paper phrase is not kept. You can create a paper key with `keybase paperkey` in the official client, or in Settings → Devices.

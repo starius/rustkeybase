@@ -726,7 +726,9 @@ impl Online {
             .await?;
         let body = channels::system_create_team(&t.name, &me.user.username);
         // Best effort, as Go's `SendTeamChatCreateMessage`.
-        let _ = self.post_body(&general, chat::MT_SYSTEM, body).await;
+        if let Err(e) = self.post_body(&general, chat::MT_SYSTEM, body).await {
+            crate::log::failed(module_path!(), "team creation system message", &e);
+        }
         let conv = self.refresh_conversation(&general).await?;
         let s = self.summary(&conv).await;
         self.emit(Event::ConvUpdated(s.clone()));
@@ -871,7 +873,9 @@ impl Online {
                 .map(|(c, _, _)| c.conv.id);
             if let Some(g) = general {
                 let body = channels::system_new_channel(&me.user.username, &topic, &id);
-                let _ = self.post_body(&g, chat::MT_SYSTEM, body).await;
+                if let Err(e) = self.post_body(&g, chat::MT_SYSTEM, body).await {
+                    crate::log::failed(module_path!(), "new channel system message", &e);
+                }
             }
         }
         Ok(id)

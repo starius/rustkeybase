@@ -225,7 +225,8 @@ pub(super) fn spawn_auditor(o: &Arc<Online>) {
             };
             let Some(o) = weak.upgrade() else { return };
             // Several minutes at most: an audit is many Merkle lookups.
-            let _ = tokio::time::timeout(4 * OP_TIMEOUT, o.guard(o.audit_one(&t, false))).await;
+            let r = tokio::time::timeout(4 * OP_TIMEOUT, o.guard(o.audit_one(&t, false))).await;
+            crate::log::outcome(module_path!(), "team audit", &r);
         }
     });
 }

@@ -118,6 +118,10 @@ impl Rpc {
         tokio::spawn(write_loop(wr, wrx, weak.clone()));
         tokio::spawn(async move {
             let err = read_loop(rd, &weak, &tx).await.err();
+            match &err {
+                Some(e) => crate::log::failed(module_path!(), "rpc connection read", e),
+                None => crate::log_info!("rpc connection closed by the server"),
+            }
             if let Some(inner) = weak.upgrade() {
                 inner.closed.store(true, Ordering::SeqCst);
                 let why = err.map_or("connection closed".to_string(), |e| e.to_string());
@@ -187,7 +191,8 @@ async fn write_loop(
     inner: std::sync::Weak<Inner>,
 ) {
     while let Some(buf) = frames.recv().await {
-        if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
+        if let Err(e) = async { w.write_all(&buf).await?; w.flush().await }.await {
+            crate::log_warn!("rpc connection write failed: io: {:?}", e.kind());
             if let Some(i) = inner.upgrade() {
                 i.closed.store(true, Ordering::SeqCst);
                 for (_, p) in i.pending.lock().unwrap().drain() {

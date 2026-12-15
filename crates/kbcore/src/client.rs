@@ -1274,8 +1274,14 @@ impl Online {
         };
         match tokio::time::timeout(CONV_TIMEOUT, self.fill_summary(conv, &mut s)).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => s.error = Some(e.to_string()),
-            Err(_) => s.error = Some("timed out".into()),
+            Ok(Err(e)) => {
+                crate::log::failed(module_path!(), "conversation summary", &e);
+                s.error = Some(e.to_string());
+            }
+            Err(_) => {
+                crate::log_warn!("conversation summary timed out");
+                s.error = Some("timed out".into());
+            }
         }
         s
     }
@@ -1950,9 +1956,10 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                 }) => {
                     let o = o.clone();
                     tasks.spawn(async move {
-                        let _ =
+                        let r =
                             tokio::time::timeout(CONV_TIMEOUT, o.on_typing(conv_id, uid, typing))
                                 .await;
+                        crate::log::outcome(module_path!(), "typing push", &r);
                     });
                     continue;
                 }
@@ -1968,11 +1975,12 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                     while let Some(boxed) = wrx.recv().await {
                         let Some(o) = weak.upgrade() else { return };
                         // A failure only loses this push; the GUI refetches on demand.
-                        let _ = tokio::time::timeout(
+                        let r = tokio::time::timeout(
                             CONV_TIMEOUT,
                             o.on_activity(conv_id.clone(), boxed),
                         )
                         .await;
+                        crate::log::outcome(module_path!(), "chat push", &r);
                     }
                 });
                 tx
@@ -2036,6 +2044,10 @@ fn to_chat_message(s: chat::Shown) -> ChatMessage {
             MsgBody::Placeholder("[unable to decrypt or verify this message]".into())
         }
     };
+    if !warnings.is_empty() {
+        crate::log_warn!("message {} did not verify ({} warnings)", s.id, warnings.len());
+        crate::log_debug!("message {} from {}: {}", s.id, s.sender, warnings.join("; "));
+    }
     ChatMessage {
         id: s.id,
         sender: s.sender,
@@ -2190,7 +2202,8 @@ async fn start_provision(
                     unstage(&store, one, &dev.id, before).await?;
                     return Err(e);
                 }
-                Err(_) => {
+                Err(e2) => {
+                    crate::log::failed(module_path!(), "provisioning reconciliation", &e2);
                     return Err(client_err(format!(
                         "provisioning may not have completed ({e}); the device keys are kept and it is finished on the next start"
                     )));
@@ -2812,8 +2825,9 @@ impl Client {
                 .session()
                 .ok_or_else(|| client_err("no session"))?
                 .clone();
-            if let Ok(counts) = chat::unread_counts(&o.rpc().await?, &session).await {
-                *o.unread.lock().unwrap() = counts;
+            match chat::unread_counts(&o.rpc().await?, &session).await {
+                Ok(counts) => *o.unread.lock().unwrap() = counts,
+                Err(e) => crate::log::failed(module_path!(), "badge counts", &e),
             }
             let mut tasks = tokio::task::JoinSet::new();
             for c in convs {

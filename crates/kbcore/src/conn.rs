@@ -86,8 +86,10 @@ async fn run(
     let mut backoff = BACKOFF_MIN;
     loop {
         let _ = ev.send(ConnEvent::State(ConnState::Connecting));
-        if let Ok((rpc, mut pushes)) = connect(&session).await {
-            {
+        match connect(&session).await {
+            Err(e) => crate::log::failed(module_path!(), "chat server connection", &e),
+            Ok((rpc, mut pushes)) => {
+                crate::log_info!("chat server connected");
                 backoff = BACKOFF_MIN;
                 rpc_tx.send_replace(Some(rpc.clone()));
                 let _ = ev.send(ConnEvent::State(ConnState::Connected));
@@ -99,9 +101,16 @@ async fn run(
                             Some(p) => for a in chat::parse_push_all(&p) {
                                 let _ = ev.send(ConnEvent::Activity(a));
                             },
-                            None => break, // reader ended: connection is gone
+                            None => {
+                            // reader ended: connection is gone
+                            crate::log_warn!("chat server connection closed");
+                            break;
+                        }
                         },
-                        _ = tick.tick() => if rpc.ping().await.is_err() { break },
+                        _ = tick.tick() => if let Err(e) = rpc.ping().await {
+                            crate::log::failed(module_path!(), "chat server ping", &e);
+                            break;
+                        },
                     }
                 }
                 rpc_tx.send_replace(None);
@@ -111,6 +120,7 @@ async fn run(
             return;
         }
         let _ = ev.send(ConnEvent::State(ConnState::Offline));
+        crate::log_info!("offline; reconnecting in {} s", backoff.as_secs());
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }

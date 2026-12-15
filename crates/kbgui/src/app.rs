@@ -1782,8 +1782,10 @@ impl Notifier {
                 for job in rx {
                     match job {
                         NotifyJob::Show { generation, summary, body } => {
-                            if generation == current.load(SeqCst) {
-                                let _ = notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show();
+                            if generation == current.load(SeqCst)
+                                && let Err(e) = notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show()
+                            {
+                                kbcore::log_warn!("desktop notification failed: {e}");
                             }
                         }
                         NotifyJob::Fence(ack) => {

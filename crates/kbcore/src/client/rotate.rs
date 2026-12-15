@@ -63,13 +63,17 @@ pub(super) fn spawn_rotator(o: &Arc<Online>) {
                 Job::Item(i) => vec![i],
                 Job::Sync => match tokio::time::timeout(OP_TIMEOUT, o.guard(o.sync_rotate_requests())).await {
                     Ok(Ok(items)) => items,
-                    _ => continue,
+                    r => {
+                        crate::log::outcome(module_path!(), "key rotation request sync", &r);
+                        continue;
+                    }
                 },
             };
             for item in items {
                 // A failure leaves the item for the next connect (or another member).
-                let _ = tokio::time::timeout(2 * OP_TIMEOUT, o.guard(o.handle_rotate_request(&item)))
+                let r = tokio::time::timeout(2 * OP_TIMEOUT, o.guard(o.handle_rotate_request(&item)))
                     .await;
+                crate::log::outcome(module_path!(), "key rotation", &r);
             }
         }
     });
