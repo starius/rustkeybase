@@ -16,6 +16,7 @@ use crate::markdown::{self, Block, Inline};
 use crate::style::{self, Btn, Icon, Pal, icon};
 use crate::teams::{ADD_MEMBER_ID, Confirm, DIALOG_NAME_ID, DialogKind, Info, InfoTab, TeamDialog, TeamMsg};
 
+mod add_device;
 mod attach;
 mod device_login;
 mod people;
@@ -528,6 +529,9 @@ impl App {
             Tab::Settings => self.settings_page(),
         };
         let main: El<'_> = row![self.tab_bar(), page].into();
+        if let Some(f) = &self.people.devices.add {
+            return self.modal(main, self.add_device_view(f), Msg::Add(AddMsg::Close));
+        }
         if let Some(d) = &self.people.devices.confirm {
             return self.modal(main, self.revoke_view(d), Msg::People(PeopleMsg::AskRevoke(None)));
         }

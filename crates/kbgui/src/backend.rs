@@ -446,6 +446,50 @@ impl fmt::Debug for DeviceLogin {
     }
 }
 
+/// Whether this device can approve a new device ("Add a device").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddReadiness {
+    Ready,
+    /// The Keybase password is needed once (only a key-storage secret derived from it is kept).
+    NeedPassword,
+    /// The Keybase password changed since: it is needed again.
+    PasswordChanged,
+    /// The account has no password: why, and what to do instead.
+    NoPassword(String),
+}
+
+/// The device being added, as it introduced itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDevice {
+    pub name: String,
+    /// `desktop` or `mobile`.
+    pub typ: String,
+}
+
+/// "Add a device" in progress (kex2, this device approving): show our phrase (and QR code)
+/// for the new device or take the one it shows; `hello` waits for it, `finish` adds it once the
+/// user confirmed.
+pub trait AddDeviceOps: Send + Sync {
+    fn phrase(&self) -> &str;
+    /// The phrase shown by the new device.
+    fn enter_phrase(&self, phrase: Secret) -> BoxFuture<()>;
+    /// Waits for the new device; returns its name and type to confirm.
+    fn hello(&self) -> BoxFuture<NewDevice>;
+    /// Add it (`true`: counter-sign and wait for it on our sigchain) or turn it down.
+    fn finish(&self, approve: bool) -> BoxFuture<NewDevice>;
+    /// Stop waiting: `hello` fails.
+    fn cancel(&self);
+}
+
+#[derive(Clone)]
+pub struct AddDevice(pub Arc<dyn AddDeviceOps>);
+
+impl fmt::Debug for AddDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AddDevice(..)")
+    }
+}
+
 pub trait Backend: Send + Sync + 'static {
     fn vault_state(&self) -> BoxFuture<VaultState>;
     /// First run: create the vault encrypted under `password`.
@@ -550,6 +594,13 @@ pub trait Backend: Send + Sync + 'static {
     /// Revoke one of our devices other than the one we are (that one is refused: log out and
     /// revoke it from another device).
     fn revoke_device(&self, id: String) -> BoxFuture<()>;
+    /// Whether this device can add a new device now.
+    fn add_device_readiness(&self) -> BoxFuture<AddReadiness>;
+    /// Check the Keybase password with the server and keep only the key-storage secret it
+    /// yields.
+    fn enter_keybase_password(&self, password: Secret) -> BoxFuture<()>;
+    /// Start adding a new computer (or phone, `phone`).
+    fn add_device(&self, phone: bool) -> BoxFuture<AddDevice>;
     /// Re-encrypt the vault under `new` after checking `current`.
     fn change_password(&self, current: Secret, new: Secret) -> BoxFuture<()>;
     /// Push events. Called once after login; the stream should live forever.

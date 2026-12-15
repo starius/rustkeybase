@@ -14,6 +14,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::backend::*;
 use crate::teams::{Info, TeamData, TeamDialog, TeamMsg};
 
+mod add_device;
 mod attach;
 mod commands;
 mod device_login;
@@ -24,6 +25,7 @@ mod search;
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, Files, Preview};
 pub use picker::{FILENAME_ID, FilePicker, Kind, LOCATION_ID, PickMode, PickerMsg};
 pub use commands::{CommandDone, SuggestMsg, Suggestion};
+pub use add_device::{ADD_PASSWORD_ID, ADD_PHRASE_ID, AddFlow, AddMsg, AddStage, kind as add_kind};
 pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus, msg_widget_id};
 pub use read::ReadMarker;
@@ -411,6 +413,8 @@ pub enum Data {
     /// A built-in `/command` finished.
     Command(Res<CommandDone>),
     People(PeopleData),
+    /// "Add a device" results.
+    Add(AddMsg),
     Done,
     ReadMarker(ConvId, ReadMarker, Res<()>),
 }
@@ -504,6 +508,8 @@ pub enum Msg {
     /// The composer's command suggestions.
     Suggest(SuggestMsg),
     People(PeopleMsg),
+    /// Devices → "Add a device".
+    Add(AddMsg),
     Ignore,
 }
 
@@ -1263,6 +1269,7 @@ impl App {
                 return operation::focus(COMPOSER_ID);
             }
             Msg::People(m) => return self.on_people(m),
+            Msg::Add(m) => return self.add_update(m),
             Msg::ProvisionName(s) => {
                 self.provision_name = s;
                 self.provision_error = None;
@@ -1640,6 +1647,7 @@ impl App {
             },
             Data::Command(r) => return self.on_command_done(r),
             Data::People(d) => return self.on_people_data(d),
+            Data::Add(m) => return self.add_update(m),
             Data::Done => {}
             Data::ReadMarker(id, op, r) => return self.read_marker_done(id, op, r),
         }

@@ -56,6 +56,10 @@ pub struct Devices {
     pub revoke_error: Option<String>,
     /// The last revocation that went through (device name).
     pub revoked: Option<String>,
+    /// "Add a device", while open.
+    pub add: Option<super::add_device::AddFlow>,
+    /// The last device added from here.
+    pub added: Option<NewDevice>,
 }
 
 /// Change the vault password: current, new, confirm. Wiped on drop.
@@ -413,6 +417,7 @@ impl App {
                     Ok(()) => {
                         d.confirm = None;
                         d.revoked = Some(name);
+                        d.added = None;
                         return self.load_devices();
                     }
                     Err(e) => d.revoke_error = Some(e.0),

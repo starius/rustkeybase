@@ -60,6 +60,10 @@ struct State {
     following: HashSet<String>,
     /// Device ids revoked in this session.
     revoked: HashSet<String>,
+    /// The Keybase password was entered (the key-storage secret is in the vault).
+    lks: bool,
+    /// Devices added from here: (name, type).
+    added: Vec<(String, String)>,
 }
 
 impl State {
@@ -760,6 +764,10 @@ impl Backend for MockBackend {
                 ("paper", "Paper key (visit clever...)", "backup", 500 * day),
             ];
             v.dedup_by_key(|d| d.0);
+            let added: Vec<(String, String)> = st.added.clone();
+            for (name, typ) in &added {
+                v.insert(1, (name.as_str(), name.as_str(), typ.as_str(), 0));
+            }
             Ok(v.into_iter()
                 .enumerate()
                 .map(|(i, (id, name, typ, age))| {
@@ -787,6 +795,38 @@ impl Backend for MockBackend {
             }
             st.revoked.insert(id);
             Ok(())
+        })
+    }
+
+    fn add_device_readiness(&self) -> BoxFuture<AddReadiness> {
+        self.call(|st| {
+            if st.device.is_none() {
+                return fail("this app acts as your paper key: provision this computer first (Settings)");
+            }
+            Ok(if st.lks { AddReadiness::Ready } else { AddReadiness::NeedPassword })
+        })
+    }
+
+    /// The mock's Keybase password is `keybase123`.
+    fn enter_keybase_password(&self, password: Secret) -> BoxFuture<()> {
+        self.call(move |st| {
+            if password.as_str() != "keybase123" {
+                return fail(kbcore::passphrase::BAD_PASSWORD);
+            }
+            st.lks = true;
+            Ok(())
+        })
+    }
+
+    fn add_device(&self, phone: bool) -> BoxFuture<AddDevice> {
+        let st = self.st.clone();
+        self.call(move |s| {
+            if !s.lks {
+                return fail(kbcore::client::NEED_PASSWORD);
+            }
+            let t = kbcore::kex2::SecretType::for_devices(phone);
+            let (state, _) = tokio::sync::watch::channel(None);
+            Ok(AddDevice(Arc::new(MockAddDevice { st, phone, phrase: kbcore::kex2::generate_phrase(t), state })))
         })
     }
 
@@ -1200,5 +1240,70 @@ impl DeviceLoginOps for MockDeviceLogin {
 
     fn cancel(&self) {
         self.done.send_replace(Some(false));
+    }
+}
+
+/// "Add a device" in the mock: the new device "connects" when a phrase is typed here, or after
+/// a few seconds (as if it typed ours).
+struct MockAddDevice {
+    st: Arc<Mutex<State>>,
+    phone: bool,
+    phrase: Secret,
+    /// `Some(true)` connected, `Some(false)` cancelled.
+    state: tokio::sync::watch::Sender<Option<bool>>,
+}
+
+impl MockAddDevice {
+    fn device(&self) -> NewDevice {
+        if self.phone {
+            NewDevice { name: "Pixel 9".into(), typ: "mobile".into() }
+        } else {
+            NewDevice { name: "Work laptop".into(), typ: "desktop".into() }
+        }
+    }
+}
+
+impl AddDeviceOps for MockAddDevice {
+    fn phrase(&self) -> &str {
+        &self.phrase
+    }
+
+    fn enter_phrase(&self, phrase: Secret) -> BoxFuture<()> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            tokio::time::sleep(LATENCY).await;
+            let p = kbcore::kex2::normalize_phrase(&phrase);
+            kbcore::kex2::phrase_type(&p).map_err(|_| BackendError(kbcore::kex2::BAD_PHRASE.into()))?;
+            state.send_replace(Some(true));
+            Ok(())
+        })
+    }
+
+    fn hello(&self) -> BoxFuture<NewDevice> {
+        let (state, dev) = (self.state.clone(), self.device());
+        Box::pin(async move {
+            let mut rx = state.subscribe();
+            let r = tokio::time::timeout(Duration::from_secs(8), rx.wait_for(|d| d.is_some())).await;
+            if let Some(Some(false)) = r.ok().and_then(|r| r.ok().map(|d| *d)) {
+                return fail("cancelled");
+            }
+            Ok(dev)
+        })
+    }
+
+    fn finish(&self, approve: bool) -> BoxFuture<NewDevice> {
+        let (st, dev) = (self.st.clone(), self.device());
+        Box::pin(async move {
+            if !approve {
+                return fail("cancelled");
+            }
+            tokio::time::sleep(LATENCY * 3).await;
+            st.lock().unwrap().added.push((dev.name.clone(), dev.typ.clone()));
+            Ok(dev)
+        })
+    }
+
+    fn cancel(&self) {
+        self.state.send_replace(Some(false));
     }
 }

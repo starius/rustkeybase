@@ -532,6 +532,29 @@ impl Backend for RealBackend {
         self.with(move |c| async move { c.revoke_device(&id).await })
     }
 
+    fn add_device_readiness(&self) -> BoxFuture<AddReadiness> {
+        self.with(|c| async move {
+            Ok(match c.add_device_readiness().await? {
+                kc::AddDeviceReadiness::Ready => AddReadiness::Ready,
+                kc::AddDeviceReadiness::NeedPassword => AddReadiness::NeedPassword,
+                kc::AddDeviceReadiness::PasswordChanged => AddReadiness::PasswordChanged,
+                kc::AddDeviceReadiness::NoPassword => AddReadiness::NoPassword(kc::NO_PASSWORD.into()),
+            })
+        })
+    }
+
+    fn enter_keybase_password(&self, password: Secret) -> BoxFuture<()> {
+        self.with(move |c| async move { c.enter_keybase_password(&password).await })
+    }
+
+    fn add_device(&self, phone: bool) -> BoxFuture<AddDevice> {
+        self.with(move |c| async move {
+            let other = if phone { kc::OtherDevice::Phone } else { kc::OtherDevice::Computer };
+            let ad = c.start_add_device(other).await?;
+            Ok(AddDevice(Arc::new(RealAddDevice { c, ad })))
+        })
+    }
+
     fn change_password(&self, current: Secret, new: Secret) -> BoxFuture<()> {
         self.with(move |c| async move { c.change_password_checked(&current, &new).await })
     }
@@ -580,5 +603,41 @@ impl DeviceLoginOps for RealDeviceLogin {
 
     fn cancel(&self) {
         self.dl.cancel()
+    }
+}
+
+struct RealAddDevice {
+    c: kc::Client,
+    ad: kc::AddDevice,
+}
+
+fn new_device(i: kc::NewDeviceInfo) -> NewDevice {
+    NewDevice { name: i.name, typ: i.typ }
+}
+
+impl AddDeviceOps for RealAddDevice {
+    fn phrase(&self) -> &str {
+        self.ad.phrase()
+    }
+
+    fn enter_phrase(&self, phrase: Secret) -> BoxFuture<()> {
+        let ad = self.ad.clone();
+        Box::pin(async move { ad.enter_phrase(&phrase).await.map_err(|e| BackendError(e.to_string())) })
+    }
+
+    fn hello(&self) -> BoxFuture<NewDevice> {
+        let (c, ad) = (self.c.clone(), self.ad.clone());
+        Box::pin(async move { c.add_device_hello(&ad).await.map(new_device).map_err(|e| BackendError(e.to_string())) })
+    }
+
+    fn finish(&self, approve: bool) -> BoxFuture<NewDevice> {
+        let (c, ad) = (self.c.clone(), self.ad.clone());
+        Box::pin(async move {
+            c.add_device_finish(&ad, approve).await.map(new_device).map_err(|e| BackendError(e.to_string()))
+        })
+    }
+
+    fn cancel(&self) {
+        self.ad.cancel()
     }
 }

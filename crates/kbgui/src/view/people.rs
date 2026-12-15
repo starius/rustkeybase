@@ -391,7 +391,16 @@ impl App {
         let dv = &self.people.devices;
         let mut head = row![t("Devices", 20.0, style::BOLD, p.black).width(Fill)]
             .align_y(Alignment::Center)
+            .spacing(8)
             .padding([16, 16]);
+        if self.device.as_ref().is_some_and(|d| !d.paper_only) {
+            head = head.push(
+                button(t("Add a device", 13.0, style::SEMIBOLD, Color::WHITE))
+                    .padding([6, 12])
+                    .on_press(Msg::Add(AddMsg::Open))
+                    .style(style::btn(p, Btn::Primary)),
+            );
+        }
         head = head.push(
             button(
                 row![
@@ -406,6 +415,19 @@ impl App {
             .style(style::btn(p, Btn::Secondary)),
         );
         let mut col = Column::new();
+        if let Some(d) = &dv.added {
+            col = col.push(
+                container(t(
+                    format!("Added \u{201c}{}\u{201d} ({}). Your sigchain shows it; it can now use your account.", d.name, crate::app::add_kind(&d.typ)),
+                    13.0,
+                    style::SEMIBOLD,
+                    Color::WHITE,
+                ))
+                .padding([6, 16])
+                .width(Fill)
+                .style(style::bg(p.green_dark)),
+            );
+        }
         if let Some(n) = &dv.revoked {
             col = col.push(
                 container(t(format!("Revoked \u{201c}{n}\u{201d}. Your per-user key was rotated for your other devices."), 13.0, style::SEMIBOLD, Color::WHITE))
