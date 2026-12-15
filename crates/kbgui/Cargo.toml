@@ -15,3 +15,6 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 tokio = { version = "1.54.2", default-features = false, features = ["time", "sync"] }
 getrandom = "0.3"
 zeroize = "1.9.2"
+emojis = "0.9.1"
+open = "5.4.5"
+notify-rust = "4.19.0"

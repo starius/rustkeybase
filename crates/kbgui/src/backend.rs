@@ -78,6 +78,8 @@ pub struct ConvSummary {
     pub name: String,
     pub snippet: String,
     pub unread: bool,
+    /// Server-counted unread messages (badge); 0 if unknown.
+    pub unread_count: u32,
     /// Last message id the user has read (for the "new messages" line).
     pub read_upto: MsgId,
     pub last_ts: Timestamp,
@@ -114,8 +116,26 @@ pub struct ChatMessage {
     pub body: Body,
     pub edited: bool,
     pub verification: Verification,
-    /// Emoji -> usernames who reacted (read-only in v1).
+    /// Emoji (shortcode such as `:+1:`) -> usernames who reacted.
     pub reactions: Vec<(String, Vec<String>)>,
+    pub reply_to: Option<ReplyRef>,
+}
+
+/// The quoted parent of a reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyRef {
+    pub id: MsgId,
+    /// Sender and text; `None` if deleted or unavailable.
+    pub parent: Option<(String, String)>,
+}
+
+/// What desktop notifications may show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotifyLevel {
+    Full,
+    #[default]
+    SenderOnly,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,8 +147,14 @@ pub enum Connection {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// A new message arrived (or an existing one was edited/deleted: same id).
+    /// A new message arrived.
     NewMessage(ConvId, ChatMessage),
+    /// An existing message was edited, reacted to or deleted (same id).
+    Changed(ConvId, ChatMessage),
+    /// The unread badge count of a conversation changed.
+    Unread(ConvId, u32),
+    /// Someone started or stopped typing.
+    Typing(ConvId, String, bool),
     /// Inbox metadata changed (new conversation, snippet, unread state).
     ConvUpdated(ConvSummary),
     Connection(Connection),
@@ -150,9 +176,20 @@ pub trait Backend: Send + Sync + 'static {
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>>;
     /// The most recent messages, oldest first.
     fn thread(&self, conv: ConvId) -> BoxFuture<Vec<ChatMessage>>;
-    /// Send `text`; calling again with the same `outbox_id` is a retry and
-    /// must not produce a second message.
-    fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String) -> BoxFuture<ChatMessage>;
+    /// Messages older than `before`, oldest first, and whether there are more.
+    fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, bool)>;
+    /// Send `text` (a reply if `reply_to`); calling again with the same
+    /// `outbox_id` is a retry and must not produce a second message.
+    fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage>;
+    /// Edit our message; returns its new state.
+    fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>>;
+    /// Delete our message; returns the messages that changed.
+    fn delete(&self, conv: ConvId, id: MsgId) -> BoxFuture<Vec<ChatMessage>>;
+    /// Toggle our reaction `emoji` (shortcode) on a message.
+    fn react(&self, conv: ConvId, id: MsgId, emoji: String) -> BoxFuture<Vec<ChatMessage>>;
+    fn typing(&self, conv: ConvId, typing: bool) -> BoxFuture<()>;
+    fn notify_level(&self) -> BoxFuture<NotifyLevel>;
+    fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()>;
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()>;
     /// Push events. Called once after login; the stream should live forever.
     fn events(&self) -> EventStream;

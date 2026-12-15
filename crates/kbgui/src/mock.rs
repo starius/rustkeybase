@@ -28,7 +28,11 @@ struct State {
     sent: HashMap<OutboxId, ChatMessage>,
     failed_once: HashSet<OutboxId>,
     next_id: MsgId,
+    notify: NotifyLevel,
 }
+
+/// Messages shown per page in the mock.
+const PAGE: usize = 30;
 
 #[derive(Clone)]
 pub struct MockBackend {
@@ -52,6 +56,26 @@ impl MockBackend {
             seed(&mut st);
         }
         Self { st: Arc::new(Mutex::new(st)) }
+    }
+
+    /// Apply `f` to message `id` (our own only if `own`) and return its new state.
+    fn change(
+        &self,
+        conv: ConvId,
+        id: MsgId,
+        own: bool,
+        f: impl FnOnce(&mut ChatMessage) + Send + 'static,
+    ) -> BoxFuture<Vec<ChatMessage>> {
+        self.call(move |st| {
+            let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
+            let c = st.convs.get_mut(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
+            let m = c.msgs.iter_mut().find(|m| m.id == id).ok_or(BackendError("no such message".into()))?;
+            if own && m.sender != me {
+                return fail("only your own messages can be changed");
+            }
+            f(m);
+            Ok(vec![m.clone()])
+        })
     }
 
     /// Run `f` on the state after simulated latency.
@@ -125,11 +149,68 @@ impl Backend for MockBackend {
             }
             tokio::time::sleep(LATENCY).await;
             let st = st.lock().unwrap();
-            st.convs.get(&conv.0).map(|c| c.msgs.clone()).ok_or(BackendError("unknown conversation".into()))
+            let c = st.convs.get(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
+            Ok(c.msgs[c.msgs.len().saturating_sub(PAGE)..].to_vec())
         })
     }
 
-    fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String) -> BoxFuture<ChatMessage> {
+    fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, bool)> {
+        self.call(move |st| {
+            let c = st.convs.get(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
+            let end = c.msgs.iter().position(|m| m.id >= before).unwrap_or(c.msgs.len());
+            let start = end.saturating_sub(PAGE);
+            Ok((c.msgs[start..end].to_vec(), start > 0))
+        })
+    }
+
+    fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>> {
+        self.change(conv, id, true, move |m| {
+            m.body = Body::Text(text);
+            m.edited = true;
+        })
+    }
+
+    fn delete(&self, conv: ConvId, id: MsgId) -> BoxFuture<Vec<ChatMessage>> {
+        self.change(conv, id, true, |m| m.body = Body::Deleted)
+    }
+
+    fn react(&self, conv: ConvId, id: MsgId, emoji: String) -> BoxFuture<Vec<ChatMessage>> {
+        let me = self.st.lock().unwrap().account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
+        self.change(conv, id, false, move |m| {
+            match m.reactions.iter_mut().position(|(e, _)| *e == emoji) {
+                Some(i) => {
+                    let users = &mut m.reactions[i].1;
+                    match users.iter().position(|u| *u == me) {
+                        Some(j) => {
+                            users.remove(j);
+                        }
+                        None => users.push(me),
+                    }
+                    if users.is_empty() {
+                        m.reactions.remove(i);
+                    }
+                }
+                None => m.reactions.push((emoji, vec![me])),
+            }
+        })
+    }
+
+    fn typing(&self, _conv: ConvId, _typing: bool) -> BoxFuture<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn notify_level(&self) -> BoxFuture<NotifyLevel> {
+        self.call(|st| Ok(st.notify))
+    }
+
+    fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()> {
+        self.call(move |st| {
+            st.notify = level;
+            Ok(())
+        })
+    }
+
+    fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
         self.call(move |st| {
             if let Some(m) = st.sent.get(&outbox_id) {
                 return Ok(m.clone());
@@ -140,6 +221,14 @@ impl Backend for MockBackend {
             }
             let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
             st.next_id += 1;
+            let c = st.convs.get_mut(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
+            let reply_to = reply_to.map(|id| ReplyRef {
+                id,
+                parent: c.msgs.iter().find(|m| m.id == id).and_then(|m| match &m.body {
+                    Body::Text(t) => Some((m.sender.clone(), t.clone())),
+                    _ => None,
+                }),
+            });
             let msg = ChatMessage {
                 id: st.next_id,
                 sender: me,
@@ -149,8 +238,8 @@ impl Backend for MockBackend {
                 edited: false,
                 verification: Verification::Verified,
                 reactions: Vec::new(),
+                reply_to,
             };
-            let c = st.convs.get_mut(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
             c.msgs.push(msg.clone());
             c.summary.snippet = text;
             c.summary.last_ts = msg.ts;
@@ -163,6 +252,7 @@ impl Backend for MockBackend {
         self.call(move |st| {
             if let Some(c) = st.convs.get_mut(&conv.0) {
                 c.summary.unread = false;
+                c.summary.unread_count = 0;
                 c.summary.read_upto = upto;
             }
             Ok(())
@@ -178,13 +268,23 @@ impl Backend for MockBackend {
         });
         // Every 25 s, alice says something new.
         let incoming = stream::unfold((st, 0usize), |(st, n)| async move {
-            tokio::time::sleep(Duration::from_secs(25)).await;
-            let lines = ["are you there?", "ping", "ok, talk later 👋"];
+            tokio::time::sleep(Duration::from_secs(21)).await;
+            let typing = Event::Typing(ConvId("c1".into()), "alice".into(), true);
+            let st2 = st.clone();
+            let rest = stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                (st2, n)
+            });
+            Some((stream::iter([typing]).chain(rest.map(|(st, n)| alice_says(&st, n)).flatten()), (st, n + 1)))
+        })
+        .flatten();
+        fn alice_says(st: &Arc<Mutex<State>>, n: usize) -> impl iced::futures::Stream<Item = Event> + use<> {
+            let lines = ["are you there?", "ping", "ok, talk later 👋 see https://keybase.io and `code`"];
             let ev = {
                 let mut s = st.lock().unwrap();
                 s.next_id += 1;
                 let msg = text_msg(s.next_id, "alice", now(), lines[n % lines.len()]);
-                let c = s.convs.get_mut("c1")?;
+                let Some(c) = s.convs.get_mut("c1") else { return stream::iter(vec![]) };
                 c.msgs.push(msg.clone());
                 c.summary.snippet = format!("alice: {}", lines[n % lines.len()]);
                 c.summary.last_ts = msg.ts;
@@ -192,11 +292,16 @@ impl Backend for MockBackend {
                     c.summary.read_upto = msg.id - 1;
                 }
                 c.summary.unread = true;
-                vec![Event::NewMessage(ConvId("c1".into()), msg), Event::ConvUpdated(c.summary.clone())]
+                c.summary.unread_count += 1;
+                vec![
+                    Event::Typing(ConvId("c1".into()), "alice".into(), false),
+                    Event::NewMessage(ConvId("c1".into()), msg),
+                    Event::Unread(ConvId("c1".into()), c.summary.unread_count),
+                    Event::ConvUpdated(c.summary.clone()),
+                ]
             };
-            Some((stream::iter(ev), (st, n + 1)))
-        })
-        .flatten();
+            stream::iter(ev)
+        }
         // Every 60 s, the connection drops for 5 s.
         let flaky = stream::unfold((), |()| async {
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -221,6 +326,7 @@ fn text_msg(id: MsgId, sender: &str, ts: Timestamp, text: &str) -> ChatMessage {
         edited: false,
         verification: Verification::Verified,
         reactions: Vec::new(),
+        reply_to: None,
     }
 }
 
@@ -234,7 +340,14 @@ fn seed(st: &mut State) {
         text_msg(id, sender, ts, text)
     };
 
-    let mut alice = vec![
+    // Older history to page through.
+    let mut alice: Vec<ChatMessage> = (0..70)
+        .map(|k| {
+            let who = if k % 3 == 0 { me.as_str() } else { "alice" };
+            m(who, t - 9 * day + k * 30 * min, &format!("older message {k}"))
+        })
+        .collect();
+    alice.extend([
         m("alice", t - 2 * day, "hey! did you get the new laptop set up?"),
         m(&me, t - 2 * day + 3 * min, "mostly. still moving my keys over"),
         m(&me, t - 2 * day + 4 * min, "paper key works great though"),
@@ -245,12 +358,16 @@ fn seed(st: &mut State) {
         m(&me, t - 40 * min, "lunch tomorrow?"),
         m("alice", t - 12 * min, "sure! 12:30 at the usual place?"),
         m("alice", t - 11 * min, "also, I rotated my devices yesterday, so if you see a warning that's why"),
-    ];
-    alice[4].body = Body::Placeholder("Attachment: spec.pdf (attachments are not supported yet)".into());
-    alice[5].edited = true;
-    alice[6].body = Body::Deleted;
-    alice[8].reactions = vec![("👍".into(), vec![me.clone()]), (":tada:".into(), vec!["bob".into(), "carol".into()])];
-    alice[9].verification = Verification::Warning("signed by device alice-phone, revoked after this message was sent".into());
+        m(&me, t - 10 * min, "*bold* _italic_ ~strike~ `code`, @alice @you #general :tada: https://keybase.io/docs\n> a quote\n```\nfn main() {\n    println!(\"hi\");\n}\n```"),
+        m("alice", t - 9 * min, ":+1: :joy:"),
+    ]);
+    let o = 70;
+    alice[o + 4].body = Body::Placeholder("Attachment: spec.pdf (attachments are not supported yet)".into());
+    alice[o + 5].edited = true;
+    alice[o + 6].body = Body::Deleted;
+    alice[o + 8].reactions = vec![(":+1:".into(), vec![me.clone()]), (":tada:".into(), vec!["bob".into(), "carol".into()])];
+    alice[o + 9].verification = Verification::Warning("signed by device alice-phone, revoked after this message was sent".into());
+    alice[o + 11].reply_to = Some(ReplyRef { id: alice[o + 10].id, parent: Some((me.clone(), "*bold* _italic_ ~strike~ …".into())) });
 
     let group = vec![
         m("bob", t - 5 * hour, "who's bringing the projector?"),
@@ -281,6 +398,7 @@ fn seed(st: &mut State) {
             name: name.into(),
             snippet,
             unread: unread > 0,
+            unread_count: unread as u32,
             read_upto: msgs.len().checked_sub(unread + 1).map_or(0, |i| msgs[i].id),
             last_ts: last.ts,
             is_team: team,

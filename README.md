@@ -6,6 +6,7 @@ It speaks the Keybase protocol itself. It verifies sigchains, team chains, and m
 - **CPU rendering only:** iced uses the `tiny-skia` software renderer, so there is no GPU and no wgpu. It works in QubesOS AppVMs and over remote displays.
 - **Mandatory password:** on first start you choose a password. All local state lives in one Argon2id + XChaCha20-Poly1305 vault: account, paper key, identity pins and chain tails. No password, no data.
 - **No plaintext chat on disk:** messages are kept only in memory.
+- **Private notifications:** desktop notifications leave the encrypted vault, so Settings offers full preview, sender only (the default) or none. Nothing is notified while locked.
 - **Nothing slow blocks the UI:** every network operation is async with a timeout. A conversation that fails to load is marked on its own and doesn't block the others. Identity proofs (twitter, github, …) are never fetched.
 
 ## Build & run
@@ -17,7 +18,7 @@ nix develop            # cargo, clippy, rust-analyzer; sets LD_LIBRARY_PATH for 
 cargo run -p kbgui     # inside nix develop
 ```
 
-Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|mark-read|watch>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt.
+Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
@@ -42,7 +43,7 @@ Known gaps, also shown in the app under *About security*:
 ## Layout
 
 - `crates/kbcore`: protocol core (crypto, msgpack, api, user, puk, team, rpc, chat, vault, client) and `kbcli`.
-- `crates/kbgui`: the iced GUI (`rustkeybase` binary). `backend.rs` is the UI-facing interface; `real.rs` implements it on top of `kbcore::client::Client`. Embedded fonts: Figtree (SIL OFL, `crates/kbgui/assets/fonts/Figtree-OFL.txt`) and the Keybase icon font (`kb-LICENSE.txt`); `nix build` installs both license files under `share/licenses/rustkeybase/`.
+- `crates/kbgui`: the iced GUI (`rustkeybase` binary). `backend.rs` is the UI-facing interface; `real.rs` implements it on top of `kbcore::client::Client`; `markdown.rs` parses chat markdown like the official client. Embedded fonts: Figtree (SIL OFL, `crates/kbgui/assets/fonts/Figtree-OFL.txt`), Source Code Pro for code (SIL OFL, `SourceCodePro-OFL.txt`) and the Keybase icon font (`kb-LICENSE.txt`); `nix build` installs the license files under `share/licenses/rustkeybase/`.
 - `docs/PLAN.md` holds the plan; `docs/protocol/*.md` are the protocol notes extracted from the upstream Go source.
 
 ## Follow-ups
@@ -52,4 +53,3 @@ Known gaps, also shown in the app under *About security*:
 - Merkle verification.
 - An opt-in encrypted message cache.
 - A profile panel with lazy, non-blocking identity-proof checks.
-- Paging older history (currently the latest 50 messages per thread).

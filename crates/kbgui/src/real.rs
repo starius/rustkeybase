@@ -3,6 +3,7 @@
 use iced::futures::stream;
 use kbcore::client as kc;
 use kbcore::conn::ConnState;
+use kbcore::vault as kv;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::backend::*;
@@ -46,6 +47,7 @@ fn summary(s: kc::ConvSummary) -> ConvSummary {
         name: s.name,
         snippet: s.snippet,
         unread: s.unread,
+        unread_count: s.unread_count,
         read_upto: s.read_upto,
         last_ts: s.last_ts,
         is_team: s.is_team,
@@ -72,7 +74,12 @@ fn message(m: kc::ChatMessage) -> ChatMessage {
             kc::Verification::Warning(w) => Verification::Warning(w),
         },
         reactions: m.reactions,
+        reply_to: m.reply_to.map(|r| ReplyRef { id: r.id, parent: r.parent }),
     }
+}
+
+fn messages(v: Vec<kc::ChatMessage>) -> Vec<ChatMessage> {
+    v.into_iter().map(message).collect()
 }
 
 impl Backend for RealBackend {
@@ -117,8 +124,50 @@ impl Backend for RealBackend {
         self.with(|c| async move { Ok(c.thread(&conv.0).await?.into_iter().map(message).collect()) })
     }
 
-    fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String) -> BoxFuture<ChatMessage> {
-        self.with(move |c| async move { Ok(message(c.send(&conv.0, outbox_id.0, &text, None).await?)) })
+    fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, bool)> {
+        self.with(move |c| async move {
+            let (v, more) = c.older(&conv.0, before).await?;
+            Ok((messages(v), more))
+        })
+    }
+
+    fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
+        self.with(move |c| async move { Ok(message(c.send(&conv.0, outbox_id.0, &text, reply_to).await?)) })
+    }
+
+    fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>> {
+        self.with(move |c| async move { Ok(messages(c.edit(&conv.0, id, &text).await?)) })
+    }
+
+    fn delete(&self, conv: ConvId, id: MsgId) -> BoxFuture<Vec<ChatMessage>> {
+        self.with(move |c| async move { Ok(messages(c.delete(&conv.0, id).await?)) })
+    }
+
+    fn react(&self, conv: ConvId, id: MsgId, emoji: String) -> BoxFuture<Vec<ChatMessage>> {
+        self.with(move |c| async move { Ok(messages(c.react(&conv.0, id, &emoji).await?)) })
+    }
+
+    fn typing(&self, conv: ConvId, typing: bool) -> BoxFuture<()> {
+        self.with(move |c| async move { c.typing(&conv.0, typing).await })
+    }
+
+    fn notify_level(&self) -> BoxFuture<NotifyLevel> {
+        self.with(|c| async move {
+            Ok(match c.notify_level().await? {
+                kv::NotifyLevel::Full => NotifyLevel::Full,
+                kv::NotifyLevel::SenderOnly => NotifyLevel::SenderOnly,
+                kv::NotifyLevel::Off => NotifyLevel::Off,
+            })
+        })
+    }
+
+    fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()> {
+        let l = match level {
+            NotifyLevel::Full => kv::NotifyLevel::Full,
+            NotifyLevel::SenderOnly => kv::NotifyLevel::SenderOnly,
+            NotifyLevel::Off => kv::NotifyLevel::Off,
+        };
+        self.with(move |c| async move { c.set_notify_level(l).await })
     }
 
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()> {
@@ -128,17 +177,17 @@ impl Backend for RealBackend {
     fn events(&self) -> EventStream {
         let Ok(c) = &self.client else { return Box::pin(stream::empty()) };
         Box::pin(stream::unfold(c.subscribe(), |mut rx| async move {
-            loop {
-                let ev = match rx.recv().await {
-                    Ok(kc::Event::NewMessage(id, m)) => Event::NewMessage(ConvId(id), message(m)),
-                    Ok(kc::Event::ConvUpdated(s)) => Event::ConvUpdated(summary(s)),
-                    Ok(kc::Event::Connection(s)) => Event::Connection(conn(s)),
-                    Ok(_) => continue,
-                    Err(RecvError::Lagged(_)) => Event::Resync,
-                    Err(RecvError::Closed) => return None,
-                };
-                return Some((ev, rx));
-            }
+            let ev = match rx.recv().await {
+                Ok(kc::Event::NewMessage(id, m)) => Event::NewMessage(ConvId(id), message(m)),
+                Ok(kc::Event::Changed(id, m)) => Event::Changed(ConvId(id), message(m)),
+                Ok(kc::Event::Unread(id, n)) => Event::Unread(ConvId(id), n),
+                Ok(kc::Event::Typing { conv, username, typing }) => Event::Typing(ConvId(conv), username, typing),
+                Ok(kc::Event::ConvUpdated(s)) => Event::ConvUpdated(summary(s)),
+                Ok(kc::Event::Connection(s)) => Event::Connection(conn(s)),
+                Err(RecvError::Lagged(_)) => Event::Resync,
+                Err(RecvError::Closed) => return None,
+            };
+            Some((ev, rx))
         }))
     }
 }

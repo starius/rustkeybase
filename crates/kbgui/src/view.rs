@@ -3,13 +3,16 @@
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use iced::widget::text::Wrapping;
+use iced::widget::text::Span;
 use iced::widget::{
-    Column, button, column, container, row, scrollable, space, text, text_editor, text_input,
+    Column, button, column, container, mouse_area, radio, rich_text, row, scrollable, space, span, stack, text,
+    text_editor, text_input,
 };
 use iced::{Alignment, Color, Element, Fill, Length, Padding};
 
 use crate::app::*;
 use crate::backend::*;
+use crate::markdown::{self, Block, Inline};
 use crate::style::{self, Btn, Icon, Pal, icon};
 
 type El<'a> = Element<'a, Msg>;
@@ -88,25 +91,28 @@ const ABOUT: [&str; 6] = [
     "Identity proofs (Twitter, GitHub, …) are not checked.",
 ];
 
-/// Reactions arrive as shortcodes; show the common ones as emoji.
-fn emoji_glyph(code: &str) -> &str {
-    match code {
-        ":+1:" | ":thumbsup:" => "👍",
-        ":-1:" | ":thumbsdown:" => "👎",
-        ":joy:" => "😂",
-        ":smile:" => "😄",
-        ":slightly_smiling_face:" => "🙂",
-        ":heart:" => "❤️",
-        ":tada:" => "🎉",
-        ":fire:" => "🔥",
-        ":eyes:" => "👀",
-        ":pray:" => "🙏",
-        ":ok_hand:" => "👌",
-        ":100:" => "💯",
-        ":white_check_mark:" => "✅",
-        ":wave:" => "👋",
-        ":rocket:" => "🚀",
-        _ => code,
+/// Reactions arrive as shortcodes; show them as emoji when known.
+fn emoji_glyph(code: &str) -> String {
+    markdown::shortcode_glyph(code).unwrap_or_else(|| code.to_string())
+}
+
+/// The picker's first page (the official client's default reacji, then
+/// common ones).
+const COMMON_EMOJI: [&str; 32] = [
+    "+1", "-1", "tada", "joy", "sunglasses", "heart", "fire", "eyes", "pray", "ok_hand", "100", "white_check_mark",
+    "wave", "rocket", "smile", "slightly_smiling_face", "thinking_face", "clap", "muscle", "heart_eyes", "grin",
+    "wink", "sob", "cry", "scream", "rage", "thumbsup", "raised_hands", "star", "sparkles", "coffee", "beers",
+];
+
+const PICKER_MAX: usize = 64;
+
+/// "alice is typing…" as in the official client.
+fn typing_text(users: &[String]) -> String {
+    match users {
+        [] => String::new(),
+        [a] => format!("{a} is typing…"),
+        [a, b] => format!("{a} and {b} are typing…"),
+        _ => "Multiple people are typing…".into(),
     }
 }
 
@@ -284,9 +290,109 @@ impl App {
 
     // ---------- main ----------
 
+    /// A centered dialog over a dimmed background; clicking outside sends `close`.
+    fn modal<'a>(&self, under: El<'a>, dialog: El<'a>, close: Msg) -> El<'a> {
+        let p = self.pal();
+        let dialog = container(dialog).max_width(560).padding(24).style(style::rounded(p.white, 8.0, Some(p.black_10)));
+        let shade = Color { a: 0.5, ..Color::BLACK };
+        stack![
+            under,
+            iced::widget::opaque(mouse_area(container(iced::widget::opaque(dialog)).center(Fill).style(style::bg(shade))).on_press(close)),
+        ]
+        .into()
+    }
+
+    fn settings_view<'a>(&self) -> El<'a> {
+        let p = self.pal();
+        let opt = |label: &'static str, l: NotifyLevel| -> El<'a> {
+            radio(label, l, Some(self.notify), Msg::SetNotify).size(16).text_size(14).font(style::REGULAR).into()
+        };
+        column![
+            t("Settings", 20.0, style::BOLD, p.black),
+            t("Desktop notifications", 15.0, style::SEMIBOLD, p.black),
+            t(
+                "Notifications are shown by your desktop, outside this app's encrypted storage. Nothing is notified while the app is locked.",
+                13.0,
+                style::REGULAR,
+                p.black_50,
+            ),
+            opt("Show sender and message text", NotifyLevel::Full),
+            opt("Show only the sender", NotifyLevel::SenderOnly),
+            opt("No notifications", NotifyLevel::Off),
+            row![
+                space::horizontal(),
+                button(t("Close", 14.0, style::SEMIBOLD, Color::WHITE)).padding([8, 24]).on_press(Msg::ToggleSettings).style(style::btn(p, Btn::Primary)),
+            ],
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    fn delete_view<'a>(&self) -> El<'a> {
+        let p = self.pal();
+        column![
+            t("Delete this message?", 18.0, style::BOLD, p.black),
+            t("It will be deleted for everyone in the conversation.", 14.0, style::REGULAR, p.black_50),
+            row![
+                space::horizontal(),
+                button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark)).padding([8, 24]).on_press(Msg::CancelDelete).style(style::btn(p, Btn::Secondary)),
+                button(t("Delete", 14.0, style::SEMIBOLD, Color::WHITE)).padding([8, 24]).on_press(Msg::ConfirmDelete).style(style::btn(p, Btn::Danger)),
+            ]
+            .spacing(8),
+        ]
+        .spacing(16)
+        .into()
+    }
+
+    /// Emoji picker: common emoji, or shortcode search.
+    fn picker_view<'a>(&'a self, target: MsgId) -> El<'a> {
+        let p = self.pal();
+        let q = self.picker_query.trim().trim_matches(':').to_lowercase();
+        let found: Vec<(String, String)> = if q.is_empty() {
+            COMMON_EMOJI
+                .iter()
+                .filter_map(|c| Some((emojis::get_by_shortcode(c)?.as_str().to_string(), c.to_string())))
+                .collect()
+        } else {
+            let mut v: Vec<(String, String)> = emojis::iter()
+                .filter_map(|e| Some((e, e.shortcodes().find(|s| s.contains(&q))?)))
+                .map(|(e, s)| (e.as_str().to_string(), s.to_string()))
+                .collect();
+            v.sort_by_key(|(_, s)| (!s.starts_with(&q), s.len()));
+            v.truncate(PICKER_MAX);
+            v
+        };
+        let grid = row(found.into_iter().map(|(glyph, code)| {
+            button(container(t(glyph, 22.0, style::EMOJI, p.black)).center(32))
+                .padding(0)
+                .on_press(Msg::React(target, format!(":{code}:")))
+                .style(style::plain(Some(p.blue_grey)))
+                .into()
+        }))
+        .spacing(2)
+        .wrap();
+        let search = text_input("Search emoji (e.g. tada)", &self.picker_query)
+            .id(PICKER_ID)
+            .on_input(Msg::PickerQuery)
+            .size(14)
+            .font(style::REGULAR)
+            .padding([6, 8])
+            .style(style::input(p));
+        column![search, scrollable(grid).height(220)].spacing(8).width(320).into()
+    }
+
     fn main_view(&self) -> El<'_> {
         let p = self.pal();
         let main: El<'_> = row![self.tab_bar(), self.inbox_view(), vline(p.black_10), self.conversation_view()].into();
+        if let Some((_, target)) = &self.picker {
+            return self.modal(main, self.picker_view(*target), Msg::ClosePicker);
+        }
+        if self.confirm_delete.is_some() {
+            return self.modal(main, self.delete_view(), Msg::CancelDelete);
+        }
+        if self.settings {
+            return self.modal(main, self.settings_view(), Msg::ToggleSettings);
+        }
         if !self.about {
             return main;
         }
@@ -320,18 +426,25 @@ impl App {
 
     fn tab_bar(&self) -> El<'_> {
         let p = self.pal();
-        let tab = |ic: Icon, label: &'static str, selected: bool, msg: Msg| -> El<'_> {
+        let tab = |ic: Icon, label: &'static str, selected: bool, msg: Msg, badge: u32| -> El<'_> {
             let fg = if selected { Color::WHITE } else { p.tab_label };
-            let content = row![
+            let mut content = row![
                 container(if selected { space().width(3).height(24) } else { space().width(3) })
                     .style(style::rounded(if selected { Color::WHITE } else { Color::TRANSPARENT }, 2.0, None)),
                 space().width(21),
                 icon(ic, 24.0, fg),
                 space().width(12),
-                t(label, 13.0, style::SEMIBOLD, fg),
+                t(label, 13.0, style::SEMIBOLD, fg).width(Fill),
             ]
             .align_y(Alignment::Center)
             .height(40);
+            if badge > 0 {
+                let n = if badge > 99 { "99+".to_string() } else { badge.to_string() };
+                content = content.push(
+                    container(t(n, 11.0, style::BOLD, Color::WHITE)).padding([0, 6]).style(style::rounded(p.orange, 9.0, None)),
+                );
+                content = content.push(space().width(12));
+            }
             button(content)
                 .padding(0)
                 .width(Fill)
@@ -339,7 +452,9 @@ impl App {
                 .style(style::plain(Some(Color { a: 0.2, ..p.blue })))
                 .into()
         };
-        let selected_tab = container(tab(Icon::Chat, "Chat", true, Msg::Ignore))
+        // Badge: the server's count of unread messages that notify on desktop (as the official badger).
+        let unread: u32 = self.inbox.data.iter().flatten().map(|c| c.unread_count).sum();
+        let selected_tab = container(tab(Icon::Chat, "Chat", true, Msg::Ignore, unread))
             .style(style::bg(p.tab_selected))
             .width(Fill);
         let header = row![
@@ -354,9 +469,10 @@ impl App {
             header,
             selected_tab,
             space::vertical(),
-            tab(Icon::Info, "About security", false, Msg::ToggleAbout),
-            tab(Icon::Settings, theme, false, Msg::ToggleTheme),
-            tab(Icon::Lock, "Lock", false, Msg::Lock),
+            tab(Icon::Info, "About security", false, Msg::ToggleAbout, 0),
+            tab(Icon::Settings, "Settings", false, Msg::ToggleSettings, 0),
+            tab(Icon::Settings, theme, false, Msg::ToggleTheme, 0),
+            tab(Icon::Lock, "Lock", false, Msg::Lock, 0),
             space().height(8),
         ])
         .width(TAB_WIDTH)
@@ -624,9 +740,31 @@ impl App {
     ) -> El<'a> {
         let p = self.pal();
         let mut col = Column::new().padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO });
+        if let Some(th) = self.threads.get(id) {
+            let note: Option<El<'a>> = if th.older_loading {
+                Some(t("Loading older messages…", 12.0, style::REGULAR, p.black_50).into())
+            } else if let Some(e) = &th.older_error {
+                Some(
+                    row![
+                        t(format!("Couldn't load older messages: {e}"), 12.0, style::SEMIBOLD, p.red_dark),
+                        button(t("Retry", 12.0, style::BOLD, p.blue_dark)).padding(0).on_press(Msg::LoadOlder(id.clone())).style(style::plain(None)),
+                    ]
+                    .spacing(8)
+                    .into(),
+                )
+            } else if !th.more {
+                Some(t("This is the beginning of the conversation.", 12.0, style::REGULAR, p.black_35).into())
+            } else {
+                None
+            };
+            if let Some(n) = note {
+                col = col.push(container(n).center_x(Fill).padding([4, 0]));
+            }
+        }
         let mut prev: Option<&ChatMessage> = None;
         let mut orange_done = false;
-        for m in msgs {
+        // Deleted messages disappear, as in the official client.
+        for m in msgs.iter().filter(|m| m.body != Body::Deleted) {
             let new_day = prev.is_none_or(|q| local(q.ts).date_naive() != local(m.ts).date_naive());
             if new_day {
                 col = col.push(
@@ -650,7 +788,15 @@ impl App {
         }
         let mut first = prev.is_none_or(|q| q.sender != self.me);
         for o in outbox {
-            let mut c = column![t(&o.text, 14.0, style::REGULAR, p.black_35)];
+            let mut c = Column::new();
+            if let Some(r) = o.reply_to {
+                let parent = self.threads.get(id).and_then(|t| t.msgs.data.as_ref()?.iter().find(|m| m.id == r)).and_then(|m| match &m.body {
+                    Body::Text(t) => Some((m.sender.clone(), t.clone())),
+                    _ => None,
+                });
+                c = c.push(self.reply_quote(&ReplyRef { id: r, parent }));
+            }
+            c = c.push(self.markdown(&o.text, self.channels(), p.black_35));
             if let Some(e) = &o.error {
                 c = c.push(
                     row![
@@ -691,19 +837,107 @@ impl App {
             .into()
     }
 
+    /// Markdown body of a message.
+    fn markdown<'a>(&self, src: &str, channels: bool, color: Color) -> El<'a> {
+        let p = self.pal();
+        let blocks = markdown::parse(src, channels);
+        let big = markdown::emoji_only(&blocks);
+        let me = self.me.clone();
+        let spans = move |inl: &[Inline]| -> Vec<Span<'static, String>> {
+            inl.iter()
+                .map(|i| match i {
+                    Inline::Text(t, st) => {
+                        let font = if st.bold { style::BOLD } else if st.italic { style::ITALIC } else { style::REGULAR };
+                        span(t.clone()).font(font).color(color).strikethrough(st.strike).size(if big { 32.0 } else { 14.0 })
+                    }
+                    Inline::Code(c) => span(c.clone())
+                        .font(style::MONO)
+                        .size(13.0)
+                        .color(color)
+                        .background(p.black_05)
+                        .border(iced::Border { radius: 2.0.into(), width: 1.0, color: p.black_10 })
+                        .padding([0, 3]),
+                    Inline::Link(u, st) => span(u.clone())
+                        .font(if st.bold { style::BOLD } else { style::REGULAR })
+                        .color(p.blue_dark)
+                        .underline(true)
+                        .link(u.clone()),
+                    Inline::Mention(n) => {
+                        let you = *n == me || n == "here" || n == "channel" || n == "everyone";
+                        span(format!("@{n}"))
+                            .font(style::SEMIBOLD)
+                            .color(if you { p.black } else { p.blue_dark })
+                            .background(if you { p.yellow_alt } else { p.blue_lighter2 })
+                            .border(iced::Border { radius: 2.0.into(), ..Default::default() })
+                            .padding([0, 2])
+                    }
+                    Inline::Channel(c) => span(format!("#{c}")).font(style::SEMIBOLD).color(p.blue_dark),
+                    Inline::Emoji(e) => span(e.clone()).font(style::EMOJI).size(if big { 32.0 } else { 15.0 }),
+                    Inline::LineBreak => span("\n"),
+                })
+                .collect()
+        };
+        let para = |inl: &[Inline]| -> El<'a> {
+            rich_text(spans(inl)).size(14).on_link_click(Msg::OpenUrl).width(Fill).into()
+        };
+        let mut col = Column::new().spacing(4);
+        for b in &blocks {
+            col = col.push(match b {
+                Block::Para(inl) => para(inl),
+                Block::Code(code) => container(text(code.clone()).font(style::MONO).size(13).color(color))
+                    .padding([6, 8])
+                    .width(Fill)
+                    .style(style::rounded(p.black_05, 4.0, Some(p.black_10)))
+                    .into(),
+                Block::Quote(inl) => row![
+                    container(space()).width(3).height(Length::Fill).style(style::rounded(p.black_20, 1.5, None)),
+                    para(inl),
+                ]
+                .spacing(8)
+                .height(Length::Shrink)
+                .into(),
+            });
+        }
+        col.into()
+    }
+
+    /// The quoted parent of a reply, above the message (or the composer).
+    fn reply_quote<'a>(&self, r: &ReplyRef) -> El<'a> {
+        let p = self.pal();
+        let inner: El<'a> = match &r.parent {
+            Some((who, txt)) => column![
+                row![avatar(p, who, 16.0, false), t(who.clone(), 12.0, style::BOLD, p.black)].spacing(4).align_y(Alignment::Center),
+                t(truncate(txt, 120), 13.0, style::REGULAR, p.black_50).wrapping(Wrapping::None),
+            ]
+            .spacing(2)
+            .into(),
+            None => t("The original message is unavailable.", 13.0, style::REGULAR, p.black_35).into(),
+        };
+        row![container(space()).width(3).height(36).style(style::rounded(p.black_20, 1.5, None)), container(inner).clip(true)]
+            .spacing(8)
+            .into()
+    }
+
+    fn channels(&self) -> bool {
+        self.selected.as_ref().and_then(|id| self.conv(id)).is_some_and(|c| c.is_team)
+    }
+
     fn message_row<'a>(&'a self, m: &'a ChatMessage, show_author: bool) -> El<'a> {
         let p = self.pal();
         let mut body = Column::new();
-        let mut line = row![].spacing(6).align_y(Alignment::End);
-        line = match &m.body {
-            Body::Text(s) => line.push(t(s.as_str(), 14.0, style::REGULAR, p.black).width(Length::Shrink)),
-            Body::Placeholder(s) => line.push(t(s.as_str(), 14.0, style::REGULAR, p.black_50)),
-            Body::Deleted => line.push(t("This message was deleted.", 14.0, style::REGULAR, p.black_35)),
+        if let Some(r) = &m.reply_to {
+            body = body.push(container(self.reply_quote(r)).padding(Padding { bottom: 4.0, ..Padding::ZERO }));
+        }
+        let content: El<'a> = match &m.body {
+            Body::Text(s) => self.markdown(s, self.channels(), p.black),
+            Body::Placeholder(s) => t(s.as_str(), 14.0, style::REGULAR, p.black_50).into(),
+            Body::Deleted => t("This message was deleted.", 14.0, style::REGULAR, p.black_35).into(),
         };
         if m.edited {
-            line = line.push(t("EDITED", 10.0, style::SEMIBOLD, p.black_20));
+            body = body.push(row![container(content).width(Length::Fill), t("EDITED", 10.0, style::SEMIBOLD, p.black_20)].spacing(6).align_y(Alignment::End));
+        } else {
+            body = body.push(content);
         }
-        body = body.push(line);
         if let Verification::Warning(w) = &m.verification {
             body = body.push(
                 container(
@@ -716,32 +950,87 @@ impl App {
             );
         }
         if !m.reactions.is_empty() {
-            body = body.push(self.reactions(&m.reactions));
+            body = body.push(self.reactions(m.id, &m.reactions));
         }
         let body = body.spacing(3);
-        if show_author {
+        let hovered = self.hovered == Some(m.id);
+        let actions = self.message_actions(m, hovered);
+        let main: El<'a> = if show_author {
             self.with_author(&m.sender, m.ts, body.into())
         } else {
             container(body).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).width(Fill).into()
-        }
+        };
+        let line = row![container(main).width(Fill), actions].align_y(Alignment::Start);
+        let bgc = if hovered { p.blue_grey } else { Color::TRANSPARENT };
+        mouse_area(container(line).width(Fill).style(style::bg(bgc)))
+            .on_enter(Msg::Hover(m.id))
+            .on_exit(Msg::Unhover(m.id))
+            .into()
     }
 
-    /// Read-only reaction pills; ours are highlighted.
-    fn reactions<'a>(&self, rs: &'a [(String, Vec<String>)]) -> El<'a> {
+    /// React / reply / edit / delete, shown while the message is hovered (a
+    /// same-sized blank otherwise, so nothing reflows).
+    fn message_actions<'a>(&self, m: &ChatMessage, visible: bool) -> El<'a> {
+        let p = self.pal();
+        let own_text = m.sender == self.me && matches!(m.body, Body::Text(_));
+        let mut acts: Vec<(Icon, Msg)> = Vec::new();
+        if matches!(m.body, Body::Text(_) | Body::Placeholder(_)) && !m.sender.is_empty() {
+            acts.push((Icon::Reacji, Msg::OpenPicker(m.id)));
+            acts.push((Icon::Reply, Msg::StartReply(m.id)));
+        }
+        if own_text {
+            acts.push((Icon::Edit, Msg::StartEdit(m.id)));
+        }
+        if m.sender == self.me && !matches!(m.body, Body::Deleted) {
+            acts.push((Icon::Trash, Msg::AskDelete(m.id)));
+        }
+        let w = 28.0 * 4.0 + 12.0;
+        if !visible || acts.is_empty() {
+            return space().width(w).into();
+        }
+        let buttons = acts.into_iter().map(|(ic, msg)| {
+            button(container(icon(ic, 14.0, p.black_50)).center(24))
+                .padding(2)
+                .on_press(msg)
+                .style(style::plain(Some(p.black_05)))
+                .into()
+        });
+        container(
+            container(row(buttons).spacing(2)).padding(2).style(style::rounded(p.white, 4.0, Some(p.black_10))),
+        )
+        .width(w)
+        .align_x(Alignment::End)
+        .padding(Padding { top: 4.0, right: 12.0, ..Padding::ZERO })
+        .into()
+    }
+
+    /// Reaction pills: click to add or remove ours (ours are highlighted).
+    fn reactions<'a>(&self, id: MsgId, rs: &'a [(String, Vec<String>)]) -> El<'a> {
         let p = self.pal();
         let pills = rs.iter().map(|(emoji, users)| {
             let mine = users.contains(&self.me);
             let (bgc, border) = if mine { (p.blue_lighter_20, p.blue) } else { (p.white, p.black_10) };
-            container(
-                row![t(emoji_glyph(emoji), 13.0, style::REGULAR, p.black), t(users.len().to_string(), 12.0, style::BOLD, p.black_50)]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
+            button(
+                container(
+                    row![t(emoji_glyph(emoji), 13.0, style::EMOJI, p.black), t(users.len().to_string(), 12.0, style::BOLD, p.black_50)]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                )
+                .padding([1, 8])
+                .style(style::rounded(bgc, 12.0, Some(border))),
             )
-            .padding([1, 8])
-            .style(style::rounded(bgc, 12.0, Some(border)))
+            .padding(0)
+            .on_press(Msg::React(id, emoji.clone()))
+            .style(style::plain(None))
             .into()
         });
-        row(pills).spacing(4).wrap().into()
+        let add = button(
+            container(icon(Icon::Reacji, 13.0, p.black_50)).padding([3, 8]).style(style::rounded(p.white, 12.0, Some(p.black_10))),
+        )
+        .padding(0)
+        .on_press(Msg::OpenPicker(id))
+        .style(style::plain(None));
+        row(pills).push(add).spacing(4).wrap().into()
     }
 
     fn composer<'a>(&'a self, id: &'a ConvId, conv: Option<&'a ConvSummary>) -> El<'a> {
@@ -760,21 +1049,58 @@ impl App {
             None => "Write a message".into(),
         };
         let Some(content) = self.drafts.get(id) else { return space().into() };
+        let compose = self.compose.get(id).copied();
+        let empty = content.text().trim().is_empty();
         let editor = text_editor(content)
             .id(COMPOSER_ID)
             .placeholder(hint)
             .on_action(Msg::Edit)
-            .key_binding(composer_keys)
+            .key_binding(composer_keys(empty, compose.is_some()))
             .font(style::REGULAR)
             .size(14)
             .padding(Padding { top: 6.0, bottom: 4.0, left: 6.0, right: 6.0 })
             .max_height(160)
             .style(style::editor(p));
+        let mut col = Column::new();
+        let bar = |label: El<'a>| -> El<'a> {
+            container(
+                row![
+                    container(label).width(Fill).clip(true),
+                    button(icon(Icon::Close, 12.0, p.black_50)).on_press(Msg::CancelCompose).style(style::plain(None)),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 8])
+            .style(style::rounded(p.blue_grey, 4.0, None))
+            .into()
+        };
+        match compose {
+            Some(Compose::Edit(_)) => col = col.push(bar(t("Editing message — Esc to cancel", 12.0, style::SEMIBOLD, p.blue_dark).into())),
+            Some(Compose::Reply(r)) => {
+                let parent = self.threads.get(id).and_then(|t| t.msgs.data.as_ref()?.iter().find(|m| m.id == r)).and_then(|m| match &m.body {
+                    Body::Text(t) => Some((m.sender.clone(), t.clone())),
+                    _ => None,
+                });
+                col = col.push(bar(column![
+                    t("Replying to", 11.0, style::SEMIBOLD, p.black_50),
+                    self.reply_quote(&ReplyRef { id: r, parent }),
+                ].spacing(2).into()));
+            }
+            None => {}
+        }
+        let border = if matches!(compose, Some(Compose::Edit(_))) { p.blue } else { p.black_20 };
         let boxed = container(row![editor].align_y(Alignment::Center))
             .padding(2)
-            .style(style::rounded(p.white, 4.0, Some(p.black_20)));
-        let hints = t("*bold*  _italics_  `code`  >quote    Shift+Enter for a new line", 11.0, style::REGULAR, p.black_35);
-        column![boxed, container(hints).padding([2, 4])]
+            .style(style::rounded(p.white, 4.0, Some(border)));
+        let typers: Vec<String> = self.typing.get(id).map(|v| v.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default();
+        let hints: El<'a> = if typers.is_empty() {
+            t("*bold*  _italics_  `code`  >quote    Shift+Enter for a new line", 11.0, style::REGULAR, p.black_35).into()
+        } else {
+            t(typing_text(&typers), 11.0, style::SEMIBOLD, p.black_50).into()
+        };
+        col.push(boxed)
+            .push(container(hints).padding([2, 4]))
+            .spacing(4)
             .padding(Padding { left: 16.0, right: 16.0, top: 4.0, bottom: 6.0 })
             .into()
     }

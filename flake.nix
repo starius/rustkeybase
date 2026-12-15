@@ -26,7 +26,8 @@
           buildInputs = runtimeLibs pkgs;
           postInstall = ''
             install -Dm644 -t $out/share/licenses/rustkeybase \
-              crates/kbgui/assets/fonts/Figtree-OFL.txt crates/kbgui/assets/fonts/kb-LICENSE.txt
+              crates/kbgui/assets/fonts/Figtree-OFL.txt crates/kbgui/assets/fonts/SourceCodePro-OFL.txt \
+              crates/kbgui/assets/fonts/kb-LICENSE.txt
           '';
           postFixup = ''
             wrapProgram $out/bin/rustkeybase \

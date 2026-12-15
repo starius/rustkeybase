@@ -1,5 +1,6 @@
 mod app;
 mod backend;
+mod markdown;
 mod mock;
 mod real;
 mod style;

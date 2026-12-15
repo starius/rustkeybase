@@ -4,10 +4,12 @@
 use iced::widget::{button, container, text, text_editor, text_input};
 use iced::{Background, Border, Color, Element, Font, color, font};
 
-pub const FONTS: [&[u8]; 4] = [
+pub const FONTS: [&[u8]; 6] = [
     include_bytes!("../assets/fonts/Figtree-Medium.ttf"),
+    include_bytes!("../assets/fonts/Figtree-MediumItalic.ttf"),
     include_bytes!("../assets/fonts/Figtree-SemiBold.ttf"),
     include_bytes!("../assets/fonts/Figtree-Bold.ttf"),
+    include_bytes!("../assets/fonts/SourceCodePro-Regular.otf"),
     include_bytes!("../assets/fonts/kb.ttf"),
 ];
 
@@ -17,6 +19,11 @@ const fn kb(weight: font::Weight) -> Font {
 pub const REGULAR: Font = kb(font::Weight::Medium);
 pub const SEMIBOLD: Font = kb(font::Weight::Semibold);
 pub const BOLD: Font = kb(font::Weight::Bold);
+pub const ITALIC: Font = Font { style: font::Style::Italic, ..REGULAR };
+/// Code, as the official client's fontTerminal.
+pub const MONO: Font = Font::with_name("Source Code Pro");
+/// Color emoji (from RUSTKEYBASE_EXTRA_FONTS); falls back like any font.
+pub const EMOJI: Font = Font::with_name("Noto Color Emoji");
 const ICON_FONT: Font = Font::with_name("kb");
 
 /// Glyphs from Keybase's icon font (icon.constants-gen.shared.tsx).
@@ -29,6 +36,10 @@ pub enum Icon {
     Lock = 0xe93a,
     Info = 0xe936,
     Close = 0xe912,
+    Reacji = 0xe951,
+    Reply = 0xe995,
+    Edit = 0xe919,
+    Trash = 0xe964,
 }
 
 pub fn icon<'a, M>(i: Icon, size: f32, c: Color) -> Element<'a, M> {
@@ -56,6 +67,8 @@ pub struct Pal {
     pub red_dark: Color,
     pub orange: Color,
     pub yellow: Color,
+    pub blue_lighter2: Color,
+    pub yellow_alt: Color,
     pub brown_75: Color,
     pub tab_bg: Color,
     pub tab_selected: Color,
@@ -87,6 +100,8 @@ impl Pal {
             red_dark: color!(0xEB253B),
             orange: color!(0xFF6F21),
             yellow: color!(0xFFF75A),
+            blue_lighter2: if dark { Color::from_rgba8(24, 45, 110, 0.5) } else { color!(0xEBF2FC) },
+            yellow_alt: if dark { color!(0xC3C390) } else { color!(0xFFFFC0) },
             brown_75: Color::from_rgba8(71, 31, 17, 0.75),
             // tab-bar.css
             tab_bg: if dark { color!(0x2D2D2D) } else { color!(0x3663EA) },
@@ -129,6 +144,7 @@ pub fn rounded(c: Color, radius: f32, border: Option<Color>) -> impl Fn(&iced::T
 pub enum Btn {
     Primary,
     Secondary,
+    Danger,
 }
 
 pub fn btn(p: Pal, kind: Btn) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
@@ -136,6 +152,7 @@ pub fn btn(p: Pal, kind: Btn) -> impl Fn(&iced::Theme, button::Status) -> button
         let (bgc, fg) = match kind {
             Btn::Primary => (p.blue, Color::WHITE),
             Btn::Secondary => (p.black_05, p.blue_dark),
+            Btn::Danger => (p.red, Color::WHITE),
         };
         let bgc = match status {
             button::Status::Hovered | button::Status::Pressed => Color { a: (bgc.a * 0.8).max(0.1), ..bgc },

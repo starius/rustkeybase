@@ -1,6 +1,7 @@
 //! Application state and update logic (Elm architecture).
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use iced::futures::channel::oneshot;
 use iced::futures::future::{self, Either, FutureExt, Shared};
@@ -15,6 +16,7 @@ use crate::backend::*;
 pub const MIN_PASSWORD: usize = 8;
 pub const COMPOSER_ID: &str = "composer";
 pub const THREAD_ID: &str = "thread";
+pub const PICKER_ID: &str = "emoji-search";
 pub const FIRST_FIELD: &str = "field-a";
 
 type Res<T> = Result<T, BackendError>;
@@ -63,8 +65,23 @@ pub enum Screen {
 pub struct Outgoing {
     pub id: OutboxId,
     pub text: String,
+    pub reply_to: Option<MsgId>,
     pub error: Option<String>,
 }
+
+/// What the composer is doing besides writing a new message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compose {
+    Edit(MsgId),
+    Reply(MsgId),
+}
+
+/// Typing indicators expire like Go's typing monitor.
+const TYPING_TTL: Duration = Duration::from_secs(10);
+/// How often we tell the server we are still typing (the official throttle).
+const TYPING_EVERY: Duration = Duration::from_secs(1);
+/// Load older history when the view is this close to the top.
+const PAGE_AT_PX: f32 = 300.0;
 
 /// Items merged by key: a later version replaces an earlier one.
 pub trait Merge: Sized {
@@ -161,6 +178,10 @@ pub struct Thread {
     /// Messages were appended while scrolled up: on the next layout, move the
     /// offset by the growth so the visible messages stay put.
     hold: bool,
+    /// Older history may exist on the server.
+    pub more: bool,
+    pub older_loading: bool,
+    pub older_error: Option<String>,
 }
 
 /// Within this distance of the bottom, the thread follows new messages.
@@ -191,6 +212,21 @@ pub struct App {
     was_connected: bool,
     pub banner: Option<String>,
     pub about: bool,
+    pub settings: bool,
+    pub notify: NotifyLevel,
+    /// The message under the mouse (shows its actions).
+    pub hovered: Option<MsgId>,
+    /// Editing or replying, per conversation.
+    pub compose: HashMap<ConvId, Compose>,
+    /// Emoji picker for a message, and its search text.
+    pub picker: Option<(ConvId, MsgId)>,
+    pub picker_query: String,
+    pub confirm_delete: Option<(ConvId, MsgId)>,
+    /// Who is typing where (expiring).
+    pub typing: HashMap<ConvId, Vec<(String, Instant)>>,
+    /// When we last told the server we are typing, and where.
+    typing_sent: Option<(ConvId, Instant)>,
+    pub focused: bool,
     session: Option<Session>,
     generation: u64,
     next_req: u64,
@@ -202,6 +238,10 @@ pub enum Data {
     Inbox(u64, Res<Vec<ConvSummary>>),
     Thread(ConvId, u64, Res<Vec<ChatMessage>>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
+    Older(ConvId, Res<(Vec<ChatMessage>, bool)>),
+    /// Result of an edit, delete or reaction.
+    Changed(ConvId, Res<Vec<ChatMessage>>),
+    Notify(Res<NotifyLevel>),
     Event(Event),
     Done,
 }
@@ -226,8 +266,30 @@ pub enum Msg {
     RetryThread(ConvId),
     /// The thread scrollable moved or its content changed size.
     Scrolled(ConvId, scrollable::Viewport),
+    LoadOlder(ConvId),
     Edit(text_editor::Action),
     Send,
+    Hover(MsgId),
+    Unhover(MsgId),
+    StartEdit(MsgId),
+    /// Up arrow in the empty composer.
+    EditLast,
+    StartReply(MsgId),
+    /// Esc in the composer: stop editing/replying.
+    CancelCompose,
+    AskDelete(MsgId),
+    ConfirmDelete,
+    CancelDelete,
+    OpenPicker(MsgId),
+    ClosePicker,
+    PickerQuery(String),
+    React(MsgId, String),
+    OpenUrl(String),
+    WindowFocus(bool),
+    /// Expire typing indicators.
+    Tick,
+    ToggleSettings,
+    SetNotify(NotifyLevel),
     Resend(ConvId, OutboxId),
     ToggleTheme,
     ToggleAbout,
@@ -257,6 +319,16 @@ impl App {
             was_connected: false,
             banner: None,
             about: false,
+            settings: false,
+            notify: NotifyLevel::default(),
+            hovered: None,
+            compose: HashMap::new(),
+            picker: None,
+            picker_query: String::new(),
+            confirm_delete: None,
+            typing: HashMap::new(),
+            typing_sent: None,
+            focused: true,
             session: None,
             generation: 0,
             next_req: 0,
@@ -272,18 +344,25 @@ impl App {
             {
                 Some(Msg::Tab(modifiers.shift()))
             }
+            // Also when a text field has it: Esc closes the emoji picker from its search box.
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), .. }) => {
+                Some(Msg::CancelCompose)
+            }
+            iced::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocus(true)),
+            iced::Event::Window(iced::window::Event::Unfocused) => Some(Msg::WindowFocus(false)),
             _ => None,
         });
-        match &self.session {
-            Some(s) => {
-                let events = Subscription::run_with((self.backend.clone(), s.generation), |(b, g): &(Handle, u64)| {
-                    let g = *g;
-                    b.events().map(move |e| Msg::Data(g, Data::Event(e)))
-                });
-                Subscription::batch([tab, events])
-            }
-            None => tab,
+        let mut subs = vec![tab];
+        if let Some(s) = &self.session {
+            subs.push(Subscription::run_with((self.backend.clone(), s.generation), |(b, g): &(Handle, u64)| {
+                let g = *g;
+                b.events().map(move |e| Msg::Data(g, Data::Event(e)))
+            }));
         }
+        if !self.typing.is_empty() {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
+        }
+        Subscription::batch(subs)
     }
 
     pub fn conv(&self, id: &ConvId) -> Option<&ConvSummary> {
@@ -331,7 +410,8 @@ impl App {
         self.connection = Connection::Connecting;
         self.was_connected = false;
         self.screen = Screen::Main;
-        self.load_inbox()
+        let notify = self.spawn(self.backend.notify_level(), Data::Notify);
+        Task::batch([self.load_inbox(), notify])
     }
 
     fn load_inbox(&mut self) -> Task<Msg> {
@@ -358,15 +438,31 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Mark the selected conversation read if it is loaded and unread.
+    fn load_older(&mut self, id: ConvId) -> Task<Msg> {
+        let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+        let Some(first) = t.msgs.data.as_ref().and_then(|d| d.first()).map(|m| m.id) else { return Task::none() };
+        if !t.more || t.older_loading || t.msgs.loading() {
+            return Task::none();
+        }
+        t.older_loading = true;
+        t.older_error = None;
+        self.spawn(self.backend.older(id.clone(), first), move |r| Data::Older(id, r))
+    }
+
+    /// Mark the selected conversation read if it is loaded and unread (and the
+    /// window has focus: reading happens on screen).
     fn mark_read(&mut self) -> Task<Msg> {
         let Some(id) = self.selected.clone() else { return Task::none() };
+        if !self.focused {
+            return Task::none();
+        }
         let Some(last) = self.threads.get(&id).and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
             return Task::none();
         };
         match self.conv_mut(&id) {
-            Some(c) if c.unread => {
+            Some(c) if c.unread || c.unread_count > 0 => {
                 c.unread = false;
+                c.unread_count = 0;
                 c.read_upto = last;
                 // Best effort: the next inbox load shows the server's view.
                 let task = self.backend.mark_read(id, last);
@@ -376,8 +472,68 @@ impl App {
         }
     }
 
-    fn send(&self, conv: ConvId, out: OutboxId, text: String) -> Task<Msg> {
-        self.spawn(self.backend.send(conv.clone(), out, text), move |r| Data::Sent(conv, out, r))
+    fn send(&self, conv: ConvId, out: OutboxId, text: String, reply_to: Option<MsgId>) -> Task<Msg> {
+        self.spawn(self.backend.send(conv.clone(), out, text, reply_to), move |r| Data::Sent(conv, out, r))
+    }
+
+    /// Run an edit/delete/reaction; the result updates the thread.
+    fn change(&self, conv: ConvId, fut: BoxFuture<Vec<ChatMessage>>) -> Task<Msg> {
+        self.spawn(fut, move |r| Data::Changed(conv, r))
+    }
+
+    fn msg(&self, conv: &ConvId, id: MsgId) -> Option<&ChatMessage> {
+        self.threads.get(conv)?.msgs.data.as_ref()?.iter().find(|m| m.id == id)
+    }
+
+    /// Tell the server we are (still) typing, throttled; or that we stopped.
+    fn typing_update(&mut self, conv: &ConvId, typing: bool) -> Task<Msg> {
+        let now = Instant::now();
+        let fresh = |s: &Option<(ConvId, Instant)>| s.as_ref().is_some_and(|(c, t)| c == conv && now - *t < TYPING_EVERY);
+        if typing {
+            if fresh(&self.typing_sent) {
+                return Task::none();
+            }
+            self.typing_sent = Some((conv.clone(), now));
+        } else {
+            if self.typing_sent.as_ref().is_none_or(|(c, _)| c != conv) {
+                return Task::none();
+            }
+            self.typing_sent = None;
+        }
+        self.spawn(self.backend.typing(conv.clone(), typing), |_| Data::Done)
+    }
+
+    fn set_draft(&mut self, id: &ConvId, text: &str) {
+        self.drafts.insert(id.clone(), text_editor::Content::with_text(text));
+        if let Some(d) = self.drafts.get_mut(id) {
+            d.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        }
+    }
+
+    /// A desktop notification for a new message, if the privacy setting and
+    /// focus allow it. Off the UI thread (D-Bus on Linux).
+    fn notify(&self, conv: &ConvId, m: &ChatMessage) {
+        if self.notify == NotifyLevel::Off || m.sender == self.me || (self.focused && self.selected.as_ref() == Some(conv)) {
+            return;
+        }
+        let Body::Text(text) = &m.body else { return };
+        let Some(c) = self.conv(conv) else { return };
+        if c.read_upto >= m.id {
+            return;
+        }
+        let place = match &c.channel {
+            Some(ch) => format!("{}#{ch}", c.name),
+            None => c.name.clone(),
+        };
+        let (summary, body) = match self.notify {
+            NotifyLevel::Full if place == m.sender => (m.sender.clone(), text.clone()),
+            NotifyLevel::Full => (format!("{} in {place}", m.sender), text.clone()),
+            _ if place == m.sender => ("Keybase".to_string(), format!("New message from {}", m.sender)),
+            _ => (place, format!("New message from {}", m.sender)),
+        };
+        std::thread::spawn(move || {
+            let _ = notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show();
+        });
     }
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -458,6 +614,8 @@ impl App {
                 if let Some(t) = self.threads.get_mut(&id) {
                     (t.from_bottom, t.content_h, t.hold) = (0.0, 0.0, false);
                 }
+                self.hovered = None;
+                self.picker = None;
                 let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom()]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
@@ -467,30 +625,157 @@ impl App {
             }
             Msg::RetryThread(id) => return self.load_thread(id),
             Msg::Scrolled(id, vp) => return self.scrolled(id, vp),
+            Msg::LoadOlder(id) => {
+                if let Some(t) = self.threads.get_mut(&id) {
+                    t.older_error = None;
+                }
+                return self.load_older(id);
+            }
             Msg::Edit(action) => {
-                if let Some(c) = self.selected.as_ref().and_then(|id| self.drafts.get_mut(id)) {
-                    c.perform(action);
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                let is_edit = action.is_edit();
+                let Some(c) = self.drafts.get_mut(&id) else { return Task::none() };
+                c.perform(action);
+                let empty = c.text().trim().is_empty();
+                // Edits of an existing message are not "typing" (as the official client).
+                if is_edit && !matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
+                    return self.typing_update(&id, !empty);
                 }
             }
             Msg::Send => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 let Some(draft) = self.drafts.get_mut(&id) else { return Task::none() };
                 let text = draft.text().trim().to_string();
+                let compose = self.compose.get(&id).copied();
                 if text.is_empty() {
                     return Task::none();
                 }
                 *draft = text_editor::Content::new();
+                self.compose.remove(&id);
+                let stop = self.typing_update(&id, false);
+                if let Some(Compose::Edit(target)) = compose {
+                    let unchanged = self.msg(&id, target).is_some_and(|m| m.body == Body::Text(text.clone()));
+                    if unchanged {
+                        return stop;
+                    }
+                    let fut = self.backend.edit(id.clone(), target, text);
+                    return Task::batch([stop, self.change(id, fut)]);
+                }
+                let reply_to = match compose {
+                    Some(Compose::Reply(p)) => Some(p),
+                    _ => None,
+                };
                 let out = OutboxId::random();
-                self.outboxes.entry(id.clone()).or_default().push(Outgoing { id: out, text: text.clone(), error: None });
-                return Task::batch([self.send(id, out, text), to_bottom()]);
+                self.outboxes.entry(id.clone()).or_default().push(Outgoing { id: out, text: text.clone(), reply_to, error: None });
+                return Task::batch([stop, self.send(id, out, text, reply_to), to_bottom()]);
             }
             Msg::Resend(id, out) => {
                 let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) else {
                     return Task::none();
                 };
                 o.error = None;
-                let text = o.text.clone();
-                return self.send(id, out, text);
+                let (text, reply_to) = (o.text.clone(), o.reply_to);
+                return self.send(id, out, text, reply_to);
+            }
+            Msg::Hover(h) => self.hovered = Some(h),
+            Msg::Unhover(h) => {
+                if self.hovered == Some(h) {
+                    self.hovered = None;
+                }
+            }
+            Msg::StartEdit(target) => {
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                let Some(Body::Text(text)) = self.msg(&id, target).map(|m| m.body.clone()) else { return Task::none() };
+                self.compose.insert(id.clone(), Compose::Edit(target));
+                self.set_draft(&id, &text);
+                return operation::focus(COMPOSER_ID);
+            }
+            Msg::EditLast => {
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                let last = self.threads.get(&id).and_then(|t| t.msgs.data.as_ref()).and_then(|d| {
+                    d.iter().rev().find(|m| m.sender == self.me && matches!(m.body, Body::Text(_))).map(|m| m.id)
+                });
+                if let Some(last) = last {
+                    return self.update(Msg::StartEdit(last));
+                }
+            }
+            Msg::StartReply(target) => {
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
+                    self.drafts.insert(id.clone(), text_editor::Content::new());
+                }
+                self.compose.insert(id, Compose::Reply(target));
+                return operation::focus(COMPOSER_ID);
+            }
+            Msg::CancelCompose => {
+                if self.picker.take().is_some() || self.confirm_delete.take().is_some() {
+                    return Task::none();
+                }
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                if let Some(Compose::Edit(_)) = self.compose.remove(&id) {
+                    self.drafts.insert(id, text_editor::Content::new());
+                }
+            }
+            Msg::AskDelete(target) => {
+                if let Some(id) = self.selected.clone() {
+                    self.confirm_delete = Some((id, target));
+                }
+            }
+            Msg::CancelDelete => self.confirm_delete = None,
+            Msg::ConfirmDelete => {
+                let Some((id, target)) = self.confirm_delete.take() else { return Task::none() };
+                if self.compose.get(&id) == Some(&Compose::Edit(target)) || self.compose.get(&id) == Some(&Compose::Reply(target)) {
+                    self.compose.remove(&id);
+                }
+                let fut = self.backend.delete(id.clone(), target);
+                return self.change(id, fut);
+            }
+            Msg::OpenPicker(target) => {
+                if let Some(id) = self.selected.clone() {
+                    self.picker = Some((id, target));
+                    self.picker_query.clear();
+                    return operation::focus(PICKER_ID);
+                }
+            }
+            Msg::ClosePicker => self.picker = None,
+            Msg::PickerQuery(q) => self.picker_query = q,
+            Msg::React(target, emoji) => {
+                self.picker = None;
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                let fut = self.backend.react(id.clone(), target, emoji);
+                return self.change(id, fut);
+            }
+            Msg::OpenUrl(url) => {
+                // Only web links; the official client opens them without asking.
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    std::thread::spawn(move || {
+                        let _ = open::that_detached(url);
+                    });
+                }
+            }
+            Msg::WindowFocus(f) => {
+                self.focused = f;
+                if f {
+                    return self.mark_read();
+                }
+            }
+            Msg::Tick => {
+                let now = Instant::now();
+                for v in self.typing.values_mut() {
+                    v.retain(|(_, t)| now - *t < TYPING_TTL);
+                }
+                self.typing.retain(|_, v| !v.is_empty());
+            }
+            Msg::ToggleSettings => self.settings = !self.settings,
+            Msg::SetNotify(l) => {
+                let old = std::mem::replace(&mut self.notify, l);
+                if old != l {
+                    let fut = self.backend.set_notify_level(l);
+                    return self.spawn(fut, move |r| match r {
+                        Ok(()) => Data::Done,
+                        Err(e) => Data::Notify(Err(BackendError(format!("Couldn't save the setting: {e}")))),
+                    });
+                }
             }
             Msg::ToggleTheme => self.dark = !self.dark,
             Msg::ToggleAbout => self.about = !self.about,
@@ -498,6 +783,13 @@ impl App {
                 // End the session (cancels in-flight work, stale results are
                 // dropped by generation) and forget everything in memory.
                 self.session = None;
+                self.compose.clear();
+                self.picker = None;
+                self.confirm_delete = None;
+                self.typing.clear();
+                self.typing_sent = None;
+                self.settings = false;
+                self.hovered = None;
                 self.inbox = Loadable::default();
                 self.threads.clear();
                 self.outboxes.clear();
@@ -538,6 +830,8 @@ impl App {
                 if first {
                     t.new_after = unread_from;
                 }
+                // A (re)load holds only the newest page again.
+                t.more = t.msgs.data.as_ref().is_some_and(|d| !d.is_empty());
                 if self.selected.as_ref() == Some(&id) {
                     let mut tasks = vec![self.mark_read()];
                     if first {
@@ -569,6 +863,35 @@ impl App {
                     }
                 }
             },
+            Data::Older(id, r) => {
+                let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+                t.older_loading = false;
+                match r {
+                    // A reload started meanwhile: its result replaces the thread.
+                    Ok(_) if t.msgs.loading() => {}
+                    Ok((msgs, more)) => {
+                        t.more = more && !msgs.is_empty();
+                        if let Some(d) = &mut t.msgs.data {
+                            for m in msgs {
+                                ChatMessage::merge(d, m);
+                            }
+                        }
+                    }
+                    Err(e) => t.older_error = Some(e.0),
+                }
+            }
+            Data::Changed(id, r) => match r {
+                Ok(msgs) => {
+                    if let Some(t) = self.threads.get_mut(&id) {
+                        for m in msgs {
+                            t.msgs.push(m);
+                        }
+                    }
+                }
+                Err(e) => self.banner = Some(e.0),
+            },
+            Data::Notify(Ok(l)) => self.notify = l,
+            Data::Notify(Err(e)) => self.banner = Some(e.0),
             Data::Event(ev) => return self.on_event(ev),
             Data::Done => {}
         }
@@ -587,6 +910,10 @@ impl App {
             return operation::scroll_to(THREAD_ID, to);
         }
         t.from_bottom = from_bottom;
+        let to_top = h - vp.bounds().height - from_bottom;
+        if to_top < PAGE_AT_PX && t.more && !t.older_loading && t.older_error.is_none() {
+            return self.load_older(id);
+        }
         Task::none()
     }
 
@@ -636,7 +963,34 @@ impl App {
     fn on_event(&mut self, ev: Event) -> Task<Msg> {
         match ev {
             Event::Connection(c) => return Task::batch([self.set_connection(c), self.mark_read()]),
+            Event::Changed(id, m) => {
+                if let Some(t) = self.threads.get_mut(&id) {
+                    t.msgs.push(m);
+                }
+            }
+            Event::Unread(id, n) => {
+                if let Some(c) = self.conv_mut(&id) {
+                    c.unread_count = n;
+                }
+                // Open and on screen: it is read (mark_read below).
+            }
+            Event::Typing(id, user, typing) => {
+                let v = self.typing.entry(id.clone()).or_default();
+                v.retain(|(u, _)| *u != user);
+                if typing {
+                    v.push((user, Instant::now()));
+                }
+                if v.is_empty() {
+                    self.typing.remove(&id);
+                }
+                return Task::none();
+            }
             Event::NewMessage(id, m) => {
+                self.notify(&id, &m);
+                // A message ends its sender's typing.
+                if let Some(v) = self.typing.get_mut(&id) {
+                    v.retain(|(u, _)| *u != m.sender);
+                }
                 let open = self.selected.as_ref() == Some(&id);
                 if let Some(t) = self.threads.get_mut(&id) {
                     let appended = t.msgs.data.as_ref().is_some_and(|d| d.last().is_none_or(|l| l.id < m.id));
@@ -661,11 +1015,19 @@ fn to_bottom<T>() -> Task<T> {
     operation::snap_to(THREAD_ID, scrollable::RelativeOffset::START)
 }
 
-/// Composer keys: Enter sends, Shift+Enter inserts a newline.
-pub fn composer_keys(kp: text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
-    let focused = matches!(kp.status, text_editor::Status::Focused { .. });
-    if focused && kp.key == Key::Named(Named::Enter) && !kp.modifiers.shift() {
-        return Some(text_editor::Binding::Custom(Msg::Send));
+/// Composer keys: Enter sends, Shift+Enter inserts a newline; Up in an empty
+/// composer edits our last message, Esc stops editing/replying.
+pub fn composer_keys(empty: bool, composing: bool) -> impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
+    move |kp| {
+        let focused = matches!(kp.status, text_editor::Status::Focused { .. });
+        if focused {
+            match kp.key {
+                Key::Named(Named::Enter) if !kp.modifiers.shift() => return Some(text_editor::Binding::Custom(Msg::Send)),
+                Key::Named(Named::ArrowUp) if empty && !composing => return Some(text_editor::Binding::Custom(Msg::EditLast)),
+                Key::Named(Named::Escape) if composing => return Some(text_editor::Binding::Custom(Msg::CancelCompose)),
+                _ => {}
+            }
+        }
+        text_editor::Binding::from_key_press(kp)
     }
-    text_editor::Binding::from_key_press(kp)
 }
