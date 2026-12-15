@@ -547,9 +547,9 @@ pub trait Backend: Send + Sync + 'static {
     fn follow(&self, username: String, follow: bool) -> BoxFuture<Profile>;
     /// Our devices, active first.
     fn devices(&self) -> BoxFuture<Vec<DeviceRow>>;
-    /// Revoke one of our devices. `this_device` must be set to revoke the device we are (the
-    /// app then logs out).
-    fn revoke_device(&self, id: String, this_device: bool) -> BoxFuture<()>;
+    /// Revoke one of our devices other than the one we are (that one is refused: log out and
+    /// revoke it from another device).
+    fn revoke_device(&self, id: String) -> BoxFuture<()>;
     /// Re-encrypt the vault under `new` after checking `current`.
     fn change_password(&self, current: Secret, new: Secret) -> BoxFuture<()>;
     /// Push events. Called once after login; the stream should live forever.

@@ -142,7 +142,7 @@ pub enum PeopleData {
     Profile(String, u64, Res<Profile>),
     Followed(String, Res<Profile>),
     Devices(Res<Vec<DeviceRow>>),
-    Revoked(String, bool, Res<()>),
+    Revoked(String, Res<()>),
     Password(Res<()>),
 }
 
@@ -290,7 +290,7 @@ impl App {
                     d.list
                         .iter()
                         .flatten()
-                        .find(|r| r.id == id && r.active)
+                        .find(|r| r.id == id && r.active && !r.current)
                         .cloned()
                 });
             }
@@ -304,11 +304,9 @@ impl App {
                 }
                 d.busy = true;
                 d.revoke_error = None;
-                let fut = self.backend.revoke_device(dev.id.clone(), dev.current);
-                let (name, current) = (dev.name, dev.current);
-                return self.spawn(fut, move |r| {
-                    Data::People(PeopleData::Revoked(name, current, r))
-                });
+                let fut = self.backend.revoke_device(dev.id.clone());
+                let name = dev.name;
+                return self.spawn(fut, move |r| Data::People(PeopleData::Revoked(name, r)));
             }
             PeopleMsg::PwCurrent(s) => {
                 set(&mut self.people.password.current, s);
@@ -408,16 +406,10 @@ impl App {
                     Err(e) => d.error = Some(e.0),
                 }
             }
-            PeopleData::Revoked(name, current, r) => {
+            PeopleData::Revoked(name, r) => {
                 let d = &mut self.people.devices;
                 d.busy = false;
                 match r {
-                    Ok(()) if current => {
-                        // The backend logged out (the vault is gone).
-                        self.end_session();
-                        self.screen = Screen::Setup(Form::default());
-                        return operation::focus(FIRST_FIELD);
-                    }
                     Ok(()) => {
                         d.confirm = None;
                         d.revoked = Some(name);
@@ -618,8 +610,13 @@ mod tests {
             last_used: None,
             current: false,
         };
-        a.people.devices.list = Some(vec![row("a", true), row("b", false)]);
+        let mut me = row("me", true);
+        me.current = true;
+        a.people.devices.list = Some(vec![row("a", true), row("b", false), me]);
         let _ = a.on_people(PeopleMsg::AskRevoke(Some("b".into())));
+        assert!(a.people.devices.confirm.is_none());
+        // Never the device we are (no button either; logging out is the way).
+        let _ = a.on_people(PeopleMsg::AskRevoke(Some("me".into())));
         assert!(a.people.devices.confirm.is_none());
         let _ = a.on_people(PeopleMsg::AskRevoke(Some("a".into())));
         assert_eq!(

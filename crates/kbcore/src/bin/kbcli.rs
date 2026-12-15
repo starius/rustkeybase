@@ -45,7 +45,8 @@
 //!   kbcli unfollow <name>       sign and post an unfollow (untrack) statement
 //!   kbcli devices               our devices (from our verified sigchain)
 //!   kbcli revoke <device>       revoke one of our devices (name or id; KB_VAULT), rotating the
-//!                               per-user key; refuses the current device and the last one
+//!                               per-user key; refuses the current device (log out and revoke it
+//!                               from another device) and the last one
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
 //!
 //! Teams and channels (KB_VAULT only: they run through the app's client, as the GUI does):
@@ -1753,11 +1754,8 @@ async fn run(args: &[String]) -> Result<(), String> {
                     .into_iter()
                     .find(|d| d.active && (d.id == *want || d.name == *want))
                     .ok_or("no such active device")?;
-                if dev.current {
-                    return Err("refusing to revoke the device this vault is (use another device)".into());
-                }
                 println!("revoking {:?} ({}) and rotating the per-user key...", dev.name, dev.id);
-                c.revoke_device(&dev.id, false).await.map_err(e)?;
+                c.revoke_device(&dev.id).await.map_err(e)?;
                 println!("revoked; the per-user key was rotated (and a new user EK published if our devices have device EKs)");
                 Ok::<_, String>(())
             }

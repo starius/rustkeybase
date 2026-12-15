@@ -779,11 +779,11 @@ impl Backend for MockBackend {
         })
     }
 
-    fn revoke_device(&self, id: String, this_device: bool) -> BoxFuture<()> {
+    fn revoke_device(&self, id: String) -> BoxFuture<()> {
         self.call(move |st| {
             let current = st.device.as_deref().map_or("paper", |_| "linux");
-            if (id == current) != this_device {
-                return fail("device mismatch");
+            if id == current {
+                return fail(kbcore::devices::NOT_THIS_DEVICE);
             }
             st.revoked.insert(id);
             Ok(())

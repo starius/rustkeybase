@@ -2943,18 +2943,6 @@ impl Client {
         self.logout_locked(&mut st).await
     }
 
-    /// [`Client::logout`], only if no lock, unlock or login came after `epoch` (a late
-    /// completion must not log out, and delete the vault of, a session that replaced it).
-    /// Returns whether it logged out.
-    pub(crate) async fn logout_at(&self, epoch: u64) -> Result<bool> {
-        let mut st = self.shared.state.lock().await;
-        if self.epoch() != epoch {
-            return Ok(false);
-        }
-        self.logout_locked(&mut st).await?;
-        Ok(true)
-    }
-
     async fn logout_locked(&self, st: &mut Lock) -> Result<()> {
         // Our lock is kept through the unlink: no other process can put its vault there in
         // between, and only the file we last read or wrote is removed.

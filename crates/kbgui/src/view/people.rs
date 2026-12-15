@@ -342,16 +342,9 @@ impl App {
     fn device_row<'a>(&self, d: &'a DeviceRow) -> El<'a> {
         let p = self.pal();
         let fg = if d.active { p.black } else { p.black_35 };
-        let mut name = row![t(d.name.clone(), 14.0, style::SEMIBOLD, fg)]
+        let name = row![t(d.name.clone(), 14.0, style::SEMIBOLD, fg)]
             .spacing(6)
             .align_y(Alignment::Center);
-        if d.current {
-            name = name.push(
-                container(t("Current device", 11.0, style::BOLD, Color::WHITE))
-                    .padding([1, 6])
-                    .style(style::rounded(p.blue, 3.0, None)),
-            );
-        }
         let typ = match d.typ.as_str() {
             "backup" => "Paper key",
             "mobile" => "Phone",
@@ -372,7 +365,14 @@ impl App {
         .spacing(12)
         .align_y(Alignment::Center)
         .padding([10, 16]);
-        if d.active {
+        if d.active && d.current {
+            // Revoking ourselves would lock us out: log out and revoke it from another device.
+            r = r.push(
+                container(t("This device", 11.0, style::BOLD, Color::WHITE))
+                    .padding([2, 8])
+                    .style(style::rounded(p.blue, 3.0, None)),
+            );
+        } else if d.active {
             r = r.push(
                 button(t("Revoke…", 13.0, style::SEMIBOLD, p.red_dark))
                     .padding([6, 12])
@@ -455,6 +455,17 @@ impl App {
             }
             None => {}
         }
+        if dv.list.is_some() {
+            col = col.push(
+                container(t(
+                    "This device can't revoke itself (that would lock you out). To retire this computer, log out in Settings, then revoke it from another device.",
+                    12.0,
+                    style::REGULAR,
+                    p.black_50,
+                ))
+                .padding([12, 16]),
+            );
+        }
         column![
             head,
             hline(p.black_10),
@@ -468,36 +479,15 @@ impl App {
     pub(super) fn revoke_view<'a>(&'a self, d: &'a DeviceRow) -> El<'a> {
         let p = self.pal();
         let dv = &self.people.devices;
-        // The official dialog: "Are you sure you want to revoke {device|your current device}?"
-        let title = if d.current {
-            "Are you sure you want to revoke your current device?".to_string()
-        } else {
-            format!(
-                "Are you sure you want to revoke \u{201c}{}\u{201d}?",
-                d.name
-            )
-        };
+        // The official dialog: "Are you sure you want to revoke {device}?" (never this device).
+        let title = format!("Are you sure you want to revoke \u{201c}{}\u{201d}?", d.name);
         let mut col = column![t(title, 18.0, style::BOLD, p.black)].spacing(12);
-        let explain = if d.current {
-            "This app will be logged out and its vault deleted. Its keys stop working for good: you will need another device or your paper key to use Keybase here again."
-        } else if d.typ == "backup" {
+        let explain = if d.typ == "backup" {
             "The paper key will stop working: it can no longer sign in or provision devices."
         } else {
             "The device's keys stop working and your per-user key is rotated, so it cannot read anything new."
         };
         col = col.push(t(explain, 14.0, style::REGULAR, p.black_50));
-        if d.current {
-            col = col.push(
-                container(t(
-                    "Warning: you are revoking the device you are using right now.",
-                    13.0,
-                    style::SEMIBOLD,
-                    Color::WHITE,
-                ))
-                .padding([6, 10])
-                .style(style::rounded(p.red, 4.0, None)),
-            );
-        }
         if let Some(e) = &dv.revoke_error {
             col = col.push(t(e.clone(), 13.0, style::SEMIBOLD, p.red_dark));
         }

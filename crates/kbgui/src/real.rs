@@ -528,8 +528,8 @@ impl Backend for RealBackend {
         })
     }
 
-    fn revoke_device(&self, id: String, this_device: bool) -> BoxFuture<()> {
-        self.with(move |c| async move { c.revoke_device(&id, this_device).await })
+    fn revoke_device(&self, id: String) -> BoxFuture<()> {
+        self.with(move |c| async move { c.revoke_device(&id).await })
     }
 
     fn change_password(&self, current: Secret, new: Secret) -> BoxFuture<()> {

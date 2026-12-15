@@ -230,27 +230,15 @@ impl Client {
         .await
     }
 
-    /// Revoke one of our devices (rotating the per-user key for the others). Revoking the
-    /// device we are (`this_device`) needs `this_device` set and logs out afterwards (only if
-    /// the session it started in is still the current one); the last device of the account
-    /// cannot be revoked.
-    pub async fn revoke_device(&self, device_id: &str, this_device: bool) -> Result<()> {
-        let (_, _, epoch) = self.current().await?;
+    /// Revoke one of our devices (rotating the per-user key for the others). The device we
+    /// are is refused ([`devices::NOT_THIS_DEVICE`]: log out and revoke it from another device),
+    /// and so is the last device of the account.
+    pub async fn revoke_device(&self, device_id: &str) -> Result<()> {
         let o = self.online().await?;
-        let current = device_id == o.device_id;
-        if current != this_device {
-            return Err(Error::Device(if current {
-                "this is the device you are using".into()
-            } else {
-                "not this device".into()
-            }));
+        if device_id == o.device_id {
+            return Err(Error::Device(devices::NOT_THIS_DEVICE.into()));
         }
-        o.guard(timed("revoke", o.revoke(device_id, this_device)))
-            .await?;
-        if current {
-            self.logout_at(epoch).await?;
-        }
-        Ok(())
+        o.guard(timed("revoke", o.revoke(device_id))).await
     }
 }
 
@@ -308,10 +296,6 @@ impl Online {
         }
         self.reload_me().await?;
         match devices::settled(&self.me().user, &p) {
-            // We revoked ourselves: never cleared in this session (it is closing).
-            devices::Settled::Applied if p.device_id == self.device_id => Err(Error::Device(
-                "this device has been revoked; log out".into(),
-            )),
             devices::Settled::Applied | devices::Settled::NotApplied => {
                 self.settle_revoke(&p).await
             }
@@ -328,7 +312,10 @@ impl Online {
         Ok(g)
     }
 
-    async fn revoke(&self, device_id: &str, this_device: bool) -> Result<()> {
+    async fn revoke(&self, device_id: &str) -> Result<()> {
+        if device_id == self.device_id {
+            return Err(Error::Device(devices::NOT_THIS_DEVICE.into()));
+        }
         let _one = self.ident.revoking.lock().await;
         // Lock order: EK keygen, then the publication fence (publish_user_ek takes them so).
         let keygen = self.ephemeral.lib.lock_keygen().await;
@@ -356,7 +343,6 @@ impl Online {
             &self.keys,
             &self.device_id,
             device_id,
-            this_device,
             ek.as_ref(),
             &keygen,
         )
@@ -389,11 +375,6 @@ impl Online {
         let u = r?;
         // The verified self with our link is pinned (tail, eldest) so it cannot roll back.
         self.store.update(|d| pin_user(d, &u)).await?;
-        if this_device {
-            // This session is revoked: the barrier stays until it closes (logout deletes the
-            // vault); nothing is published from it meanwhile.
-            return Ok(());
-        }
         // Our new self (and per-user keys) next, then the barrier goes.
         self.reload_me().await?;
         self.settle_revoke(&record).await
@@ -412,6 +393,6 @@ mod tests {
         send(c.follow("x"));
         send(c.unfollow("x"));
         send(c.devices());
-        send(c.revoke_device("x", false));
+        send(c.revoke_device("x"));
     }
 }

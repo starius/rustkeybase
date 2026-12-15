@@ -98,8 +98,12 @@ pub fn device_kids(me: &User, device_id: &str) -> Vec<Kid> {
     kids.into_iter().map(|(_, k)| k).collect()
 }
 
-/// Why a device may not be revoked (Go's `RevokeLastDeviceError` / `RevokeCurrentDeviceError`).
-pub fn check_revocable(me: &User, current: &str, device_id: &str, force_self: bool) -> Result<()> {
+/// What rustkeybase says about revoking the device it runs as.
+pub const NOT_THIS_DEVICE: &str = "this is the device you are using: rustkeybase does not revoke it (that would lock you out). To retire this computer, log out here and revoke it from another device.";
+
+/// Why a device may not be revoked (Go's `RevokeLastDeviceError`; unlike Go, the current device
+/// never can be, see [`NOT_THIS_DEVICE`]).
+pub fn check_revocable(me: &User, current: &str, device_id: &str) -> Result<()> {
     if !me.devices.contains_key(device_id) || device_kids(me, device_id).is_empty() {
         return Err(dev_err("no such active device"));
     }
@@ -111,10 +115,8 @@ pub fn check_revocable(me: &User, current: &str, device_id: &str, force_self: bo
     if active <= 1 {
         return Err(dev_err("refusing to revoke the last device of the account"));
     }
-    if device_id == current && !force_self {
-        return Err(dev_err(
-            "this is the device you are using; revoking it logs it out for good",
-        ));
+    if device_id == current {
+        return Err(dev_err(NOT_THIS_DEVICE));
     }
     Ok(())
 }
@@ -348,11 +350,10 @@ pub async fn prepare_revoke<H: EkHost>(
     ours: &DeviceKeys,
     current: &str,
     device_id: &str,
-    force_self: bool,
     ek: Option<&Ek<'_, H>>,
     keygen: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<Prepared> {
-    check_revocable(me, current, device_id, force_self)?;
+    check_revocable(me, current, device_id)?;
     if !me.is_active_sibkey(&ours.sig.kid()) {
         return Err(dev_err("this device is no longer active"));
     }
@@ -580,16 +581,18 @@ mod tests {
         assert!(l[1].current && l[1].last_used == Some(500));
         assert_eq!(l[2].last_used, None);
         assert_eq!(l[2].revoked, Some(107));
-        assert!(check_revocable(&u, "d0", "d1", false).is_ok());
-        assert!(check_revocable(&u, "d0", "d0", false).is_err());
-        assert!(check_revocable(&u, "d0", "d0", true).is_ok());
-        assert!(check_revocable(&u, "d0", "d2", false).is_err());
+        assert!(check_revocable(&u, "d0", "d1").is_ok());
+        // Never the device we are.
+        let e = check_revocable(&u, "d0", "d0").unwrap_err();
+        assert!(e.to_string().contains("log out here"), "{e}");
+        assert!(check_revocable(&u, "d0", "d2").is_err());
         let mut one = u.clone();
         one.keys
             .values_mut()
             .filter(|k| one.kid_to_device[&k.kid] == "d1")
             .for_each(|k| k.status = KeyStatus::Revoked);
-        assert!(check_revocable(&one, "d0", "d0", true).is_err());
+        let e = check_revocable(&one, "d1", "d0").unwrap_err();
+        assert!(e.to_string().contains("last device"), "{e}");
     }
 
     #[test]
