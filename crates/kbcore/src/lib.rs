@@ -22,6 +22,7 @@ pub mod pgp;
 pub mod provision;
 pub mod puk;
 pub mod pvl;
+pub mod qr;
 pub mod rpc;
 pub mod search;
 pub mod team;
