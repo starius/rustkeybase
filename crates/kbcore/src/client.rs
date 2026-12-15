@@ -651,7 +651,7 @@ fn send_barrier(d: &VaultState, t: &Team) -> Result<()> {
     {
         return Err(Error::Team(format!(
             "a membership change of {} is not confirmed by the server yet; not sending with \
-             the team's older keys (try again shortly, or redo the change)",
+             the team's older keys (redo the change to re-send it, or dismiss it)",
             t.name
         )));
     }
@@ -2474,6 +2474,7 @@ mod tests {
                 hash: hex::encode([3u8; 32]),
                 at: 0,
                 failed: false,
+                payload: String::new(),
             },
         );
         // A chain without it: still pending, no sending.
@@ -2506,6 +2507,7 @@ mod tests {
                 hash: hex::encode([9u8; 32]),
                 at: 0,
                 failed: false,
+                payload: String::new(),
             },
         );
         assert!(send_barrier(&d, &newer).is_err());

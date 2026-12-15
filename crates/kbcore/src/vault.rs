@@ -62,6 +62,10 @@ pub struct PendingLink {
     /// user redoes the change or dismisses it.
     #[serde(default)]
     pub failed: bool,
+    /// The exact `sig/multi` body (JSON) carrying the link, re-sent as is if it may never have
+    /// reached the server (the same signed link: the server takes it at most once).
+    #[serde(default)]
+    pub payload: String,
 }
 
 /// Everything rustkeybase keeps on disk. Chat messages are never stored.

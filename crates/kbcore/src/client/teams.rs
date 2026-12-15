@@ -6,6 +6,7 @@ use super::*;
 use crate::channels::{self, TlfConv};
 use crate::team::{Role, root_team_id};
 use crate::teamops::{self, Change, Loader};
+use serde_json::Value as Json;
 
 /// Team operations also load every member fresh, so they get more time.
 const TEAM_OP_TIMEOUT: Duration = Duration::from_secs(180);
@@ -85,12 +86,13 @@ impl teamops::Loader for Online {
         crate::impteam::Directory::fresh(self, username).await
     }
 
-    async fn pending(&self, team_id: &str, p: &teamops::Posted) -> Result<()> {
+    async fn pending(&self, team_id: &str, p: &teamops::Posted, payload: &Json) -> Result<()> {
         let pending = crate::vault::PendingLink {
             seqno: p.seqno,
             hash: hex::encode(p.link_id),
             at: unix_now(),
             failed: false,
+            payload: serde_json::to_string(payload)?,
         };
         let id = team_id.to_string();
         self.store
@@ -227,7 +229,7 @@ impl Online {
     /// [`Self::change_members`] with the team's write lock held.
     async fn change_members_locked(&self, name: &str, change: Change) -> Result<()> {
         let t = self.team_for_write(name).await?;
-        self.no_unresolved_change(&t)?;
+        let t = self.settle_pending(t).await?;
         let me = self.me();
         teamops::change(
             &self.api,
@@ -285,15 +287,51 @@ impl Online {
         }
     }
 
-    /// Refuse to start a change while an earlier one of ours is unresolved (call with the
-    /// team's write lock held, after a fresh load has reconciled it).
-    fn no_unresolved_change(&self, t: &Team) -> Result<()> {
-        match self.store.read(|d| d.pending_links.get(&t.id).cloned()) {
-            Some(p) if !p.failed => Err(Error::Team(format!(
-                "an earlier change to {} is not confirmed by the server yet; try again shortly",
+    /// Settle an earlier change of ours that is still unresolved before starting another (call
+    /// with the team's write lock held and `t` freshly loaded, which reconciled it): if its link
+    /// is not on the chain and the chain has not moved past it, re-send the recorded post (the
+    /// same signed link, so it is applied at most once). A rejection means it was never
+    /// applied; it is forgotten. Returns the team to work on.
+    async fn settle_pending(&self, t: Arc<Team>) -> Result<Arc<Team>> {
+        let Some(p) = self.store.read(|d| d.pending_links.get(&t.id).cloned()) else {
+            return Ok(t);
+        };
+        if p.failed {
+            return Ok(t);
+        }
+        let unconfirmed = |e: &dyn std::fmt::Display| {
+            Error::Team(format!(
+                "an earlier change to {} is not confirmed by the server yet ({e}); try again \
+                 shortly",
                 t.name
-            ))),
-            _ => Ok(()),
+            ))
+        };
+        if t.links.len() as u64 + 1 != p.seqno || p.payload.is_empty() {
+            return Err(unconfirmed(&"waiting for the server"));
+        }
+        let payload: Json = serde_json::from_str(&p.payload)?;
+        match teamops::repost(&self.api, &payload).await {
+            Ok(()) => {
+                self.teams.invalidate(&t.id);
+                self.merkle.expire();
+                let t = self.load_created_team(&t.id).await?;
+                self.store.update(|d| pin_team(d, &t)).await?;
+                Ok(t)
+            }
+            Err(e) if crate::provision::is_rejection(&e) => {
+                let (id, hash) = (t.id.clone(), p.hash.clone());
+                self.store
+                    .update(move |d| {
+                        let ours = d.pending_links.get(&id).is_some_and(|x| x.hash == hash);
+                        if ours {
+                            d.pending_links.remove(&id);
+                        }
+                        Ok(ours)
+                    })
+                    .await?;
+                Ok(t)
+            }
+            Err(e) => Err(unconfirmed(&e)),
         }
     }
 
@@ -303,17 +341,23 @@ impl Online {
         Ok(self.team_lock(&root_team_id(&name, false)))
     }
 
-    /// Forget a change of ours that did not apply, so the team can be used again.
+    /// Forget a change of ours that did not apply, or that a fresh, Merkle-anchored load
+    /// proves is not on the chain, so the team can be used again.
     async fn dismiss_failed_change(&self, name: &str) -> Result<()> {
+        let lock = self.named_team_lock(name)?;
+        let _fence = lock.write().await;
         let t = self.named_team(name, true).await?;
-        let id = t.id.clone();
+        let (id, len) = (t.id.clone(), t.links.len() as u64);
         self.store
             .update(move |d| {
-                let failed = d.pending_links.get(&id).is_some_and(|p| p.failed);
-                if failed {
+                let gone = d
+                    .pending_links
+                    .get(&id)
+                    .is_some_and(|p| p.failed || len < p.seqno);
+                if gone {
                     d.pending_links.remove(&id);
                 }
-                Ok(failed)
+                Ok(gone)
             })
             .await?;
         self.teams.invalidate(&t.id);
@@ -374,7 +418,7 @@ impl Online {
         let lock = self.named_team_lock(name)?;
         let _fence = lock.write().await;
         let t = self.team_for_write(name).await?;
-        self.no_unresolved_change(&t)?;
+        let t = self.settle_pending(t).await?;
         // Admins and owners step down to writer first (`downgradeIfOwnerOrAdmin`).
         let t = if t.role(&my_uv) >= Role::Admin {
             self.change_members_locked(

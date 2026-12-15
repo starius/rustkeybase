@@ -734,8 +734,14 @@ pub trait Loader: UserSource {
     fn fresh_uid(&self, uid: &str) -> impl Future<Output = Result<User>> + Send;
     /// A fresh load of `username`.
     fn fresh_name(&self, username: &str) -> impl Future<Output = Result<User>> + Send;
-    /// Durably record link `p` of team `team_id` as pending, right before it is posted.
-    fn pending(&self, team_id: &str, p: &Posted) -> impl Future<Output = Result<()>> + Send;
+    /// Durably record link `p` of team `team_id`, and the exact post carrying it, as pending,
+    /// right before it is posted.
+    fn pending(
+        &self,
+        team_id: &str,
+        p: &Posted,
+        payload: &Json,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// The server definitively rejected pending link `p`: forget it.
     fn rejected(&self, team_id: &str, p: &Posted) -> impl Future<Output = Result<()>> + Send;
 }
@@ -744,18 +750,23 @@ pub trait Loader: UserSource {
 /// clears it; anything else (transport failure, cancellation, success) leaves it to be
 /// reconciled against the next Merkle-anchored load of the team.
 async fn post_link(api: &Api, loader: &impl Loader, team_id: &str, built: Built) -> Result<Posted> {
-    loader.pending(team_id, &built.link).await?;
-    match api
-        .post_json("sig/multi", &built.payload, Auth::Required, &[SC_OK])
-        .await
-    {
-        Ok(_) => Ok(built.link),
-        Err(Error::Api { endpoint, status }) if status.code > 0 => {
+    loader.pending(team_id, &built.link, &built.payload).await?;
+    match repost(api, &built.payload).await {
+        Ok(()) => Ok(built.link),
+        Err(e) if crate::provision::is_rejection(&e) => {
             loader.rejected(team_id, &built.link).await?;
-            Err(Error::Api { endpoint, status })
+            Err(e)
         }
         Err(e) => Err(e),
     }
+}
+
+/// Post a (possibly earlier recorded) `sig/multi` body. A rejection
+/// ([`crate::provision::is_rejection`]) means nothing was done; any other error is ambiguous.
+pub async fn repost(api: &Api, payload: &Json) -> Result<()> {
+    api.post_json("sig/multi", payload, Auth::Required, &[SC_OK])
+        .await
+        .map(drop)
 }
 
 /// A granted downgrade lease (`downgrade/team`): its id and the Merkle seqno links must reach.
