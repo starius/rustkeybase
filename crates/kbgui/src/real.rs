@@ -67,7 +67,7 @@ fn message(m: kc::ChatMessage) -> ChatMessage {
         body: match m.body {
             kc::MsgBody::Text(t) => Body::Text(t),
             kc::MsgBody::Placeholder(p) => Body::Placeholder(p),
-            kc::MsgBody::Attachment(a) => Body::Placeholder(format!("[attachment: {}]", a.filename)),
+            kc::MsgBody::Attachment(a) => Body::Attachment(attachment(a)),
             kc::MsgBody::Deleted => Body::Deleted,
         },
         edited: m.edited,
@@ -78,6 +78,48 @@ fn message(m: kc::ChatMessage) -> ChatMessage {
         reactions: m.reactions,
         reply_to: m.reply_to.map(|r| ReplyRef { id: r.id, parent: r.parent, warnings: r.warnings }),
     }
+}
+
+fn dims(d: Option<(i64, i64)>) -> Option<(u32, u32)> {
+    d.and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+}
+
+fn attachment(a: kbcore::attachments::AttachmentMeta) -> Attachment {
+    Attachment {
+        filename: a.filename,
+        title: a.title,
+        size: a.size,
+        mime_type: a.mime_type,
+        dims: dims(a.dims),
+        preview: a.preview.map(|p| dims(p.dims)),
+        ready: a.ready,
+    }
+}
+
+/// Run a transfer: `f` gets a progress callback; its result ends the stream. Progress is
+/// reported per percent at most.
+fn transfer<T, F, Fut>(client: Result<kc::Client, String>, f: F) -> TransferStream<T>
+where
+    T: Send + 'static,
+    F: FnOnce(kc::Client, Box<dyn Fn(u64, u64) + Send + Sync>) -> Fut + Send + 'static,
+    Fut: Future<Output = kbcore::Result<T>> + Send + 'static,
+{
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    let last = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let progress = Box::new(move |done: u64, total: u64| {
+        let pct = done.saturating_mul(100) / total.max(1);
+        if last.swap(pct, std::sync::atomic::Ordering::Relaxed) != pct {
+            let _ = tx.unbounded_send(Transfer::Progress(done, total));
+        }
+    });
+    let done = stream::once(async move {
+        let r = match client {
+            Ok(c) => f(c, progress).await.map_err(|e| BackendError(e.to_string())),
+            Err(e) => Err(BackendError(e)),
+        };
+        Transfer::Done(r)
+    });
+    Box::pin(stream::select(rx, done))
 }
 
 fn messages(v: Vec<kc::ChatMessage>) -> Vec<ChatMessage> {
@@ -213,6 +255,28 @@ impl Backend for RealBackend {
 
     fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary> {
         self.with(move |c| async move { Ok(summary(c.new_conversation(&usernames).await?)) })
+    }
+
+    fn attachment_preview(&self, conv: ConvId, id: MsgId) -> BoxFuture<Image> {
+        self.with(move |c| async move {
+            let data = c.attachment_preview(&conv.0, id).await?;
+            let (width, height, rgba) = tokio::task::spawn_blocking(move || kbcore::attachments::decode_for_display(&data))
+                .await
+                .map_err(|e| kbcore::Error::Io(std::io::Error::other(e)))??;
+            Ok(Image { width, height, rgba })
+        })
+    }
+
+    fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf) -> TransferStream<u64> {
+        transfer(self.client.clone(), move |c, progress| async move {
+            c.download_attachment(&conv.0, id, &dest, &*progress).await
+        })
+    }
+
+    fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String) -> TransferStream<ChatMessage> {
+        transfer(self.client.clone(), move |c, progress| async move {
+            Ok(message(c.upload_attachment(&conv.0, outbox_id.0, &path, &title, &*progress).await?))
+        })
     }
 
     fn events(&self) -> EventStream {

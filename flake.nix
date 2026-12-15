@@ -11,6 +11,8 @@
       runtimeLibs = pkgs: with pkgs; [
         libxkbcommon wayland xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr xorg.libxcb
         fontconfig freetype
+        # rfd's file dialogs talk to the xdg-desktop-portal through a dlopen'ed libdbus.
+        dbus.lib
       ];
     in {
       packages = forAll (pkgs: rec {

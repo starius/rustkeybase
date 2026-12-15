@@ -15,6 +15,8 @@ use crate::backend::*;
 use crate::markdown::{self, Block, Inline};
 use crate::style::{self, Btn, Icon, Pal, icon};
 
+mod attach;
+
 type El<'a> = Element<'a, Msg>;
 
 const TAB_WIDTH: f32 = 160.0;
@@ -82,12 +84,13 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-const ABOUT: [&str; 5] = [
+const ABOUT: [&str; 6] = [
     "At login this computer becomes a new device of your account, signed in by your paper key (its keys never leave the encrypted vault, and the paper key is not kept). Only if you choose so, the app acts as the paper key itself.",
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Not yet done: team and box audits, and identity-proof checks. The hidden team chain's length is stated by the server, as in the official client.",
     "Chat messages are kept in memory only and never written to disk. The vault holds only your account, device keys (or the paper key in paper-key-only mode), pins, the last Merkle root and settings, encrypted with your password.",
     "Signatures of every message are verified; messages from later-revoked keys are flagged.",
-    "Not supported yet: downloading attachments, exploding messages, public chats, chats with users who have no per-user key or with social-network identities.",
+    "Attachments are verified and decrypted like the official client (signed, hash-checked chunks); previews are kept in memory only, and plaintext is written only to the file you choose.",
+    "Not supported yet: video/audio playback, exploding messages, public chats, chats with users who have no per-user key or with social-network identities.",
 ];
 
 /// Reactions arrive as shortcodes; show them as emoji when known.
@@ -560,6 +563,9 @@ impl App {
         if let Some(n) = &self.new_chat {
             return self.modal(main, self.new_chat_view(n), Msg::NewChat(false));
         }
+        if let Some(d) = &self.files.dialog {
+            return self.modal(main, self.attach_dialog(d), Msg::Attach(AttachMsg::Cancel));
+        }
         if !self.about {
             return main;
         }
@@ -987,6 +993,9 @@ impl App {
                 container(c).padding(Padding { left: 56.0, right: 16.0, top: 2.0, bottom: 2.0 }).into()
             });
         }
+        if let Some(u) = self.uploads_view(id) {
+            col = col.push(u);
+        }
         // Bottom-anchored: offset 0 is the newest message, and older pages
         // prepended at the top do not move the view.
         let conv = id.clone();
@@ -1092,6 +1101,9 @@ impl App {
             id: r,
             parent: m.and_then(|m| match &m.body {
                 Body::Text(t) => Some((m.sender.clone(), t.clone())),
+                Body::Attachment(a) => {
+                    Some((m.sender.clone(), format!("[attachment: {}]", if a.title.is_empty() { &a.filename } else { &a.title })))
+                }
                 _ => None,
             }),
             warnings: match m.map(|m| &m.verification) {
@@ -1140,6 +1152,10 @@ impl App {
         let content: El<'a> = match &m.body {
             Body::Text(s) => self.markdown(s, self.channels(), p.black, m.edited),
             Body::Placeholder(s) => t(s.as_str(), 14.0, style::REGULAR, p.black_50).into(),
+            Body::Attachment(a) => match &self.selected {
+                Some(conv) => self.attachment_view(conv, m.id, a),
+                None => space().into(),
+            },
             Body::Deleted => t("This message was deleted.", 14.0, style::REGULAR, p.black_35).into(),
         };
         body = body.push(content);
@@ -1179,7 +1195,7 @@ impl App {
         let p = self.pal();
         let own_text = m.sender == self.me && matches!(m.body, Body::Text(_));
         let mut acts: Vec<(Icon, Msg)> = Vec::new();
-        if matches!(m.body, Body::Text(_) | Body::Placeholder(_)) && !m.sender.is_empty() {
+        if matches!(m.body, Body::Text(_) | Body::Placeholder(_) | Body::Attachment(_)) && !m.sender.is_empty() {
             acts.push((Icon::Reacji, Msg::OpenPicker(m.id)));
             acts.push((Icon::Reply, Msg::StartReply(m.id)));
         }
@@ -1290,7 +1306,7 @@ impl App {
             None => {}
         }
         let border = if matches!(compose, Some(Compose::Edit(_))) { p.blue } else { p.black_20 };
-        let boxed = container(row![editor].align_y(Alignment::Center))
+        let boxed = container(row![self.attach_button(), editor].spacing(2).align_y(Alignment::Center))
             .padding(2)
             .style(style::rounded(p.white, 4.0, Some(border)));
         let typers: Vec<String> = self.typing.get(id).map(|v| v.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default();

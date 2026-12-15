@@ -13,6 +13,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::*;
 
+mod attach;
+pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, Files, Preview};
+
 pub const MIN_PASSWORD: usize = 8;
 pub const COMPOSER_ID: &str = "composer";
 pub const THREAD_ID: &str = "thread";
@@ -302,6 +305,8 @@ pub struct App {
     /// When we last told the server we are typing, and where.
     typing_sent: Option<(ConvId, Instant)>,
     pub focused: bool,
+    /// Attachment previews, downloads, uploads and the attach dialog.
+    pub files: Files,
     session: Option<Session>,
     generation: u64,
     next_req: u64,
@@ -329,6 +334,7 @@ pub enum Data {
     /// The conversation opened from the "New chat" dialog.
     Started(Res<ConvSummary>),
     Event(Event),
+    Attach(attach::AttachData),
     Done,
 }
 
@@ -402,6 +408,7 @@ pub enum Msg {
     DismissBanner,
     /// Tab pressed (true with Shift).
     Tab(bool),
+    Attach(AttachMsg),
     Ignore,
 }
 
@@ -444,6 +451,7 @@ impl App {
             typing: HashMap::new(),
             typing_sent: None,
             focused: true,
+            files: Files::default(),
             session: None,
             generation: 0,
             next_req: 0,
@@ -471,6 +479,7 @@ impl App {
             }
             iced::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocus(true)),
             iced::Event::Window(iced::window::Event::Unfocused) => Some(Msg::WindowFocus(false)),
+            iced::Event::Window(iced::window::Event::FileDropped(p)) => Some(Msg::Attach(AttachMsg::Dropped(p))),
             _ => None,
         });
         let mut subs = vec![tab];
@@ -682,7 +691,11 @@ impl App {
         if self.session.is_none() || m.sender == self.me || (self.focused && self.selected.as_ref() == Some(conv)) {
             return;
         }
-        let Body::Text(text) = &m.body else { return };
+        let text = match &m.body {
+            Body::Text(t) => t.clone(),
+            Body::Attachment(a) => format!("[attachment: {}]", if a.title.is_empty() { &a.filename } else { &a.title }),
+            _ => return,
+        };
         let Some(c) = self.conv(conv) else { return };
         if c.muted || c.read_upto >= m.id {
             return;
@@ -692,8 +705,8 @@ impl App {
             None => c.name.clone(),
         };
         let (summary, body) = match level {
-            NotifyLevel::Full if place == m.sender => (m.sender.clone(), text.clone()),
-            NotifyLevel::Full => (format!("{} in {place}", m.sender), text.clone()),
+            NotifyLevel::Full if place == m.sender => (m.sender.clone(), text),
+            NotifyLevel::Full => (format!("{} in {place}", m.sender), text),
             _ if place == m.sender => ("Keybase".to_string(), format!("New message from {}", m.sender)),
             _ => (place, format!("New message from {}", m.sender)),
         };
@@ -701,6 +714,13 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let task = self.update_inner(msg);
+        // Previews of newly shown image attachments.
+        let previews = self.fetch_previews();
+        Task::batch([task, previews])
+    }
+
+    fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Vault(Ok(state)) => {
                 self.screen = match state {
@@ -891,6 +911,7 @@ impl App {
                 if self.picker.take().is_some()
                     || self.confirm_delete.take().is_some()
                     || self.new_chat.take_if(|n| !n.starting).is_some()
+                    || self.files.dialog.take().is_some()
                 {
                     return Task::none();
                 }
@@ -1098,6 +1119,7 @@ impl App {
             }
             Msg::DismissBanner => self.banner = None,
             Msg::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
+            Msg::Attach(m) => return self.on_attach(m),
             Msg::Ignore => {}
         }
         Task::none()
@@ -1276,6 +1298,7 @@ impl App {
                     Err(e) => self.provision_error = Some(e.0),
                 }
             }
+            Data::Attach(d) => return self.on_attach_data(d),
             Data::Done => {}
         }
         Task::none()
@@ -1319,6 +1342,7 @@ impl App {
         self.inbox = Loadable::default();
         self.threads.clear();
         self.outboxes.clear();
+        self.clear_files();
         self.drafts.clear();
         self.selected = None;
         self.me.clear();

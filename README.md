@@ -18,7 +18,7 @@ nix develop            # cargo, clippy, rust-analyzer; sets LD_LIBRARY_PATH for 
 cargo run -p kbgui     # inside nix develop
 ```
 
-Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|search|newconv>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt.
+Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|search|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
@@ -61,13 +61,14 @@ What is verified:
   and verified like any other team before its conversation is created. Users without a per-user
   key (very old accounts) and social assertions (`name@twitter`) are refused.
 - Messages: signencrypt signature by the sender's device key, valid at the message time (Go's revocation cutoff). Header/body hash checks, conversation binding, prev/replay checks, and author-only edits.
+- Attachments: each asset is signencrypted in 1 MiB chunks with its own key and one-time signing key (as Go); downloads check the chunk signatures, the terminal chunk and the ciphertext/plaintext hashes, and a failed or cancelled download removes the partial file. Plaintext is written only to the file you choose (previews stay in memory); S3 endpoints are limited to `https://*.amazonaws.com`.
 
 Known gaps, also shown in the app under *About security*:
 - **Not yet as strong as the official client:**
   - The hidden team chain's length is stated by the server, not committed in the tree; Go trusts it as well. The hidden chain is anchored only up to the newest ratchet in the visible chain.
   - Team audits, box audits and happens-before ordering proofs are not done yet (S4).
   - Identity proofs are not checked (S2).
-- Not supported yet: creating teams (other than the implicit team of a new 1:1 or group chat), attachment download, exploding messages (including the device ephemeral keys the official client creates for them), public chats, legacy (V1/KBFS-keyed) messages, subteams, search, and provisioning from another device (QR/secret phrase).
+- Not supported yet: creating teams (other than the implicit team of a new 1:1 or group chat), video/audio playback of attachments, exploding messages (including the device ephemeral keys the official client creates for them), public chats, legacy (V1/KBFS-keyed) messages, subteams, search, and provisioning from another device (QR/secret phrase).
 
 ## Layout
 
@@ -77,6 +78,7 @@ Known gaps, also shown in the app under *About security*:
 
 ## Follow-ups
 
-- Attachments and exploding messages.
+- Exploding messages.
+- Attachments: resuming interrupted uploads, aborting the multipart upload on cancel, and pasting from the clipboard.
 - An opt-in encrypted message cache.
 - A profile panel with lazy, non-blocking identity-proof checks.

@@ -94,9 +94,45 @@ pub struct ConvSummary {
     pub error: Option<String>,
 }
 
+/// A file attached to a message (from its verified body; no keys).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub filename: String,
+    /// Caption; empty means "show the filename".
+    pub title: String,
+    /// Plaintext size in bytes.
+    pub size: u64,
+    pub mime_type: String,
+    /// Image/video dimensions, if known.
+    pub dims: Option<(u32, u32)>,
+    /// There is a preview image, of these dimensions if known.
+    pub preview: Option<Option<(u32, u32)>>,
+    /// Uploaded (old clients posted a placeholder first).
+    pub ready: bool,
+}
+
+/// A decoded image (RGBA, 8 bits per channel).
+#[derive(Debug, Clone)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Progress of a transfer (bytes done and total), then its result.
+#[derive(Debug, Clone)]
+pub enum Transfer<T> {
+    Progress(u64, u64),
+    Done(Result<T, BackendError>),
+}
+
+/// Dropping the stream cancels the transfer.
+pub type TransferStream<T> = Pin<Box<dyn Stream<Item = Transfer<T>> + Send>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
     Text(String),
+    Attachment(Attachment),
     /// Something we can't render in v1 (attachment, exploding, unsupported...).
     Placeholder(String),
     Deleted,
@@ -224,6 +260,13 @@ pub trait Backend: Send + Sync + 'static {
     fn search_users(&self, query: String) -> BoxFuture<Vec<UserHit>>;
     /// Open the 1:1 or group chat with `usernames` (and us), creating it if needed.
     fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary>;
+    /// The decrypted and verified preview of an attachment, decoded. Memory only.
+    fn attachment_preview(&self, conv: ConvId, id: MsgId) -> BoxFuture<Image>;
+    /// Download, verify and decrypt an attachment into `dest` (nothing else is written; a
+    /// failed or cancelled download removes the file). Yields the plaintext size.
+    fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf) -> TransferStream<u64>;
+    /// Upload `path` with caption `title` and post it (the same `outbox_id` is a retry).
+    fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String) -> TransferStream<ChatMessage>;
     /// Push events. Called once after login; the stream should live forever.
     fn events(&self) -> EventStream;
 }

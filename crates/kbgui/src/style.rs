@@ -42,6 +42,9 @@ pub enum Icon {
     Trash = 0xe964,
     /// `iconfont-compose` (new chat).
     Compose = 0xe913,
+    Attachment = 0xe907,
+    Download = 0xe918,
+    File = 0xe975,
 }
 
 pub fn icon<'a, M>(i: Icon, size: f32, c: Color) -> Element<'a, M> {
@@ -72,6 +75,7 @@ pub struct Pal {
     pub blue_lighter2: Color,
     pub yellow_alt: Color,
     pub brown_75: Color,
+    pub green_dark: Color,
     pub tab_bg: Color,
     pub tab_selected: Color,
     pub tab_label: Color,
@@ -105,6 +109,7 @@ impl Pal {
             blue_lighter2: if dark { Color::from_rgba8(24, 45, 110, 0.5) } else { color!(0xEBF2FC) },
             yellow_alt: if dark { color!(0xC3C390) } else { color!(0xFFFFC0) },
             brown_75: Color::from_rgba8(71, 31, 17, 0.75),
+            green_dark: color!(0x189E7A),
             // tab-bar.css
             tab_bg: if dark { color!(0x2D2D2D) } else { color!(0x3663EA) },
             tab_selected: if dark { color!(0x1f1f1f) } else { Color::from_rgba8(76, 142, 255, 0.4) },

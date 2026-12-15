@@ -357,6 +357,77 @@ impl Backend for MockBackend {
         })
     }
 
+    fn attachment_preview(&self, _conv: ConvId, _id: MsgId) -> BoxFuture<Image> {
+        self.call(|_| {
+            let (width, height) = (640u32, 400u32);
+            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    rgba.extend_from_slice(&[(x * 255 / width) as u8, (y * 255 / height) as u8, 160, 255]);
+                }
+            }
+            Ok(Image { width, height, rgba })
+        })
+    }
+
+    fn download(&self, _conv: ConvId, _id: MsgId, dest: std::path::PathBuf) -> TransferStream<u64> {
+        const TOTAL: u64 = 1_000_000;
+        let steps = stream::iter(0..=10u64).then(|i| async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Transfer::Progress(i * TOTAL / 10, TOTAL)
+        });
+        let done = stream::once(async move {
+            let data = b"mock attachment\n";
+            Transfer::Done(std::fs::write(&dest, data).map(|_| data.len() as u64).map_err(BackendError::from))
+        });
+        Box::pin(steps.chain(done))
+    }
+
+    fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String) -> TransferStream<ChatMessage> {
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let steps = stream::iter(0..=10u64).then(move |i| async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Transfer::Progress(i * size / 10, size)
+        });
+        let st = self.st.clone();
+        let done = stream::once(async move {
+            let mut st = st.lock().unwrap();
+            if let Some(m) = st.sent.get(&outbox_id) {
+                return Transfer::Done(Ok(m.clone()));
+            }
+            let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
+            st.next_id += 1;
+            let filename = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            let image = ["png", "jpg", "jpeg", "gif"].iter().any(|e| filename.to_lowercase().ends_with(e));
+            let msg = ChatMessage {
+                id: st.next_id,
+                sender: me,
+                sender_device: "paperkey".into(),
+                ts: now(),
+                body: Body::Attachment(Attachment {
+                    filename,
+                    title,
+                    size,
+                    mime_type: if image { "image/png".into() } else { "application/octet-stream".into() },
+                    dims: None,
+                    preview: image.then_some(None),
+                    ready: true,
+                }),
+                edited: false,
+                verification: Verification::Verified,
+                reactions: Vec::new(),
+                reply_to: None,
+            };
+            let Some(c) = st.convs.get_mut(&conv.0) else {
+                return Transfer::Done(fail("unknown conversation"));
+            };
+            c.msgs.push(msg.clone());
+            st.sent.insert(outbox_id, msg.clone());
+            Transfer::Done(Ok(msg))
+        });
+        Box::pin(steps.chain(done))
+    }
+
     fn events(&self) -> EventStream {
         let st = self.st.clone();
         let start = stream::iter([Event::Connection(Connection::Connecting)]);
@@ -460,7 +531,24 @@ fn seed(st: &mut State) {
         m("alice", t - 9 * min, ":+1: :joy:"),
     ]);
     let o = 70;
-    alice[o + 4].body = Body::Placeholder("Attachment: spec.pdf (attachments are not supported yet)".into());
+    alice[o + 4].body = Body::Attachment(Attachment {
+        filename: "spec.pdf".into(),
+        title: String::new(),
+        size: 184_320,
+        mime_type: "application/pdf".into(),
+        dims: None,
+        preview: None,
+        ready: true,
+    });
+    alice[o + 3].body = Body::Attachment(Attachment {
+        filename: "laptop.jpg".into(),
+        title: "the new laptop".into(),
+        size: 2_400_000,
+        mime_type: "image/jpeg".into(),
+        dims: Some((1600, 1000)),
+        preview: Some(Some((640, 400))),
+        ready: true,
+    });
     alice[o + 5].edited = true;
     alice[o + 6].body = Body::Deleted;
     alice[o + 8].reactions = vec![(":+1:".into(), vec![me.clone()]), (":tada:".into(), vec!["bob".into(), "carol".into()])];
@@ -489,6 +577,7 @@ fn seed(st: &mut State) {
             Body::Text(s) if parts.len() > 2 || team => format!("{}: {s}", last.sender),
             Body::Text(s) => s.clone(),
             Body::Placeholder(s) => s.clone(),
+            Body::Attachment(a) => format!("[attachment: {}]", a.filename),
             Body::Deleted => "message deleted".into(),
         };
         let summary = ConvSummary {
