@@ -185,7 +185,9 @@ use crate::msgpack::Value;
 use crate::rpc::Rpc;
 use crate::team::Team;
 use crate::user::UserSource;
-use crate::vault::{ChainTail, NotifyLevel, SecretString, StoredDevice, Vault, VaultState};
+use crate::vault::{
+    ChainTail, NotifyLevel, SecretString, StoredDevice, Vault, VaultLock, VaultState,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -2396,6 +2398,15 @@ enum Lock {
 }
 
 /// Stop a replaced state: close its session and fence its vault writes.
+/// The vault lock of an unlocked state: shared, explicitly, only with this client's own
+/// re-opens of the vault (password check, unlocking again) and its logout.
+fn held_lock(st: &Lock) -> Option<VaultLock> {
+    match st {
+        Lock::Unlocked { store, .. } => store.vault.lock().unwrap().lock_handle(),
+        _ => None,
+    }
+}
+
 async fn retire(old: Lock) {
     if let Lock::Unlocked { store, session } = old {
         store.close().await;
@@ -2480,8 +2491,9 @@ impl Client {
     /// Unlock the vault; returns the stored account, if any. The session starts on first use.
     pub async fn unlock(&self, password: &str) -> Result<Option<Account>> {
         let epoch = self.epoch();
+        let held = held_lock(&*self.shared.state.lock().await);
         let (path, pw) = (self.path.clone(), Zeroizing::new(password.to_string()));
-        let (vault, data) = blocking(move || Vault::open(&path, &pw)).await?;
+        let (vault, data) = blocking(move || Vault::open_with(&path, &pw, held)).await?;
         let mut st = self.shared.state.lock().await;
         if self.epoch() != epoch {
             return Err(client_err("unlock superseded by a later lock or unlock"));
@@ -2754,10 +2766,15 @@ impl Client {
     }
 
     async fn logout_locked(&self, st: &mut Lock) -> Result<()> {
+        // Our lock is kept through the unlink: no other process can put its vault there in
+        // between, and only the file we last read or wrote is removed.
+        let held = held_lock(st);
         self.replace(st, Lock::Locked).await;
         let _ = self.events.send(Event::Connection(ConnState::Offline));
-        if Vault::exists(&self.path) {
-            Vault::delete(&self.path)?;
+        match held {
+            Some(lock) => lock.delete_vault()?,
+            None if Vault::exists(&self.path) => Vault::delete(&self.path)?,
+            None => {}
         }
         Ok(())
     }

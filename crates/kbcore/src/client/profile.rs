@@ -210,8 +210,10 @@ impl Client {
 
     /// [`Client::change_password`] after checking that `current` opens the vault.
     pub async fn change_password_checked(&self, current: &str, new: &str) -> Result<()> {
+        // Checked under this client's own lock (no other opener may take it).
+        let held = super::held_lock(&*self.shared.state.lock().await).ok_or_else(super::locked)?;
         let (path, pw) = (self.path.clone(), Zeroizing::new(current.to_string()));
-        blocking(move || Vault::open(&path, &pw).map(drop)).await?;
+        blocking(move || Vault::open_with(&path, &pw, Some(held)).map(drop)).await?;
         self.change_password(new).await
     }
 

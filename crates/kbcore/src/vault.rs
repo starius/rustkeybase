@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const MAGIC: &[u8; 8] = b"RKBVAULT";
@@ -237,16 +237,37 @@ pub struct Vault {
 }
 
 /// An exclusive advisory lock (`flock`) on `<vault>.lock`, held while the vault is unlocked.
-/// Shared within this process (vault opens are coordinated by the client there), exclusive
-/// across processes. Released when the last handle drops.
+/// Every [`VaultLock::acquire`] opens the lock file anew, so a second acquisition fails even in
+/// this process: the lock is shared only by cloning the handle its owner holds (see
+/// [`Vault::open_with`]). Released when the last clone drops.
 #[derive(Clone)]
-pub struct VaultLock(#[allow(dead_code)] Arc<std::fs::File>);
+pub struct VaultLock(Arc<LockInner>);
 
-/// Lock file path -> the lock this process holds on it.
-static LOCKS: Mutex<BTreeMap<PathBuf, Weak<std::fs::File>>> = Mutex::new(BTreeMap::new());
+struct LockInner {
+    file: std::fs::File,
+    lock_path: PathBuf,
+    /// The vault file (canonical directory).
+    vault_path: PathBuf,
+    /// Identity (device, inode) of the vault file we last read or wrote under this lock.
+    vault_id: Mutex<Option<FileId>>,
+}
+
+type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(m: &std::fs::Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &std::fs::Metadata) -> Option<FileId> {
+    None
+}
 
 impl VaultLock {
-    /// Take the lock of the vault at `path`, or fail at once with [`Error::VaultInUse`].
+    /// Take the lock of the vault at `path`, or fail at once with [`Error::VaultInUse`] (also
+    /// when this process already holds it).
     pub fn acquire(path: &Path) -> Result<VaultLock> {
         ensure_dir(path)?;
         let name = path
@@ -256,24 +277,74 @@ impl VaultLock {
         let mut lock_name = name.to_os_string();
         lock_name.push(".lock");
         let lock_path = dir.join(lock_name);
-        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = locks.get(&lock_path).and_then(Weak::upgrade) {
-            return Ok(VaultLock(f));
-        }
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let f = opts.open(&lock_path)?;
-        match f.try_lock() {
+        let file = opts.open(&lock_path)?;
+        match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Err(Error::VaultInUse),
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
-        let f = Arc::new(f);
-        locks.retain(|_, w| w.strong_count() > 0);
-        locks.insert(lock_path, Arc::downgrade(&f));
-        Ok(VaultLock(f))
+        let l = VaultLock(Arc::new(LockInner {
+            file,
+            lock_path,
+            vault_path: dir.join(name),
+            vault_id: Mutex::new(None),
+        }));
+        l.check()?;
+        Ok(l)
+    }
+
+    /// The lock file at the path is still the one we locked (not removed and replaced).
+    fn check(&self) -> Result<()> {
+        let ours = file_id(&self.0.file.metadata()?);
+        let there = std::fs::metadata(&self.0.lock_path)
+            .ok()
+            .and_then(|m| file_id(&m));
+        if ours.is_some() && there != ours {
+            return Err(Error::Vault("the vault's lock file was replaced".into()));
+        }
+        Ok(())
+    }
+
+    /// Whether this lock is the one of the vault at `path`.
+    fn covers(&self, path: &Path) -> bool {
+        let canon = || {
+            Some(
+                std::fs::canonicalize(parent_dir(path))
+                    .ok()?
+                    .join(path.file_name()?),
+            )
+        };
+        canon().as_deref() == Some(self.0.vault_path.as_path())
+    }
+
+    fn record(&self, id: Option<FileId>) {
+        *self.0.vault_id.lock().unwrap_or_else(|e| e.into_inner()) = id;
+    }
+
+    /// Remove the vault file, still under this lock, and only if it is the file we last read
+    /// or wrote under it (when we did): never another process's replacement. The lock file
+    /// stays.
+    pub fn delete_vault(&self) -> Result<()> {
+        self.check()?;
+        let path = &self.0.vault_path;
+        let there = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            r => file_id(&r?),
+        };
+        let ours = *self.0.vault_id.lock().unwrap_or_else(|e| e.into_inner());
+        if ours.is_some() && there != ours {
+            return Err(Error::Vault(
+                "the vault file was replaced by another process; not deleting it".into(),
+            ));
+        }
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -365,8 +436,25 @@ impl Vault {
     /// Unlock the vault. A wrong password gives [`Error::VaultAuth`]; a vault another process
     /// holds gives [`Error::VaultInUse`].
     pub fn open(path: &Path, password: &str) -> Result<(Vault, VaultState)> {
-        let lock = VaultLock::acquire(path)?;
-        let data = Zeroizing::new(std::fs::read(path)?);
+        Self::open_with(path, password, None)
+    }
+
+    /// [`Vault::open`], sharing `held` (the lock its owner holds, e.g. to check the password
+    /// or unlock again while unlocked) instead of taking the lock.
+    pub fn open_with(
+        path: &Path,
+        password: &str,
+        held: Option<VaultLock>,
+    ) -> Result<(Vault, VaultState)> {
+        let lock = match held {
+            Some(l) if l.covers(path) => l,
+            Some(_) => return Err(Error::Vault("lock of another vault".into())),
+            None => VaultLock::acquire(path)?,
+        };
+        let mut f = std::fs::File::open(path)?;
+        let id = file_id(&f.metadata()?);
+        let mut data = Zeroizing::new(Vec::new());
+        std::io::Read::read_to_end(&mut f, &mut data)?;
         if data.len() < HEADER_LEN + NONCE_LEN + 16 {
             return Err(Error::Vault("vault file truncated".into()));
         }
@@ -376,9 +464,10 @@ impl Vault {
             path: path.to_owned(),
             header,
             key: derive_key(password, params, &header[21..])?,
-            lock: Some(lock),
+            lock: Some(lock.clone()),
         };
         let state = v.decrypt(&data)?;
+        lock.record(id);
         Ok((v, state))
     }
 
@@ -395,20 +484,21 @@ impl Vault {
 
     /// Encrypt `state` with a fresh nonce and atomically replace the file.
     pub fn save(&self, state: &VaultState) -> Result<()> {
-        self.held()?;
-        write_atomic(&self.path, &seal(&self.header, &self.key, state)?)
+        let lock = self.held()?;
+        lock.record(write_atomic(&self.path, &seal(&self.header, &self.key, state)?)?);
+        Ok(())
     }
 
     /// Re-encrypt under a new password (and a new salt). The unlocked key and header only change
     /// once the new file is safely on disk.
     pub fn change_password(&mut self, new_password: &str, state: &VaultState) -> Result<()> {
         check_password(new_password)?;
-        self.held()?;
+        let lock = self.held()?.clone();
         let params = parse_header(&self.header)?;
         let salt = random_bytes::<16>();
         let key = derive_key(new_password, params, &salt)?;
         let header = header(params, &salt);
-        write_atomic(&self.path, &seal(&header, &key, state)?)?;
+        lock.record(write_atomic(&self.path, &seal(&header, &key, state)?)?);
         (self.key, self.header) = (key, header);
         Ok(())
     }
@@ -423,21 +513,16 @@ impl Vault {
         self.lock.clone()
     }
 
-    fn held(&self) -> Result<()> {
-        match self.lock {
-            Some(_) => Ok(()),
-            None => Err(Error::Vault("the vault is locked".into())),
-        }
+    fn held(&self) -> Result<&VaultLock> {
+        self.lock
+            .as_ref()
+            .ok_or_else(|| Error::Vault("the vault is locked".into()))
     }
 
-    /// "Log out": remove the vault file (under the vault's lock: not while another process
-    /// uses it). The lock file stays.
+    /// "Log out" of a vault nobody holds: take its lock and remove the vault file (see
+    /// [`VaultLock::delete_vault`] to delete one we hold).
     pub fn delete(path: &Path) -> Result<()> {
-        let _lock = VaultLock::acquire(path)?;
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        }
+        VaultLock::acquire(path)?.delete_vault()
     }
 
     pub fn path(&self) -> &Path {
@@ -488,7 +573,8 @@ fn ensure_dir(path: &Path) -> Result<()> {
 /// Write to a fresh temp file in the same directory (O_EXCL, mode 0600), fsync, rename over `path`,
 /// fsync the dir. A unique temp name means concurrent saves never share a file, and a pre-existing
 /// file (possibly with other permissions) is never reused. The temp file is removed on failure.
-fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+/// Returns the identity of the file written.
+fn write_atomic(path: &Path, data: &[u8]) -> Result<Option<FileId>> {
     let dir = parent_dir(path);
     ensure_dir(path)?;
     let name = path
@@ -501,6 +587,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut f = opts.open(&tmp)?;
+    let id = f.metadata().ok().and_then(|m| file_id(&m));
     let written = f
         .write_all(data)
         .and_then(|()| f.sync_all())
@@ -512,7 +599,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     }
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -574,6 +661,7 @@ mod tests {
             );
         }
 
+        drop(v);
         let (_, st) = Vault::open(&path, "correct horse").unwrap();
         assert_eq!(st, sample());
         assert!(matches!(
@@ -600,8 +688,15 @@ mod tests {
         let path = dir.join("v.bin");
         let mut v = Vault::create_with(&path, "password1", &sample(), CHEAP).unwrap();
         v.change_password("password2", &sample()).unwrap();
-        assert!(Vault::open(&path, "password1").is_err());
-        assert_eq!(Vault::open(&path, "password2").unwrap().1, sample());
+        let held = || v.lock_handle();
+        assert!(matches!(
+            Vault::open_with(&path, "password1", held()),
+            Err(Error::VaultAuth)
+        ));
+        assert_eq!(
+            Vault::open_with(&path, "password2", held()).unwrap().1,
+            sample()
+        );
         // A failed write leaves the old password (key and header) in effect.
         #[cfg(unix)]
         {
@@ -612,7 +707,11 @@ mod tests {
             perm(0o700).unwrap();
             if failed.is_err() {
                 v.save(&sample()).unwrap();
-                assert_eq!(Vault::open(&path, "password2").unwrap().1, sample());
+                let held = v.lock_handle();
+                assert_eq!(
+                    Vault::open_with(&path, "password2", held).unwrap().1,
+                    sample()
+                );
             } // else: running as root, permissions are not enforced
         }
         let names: Vec<_> = std::fs::read_dir(&dir)
@@ -651,8 +750,12 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         assert!(other().try_lock().is_err(), "held while unlocked");
-        // This process may open it again (the client coordinates its own opens).
-        let (v2, _) = Vault::open(&path, "password1").unwrap();
+        // Not even this process may take it again: only its holder shares it, explicitly.
+        assert!(matches!(
+            Vault::open(&path, "password1"),
+            Err(Error::VaultInUse)
+        ));
+        let (v2, _) = Vault::open_with(&path, "password1", v.lock_handle()).unwrap();
         drop(v2);
         assert!(
             other().try_lock().is_err(),
@@ -672,7 +775,19 @@ mod tests {
         }
         assert!(Vault::exists(&path));
         drop(f);
-        Vault::open(&path, "password1").unwrap();
+        // A held vault replaced behind our back (by a process ignoring the lock) is not
+        // deleted; our own is, under the lock we hold.
+        let (v, _) = Vault::open(&path, "password1").unwrap();
+        let lock = v.lock_handle().unwrap();
+        drop(v);
+        std::fs::copy(&path, dir.join("x")).unwrap();
+        std::fs::rename(dir.join("x"), &path).unwrap();
+        assert!(lock.delete_vault().is_err());
+        assert!(Vault::exists(&path));
+        drop(lock);
+        let (v, _) = Vault::open(&path, "password1").unwrap();
+        v.lock_handle().unwrap().delete_vault().unwrap();
+        assert!(!Vault::exists(&path));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
