@@ -418,6 +418,11 @@ impl Vault {
         self.lock = None;
     }
 
+    /// The process lock, to keep the vault held after this handle is dropped.
+    pub fn lock_handle(&self) -> Option<VaultLock> {
+        self.lock.clone()
+    }
+
     fn held(&self) -> Result<()> {
         match self.lock {
             Some(_) => Ok(()),

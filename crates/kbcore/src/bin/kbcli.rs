@@ -154,7 +154,12 @@ fn vault_args() -> Result<Option<(std::path::PathBuf, Zeroizing<String>)>, Strin
 
 async fn login() -> Result<kbcore::client::LoggedIn, String> {
     if let Some((path, pw)) = vault_args()? {
-        let (_, st) = kbcore::vault::Vault::open(&path, &pw).map_err(|e| e.to_string())?;
+        let (v, st) = kbcore::vault::Vault::open(&path, &pw).map_err(|e| e.to_string())?;
+        // Keep the vault to this process until it exits, as the app's client does.
+        static HELD: std::sync::OnceLock<kbcore::vault::VaultLock> = std::sync::OnceLock::new();
+        if let Some(l) = v.lock_handle() {
+            let _ = HELD.set(l);
+        }
         eprintln!(
             "vault: device {:?}{}, paper key stored: {}",
             st.device
