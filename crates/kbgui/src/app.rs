@@ -249,12 +249,15 @@ struct ReadOps {
     /// The update in flight.
     current: Option<ReadMarker>,
     next: Option<ReadMarker>,
+    /// The last update done, and the last request id issued then: inbox snapshots of requests
+    /// up to it may predate it.
+    settled: Option<(ReadMarker, u64)>,
 }
 
 impl ReadOps {
     /// What the server will show once the queue is done.
     fn latest(&self) -> Option<ReadMarker> {
-        self.next.or(self.current)
+        self.next.or(self.current).or(self.settled.map(|(op, _)| op))
     }
 }
 
@@ -912,6 +915,14 @@ impl App {
         if let Some(next) = next {
             // A later update is due: it decides the state, failed or not.
             return self.read_marker(id, next);
+        }
+        if r.is_ok() {
+            // Kept until an inbox snapshot requested after now arrives.
+            let seq = self.next_req;
+            if let Some(q) = self.read_ops.get_mut(&id) {
+                q.settled = Some((op, seq));
+            }
+            return Task::none();
         }
         self.read_ops.remove(&id);
         match (op, r) {
@@ -1576,6 +1587,8 @@ impl App {
             }
             Data::Inbox(req, r) => {
                 if self.inbox.finish(req, r) && self.inbox.error.is_none() {
+                    // Updates done before this request are in the snapshot.
+                    self.read_ops.retain(|_, q| q.busy || q.next.is_some() || q.settled.is_some_and(|(_, seq)| req <= seq));
                     self.reapply_read_intents();
                     // The fetch succeeded, so we are online (the Connected
                     // push may have been sent before we subscribed). Re-mark
@@ -2216,6 +2229,34 @@ mod tests {
         let _ = a.on_data(Data::ReadMarker(id.clone(), ReadMarker::Read(5), Ok(())));
         assert!(a.read_ops[&id].busy && a.read_ops[&id].next.is_none());
         let _ = a.on_data(Data::ReadMarker(id.clone(), ReadMarker::Unread(4), Ok(())));
+        assert!(!a.read_ops[&id].busy);
+        assert!(a.conv(&id).unwrap().unread);
+    }
+
+    #[test]
+    fn a_done_unread_outlives_inbox_snapshots_requested_before_it() {
+        let (mut a, id, other) = opened();
+        let _ = a.load_inbox();
+        let old = a.inbox.in_flight.unwrap();
+        let _ = a.update(Msg::MarkUnread(3));
+        let _ = a.on_data(Data::ReadMarker(id.clone(), ReadMarker::Unread(3), Ok(())));
+        // The snapshot requested before the update finished shows it read: not believed.
+        let _ = a.on_data(Data::Inbox(old, Ok(vec![summary(&id), summary(&other)])));
+        assert!(a.conv(&id).unwrap().unread);
+        // Reselecting reads it.
+        let _ = a.update(Msg::Select(other.clone()));
+        let _ = a.update(Msg::Select(id.clone()));
+        assert!(!a.conv(&id).unwrap().unread);
+        assert_eq!(a.read_ops[&id].current, Some(ReadMarker::Read(5)));
+        let _ = a.on_data(Data::ReadMarker(id.clone(), ReadMarker::Read(5), Ok(())));
+        // A snapshot requested afterwards is the server's view (seen from another conversation:
+        // an open one would be read again).
+        let _ = a.update(Msg::Select(other.clone()));
+        let _ = a.load_inbox();
+        let new = a.inbox.in_flight.unwrap();
+        let mut fresh = summary(&id);
+        (fresh.unread, fresh.unread_count) = (true, 1);
+        let _ = a.on_data(Data::Inbox(new, Ok(vec![fresh, summary(&other)])));
         assert!(!a.read_ops.contains_key(&id));
         assert!(a.conv(&id).unwrap().unread);
     }
