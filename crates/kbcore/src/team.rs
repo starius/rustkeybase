@@ -1059,6 +1059,18 @@ pub async fn load_implicit(
             "implicit team {id} has members {got:?}, not {want:?}"
         )));
     }
+    // The conflict suffix is part of the name (Go compares the full display name, conflict
+    // info included): a plain name must not resolve to a conflicted copy, nor a suffixed one to
+    // another copy.
+    let have = conflict_info(api, &team).await?;
+    if have != conflict {
+        let show = |c: &Option<ConflictInfo>| c.as_ref().map_or("no conflict".into(), ConflictInfo::suffix);
+        return Err(team_err(format!(
+            "implicit team {id} is {}, not {}",
+            show(&have),
+            show(&conflict)
+        )));
+    }
     Ok(team)
 }
 

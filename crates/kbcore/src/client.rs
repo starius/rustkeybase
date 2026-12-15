@@ -790,8 +790,6 @@ struct Online {
     /// Subteam ids by name (`team/get lookup_only`; server data, checked against the loaded
     /// team's computed name).
     subteam_ids: Mutex<HashMap<String, String>>,
-    /// Conflict answers that may still change (teams with pending invites), for the session.
-    conflicts: Mutex<HashMap<String, Option<crate::team::ConflictInfo>>>,
     /// Background team audits.
     auditor: audits::Auditor,
     /// Team ids of KBFS TLFs (`team/id`; server data, checked against the loaded team's chain).
@@ -1296,27 +1294,21 @@ impl Online {
     }
 
     /// Whether an implicit team is a conflicted copy (server data, display only): from the
-    /// vault, else asked once (`team/conflict_info`); a failed lookup shows no suffix.
-    async fn conflict(&self, team: &Team) -> Option<crate::team::ConflictInfo> {
+    /// vault if final, else asked (`team/conflict_info`). A failed lookup is an error.
+    async fn conflict(&self, team: &Team) -> Result<Option<crate::team::ConflictInfo>> {
         if let Some(c) = self.store.read(|d| d.team_conflicts.get(&team.id).cloned()) {
-            return c;
+            return Ok(c);
         }
-        if let Some(c) = self.conflicts.lock().unwrap().get(&team.id) {
-            return c.clone();
-        }
-        let c = crate::team::conflict_info(&self.api, team).await.ok()?;
-        // A team with pending invites may still become a conflict (Go caches only final
-        // answers).
+        let c = crate::team::conflict_info(&self.api, team).await?;
+        // Only final answers are kept (Go's cache): a conflict, or no conflict in a team
+        // without pending invites (which could still resolve into a conflict).
         if c.is_some() || team.invites.is_empty() {
             let (id, v) = (team.id.clone(), c.clone());
-            let _ = self
-                .store
+            self.store
                 .update(move |d| Ok(d.team_conflicts.insert(id, v.clone()) != Some(v)))
-                .await;
-        } else {
-            self.conflicts.lock().unwrap().insert(team.id.clone(), None);
+                .await?;
         }
-        c
+        Ok(c)
     }
 
     /// Verified name, participants, channel name and snippet.
@@ -1338,7 +1330,7 @@ impl Online {
                 others.join(",")
             };
             s.reset = self.reset_members(&team).await;
-            if let Some(c) = self.conflict(&team).await {
+            if let Some(c) = self.conflict(&team).await? {
                 s.name = format!("{} {}", s.name, c.suffix());
             }
         } else {
@@ -2334,7 +2326,6 @@ async fn open_session(
         convs: Default::default(),
         tlf_teams: Default::default(),
         subteam_ids: Default::default(),
-        conflicts: Default::default(),
         auditor: Default::default(),
         team_locks: Default::default(),
         bot_commands: Default::default(),
