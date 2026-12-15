@@ -367,19 +367,15 @@ pub async fn open_or_create(
     let display = normalize_display_name(&names.join(","))?;
     let me = Some((s.me, s.puks));
     let (team, created_team) = match load_implicit(s.api, s.merkle, &display, me, dir).await {
-        Ok(t) => (t, false),
+        Ok(t) => {
+            // The name matches, but a member may have reset since: then the team holds their
+            // old incarnation and new messages would go under keys they no longer have.
+            let users = fresh_members(s, dir, &names).await?;
+            check_current_members(&t, &users)?;
+            (t, false)
+        }
         Err(e) if status_code(&e) == Some(SC_TEAM_READ_ERROR) => {
-            // Recipients are loaded against a fresh root (Go force-polls them).
-            s.merkle.expire();
-            let users =
-                futures_util::future::try_join_all(names.iter().map(|n| dir.fresh(n))).await?;
-            if let Some((n, u)) = names
-                .iter()
-                .zip(&users)
-                .find(|(n, u)| !u.username.eq_ignore_ascii_case(n))
-            {
-                return Err(team_err(format!("asked for {n}, loaded {}", u.username)));
-            }
+            let users = fresh_members(s, dir, &names).await?;
             let signer = Signer {
                 me: s.me,
                 sig: &s.keys.sig,
@@ -391,7 +387,9 @@ pub async fn open_or_create(
                 Err(e) if status_code(&e) == Some(SC_TEAM_IMPLICIT_DUPLICATE) => {}
                 Err(e) => return Err(e),
             }
-            (load_created(s, dir, &display).await?, true)
+            let t = load_created(s, dir, &display).await?;
+            check_current_members(&t, &users)?;
+            (t, true)
         }
         Err(e) if status_code(&e).is_some_and(|c| SC_TEAM_PROVISIONAL.contains(&c)) => {
             return Err(team_err(format!(
@@ -435,6 +433,47 @@ pub async fn open_or_create(
         created_team,
         created_conv,
     })
+}
+
+/// Fresh (uncached) loads of `names` against a fresh Merkle root (Go force-polls them).
+async fn fresh_members(
+    s: &Session<'_>,
+    dir: &impl Directory,
+    names: &[String],
+) -> Result<Vec<User>> {
+    s.merkle.expire();
+    let users = futures_util::future::try_join_all(names.iter().map(|n| dir.fresh(n))).await?;
+    if let Some((n, u)) = names
+        .iter()
+        .zip(&users)
+        .find(|(n, u)| !u.username.eq_ignore_ascii_case(n))
+    {
+        return Err(team_err(format!("asked for {n}, loaded {}", u.username)));
+    }
+    Ok(users)
+}
+
+/// Every user (a fresh load) must be an owner of the implicit team in their current
+/// incarnation (`uid%eldest_seqno`). Fails closed otherwise: re-adding a reset user (a
+/// `change_membership` with key rotation) is not supported.
+pub fn check_current_members(t: &Team, users: &[User]) -> Result<()> {
+    for u in users {
+        if u.eldest.is_none() {
+            return Err(team_err(format!(
+                "{} reset their account and has not set it up again",
+                u.username
+            )));
+        }
+        let uv = format!("{}%{}", u.uid, u.subchain_start);
+        if t.members.get(&uv) != Some(&crate::team::Role::Owner) {
+            return Err(team_err(format!(
+                "{} reset their account since this chat was created; they must be re-added \
+                 to it (not supported yet)",
+                u.username
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Load a team we just created (or someone created concurrently); it needs a moment to appear
@@ -624,6 +663,33 @@ mod tests {
             .replace("alice", "alicf");
         raw["chain"][0]["payload_json"] = inner.into();
         assert!(verify_team(&raw, &link.team_id, false, &users).is_err());
+    }
+
+    #[test]
+    fn reset_members_of_an_existing_team_are_refused() {
+        let a = fixture("alice", 10, true);
+        let b = fixture("bob", 20, true);
+        let s = Signer {
+            me: &a.user,
+            sig: &a.sig,
+            dh: &a.dh,
+        };
+        let ms = members(&a.user, &[a.user.clone(), b.user.clone()]).unwrap();
+        let link = build_root(&s, &root(), &ms, 1_800_000_100).unwrap();
+        let users: HashMap<String, User> = [&a, &b]
+            .iter()
+            .map(|f| (f.user.uid.clone(), f.user.clone()))
+            .collect();
+        let t = verify_team(&served(&link, &a, &a.user), &link.team_id, false, &users).unwrap();
+        check_current_members(&t, &[a.user.clone(), b.user.clone()]).unwrap();
+        // Bob reset and came back: a new eldest seqno, so a new user version.
+        let mut again = b.user.clone();
+        again.subchain_start = 7;
+        let e = check_current_members(&t, &[a.user.clone(), again]).unwrap_err();
+        assert!(e.to_string().contains("bob reset their account"), "{e}");
+        let mut gone = b.user.clone();
+        gone.eldest = None;
+        assert!(check_current_members(&t, &[gone]).is_err());
     }
 
     #[test]

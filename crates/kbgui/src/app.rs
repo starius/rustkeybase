@@ -96,8 +96,11 @@ pub enum Compose {
 #[derive(Debug, Default)]
 pub struct NewChat {
     pub query: String,
-    /// Results for `query`; `None` until a search finished.
+    /// Results of a successful search for `query` (cleared when the query changes, a search
+    /// fails or a user is picked); `None` until then.
     pub results: Option<Vec<UserHit>>,
+    /// The (trimmed) query `results` are for.
+    results_for: String,
     pub searching: bool,
     pub error: Option<String>,
     /// Chosen usernames, in the order picked.
@@ -1008,31 +1011,37 @@ impl App {
                 n.query = q;
                 n.search_req = req;
                 n.error = None;
+                n.results = None;
                 if n.query.trim().is_empty() {
-                    n.results = None;
                     n.searching = false;
                     return Task::none();
                 }
                 n.searching = true;
-                return self.spawn(tokio::time::sleep(SEARCH_DEBOUNCE), move |_| Data::SearchDue(req));
+                return self.spawn(async { tokio::time::sleep(SEARCH_DEBOUNCE).await }, move |_| Data::SearchDue(req));
             }
             Msg::NewChatSubmit => {
                 let Some(n) = &self.new_chat else { return Task::none() };
                 if n.query.trim().is_empty() {
                     return self.update(Msg::StartChat);
                 }
-                if let Some(first) = n.results.as_ref().and_then(|r| r.first()).filter(|_| !n.searching) {
+                // Only a finished, successful search for exactly this query.
+                let current = !n.searching && n.error.is_none() && n.results_for == n.query.trim();
+                if let Some(first) = n.results.as_ref().filter(|_| current).and_then(|r| r.first()) {
                     return self.update(Msg::Pick(first.username.clone()));
                 }
             }
             Msg::Pick(u) => {
+                let req = self.req();
                 let Some(n) = &mut self.new_chat else { return Task::none() };
+                // Pending searches are for the old query.
+                n.search_req = req;
                 if !n.picked.contains(&u) {
                     n.picked.push(u);
                 }
                 // As the official builder: the query is cleared for the next name.
                 n.query.clear();
                 n.results = None;
+                n.results_for.clear();
                 n.searching = false;
                 n.error = None;
                 return operation::focus(NEW_CHAT_ID);
@@ -1111,8 +1120,14 @@ impl App {
                 }
                 n.searching = false;
                 match r {
-                    Ok(v) => n.results = Some(v),
-                    Err(e) => n.error = Some(format!("Search failed: {e}")),
+                    Ok(v) => {
+                        n.results = Some(v);
+                        n.results_for = n.query.trim().to_string();
+                    }
+                    Err(e) => {
+                        n.results = None;
+                        n.error = Some(format!("Search failed: {e}"));
+                    }
                 }
             }
             Data::Started(r) => {
@@ -1490,5 +1505,57 @@ impl Notifier {
         async move {
             let _ = done.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(u: &str) -> UserHit {
+        UserHit { username: u.into(), full_name: None }
+    }
+
+    fn app() -> App {
+        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        a.new_chat = Some(NewChat::default());
+        a
+    }
+
+    fn req(a: &App) -> u64 {
+        a.new_chat.as_ref().unwrap().search_req
+    }
+
+    #[test]
+    fn enter_never_picks_a_result_of_another_query() {
+        let mut a = app();
+        let _ = a.update(Msg::NewChatQuery("ali".into()));
+        let _ = a.on_data(Data::Searched(req(&a), Ok(vec![hit("alice")])));
+        // A replacement search fails: alice must not be picked by Enter.
+        let _ = a.update(Msg::NewChatQuery("bo".into()));
+        let _ = a.on_data(Data::Searched(req(&a), Err(BackendError("down".into()))));
+        let _ = a.update(Msg::NewChatSubmit);
+        let n = a.new_chat.as_ref().unwrap();
+        assert!(n.picked.is_empty() && n.results.is_none());
+        // While the replacement search is pending, neither.
+        let _ = a.update(Msg::NewChatQuery("ca".into()));
+        let _ = a.update(Msg::NewChatSubmit);
+        assert!(a.new_chat.as_ref().unwrap().picked.is_empty());
+        // Its own successful results: Enter picks the first.
+        let _ = a.on_data(Data::Searched(req(&a), Ok(vec![hit("carol")])));
+        let _ = a.update(Msg::NewChatSubmit);
+        assert_eq!(a.new_chat.as_ref().unwrap().picked, vec!["carol".to_string()]);
+    }
+
+    #[test]
+    fn picking_drops_pending_searches() {
+        let mut a = app();
+        let _ = a.update(Msg::NewChatQuery("da".into()));
+        let pending = req(&a);
+        let _ = a.update(Msg::Pick("dave".into()));
+        let _ = a.on_data(Data::Searched(pending, Ok(vec![hit("dave")])));
+        let _ = a.on_data(Data::SearchDue(pending));
+        let n = a.new_chat.as_ref().unwrap();
+        assert!(n.results.is_none() && !n.searching);
     }
 }
