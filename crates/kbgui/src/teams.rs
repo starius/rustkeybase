@@ -444,7 +444,9 @@ impl App {
         if s.left {
             self.inbox.remove(|c| c.id == s.id);
         } else {
+            let id = s.id.clone();
             self.inbox.push(s);
+            self.read_summary(&id, None);
         }
     }
 }
@@ -466,6 +468,7 @@ mod tests {
             hidden: false,
             left: false,
             read_upto: 0,
+            max_id: 0,
             last_ts: 0,
             is_team: true,
             channel: Some(channel.into()),

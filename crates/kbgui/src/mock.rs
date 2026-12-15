@@ -28,6 +28,14 @@ struct Conv {
     msgs: Vec<ChatMessage>,
 }
 
+impl Conv {
+    /// The summary with the newest message id.
+    fn summary(&self) -> ConvSummary {
+        let max_id = self.msgs.iter().map(|m| m.id).max().unwrap_or(0).max(self.summary.max_id);
+        ConvSummary { max_id, ..self.summary.clone() }
+    }
+}
+
 #[derive(Default)]
 struct MockTeam {
     description: String,
@@ -92,6 +100,7 @@ impl State {
             hidden: false,
             left: false,
             read_upto: 0,
+            max_id: 0,
             last_ts: now(),
             is_team: true,
             channel: Some(name.into()),
@@ -390,7 +399,7 @@ impl Backend for MockBackend {
         self.call(move |st| {
             let c = st.conv(&conv)?;
             c.summary.left = false;
-            Ok(c.summary.clone())
+            Ok(c.summary())
         })
     }
 
@@ -409,7 +418,7 @@ impl Backend for MockBackend {
         self.call(move |st| {
             let c = st.conv(&conv)?;
             c.summary.headline = Some(text);
-            Ok(c.summary.clone())
+            Ok(c.summary())
         })
     }
 
@@ -417,7 +426,7 @@ impl Backend for MockBackend {
         self.call(move |st| {
             let c = st.conv(&conv)?;
             c.summary.muted = muted;
-            Ok(c.summary.clone())
+            Ok(c.summary())
         })
     }
 
@@ -425,12 +434,12 @@ impl Backend for MockBackend {
         self.call(move |st| {
             let c = st.conv(&conv)?;
             c.summary.hidden = hidden;
-            Ok(c.summary.clone())
+            Ok(c.summary())
         })
     }
 
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>> {
-        self.call(|st| Ok(st.convs.values().filter(|c| !c.summary.left).map(|c| c.summary.clone()).collect()))
+        self.call(|st| Ok(st.convs.values().filter(|c| !c.summary.left).map(Conv::summary).collect()))
     }
 
     fn thread(&self, conv: ConvId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {
@@ -602,7 +611,7 @@ impl Backend for MockBackend {
             let others: Vec<&str> = parts.iter().filter(|p| **p != me).map(String::as_str).collect();
             let name = if others.is_empty() { me.clone() } else { others.join(",") };
             if let Some(c) = st.convs.values().find(|c| !c.summary.is_team && c.summary.participants == parts) {
-                return Ok(c.summary.clone());
+                return Ok(c.summary());
             }
             st.next_id += 1;
             let id = format!("new{}", st.next_id);
@@ -617,6 +626,7 @@ impl Backend for MockBackend {
                 hidden: false,
                 left: false,
                 read_upto: 0,
+                max_id: 0,
                 last_ts: now(),
                 is_team: false,
                 channel: None,
@@ -828,7 +838,7 @@ impl Backend for MockBackend {
                     Event::Typing(ConvId("c1".into()), "alice".into(), false),
                     Event::NewMessage(ConvId("c1".into()), msg),
                     Event::Unread(ConvId("c1".into()), c.summary.unread_count),
-                    Event::ConvUpdated(c.summary.clone()),
+                    Event::ConvUpdated(c.summary()),
                 ]
             };
             stream::iter(ev)
@@ -1033,6 +1043,7 @@ fn seed(st: &mut State) {
             hidden: false,
             left: false,
             read_upto: msgs.len().checked_sub(unread + 1).map_or(0, |i| msgs[i].id),
+            max_id: last.id,
             last_ts: last.ts,
             is_team: team,
             channel: channel.map(Into::into),

@@ -468,6 +468,7 @@ mod tests {
                 hidden: false,
                 left: false,
                 read_upto: 0,
+                max_id: 0,
                 last_ts: 0,
                 is_team: team,
                 channel: channel.map(Into::into),

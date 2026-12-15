@@ -67,6 +67,7 @@ fn summary(s: kc::ConvSummary) -> ConvSummary {
         hidden: s.hidden,
         left: s.left,
         read_upto: s.read_upto,
+        max_id: s.max_msgid,
         last_ts: s.last_ts,
         is_team: s.is_team,
         channel: s.channel,
