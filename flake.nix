@@ -9,7 +9,7 @@
       forAll = f: nixpkgs.lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
       # Loaded at runtime via dlopen by winit/softbuffer/cosmic-text.
       runtimeLibs = pkgs: with pkgs; [
-        libxkbcommon wayland xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr xorg.libxcb
+        libxkbcommon wayland libx11 libxcursor libxi libxrandr libxcb
         fontconfig freetype
         # rfd's file dialogs talk to the xdg-desktop-portal through a dlopen'ed libdbus.
         dbus.lib
