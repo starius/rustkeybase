@@ -677,6 +677,46 @@ Later membership fixes for impteams (invite resolution when a SBS user proves id
 replacement) are `change_membership` links signed by existing owners with key rotation + boxes; not
 needed to read or to create fresh teams.
 
+### 4.5 Named teams: creating and changing them (implemented: `crates/kbcore/src/teamops.rs`)
+
+Ground truth: `teams/create.go`, `teams/teamsfuncs.go` (`ChangeMembership*`), `teams/transactions.go`,
+`teams/rotate.go`, `teams/leave.go`, `teams/ratchet.go`, `teams/showcase_helper.go`. Live-tested
+against the official CLI (team show/list-members, chat read, `audit box --attempt` = OK_VERIFIED).
+
+- Every link is a sig v2 (2.2): inner JSON with sorted keys, outer
+  `[2, seqno, prev, sha256(inner), type, seq_type=3, false]` signed by the device key. Links that
+  carry a new PTK also get a reverse sig by the PTK signing key over the inner JSON with
+  `per_team_key.reverse_sig: null`. `sig/multi` items: `version` 2 for the root, 0 for changes
+  (Go's `sigVersion`); `public_keys` only for links with a `per_team_key`.
+- **Root (type 33)** of a named team: name 2–16 chars `^([a-zA-Z0-9][a-zA-Z0-9_]?)+$`, lowercased;
+  id = `sha256(name)[:15] || 0x24`. `members` lists all four role arrays (empty ones too) with
+  `owner: ["<uid>%<eldest_seqno>"]`; no `is_implicit`/`invites`. Generation 1 seed boxed to our PUK.
+  Afterwards Go creates `#general` (METADATA first message) and posts the CREATETEAM system message.
+- **change_membership (type 35)**: section `{id, admin: {team_id, seqno, seq_type: 3}, members:
+  {role: [uv…], none: [uv…]}, per_team_key?, box_summary_hash?, ratchets?}`. `admin` names the
+  last link that gave us our admin/owner role. Empty role arrays are omitted.
+  - Additions only: the *current* seed is boxed for the new members only (summary over them).
+  - Removals (role `none`): **visible rotation** in the same link (Go's `rotateBoxes`): a new
+    generation, prev seed sealed under the new one, boxed for every remaining member (except
+    restricted bots) plus additions. Each recipient's PUK comes from a fresh, Merkle-anchored user
+    load and must belong to the member's current incarnation (reset users refused).
+  - Role changes only: no boxes.
+  - Removals and demotions of admins/owners need a downgrade lease (`POST downgrade/team`
+    `team_id, member_uids` → `downgrade_lease_id, merkle_seqno`); the link is signed against a
+    Merkle root at least that new, sent with `downgrade_lease_id`, and the lease is cancelled
+    (`downgrade/cancel`) if posting fails.
+  - Refused locally (as the server/player would): non-admins changing members, admins touching
+    owners, removing the last owner, bots, implicit teams.
+- **leave (type 37)**: section `{id, ratchets?}`, payload `permanent: false`. An admin/owner first
+  steps down to writer (Go's `Leave` does). The server then queues a key rotation for the remaining
+  admins (CLKR), which the official clients perform; we do not process CLKR ourselves yet.
+- **Ratchets**: when the team has a hidden chain, each new visible link carries
+  `ratchets: [hex(HMAC-SHA512(k, msgpack{h,s,t:17})[:32])]` and the payload
+  `ratchet_blinding_keys` = b64(msgpack[`{b:{h,s,t}, r:{k,r}, v:1}`]) for the newest hidden link.
+- **Description** ("showcase"): read `team/get id=… showcase_only=1` → `showcase.description`;
+  written by `POST team/team_showcase tid, description` (or `clear_description=1`). Server data,
+  not signed.
+
 ---------------------------------------------------------------------------------------------------
 
 ## 5. What a minimal-but-sound v1 must verify vs. defer

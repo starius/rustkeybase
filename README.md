@@ -18,7 +18,7 @@ nix develop            # cargo, clippy, rust-analyzer; sets LD_LIBRARY_PATH for 
 cargo run -p kbgui     # inside nix develop
 ```
 
-Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|search|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt.
+Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|user|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|watch|search|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`) run through the app's client and need `KB_VAULT`.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
 
@@ -60,6 +60,12 @@ What is verified:
   who pass the recipient checks (not reset, with a per-user key). The new team is then loaded
   and verified like any other team before its conversation is created. Users without a per-user
   key (very old accounts) and social assertions (`name@twitter`) are refused.
+- Team administration (create a team, add or remove members, change roles, leave) signs team
+  links with this device's key as Go does. Removing a member rotates the team key in the same
+  link, boxed only for the remaining members' fresh, Merkle-anchored per-user keys; the new chain
+  is replayed by our own verifier before it is used. When someone leaves, the server asks the
+  remaining admins' clients to rotate the key; we do not do that rotation ourselves yet (the
+  official clients do).
 - Messages: signencrypt signature by the sender's device key, valid at the message time (Go's revocation cutoff). Header/body hash checks, conversation binding, prev/replay checks, and author-only edits.
 - Attachments: each asset is signencrypted in 1 MiB chunks with its own key and one-time signing key (as Go); downloads check the chunk signatures, the terminal chunk and the ciphertext/plaintext hashes, and a failed or cancelled download removes the partial file. Plaintext is written only to the file you choose (previews stay in memory); S3 endpoints are limited to `https://*.amazonaws.com`.
 
@@ -68,11 +74,11 @@ Known gaps, also shown in the app under *About security*:
   - The hidden team chain's length is stated by the server, not committed in the tree; Go trusts it as well. The hidden chain is anchored only up to the newest ratchet in the visible chain.
   - Team audits, box audits and happens-before ordering proofs are not done yet (S4).
   - Identity proofs are not checked (S2).
-- Not supported yet: creating teams (other than the implicit team of a new 1:1 or group chat), video/audio playback of attachments, exploding messages (including the device ephemeral keys the official client creates for them), public chats, legacy (V1/KBFS-keyed) messages, subteams, search, and provisioning from another device (QR/secret phrase).
+- Not supported yet: subteams, team invites (email/phone/seitan), performing server-requested key rotations (CLKR), video/audio playback of attachments, exploding messages (including the device ephemeral keys the official client creates for them), public chats, legacy (V1/KBFS-keyed) messages, search, and provisioning from another device (QR/secret phrase).
 
 ## Layout
 
-- `crates/kbcore`: protocol core (crypto, msgpack, api, merkle, user, puk, team, rpc, chat, vault, client) and `kbcli`.
+- `crates/kbcore`: protocol core (crypto, msgpack, api, merkle, user, puk, team, teamops, impteam, channels, rpc, chat, vault, client) and `kbcli`.
 - `crates/kbgui`: the iced GUI (`rustkeybase` binary). `backend.rs` is the UI-facing interface; `real.rs` implements it on top of `kbcore::client::Client`; `markdown.rs` parses chat markdown like the official client. Embedded fonts: Figtree (SIL OFL, `crates/kbgui/assets/fonts/Figtree-OFL.txt`), Source Code Pro for code (SIL OFL, `SourceCodePro-OFL.txt`) and the Keybase icon font (`kb-LICENSE.txt`); `nix build` installs the license files under `share/licenses/rustkeybase/`.
 - `docs/PLAN.md` holds the plan; `docs/protocol/*.md` are the protocol notes extracted from the upstream Go source.
 

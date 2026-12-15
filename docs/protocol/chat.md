@@ -318,6 +318,14 @@ NewConversationRemoteRes { convID: bin, createdComplexTeam: bool, rateLimit? }
   Retry/handle: 2518 stale state (retry), 2502 `ChatConvExists` (result carries existing convID; for non-team chat reuse it), 2510 collision (new topicID and retry). Conversation ID = `sha256(tlfid || topicID || ascii(decimal topicType))` with first 2 bytes replaced by server shard bytes (`protocol/chat1/extras.go:1293-1317`).
 - Joining/leaving: `joinConversation`/`leaveConversation`/`previewConversation` take `{convID}`; after join the client posts a `JOIN` message (`chat/helper.go:758-855`).
 
+### 3.8 Team channels and conversation status (implemented: `crates/kbcore/src/channels.rs`)
+
+- **List a team's channels**: `chat.1.remote.getTLFConversations{tlfID, topicType:1, summarizeMaxMsgs:false}` → `{conversations:[Conversation]}` including channels we are not in (their `readerInfo` says `status`: ACTIVE 0, REMOVED 1, LEFT 2, PREVIEW 3, RESET 4, NEVER_JOINED 5). Names and descriptions come from unboxing the newest `METADATA` and `HEADLINE` messages (`maxMsgSummaries`).
+- **Create a channel** (`chat/helper.go` `NewConversation` for `TEAM`): topic name 1–20 of `[0-9a-zA-Z_-]` (a leading `#` stripped), unique in the team; first message `METADATA{conversationTitle}`; `newConversationRemote2` with `membersType: 1` and `topicNameState` = `sha256(msgpack{pairs:[{convID: bin, msgID}]})` over every team conversation's newest METADATA, sorted by convID. Retry with a fresh state on 2518 (stale), 2510 (collision), and on 2502 (exists) for team chats. Then a `JOIN` message in the new channel, optionally a `HEADLINE` (description, max 280), and the `NEWCHANNEL` system message (`systemType 9 {creator, nameAtCreation, convID, convIDs}`) in `#general`.
+- **Join**: `joinConversation{convID}` then post `JOIN` (`{"messageType":9,"join":{}}`). **Leave**: as an active member post `LEAVE` (the server applies it); otherwise `leaveConversation{convID}`. `#general` cannot be left.
+- **Status**: `SetConversationStatus{conversationID, status}` (capital S; UNFILED 0, IGNORED 2 = hidden, MUTED 4). Hidden conversations come back when a new message arrives; the inbox hides them, and the inbox drops conversations whose member status is LEFT/REMOVED.
+- System messages we render (`MessageSystem`): ADDEDTOTEAM 0, CREATETEAM 3, NEWCHANNEL 9; others show as "system message".
+
 ---
 
 ## 4. Message boxing and unboxing (`chat/boxer.go`)
