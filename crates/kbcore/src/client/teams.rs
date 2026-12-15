@@ -266,6 +266,17 @@ fn pending_action(p: Option<&crate::vault::PendingLink>, chain_len: u64) -> Pend
     }
 }
 
+/// Why an automatic rotation (CLKR, box audit) must not run over our recorded link: a failed
+/// change that is not itself a rotation waits for the user to redo or dismiss it.
+fn auto_rotation_blocked(p: Option<&crate::vault::PendingLink>) -> Option<&'static str> {
+    match p {
+        Some(p) if p.failed && !p.rotate => {
+            Some("a change of yours did not apply; redo or dismiss it first")
+        }
+        _ => None,
+    }
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -360,6 +371,12 @@ impl Online {
         self.invalidate_team(id);
         self.merkle.expire();
         let t = self.team(id).await?;
+        // A failed change of the user's (e.g. a removal that lost to another link) keeps sends
+        // paused until they redo or dismiss it; an automatic rotation must not replace that
+        // record (and with it the barrier).
+        if let Some(why) = self.store.read(|d| auto_rotation_blocked(d.pending_links.get(id))) {
+            return Err(Error::Team(format!("not rotating {}: {why}", t.name)));
+        }
         // Our earlier rotation is unconfirmed and can't be re-sent as it was (a recipient's
         // keys changed): rebuild it with fresh recipients at the same seqno, through the same
         // durable record as "Retry change" (by id, so implicit teams too).
@@ -1119,6 +1136,21 @@ mod tests {
             payload: payload.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn automatic_rotations_keep_a_failed_changes_barrier() {
+        assert_eq!(auto_rotation_blocked(None), None);
+        // A failed removal (or leave) stays for the user to redo or dismiss.
+        let mut removal = pending(5, true, "{}");
+        removal.intent = Some([("u%1".to_string(), "none".to_string())].into());
+        assert!(auto_rotation_blocked(Some(&removal)).is_some());
+        assert!(auto_rotation_blocked(Some(&pending(5, true, "{}"))).is_some());
+        // An unresolved change is settled as usual; a failed rotation may be redone.
+        assert_eq!(auto_rotation_blocked(Some(&pending(5, false, "{}"))), None);
+        let mut rotation = pending(5, true, "{}");
+        rotation.rotate = true;
+        assert_eq!(auto_rotation_blocked(Some(&rotation)), None);
     }
 
     #[test]
