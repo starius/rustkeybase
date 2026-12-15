@@ -52,6 +52,9 @@ type Queued = ((usize, usize), Instant);
 pub(super) struct Auditor {
     tx: std::sync::OnceLock<mpsc::UnboundedSender<Arc<Team>>>,
     seen: std::sync::Mutex<HashMap<String, Queued>>,
+    /// Per team: held for a whole audit (read state, audit, write state), so background and
+    /// on-demand audits never overwrite each other's results with stale snapshots.
+    locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Online {
@@ -91,6 +94,15 @@ impl Online {
     }
 
     async fn audit_one(&self, t: &Team, force: bool) -> Result<()> {
+        let lock = self
+            .auditor
+            .locks
+            .lock()
+            .unwrap()
+            .entry(t.id.clone())
+            .or_default()
+            .clone();
+        let _held = lock.lock().await;
         let now = crate::provision::unix_now();
         let state = self
             .store
