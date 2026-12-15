@@ -457,7 +457,7 @@ pub trait Backend: Send + Sync + 'static {
     fn attachment_preview(&self, conv: ConvId, id: MsgId) -> BoxFuture<Image>;
     /// Download, verify and decrypt an attachment to `dest`: replacing it (`Replace`, only with
     /// the user's consent), creating exactly it (`New`, fails if it exists), or never
-    /// overwriting (`Unique`: `name (n).ext` if taken). Written through a temporary sibling; a
+    /// overwriting (`Unique`: `name (n).ext` if taken). `Replace` writes a temporary sibling, the others the reserved file itself; a
     /// failed or cancelled download removes only its own files. Yields the path written.
     fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf, mode: SaveMode) -> TransferStream<std::path::PathBuf>;
     /// Upload `path` with caption `title` and post it (the same `outbox_id` is a retry).

@@ -1384,14 +1384,18 @@ fn numbered(name: &str, n: u32) -> String {
     }
 }
 
-/// The output of a download: plaintext goes (mode 0600) to an owned temporary sibling of the
-/// destination, which `commit` renames into place once the download is verified. Dropped
-/// without `commit` (failure, cancellation), it removes only the files it created; an
-/// existing destination is untouched until then.
+/// The output of a download, written with mode 0600. Dropped without `commit` (failure,
+/// cancellation), it removes only the file it created (if that is still the file there).
+///
+/// - `Replace`: plaintext goes to an owned temporary sibling, renamed over the destination by
+///   `commit` once the download is verified; an existing file is untouched until then.
+/// - `New` and `Unique`: the destination name is reserved with `create_new` and the plaintext
+///   is written into that very file. Nothing is ever renamed over a name, so a file that
+///   appears there meanwhile can't be overwritten.
 pub struct OutputFile {
-    temp: Owned,
-    placeholder: Option<Owned>,
-    target: PathBuf,
+    out: Owned,
+    /// `Replace`: where `out` (a temporary) is moved by `commit`.
+    rename_to: Option<PathBuf>,
     file: Option<tokio::fs::File>,
 }
 
@@ -1405,25 +1409,21 @@ impl OutputFile {
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
             _ => PathBuf::from("."),
         };
-        // Reserve the final name first (never overwriting), unless replacing was asked for.
-        let mut placeholder = None;
-        let target = match mode {
-            SaveMode::Replace => dest.to_path_buf(),
+        let (out, file, rename_to) = match mode {
+            SaveMode::Replace => {
+                let tag = hex::encode(crate::crypto::random_bytes::<6>());
+                let (o, f) = Owned::create(dir.join(format!(".{name}.{tag}.part"))).await?;
+                (o, f, Some(dest.to_path_buf()))
+            }
             SaveMode::New => {
-                let (o, _) = Owned::create(dest.to_path_buf()).await?;
-                let p = o.path.clone();
-                placeholder = Some(o);
-                p
+                let (o, f) = Owned::create(dest.to_path_buf()).await?;
+                (o, f, None)
             }
             SaveMode::Unique => {
                 let mut n = 0;
                 loop {
                     match Owned::create(dir.join(numbered(&name, n))).await {
-                        Ok((o, _)) => {
-                            let p = o.path.clone();
-                            placeholder = Some(o);
-                            break p;
-                        }
+                        Ok((o, f)) => break (o, f, None),
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => {
                             n += 1
                         }
@@ -1432,12 +1432,9 @@ impl OutputFile {
                 }
             }
         };
-        let tag = hex::encode(crate::crypto::random_bytes::<6>());
-        let (temp, file) = Owned::create(dir.join(format!(".{name}.{tag}.part"))).await?;
         Ok(OutputFile {
-            temp,
-            placeholder,
-            target,
+            out,
+            rename_to,
             file: Some(file),
         })
     }
@@ -1447,22 +1444,25 @@ impl OutputFile {
         self.file.as_mut().expect("not committed")
     }
 
-    /// Flush and move the verified file into place; returns its path.
+    /// Flush and keep the verified file (moving it into place for `Replace`); returns its path.
     pub async fn commit(mut self) -> Result<PathBuf> {
         if let Some(f) = self.file.take() {
             f.sync_all().await?;
         }
-        if self.placeholder.as_ref().is_some_and(|p| !p.ours()) {
-            return Err(att_err(
-                "the destination file was replaced during the download",
-            ));
+        if !self.out.ours() {
+            return Err(att_err("the file was replaced during the download"));
         }
-        tokio::fs::rename(&self.temp.path, &self.target).await?;
-        self.temp.keep = true;
-        if let Some(p) = &mut self.placeholder {
-            p.keep = true;
+        match self.rename_to.take() {
+            Some(target) => {
+                tokio::fs::rename(&self.out.path, &target).await?;
+                self.out.keep = true;
+                Ok(target)
+            }
+            None => {
+                self.out.keep = true;
+                Ok(self.out.path.clone())
+            }
         }
-        Ok(self.target.clone())
     }
 }
 
@@ -2258,6 +2258,23 @@ mod tests {
         assert_eq!(first.commit().await.unwrap(), p);
         assert_eq!(std::fs::read(&p).unwrap(), b"ours");
         assert!(OutputFile::create(&p, SaveMode::New).await.is_err());
+        // A file installed at the name during a download is never overwritten.
+        let r = dir.join("r.txt");
+        let mut dl = OutputFile::create(&r, SaveMode::New).await.unwrap();
+        dl.file().write_all(b"ours").await.unwrap();
+        std::fs::remove_file(&r).unwrap();
+        std::fs::write(&r, b"theirs").unwrap();
+        assert!(dl.commit().await.is_err());
+        assert_eq!(std::fs::read(&r).unwrap(), b"theirs");
+        let dl = OutputFile::create(&dir.join("u.txt"), SaveMode::Unique).await.unwrap();
+        let u = dl.out.path.clone();
+        std::fs::remove_file(&u).unwrap();
+        std::fs::write(&u, b"theirs").unwrap();
+        assert!(dl.commit().await.is_err());
+        assert_eq!(std::fs::read(&u).unwrap(), b"theirs");
+        // No temporary files are left.
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
         // A cancelled one leaves nothing behind.
         let q = dir.join("y.txt");
         drop(OutputFile::create(&q, SaveMode::New).await.unwrap());
