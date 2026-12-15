@@ -151,7 +151,7 @@ impl NewDevice {
     }
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -160,7 +160,7 @@ fn unix_now() -> i64 {
 /// Serialize like Go's `jsonw.Marshal` (encoding/json): sorted keys, no whitespace. Go also
 /// escapes `<`, `>`, `&`, U+2028 and U+2029, which serde_json does not; none can occur in what we
 /// sign (hex, base64, validated usernames and device names), and we refuse to sign if they do.
-fn go_json(j: &Json) -> Result<String> {
+pub(crate) fn go_json(j: &Json) -> Result<String> {
     let s = serde_json::to_string(j)?;
     if s.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
         return Err(prov_err("refusing to sign JSON that Go would escape"));
@@ -465,6 +465,39 @@ pub async fn wait_for_device(
     }))
 }
 
+/// Poll our Merkle-anchored sigchain until it contains the link `link_id` at `seqno`
+/// (`MerkleCheckPostedUserSig`). Returns the verified user.
+pub async fn wait_for_link(
+    api: &Api,
+    merkle: &Merkle,
+    uid: &str,
+    pinned_eldest: Option<&Kid>,
+    seqno: u64,
+    link_id: &[u8; 32],
+    attempts: usize,
+) -> Result<User> {
+    let mut last_err = None;
+    for i in 0..attempts {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        merkle.expire();
+        match user::load_user(api, merkle, UserRef::Uid(uid), pinned_eldest).await {
+            Ok(u) if u.link_ids.get(seqno as usize - 1) == Some(link_id) => return Ok(u),
+            Ok(u) if u.tail.is_some_and(|t| t.0 >= seqno) => {
+                return Err(prov_err(
+                    "another link took our new link's place in the sigchain",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        prov_err("the new link did not appear in the Merkle tree in time; try again later")
+    }))
+}
+
 /// `dev_id` is a live device of `u` whose signing key is a live sibkey and encryption key a live
 /// subkey, both bound to that device.
 pub fn device_is_active(u: &User, dev_id: &str, keys: &DeviceKeys) -> bool {
@@ -569,6 +602,8 @@ mod tests {
             root_hash: [5; 64],
             legacy_uid_root: None,
             skips: Default::default(),
+            pvl_hash: None,
+            proof_services_hash: None,
         };
         let mut u = User {
             uid: uid.clone(),

@@ -39,6 +39,7 @@ pgp = { version = "0.22", default-features = false, features = ["malformed-artif
 regex = "1"
 regex-syntax = "0.8"
 scraper = { version = "0.29", default-features = false }
+ego-tree = "0.11"
 
 
 [[bin]]

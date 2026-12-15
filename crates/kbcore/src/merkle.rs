@@ -98,6 +98,10 @@ pub struct Root {
     /// `body.legacy_uid_root`: SHA-256 of the top node of the username -> uid tree.
     pub legacy_uid_root: Option<[u8; 32]>,
     pub skips: BTreeMap<u64, [u8; 32]>,
+    /// `body.pvl_hash`: hex SHA-512 of the current proof-validation kit (identify.md §3).
+    pub pvl_hash: Option<String>,
+    /// `body.proof_services_hash`: hex SHA-512 of the parameterized proof services kit.
+    pub proof_services_hash: Option<String>,
 }
 
 impl Root {
@@ -131,6 +135,8 @@ impl Root {
             root_hash: hex_fixed(b["root"].as_str().unwrap_or(""))?,
             legacy_uid_root: b["legacy_uid_root"].as_str().map(hex_fixed).transpose()?,
             skips,
+            pvl_hash: b["pvl_hash"].as_str().map(str::to_string),
+            proof_services_hash: b["proof_services_hash"].as_str().map(str::to_string),
         })
     }
 
