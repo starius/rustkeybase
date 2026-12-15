@@ -13,6 +13,8 @@
 //!   kbcli read <conv> [n]       decrypt and verify the newest n messages (conv: id prefix or name)
 //!   kbcli send <conv> <text> [outbox hex]  send a text message (same outbox id = retry)
 //!   kbcli reply <conv> <id> <text>   reply to message <id>
+//!   kbcli upload <conv> <path> [title]   upload a file (with a preview for images) and post it
+//!   kbcli download <conv> <id> <out> [preview]  verify, decrypt and save attachment <id>
 //!   kbcli edit <conv> <id> <text>    edit our message <id>
 //!   kbcli delete <conv> <id>         delete our message <id> (with its edits and reactions)
 //!   kbcli react <conv> <id> <:emoji:>  add our reaction, or remove it if already there
@@ -26,6 +28,7 @@
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
 
 use kbcore::api::Api;
+use kbcore::attachments;
 use kbcore::chat;
 use kbcore::user::{self, UserRef};
 use std::collections::HashMap;
@@ -544,6 +547,16 @@ async fn run(args: &[String]) -> Result<(), String> {
                 for w in &m.warnings {
                     println!("        warning: {w}");
                 }
+                if let Some(a) = &m.attachment {
+                    let preview = match &a.preview {
+                        Some(p) => format!("preview {} {:?}", p.mime_type, p.dims),
+                        None => "no preview".into(),
+                    };
+                    println!(
+                        "        file: {:?} title {:?}, {} bytes, {:?}, dims {:?}, {preview}",
+                        a.filename, a.title, a.size, a.mime_type, a.dims
+                    );
+                }
             }
             Ok(())
         }
@@ -577,6 +590,103 @@ async fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             println!("sent message #{} (outbox id {})", item.id, hex::encode(&outbox));
             Ok(())
+        }
+        Some("upload") => {
+            let (Some(want), Some(path)) = (args.get(1), args.get(2)) else {
+                return Err("usage: kbcli upload <conv> <path> [title]".into());
+            };
+            let title = args.get(3).cloned().unwrap_or_default();
+            let mut c = Chat::connect().await?;
+            let conv = c.find(want).await?;
+            let outbox = kbcore::crypto::random_bytes::<16>();
+            let last = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let progress = |d: u64, t: u64| {
+                let pct = d * 100 / t.max(1);
+                if last.swap(pct, std::sync::atomic::Ordering::Relaxed) != pct {
+                    eprint!("\ruploading {pct}% of {t} bytes");
+                }
+            };
+            let body = attachments::upload_file(
+                &c.rpc,
+                &conv.id,
+                &outbox,
+                std::path::Path::new(path),
+                &title,
+                &progress,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            eprintln!();
+            let (page, _) = chat::get_thread(&c.rpc, &conv.id, 50, None).await.map_err(|e| e.to_string())?;
+            let recent = c.unbox_all(&conv, &page).await?;
+            let cx = chat::SendCtx {
+                conv: &conv,
+                team: c.teams.get(&hex::encode(&conv.tlfid)),
+                me: &c.li.user,
+                device_id: &c.li.device_id,
+                signer: &c.li.keys.sig,
+                users: &c.users,
+                merkle: &c.li.merkle,
+            };
+            let mut draft = chat::Draft::attachment(body);
+            let src = user::Direct { api: &c.li.api, merkle: &c.li.merkle, pins: &Default::default() };
+            chat::resolve_mentions(&c.li.api, &cx, &src, &mut draft).await;
+            let item = chat::send(&c.rpc, &c.li.api, &cx, &recent, &outbox, draft)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("posted attachment #{}", item.id);
+            Ok(())
+        }
+        Some("download") => {
+            let usage = "usage: kbcli download <conv> <id> <out path> [preview]";
+            let (Some(want), Some(id), Some(out)) =
+                (args.get(1), args.get(2).and_then(|i| i.parse::<u64>().ok()), args.get(3))
+            else {
+                return Err(usage.into());
+            };
+            let preview = args.get(4).is_some_and(|a| a == "preview");
+            let mut c = Chat::connect().await?;
+            let conv = c.find(want).await?;
+            let boxed = chat::get_messages(&c.rpc, &conv.id, &[id]).await.map_err(|e| e.to_string())?;
+            let items = c.unbox_all(&conv, &boxed).await?;
+            let m = items
+                .into_iter()
+                .find(|i| i.id == id)
+                .ok_or("message not found")?
+                .msg?;
+            let chat::Body::Attachment(a) = m.body else {
+                return Err("not an attachment".into());
+            };
+            let asset = if preview {
+                a.preview_asset().ok_or("no preview")?
+            } else {
+                &a.object
+            };
+            let path = std::path::Path::new(out);
+            let mut file = tokio::fs::File::create(path).await.map_err(|e| e.to_string())?;
+            let last = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let progress = |d: u64, t: u64| {
+                let pct = d * 100 / t.max(1);
+                if last.swap(pct, std::sync::atomic::Ordering::Relaxed) != pct {
+                    eprint!("\rdownloading {pct}% of {t} bytes");
+                }
+            };
+            let r = attachments::download_asset(&c.rpc, &conv.id, asset, &mut file, &progress).await;
+            eprintln!();
+            match r {
+                Ok(n) => {
+                    println!(
+                        "saved {n} bytes of {:?} ({}) from {} to {out}",
+                        asset.filename, asset.mime_type, m.sender_name
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    Err(e.to_string())
+                }
+            }
         }
         Some(cmd @ ("reply" | "edit" | "delete" | "react")) => {
             let usage = "usage: kbcli reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:>";
@@ -751,7 +861,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send <conv> <text> | reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }

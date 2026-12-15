@@ -22,8 +22,8 @@ pub const VISIBILITY_PUBLIC: i64 = 1;
 pub const VISIBILITY_PRIVATE: i64 = 2;
 const HEADER_KEY_REASON: &str = "Keybase-Chat-Message-1";
 const SIGNENCRYPT_PREFIX: &[u8] = b"Keybase-Chat-2";
-const CHUNK: usize = 1 << 20;
-const PACKET: usize = CHUNK + 16 + 64;
+pub(crate) const CHUNK: usize = 1 << 20;
+pub(crate) const PACKET: usize = CHUNK + 16 + 64;
 const INBOX_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub const MT_TEXT: i64 = 1;
@@ -33,6 +33,7 @@ pub const MT_DELETE: i64 = 4;
 pub const MT_METADATA: i64 = 5;
 pub const MT_TLFNAME: i64 = 6;
 pub const MT_HEADLINE: i64 = 7;
+pub const MT_ATTACHMENTUPLOADED: i64 = 8;
 pub const MT_JOIN: i64 = 9;
 pub const MT_LEAVE: i64 = 10;
 pub const MT_SYSTEM: i64 = 11;
@@ -459,7 +460,7 @@ pub fn sender_uids(boxed: &[Value]) -> BTreeSet<String> {
 // signencrypt (chat/signencrypt/codec.go)
 
 /// Contains the encryption key, hence zeroizing.
-fn signencrypt_input(
+pub(crate) fn signencrypt_input(
     prefix: &[u8],
     key: &[u8; 32],
     nonce: &[u8; 24],
@@ -468,7 +469,7 @@ fn signencrypt_input(
     Zeroizing::new([prefix, b"\0", key, nonce, &Sha512::digest(chunk)].concat())
 }
 
-fn chunk_nonce(nonce: &[u8; 16], i: u64) -> [u8; 24] {
+pub(crate) fn chunk_nonce(nonce: &[u8; 16], i: u64) -> [u8; 24] {
     let mut n = [0; 24];
     n[..16].copy_from_slice(nonce);
     n[16..].copy_from_slice(&i.to_be_bytes());
@@ -545,8 +546,11 @@ pub enum Body {
         body: String,
         reply_to: Option<u64>,
     },
-    Attachment {
-        filename: String,
+    Attachment(Box<crate::attachments::Attachment>),
+    /// Legacy second phase of an upload: replaces the assets of attachment `target`.
+    AttachmentUploaded {
+        target: u64,
+        attachment: Box<crate::attachments::Attachment>,
     },
     Edit {
         target: u64,
@@ -852,10 +856,16 @@ fn parse_body(mb: &Value, typ: i64) -> Body {
                 reply_to: field(&t, "replyTo").and_then(Value::as_u64),
             }
         }
-        MT_ATTACHMENT => Body::Attachment {
-            filename: field(&case("attachment"), "object")
-                .map_or(String::new(), |o| string(o, "filename")),
-        },
+        MT_ATTACHMENT => Body::Attachment(Box::new(crate::attachments::Attachment::from_value(
+            &case("attachment"),
+        ))),
+        MT_ATTACHMENTUPLOADED => {
+            let u = case("attachmentuploaded");
+            Body::AttachmentUploaded {
+                target: uint(&u, "messageID"),
+                attachment: Box::new(crate::attachments::Attachment::from_value(&u)),
+            }
+        }
         MT_EDIT => {
             let e = case("edit");
             Body::Edit {
@@ -1091,6 +1101,7 @@ pub struct Outgoing<'a> {
 }
 
 /// A message to send: type, body and the unsigned supersede hints (see [`Outgoing`]).
+#[derive(Clone)]
 pub struct Draft {
     pub typ: i64,
     pub body: Value,
@@ -1255,11 +1266,30 @@ impl Draft {
         })
     }
 
-    /// The text of a text or edit draft (what mentions are parsed from).
+    /// An uploaded attachment (`attachments::attachment_body`).
+    pub fn attachment(body: Value) -> Draft {
+        Draft {
+            typ: MT_ATTACHMENT,
+            body,
+            supersedes: 0,
+            deletes: vec![],
+            mentions: vec![],
+            channel: CHANNEL_MENTION_NONE,
+        }
+    }
+
+    /// The text of a text or edit draft, or an attachment's caption (what mentions are parsed
+    /// from).
     pub fn text_of(&self) -> Option<&str> {
         let inner = match self.typ {
             MT_TEXT => field(&self.body, "text"),
             MT_EDIT => field(&self.body, "edit"),
+            MT_ATTACHMENT => {
+                return field(&self.body, "attachment")
+                    .and_then(|a| field(a, "object"))
+                    .and_then(|o| field(o, "title"))
+                    .and_then(Value::as_str);
+            }
             _ => None,
         }?;
         field(inner, "body").and_then(Value::as_str)
@@ -1272,6 +1302,7 @@ impl Draft {
         let key = match self.typ {
             MT_TEXT => "text",
             MT_EDIT => "edit",
+            MT_ATTACHMENT => "attachment",
             _ => return,
         };
         self.mentions.extend(users);
@@ -1866,6 +1897,14 @@ pub struct Shown {
     pub reactions: BTreeMap<String, Vec<String>>,
     /// Notes such as "sent from a since-revoked device" or ignored unauthorized edits.
     pub warnings: Vec<String>,
+    /// An attachment message's file (no keys).
+    pub attachment: Option<crate::attachments::AttachmentMeta>,
+}
+
+/// How an attachment is described in text (snippets, quotes): its caption, else its filename.
+pub fn attachment_text(title: &str, filename: &str) -> String {
+    let name = if title.is_empty() { filename } else { title };
+    format!("[attachment: {name}]")
 }
 
 /// Apply supersedes by the ids in the *signed* bodies. Edits must come from the author; deletes
@@ -1926,7 +1965,7 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
             Ok(m) => (
                 match &m.body {
                     Body::Text { body, .. } => Ok(body.clone()),
-                    Body::Attachment { filename } => Ok(format!("[attachment: {filename}]")),
+                    Body::Attachment(a) => Ok(attachment_text(&a.object.title, &a.object.filename)),
                     Body::Headline { headline } => {
                         Ok(format!("[set the channel description: {headline}]"))
                     }
@@ -1958,6 +1997,10 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
             }),
             reactions: BTreeMap::new(),
             warnings: w,
+            attachment: m.and_then(|m| match &m.body {
+                Body::Attachment(a) => Some(a.meta()),
+                _ => None,
+            }),
         });
     }
     for it in &items {
@@ -1970,9 +2013,15 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
                 let Some(&i) = index.get(target) else {
                     continue;
                 };
-                if by_id.get(target).is_some_and(|t| {
-                    t.sender_uid == m.sender_uid && matches!(t.body, Body::Text { .. })
-                }) {
+                let author = by_id.get(target).filter(|t| t.sender_uid == m.sender_uid);
+                // Editing an attachment changes its caption (Go's supersedes.go).
+                if let (Some(t), Some(a)) = (author, out[i].attachment.as_mut())
+                    && matches!(t.body, Body::Attachment(_))
+                {
+                    a.title = body.clone();
+                    out[i].text = Ok(attachment_text(&a.title, &a.filename));
+                    out[i].edited = true;
+                } else if author.is_some_and(|t| matches!(t.body, Body::Text { .. })) {
                     out[i].text = Ok(body.clone());
                     out[i].edited = true;
                     if m.device_name != out[i].device {
@@ -1987,6 +2036,28 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
                     out[i]
                         .warnings
                         .push(format!("unauthorized edit by {} ignored", m.sender_name));
+                }
+            }
+            Body::AttachmentUploaded { target, attachment } => {
+                let Some(&i) = index.get(target) else {
+                    continue;
+                };
+                if by_id.get(target).is_some_and(|t| {
+                    t.sender_uid == m.sender_uid && matches!(t.body, Body::Attachment(_))
+                }) {
+                    let mut meta = attachment.meta();
+                    if meta.title.is_empty() {
+                        meta.title = out[i]
+                            .attachment
+                            .take()
+                            .map(|a| a.title)
+                            .unwrap_or_default();
+                    }
+                    out[i].attachment = Some(meta);
+                } else {
+                    out[i]
+                        .warnings
+                        .push(format!("unauthorized upload by {} ignored", m.sender_name));
                 }
             }
             Body::Reaction { target, emoji } => {
@@ -2349,6 +2420,79 @@ mod tests {
             .unwrap()
             .revoked_later
         );
+    }
+
+    #[test]
+    fn attachments_render_with_meta_and_supersedes() {
+        use crate::attachments::{Asset, Metadata, attachment_body};
+        let f = fixture();
+        let users = f.users.clone();
+        let placeholder = Asset {
+            filename: "cat.jpg".into(),
+            title: "a cat".into(),
+            ..Default::default()
+        };
+        let uploaded = Asset {
+            filename: "cat.jpg".into(),
+            path: "obj".into(),
+            size: crate::attachments::sealed_size(1000) as i64,
+            mime_type: "image/jpeg".into(),
+            metadata: Metadata::Image {
+                width: 1600,
+                height: 1000,
+            },
+            ..Default::default()
+        };
+        let preview = Asset {
+            path: "obj50".into(),
+            mime_type: "image/jpeg".into(),
+            metadata: Metadata::Image {
+                width: 640,
+                height: 400,
+            },
+            ..Default::default()
+        };
+        let up = msgpack::map([
+            ("messageType", Value::from(MT_ATTACHMENTUPLOADED)),
+            (
+                "attachmentuploaded",
+                msgpack::map([
+                    ("messageID", Value::from(1)),
+                    ("object", uploaded.to_value()),
+                    ("previews", Value::Array(vec![preview.to_value()])),
+                ]),
+            ),
+        ]);
+        let edit = msgpack::map([
+            ("messageType", Value::from(MT_EDIT)),
+            (
+                "edit",
+                msgpack::map([("messageID", Value::from(1)), ("body", "a dog".into())]),
+            ),
+        ]);
+        let mut items: Vec<Item> = [
+            boxed(&f, 1, attachment_body(&placeholder, None), MT_ATTACHMENT),
+            boxed(&f, 2, up, MT_ATTACHMENTUPLOADED),
+            boxed(&f, 3, edit, MT_EDIT),
+        ]
+        .iter()
+        .map(|b| unbox(b, &f.conv, &Keys::Public, &users))
+        .collect();
+        assert!(items.iter().all(|i| i.msg.is_ok()), "{items:?}");
+        check_thread(&mut items);
+        let shown = render(&items, None, &users);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        let a = shown[0].attachment.as_ref().unwrap();
+        assert!(a.ready);
+        assert_eq!(a.title, "a dog");
+        assert_eq!(a.size, 1000);
+        assert_eq!(a.dims, Some((1600, 1000)));
+        assert_eq!(a.preview.as_ref().unwrap().dims, Some((640, 400)));
+        assert_eq!(shown[0].text.as_deref(), Ok("[attachment: a dog]"));
+        assert!(shown[0].edited);
+        // The caption is what mentions are parsed from.
+        let d = Draft::attachment(attachment_body(&placeholder, None));
+        assert_eq!(d.text_of(), Some("a cat"));
     }
 
     #[test]

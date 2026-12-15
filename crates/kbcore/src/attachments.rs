@@ -1,0 +1,1964 @@
+//! Chat attachments (`go/chat/attachments`, `go/chat/s3`).
+//!
+//! An attachment is a file encrypted with fresh per-asset keys using signencrypt (1 MiB chunks,
+//! each secretboxed and signed by a one-time Ed25519 key, prefix `Keybase-Chat-Attachment-1`),
+//! uploaded to S3 with requests signed by the chat server (`s3Sign`), and announced by an
+//! ATTACHMENT message whose signed and encrypted body carries the [`Asset`]: where the
+//! ciphertext lives, its keys, nonce and hashes. Images also get a preview asset (a thumbnail
+//! of at most 640x640) uploaded the same way.
+//!
+//! Downloads verify everything Go does: every chunk's signature under the asset's verify key
+//! (from the verified message body), chunk order and the terminal chunk (no truncation), the
+//! SHA-256 of the whole ciphertext (`encHash`) and, when present, of the plaintext (`ptHash`).
+//! Plaintext only goes to the caller's sink (memory or the file the user chose).
+
+use crate::chat::{CHUNK, PACKET, chunk_nonce, signencrypt_input};
+use crate::crypto::{SigningKey, random_bytes, secretbox_open, secretbox_seal};
+use crate::error::{Error, Result, decode_err};
+use crate::msgpack::{self, Value};
+use crate::rpc::{CALL_TIMEOUT, Rpc};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::path::Path;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
+
+/// `kbcrypto.SignaturePrefixChatAttachment`.
+pub const SIGN_PREFIX: &[u8] = b"Keybase-Chat-Attachment-1";
+/// The constant nonce of old assets without a stored nonce (`nonceConst`, "kbchatattachment").
+const NONCE_CONST: [u8; 16] = *b"kbchatattachment";
+/// Above this ciphertext size uploads go through the S3 multipart API, in parts of this size
+/// (`minMultiSize`, `blockSize`).
+const MIN_MULTI: u64 = 5 * 1024 * 1024;
+const BLOCK: usize = 5 * 1024 * 1024;
+/// S3 allows at most 10000 parts.
+const MAX_PARTS: u64 = 10_000;
+/// Parts in flight at once (Go uses up to 10; each holds a 5 MiB block in memory).
+const PARALLEL_PARTS: usize = 4;
+/// Preview thumbnails fit in this box (`previewImageWidth`/`Height`).
+const PREVIEW_SIZE: u32 = 640;
+/// Multi-frame GIFs below this size are their own preview (`previewGIF`).
+const GIF_RAW_PREVIEW: usize = 10 * 1024 * 1024;
+/// Largest preview asset we fetch into memory.
+pub const MAX_PREVIEW_BYTES: i64 = 32 * 1024 * 1024;
+/// Largest file we decode to make a preview.
+const MAX_PREVIEW_SOURCE: u64 = 64 * 1024 * 1024;
+/// Images larger than this (either side) are not decoded.
+const MAX_IMAGE_SIDE: u32 = 16384;
+const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
+/// Decoded previews for display are scaled down to fit this box.
+const MAX_DISPLAY_SIDE: u32 = 1280;
+
+const S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// No progress for this long fails a transfer.
+const S3_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound for one part or single-object request.
+const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+const S3_ATTEMPTS: usize = 3;
+
+pub(crate) fn att_err(m: impl fmt::Display) -> Error {
+    decode_err(format!("attachment: {m}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Value helpers (go-codec: missing and nil are the same)
+
+fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    msgpack::get(v, k).filter(|v| !v.is_nil())
+}
+fn bytes(v: &Value, k: &str) -> Vec<u8> {
+    match field(v, k) {
+        Some(Value::Binary(b)) => b.clone(),
+        Some(Value::String(s)) => s.as_bytes().to_vec(),
+        _ => Vec::new(),
+    }
+}
+fn int(v: &Value, k: &str) -> i64 {
+    field(v, k).and_then(Value::as_i64).unwrap_or(0)
+}
+fn string(v: &Value, k: &str) -> String {
+    field(v, k)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+fn bin_or_nil(b: &[u8]) -> Value {
+    if b.is_empty() {
+        Value::Nil
+    } else {
+        msgpack::bin(b.to_vec())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Asset and MessageAttachment (chat1.Asset, chat1.MessageAttachment)
+
+/// `chat1.AssetMetadata`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Metadata {
+    #[default]
+    None,
+    Image {
+        width: i64,
+        height: i64,
+    },
+    Video {
+        width: i64,
+        height: i64,
+        duration_ms: i64,
+        is_audio: bool,
+    },
+}
+
+impl Metadata {
+    fn from_value(v: Option<&Value>) -> Metadata {
+        let Some(v) = v else { return Metadata::None };
+        match int(v, "assetType") {
+            1 => field(v, "image").map_or(Metadata::None, |i| Metadata::Image {
+                width: int(i, "width"),
+                height: int(i, "height"),
+            }),
+            2 => field(v, "video").map_or(Metadata::None, |i| Metadata::Video {
+                width: int(i, "width"),
+                height: int(i, "height"),
+                duration_ms: int(i, "durationMs"),
+                is_audio: field(i, "isAudio")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            }),
+            _ => Metadata::None,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        match *self {
+            Metadata::None => msgpack::map([("assetType", Value::from(0))]),
+            Metadata::Image { width, height } => msgpack::map([
+                ("assetType", Value::from(1)),
+                (
+                    "image",
+                    msgpack::map([
+                        ("width", Value::from(width)),
+                        ("height", Value::from(height)),
+                        ("audioAmps", Value::Nil),
+                    ]),
+                ),
+            ]),
+            Metadata::Video {
+                width,
+                height,
+                duration_ms,
+                is_audio,
+            } => msgpack::map([
+                ("assetType", Value::from(2)),
+                (
+                    "video",
+                    msgpack::map([
+                        ("width", Value::from(width)),
+                        ("height", Value::from(height)),
+                        ("durationMs", Value::from(duration_ms)),
+                        ("isAudio", Value::from(is_audio)),
+                    ]),
+                ),
+            ]),
+        }
+    }
+
+    /// Width and height, if known.
+    pub fn dims(&self) -> Option<(i64, i64)> {
+        match *self {
+            Metadata::Image { width, height } | Metadata::Video { width, height, .. }
+                if width > 0 && height > 0 =>
+            {
+                Some((width, height))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `chat1.Asset`: one encrypted object in S3. `key` is the asset's secret key.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Asset {
+    pub filename: String,
+    pub region: String,
+    pub endpoint: String,
+    pub bucket: String,
+    pub path: String,
+    /// Ciphertext size.
+    pub size: i64,
+    pub mime_type: String,
+    pub enc_hash: Vec<u8>,
+    pub pt_hash: Vec<u8>,
+    pub key: Vec<u8>,
+    pub verify_key: Vec<u8>,
+    pub title: String,
+    pub nonce: Vec<u8>,
+    pub metadata: Metadata,
+    pub tag: i64,
+}
+
+impl fmt::Debug for Asset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Asset")
+            .field("filename", &self.filename)
+            .field("bucket", &self.bucket)
+            .field("path", &self.path)
+            .field("size", &self.size)
+            .field("mime_type", &self.mime_type)
+            .field("title", &self.title)
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Asset {
+    pub fn from_value(v: &Value) -> Asset {
+        Asset {
+            filename: string(v, "filename"),
+            region: string(v, "region"),
+            endpoint: string(v, "endpoint"),
+            bucket: string(v, "bucket"),
+            path: string(v, "path"),
+            size: int(v, "size"),
+            mime_type: string(v, "mimeType"),
+            enc_hash: bytes(v, "encHash"),
+            pt_hash: bytes(v, "ptHash"),
+            key: bytes(v, "key"),
+            verify_key: bytes(v, "verifyKey"),
+            title: string(v, "title"),
+            nonce: bytes(v, "nonce"),
+            metadata: Metadata::from_value(field(v, "metadata")),
+            tag: int(v, "tag"),
+        }
+    }
+
+    /// Every field, as go-codec writes the struct (nil for empty byte slices).
+    pub fn to_value(&self) -> Value {
+        msgpack::map([
+            ("filename", Value::from(self.filename.as_str())),
+            ("region", Value::from(self.region.as_str())),
+            ("endpoint", Value::from(self.endpoint.as_str())),
+            ("bucket", Value::from(self.bucket.as_str())),
+            ("path", Value::from(self.path.as_str())),
+            ("size", Value::from(self.size)),
+            ("mimeType", Value::from(self.mime_type.as_str())),
+            ("encHash", bin_or_nil(&self.enc_hash)),
+            ("ptHash", bin_or_nil(&self.pt_hash)),
+            ("key", bin_or_nil(&self.key)),
+            ("verifyKey", bin_or_nil(&self.verify_key)),
+            ("title", Value::from(self.title.as_str())),
+            ("nonce", bin_or_nil(&self.nonce)),
+            ("metadata", self.metadata.to_value()),
+            ("tag", Value::from(self.tag)),
+        ])
+    }
+
+    /// Plaintext size (`signencrypt.GetPlaintextSize`).
+    pub fn plaintext_size(&self) -> u64 {
+        plaintext_size(self.size.max(0) as u64)
+    }
+}
+
+/// `chat1.MessageAttachment` (or the replacement carried by an ATTACHMENTUPLOADED message).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attachment {
+    pub object: Asset,
+    pub previews: Vec<Asset>,
+    pub preview: Option<Asset>,
+    pub uploaded: bool,
+}
+
+impl Attachment {
+    /// From a `MessageAttachment` (or `MessageAttachmentUploaded`) value.
+    pub fn from_value(v: &Value) -> Attachment {
+        Attachment {
+            object: field(v, "object")
+                .map(Asset::from_value)
+                .unwrap_or_default(),
+            previews: field(v, "previews")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(Asset::from_value).collect())
+                .unwrap_or_default(),
+            preview: field(v, "preview").map(Asset::from_value),
+            uploaded: field(v, "uploaded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+
+    /// The preview to show: the first of `previews`, else `preview` (`AssetFromMessage`).
+    pub fn preview_asset(&self) -> Option<&Asset> {
+        self.previews
+            .first()
+            .or(self.preview.as_ref())
+            .filter(|a| !a.path.is_empty())
+    }
+
+    /// What the UI shows (no keys).
+    pub fn meta(&self) -> AttachmentMeta {
+        let o = &self.object;
+        let preview = self.preview_asset();
+        AttachmentMeta {
+            filename: o.filename.clone(),
+            title: o.title.clone(),
+            size: o.plaintext_size(),
+            mime_type: o.mime_type.clone(),
+            dims: o
+                .metadata
+                .dims()
+                .or_else(|| preview.and_then(|p| p.metadata.dims())),
+            preview: preview.map(|p| PreviewMeta {
+                mime_type: p.mime_type.clone(),
+                dims: p.metadata.dims(),
+            }),
+            video: matches!(o.metadata, Metadata::Video { .. }),
+            ready: !o.path.is_empty(),
+        }
+    }
+}
+
+/// Displayable facts about an attachment, from its verified message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentMeta {
+    pub filename: String,
+    /// Caption (may be empty; the official client then shows the filename).
+    pub title: String,
+    /// Plaintext size in bytes.
+    pub size: u64,
+    pub mime_type: String,
+    /// Image or video dimensions.
+    pub dims: Option<(i64, i64)>,
+    pub preview: Option<PreviewMeta>,
+    pub video: bool,
+    /// The object has been uploaded (old clients posted a placeholder first).
+    pub ready: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewMeta {
+    pub mime_type: String,
+    pub dims: Option<(i64, i64)>,
+}
+
+/// The ATTACHMENT message body (`PostFileAttachment`): uploaded, with the preview both in
+/// `preview` and `previews`, no metadata or mentions.
+pub fn attachment_body(object: &Asset, preview: Option<&Asset>) -> Value {
+    let mut fields = vec![
+        ("object", object.to_value()),
+        (
+            "previews",
+            match preview {
+                Some(p) => Value::Array(vec![p.to_value()]),
+                None => Value::Nil,
+            },
+        ),
+        ("metadata", Value::Nil),
+        ("uploaded", Value::from(true)),
+        ("userMentions", Value::Nil),
+        ("teamMentions", Value::Nil),
+        ("emojis", Value::Nil),
+    ];
+    if let Some(p) = preview {
+        fields.push(("preview", p.to_value()));
+    }
+    msgpack::map([
+        ("messageType", Value::from(crate::chat::MT_ATTACHMENT)),
+        ("attachment", msgpack::map(fields)),
+    ])
+}
+
+// ---------------------------------------------------------------------------------------------
+// signencrypt streaming (chat/signencrypt/codec.go)
+
+fn packet_len(chunk: u64) -> u64 {
+    chunk + (PACKET - CHUNK) as u64
+}
+
+/// `signencrypt.GetSealedSize`: full packets, then exactly one short (possibly empty) packet.
+pub fn sealed_size(plain: u64) -> u64 {
+    let c = CHUNK as u64;
+    (plain / c) * packet_len(c) + packet_len(plain % c)
+}
+
+/// `signencrypt.GetPlaintextSize`.
+pub fn plaintext_size(sealed: u64) -> u64 {
+    let p = PACKET as u64;
+    let rest = sealed % p;
+    (sealed / p) * CHUNK as u64 + rest.saturating_sub((PACKET - CHUNK) as u64)
+}
+
+/// Seal one chunk.
+fn seal_chunk(
+    key: &[u8; 32],
+    signer: &SigningKey,
+    nonce: &[u8; 16],
+    i: u64,
+    chunk: &[u8],
+) -> Vec<u8> {
+    let cn = chunk_nonce(nonce, i);
+    let sig = signer.sign(&signencrypt_input(SIGN_PREFIX, key, &cn, chunk));
+    let mut signed = Zeroizing::new(Vec::with_capacity(64 + chunk.len()));
+    signed.extend_from_slice(&sig);
+    signed.extend_from_slice(chunk);
+    secretbox_seal(key, &cn, &signed)
+}
+
+/// Streaming signencrypt decoder (`NewDecodingReader`): packets of exactly `PACKET` bytes are
+/// full chunks; the stream must end with one shorter packet.
+struct Decoder {
+    key: Zeroizing<[u8; 32]>,
+    verify: ed25519_dalek::VerifyingKey,
+    nonce: [u8; 16],
+    buf: Vec<u8>,
+    index: u64,
+}
+
+impl Decoder {
+    fn new(key: &[u8; 32], verify: &[u8; 32], nonce: [u8; 16]) -> Result<Decoder> {
+        Ok(Decoder {
+            key: Zeroizing::new(*key),
+            verify: ed25519_dalek::VerifyingKey::from_bytes(verify)
+                .map_err(|_| att_err("bad verify key"))?,
+            nonce,
+            buf: Vec::new(),
+            index: 0,
+        })
+    }
+
+    fn open(&self, index: u64, packet: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let cn = chunk_nonce(&self.nonce, index);
+        let signed =
+            secretbox_open(&self.key, &cn, packet).map_err(|_| att_err("bad chunk (secretbox)"))?;
+        if signed.len() < 64 {
+            return Err(att_err("short chunk"));
+        }
+        let (sig, chunk) = signed.split_at(64);
+        let sig = ed25519_dalek::Signature::from_bytes(sig.try_into().expect("64 bytes"));
+        self.verify
+            .verify_strict(&signencrypt_input(SIGN_PREFIX, &self.key, &cn, chunk), &sig)
+            .map_err(|_| att_err("bad chunk signature"))?;
+        Ok(Zeroizing::new(chunk.to_vec()))
+    }
+
+    /// Feed ciphertext; returns the plaintext of the full packets now complete.
+    fn write(&mut self, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        self.buf.extend_from_slice(data);
+        let mut out = Zeroizing::new(Vec::new());
+        let mut used = 0;
+        // A packet of exactly PACKET bytes is never the terminal one.
+        while self.buf.len() - used >= PACKET {
+            let chunk = self.open(self.index, &self.buf[used..used + PACKET])?;
+            self.index += 1;
+            out.extend_from_slice(&chunk);
+            used += PACKET;
+        }
+        self.buf.drain(..used);
+        Ok(out)
+    }
+
+    /// The terminal (short) packet: required, so a truncated stream fails.
+    fn finish(mut self) -> Result<Zeroizing<Vec<u8>>> {
+        let last = std::mem::take(&mut self.buf);
+        if last.is_empty() {
+            return Err(att_err("truncated (no final chunk)"));
+        }
+        self.open(self.index, &last)
+    }
+}
+
+/// Decrypt and verify a whole asset held in memory (previews).
+pub fn open_asset(asset: &Asset, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let (key, verify, nonce) = asset_keys(asset)?;
+    let mut d = Decoder::new(&key, &verify, nonce)?;
+    let mut out = d.write(ciphertext)?;
+    out.extend_from_slice(&d.finish()?);
+    check_hashes(asset, &Sha256::digest(ciphertext), &Sha256::digest(&out))?;
+    Ok(out)
+}
+
+/// Keys and nonce of an asset; Go refuses assets without key, verify key or hash.
+/// Secretbox key, verify key and nonce of an asset.
+type AssetKeys = (Zeroizing<[u8; 32]>, [u8; 32], [u8; 16]);
+
+fn asset_keys(a: &Asset) -> Result<AssetKeys> {
+    if a.key.is_empty() || a.verify_key.is_empty() || a.enc_hash.is_empty() {
+        return Err(att_err("unencrypted attachments are not supported"));
+    }
+    let key: [u8; 32] = a
+        .key
+        .as_slice()
+        .try_into()
+        .map_err(|_| att_err("bad key"))?;
+    let verify: [u8; 32] = a
+        .verify_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| att_err("bad verify key"))?;
+    let nonce = match a.nonce.len() {
+        0 => NONCE_CONST,
+        16 => a.nonce.as_slice().try_into().expect("16 bytes"),
+        _ => return Err(att_err("bad nonce")),
+    };
+    Ok((Zeroizing::new(key), verify, nonce))
+}
+
+fn check_hashes(a: &Asset, enc: &[u8], pt: &[u8]) -> Result<()> {
+    use subtle_eq as eq;
+    if !eq(&a.enc_hash, enc) {
+        return Err(att_err("invalid attachment content hash"));
+    }
+    if !a.pt_hash.is_empty() && !eq(&a.pt_hash, pt) {
+        return Err(att_err("invalid attachment plaintext hash"));
+    }
+    Ok(())
+}
+
+/// Constant-time comparison (as Go's `hmac.Equal`).
+fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// S3 (chat/s3: goamz with signing delegated to the chat server)
+
+/// `chat1.S3Params`, from `getS3Params`: temporary credentials and where new objects go.
+#[derive(Clone, Default)]
+pub struct S3Params {
+    pub bucket: String,
+    pub object_key: String,
+    pub access_key: String,
+    pub acl: String,
+    pub region_name: String,
+    pub region_endpoint: String,
+    pub region_bucket_endpoint: String,
+    pub token: String,
+}
+
+impl fmt::Debug for S3Params {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Params")
+            .field("bucket", &self.bucket)
+            .field("object_key", &self.object_key)
+            .field("region_endpoint", &self.region_endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `chat.1.remote.getS3Params` (temporary credentials, as Go's uploader and downloader ask).
+pub async fn get_s3_params(rpc: &Rpc, conv_id: &[u8]) -> Result<S3Params> {
+    let arg = msgpack::map([
+        ("conversationID", msgpack::bin(conv_id.to_vec())),
+        ("tempCreds", Value::from(true)),
+    ]);
+    let v = rpc
+        .call("chat.1.remote.getS3Params", arg, CALL_TIMEOUT)
+        .await?;
+    Ok(S3Params {
+        bucket: string(&v, "bucket"),
+        object_key: string(&v, "objectKey"),
+        access_key: string(&v, "accessKey"),
+        acl: string(&v, "acl"),
+        region_name: string(&v, "regionName"),
+        region_endpoint: string(&v, "regionEndpoint"),
+        region_bucket_endpoint: string(&v, "regionBucketEndpoint"),
+        token: string(&v, "token"),
+    })
+}
+
+/// `chat.1.remote.s3Sign`: the server signs the S3 string-to-sign (version 1, temp creds).
+async fn s3_sign(rpc: &Rpc, payload: &str) -> Result<String> {
+    let arg = msgpack::map([
+        ("version", Value::from(1)),
+        ("payload", msgpack::bin(payload.as_bytes().to_vec())),
+        ("tempCreds", Value::from(true)),
+    ]);
+    let v = rpc.call("chat.1.remote.s3Sign", arg, CALL_TIMEOUT).await?;
+    let sig = match v {
+        Value::Binary(b) => b,
+        Value::String(s) => s.into_bytes(),
+        _ => return Err(att_err("bad s3Sign reply")),
+    };
+    String::from_utf8(sig).map_err(|_| att_err("bad s3Sign reply"))
+}
+
+/// Endpoints we send S3 credentials to: https on Amazon's S3 domains only. The endpoint of an
+/// asset comes from the (verified) sender, so a hostile sender could otherwise make us sign and
+/// send requests with our temporary credentials to a host of their choice.
+fn check_endpoint(url: &str) -> Result<()> {
+    let host = url
+        .strip_prefix("https://")
+        .ok_or_else(|| att_err(format!("S3 endpoint is not https: {url}")))?;
+    let host = host.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ok = host == "s3.amazonaws.com"
+        || (host.ends_with(".amazonaws.com")
+            && host
+                .split('.')
+                .any(|l| l == "s3" || l.starts_with("s3-") || l == "s3-accelerate"));
+    if ok && !host.contains("..") && !host.contains('@') {
+        Ok(())
+    } else {
+        Err(att_err(format!("refusing S3 endpoint {url}")))
+    }
+}
+
+/// `Date` header value as Go writes it (`time.RFC1123` in UTC).
+fn http_date(t: std::time::SystemTime) -> String {
+    let s = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rem) = (s.div_euclid(86400), s.rem_euclid(86400));
+    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(m - 1) as usize];
+    format!(
+        "{weekday}, {d:02} {month} {y:04} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+/// Path escaping as Go's `(&url.URL{Path: p}).String()` for the characters object keys use.
+fn escape_path(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    for b in p.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=:@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn escape_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Query parameters that are part of the signature (`s3ParamsToSign`).
+const SIGNED_PARAMS: &[&str] = &["partNumber", "uploadId", "uploads"];
+
+/// The AWS v2 string to sign (`S3.sign`): method, Content-MD5, Content-Type, Date, the sorted
+/// `x-amz-*` headers, then the bucket path with the signed sub-resources.
+fn string_to_sign(
+    method: &str,
+    headers: &[(&str, String)],
+    sign_path: &str,
+    query: &[(&str, String)],
+) -> String {
+    let get = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map_or("", |(_, v)| v.as_str())
+    };
+    let mut amz: Vec<(String, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
+        .filter(|(k, _)| k.starts_with("x-amz-"))
+        .collect();
+    amz.sort();
+    let amz: String = amz.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let mut sub: Vec<(&str, String)> = query
+        .iter()
+        .filter(|(k, _)| SIGNED_PARAMS.contains(k))
+        .map(|(k, v)| {
+            let t = if v.is_empty() {
+                k.to_string()
+            } else {
+                format!("{k}={v}")
+            };
+            (*k, t)
+        })
+        .collect();
+    sub.sort();
+    let mut path = sign_path.to_string();
+    if !sub.is_empty() {
+        path.push('?');
+        path.push_str(
+            &sub.iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("&"),
+        );
+    }
+    format!(
+        "{method}\n{}\n{}\n{}\n{amz}{path}",
+        get("Content-MD5"),
+        get("Content-Type"),
+        get("Date")
+    )
+}
+
+fn http_client() -> Result<reqwest::Client> {
+    // S3 has public certificates: Mozilla's roots (compiled in), not the pinned Keybase CA.
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| att_err(format!("TLS: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .tls_backend_preconfigured(tls)
+        .connect_timeout(S3_CONNECT_TIMEOUT)
+        .read_timeout(S3_IDLE_TIMEOUT)
+        .build()
+        .map_err(|e| att_err(format!("http client: {e}")))
+}
+
+fn http_err(what: &str, e: reqwest::Error) -> Error {
+    Error::Http {
+        endpoint: format!("s3 {what}"),
+        source: e,
+    }
+}
+
+/// A bucket at an endpoint, with the temporary credentials of `getS3Params`.
+struct Bucket<'a> {
+    rpc: &'a Rpc,
+    http: reqwest::Client,
+    access_key: String,
+    token: String,
+    endpoint: String,
+    bucket_endpoint: String,
+    bucket: String,
+}
+
+impl<'a> Bucket<'a> {
+    /// Where new objects go (`regionFromParams`).
+    fn for_upload(rpc: &'a Rpc, p: &S3Params) -> Result<Bucket<'a>> {
+        check_endpoint(&p.region_endpoint)?;
+        if !p.region_bucket_endpoint.is_empty() {
+            check_endpoint(&p.region_bucket_endpoint.replace("${bucket}", "s3"))?;
+        }
+        let bucket = if p.region_bucket_endpoint.is_empty() {
+            p.bucket.clone()
+        } else {
+            p.bucket.to_lowercase()
+        };
+        Ok(Bucket {
+            rpc,
+            http: http_client()?,
+            access_key: p.access_key.clone(),
+            token: p.token.clone(),
+            endpoint: p.region_endpoint.clone(),
+            bucket_endpoint: p.region_bucket_endpoint.clone(),
+            bucket,
+        })
+    }
+
+    /// Where an asset is (`regionFromAsset`: its endpoint, path-style).
+    fn for_asset(rpc: &'a Rpc, p: &S3Params, a: &Asset) -> Result<Bucket<'a>> {
+        check_endpoint(&a.endpoint)?;
+        Ok(Bucket {
+            rpc,
+            http: http_client()?,
+            access_key: p.access_key.clone(),
+            token: p.token.clone(),
+            endpoint: a.endpoint.clone(),
+            bucket_endpoint: String::new(),
+            bucket: a.bucket.clone(),
+        })
+    }
+
+    /// Sign and send one request (`S3.prepare` + `S3.run`); non-2xx is an error.
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        key: &str,
+        query: &[(&str, String)],
+        mut headers: Vec<(&str, String)>,
+        body: Option<Vec<u8>>,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response> {
+        if self.bucket.is_empty() || self.bucket.contains(['/', ':', '@']) {
+            return Err(att_err(format!("bad S3 bucket {:?}", self.bucket)));
+        }
+        let path = if key.starts_with('/') {
+            key.to_string()
+        } else {
+            format!("/{key}")
+        };
+        let (base, url_path) = if self.bucket_endpoint.is_empty() {
+            (self.endpoint.clone(), format!("/{}{path}", self.bucket))
+        } else {
+            (
+                self.bucket_endpoint.replace("${bucket}", &self.bucket),
+                path.clone(),
+            )
+        };
+        let sign_path = escape_path(&format!("/{}{path}", self.bucket));
+        if !self.token.is_empty() {
+            headers.push(("x-amz-security-token", self.token.clone()));
+        }
+        headers.push(("Date", http_date(std::time::SystemTime::now())));
+        let payload = string_to_sign(method.as_str(), &headers, &sign_path, query);
+        let sig = s3_sign(self.rpc, &payload).await?;
+        headers.push(("Authorization", format!("AWS {}:{sig}", self.access_key)));
+        let mut url = format!("{}{}", base.trim_end_matches('/'), escape_path(&url_path));
+        if !query.is_empty() {
+            let mut q: Vec<_> = query.to_vec();
+            q.sort();
+            url.push('?');
+            url.push_str(
+                &q.iter()
+                    .map(|(k, v)| format!("{}={}", escape_query(k), escape_query(v)))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+            );
+        }
+        let mut req = self.http.request(method.clone(), &url);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        if let Some(b) = body {
+            req = req.body(b);
+        }
+        let what = format!("{method} {key}");
+        let resp = req.send().await.map_err(|e| http_err(&what, e))?;
+        let status = resp.status();
+        if !matches!(status.as_u16(), 200 | 204 | 206) {
+            let text = resp.text().await.unwrap_or_default();
+            let code = xml_tag(&text, "Code").unwrap_or_default();
+            let msg = xml_tag(&text, "Message").unwrap_or_default();
+            return Err(att_err(format!("S3 {what}: {status} {code} {msg}")));
+        }
+        Ok(resp)
+    }
+
+    /// `request` retried on transport errors (Go's attempt strategy).
+    async fn request_retry(
+        &self,
+        method: reqwest::Method,
+        key: &str,
+        query: &[(&str, String)],
+        headers: Vec<(&str, String)>,
+        body: Option<Vec<u8>>,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response> {
+        let mut last = None;
+        for attempt in 0..S3_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+            }
+            match self
+                .request(
+                    method.clone(),
+                    key,
+                    query,
+                    headers.clone(),
+                    body.clone(),
+                    timeout,
+                )
+                .await
+            {
+                Err(e @ Error::Http { .. }) => last = Some(e),
+                r => return r,
+            }
+        }
+        Err(last.expect("at least one attempt"))
+    }
+}
+
+/// The text of the first `<tag>` element (S3's small XML replies).
+fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&format!("</{tag}>"))?;
+    Some(xml[start..end].to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Upload (S3Store.UploadAsset, PutS3, putSingle, putMultiPipeline)
+
+/// Progress of a transfer: bytes done (ciphertext) and total.
+pub type Progress<'a> = &'a (dyn Fn(u64, u64) + Send + Sync);
+
+/// Encrypts a plaintext stream chunk by chunk (`NewEncodingReader`).
+struct Encoder<R> {
+    src: R,
+    remaining: u64,
+    key: Zeroizing<[u8; 32]>,
+    signer: SigningKey,
+    nonce: [u8; 16],
+    index: u64,
+    done: bool,
+    pt_hash: Sha256,
+}
+
+impl<R: AsyncRead + Unpin> Encoder<R> {
+    /// The next packet, `None` after the terminal one. The source must hold exactly the size
+    /// given (a file that changes while uploading fails).
+    async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.done {
+            return Ok(None);
+        }
+        let n = self.remaining.min(CHUNK as u64) as usize;
+        let mut chunk = Zeroizing::new(vec![0; n]);
+        self.src.read_exact(&mut chunk).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                att_err("the file shrank while uploading")
+            } else {
+                Error::Io(e)
+            }
+        })?;
+        self.remaining -= n as u64;
+        if n < CHUNK {
+            self.done = true;
+            let mut probe = [0u8; 1];
+            if self.src.read(&mut probe).await? != 0 {
+                return Err(att_err("the file grew while uploading"));
+            }
+        }
+        self.pt_hash.update(&chunk[..]);
+        let p = seal_chunk(&self.key, &self.signer, &self.nonce, self.index, &chunk);
+        self.index += 1;
+        Ok(Some(p))
+    }
+}
+
+/// What to upload: a source of exactly `size` bytes.
+pub struct Source {
+    pub reader: Box<dyn AsyncRead + Unpin + Send>,
+    pub size: u64,
+}
+
+impl Source {
+    pub fn bytes(b: Vec<u8>) -> Source {
+        Source {
+            size: b.len() as u64,
+            reader: Box::new(std::io::Cursor::new(b)),
+        }
+    }
+}
+
+/// The nonce of an upload task (`UploadTask.Nonce`): SHA-256 of `"<outbox hex>:<preview>"`.
+pub fn task_nonce(outbox_id: &[u8], preview: bool) -> [u8; 16] {
+    let h = Sha256::digest(format!("{}:{preview}", hex::encode(outbox_id)).as_bytes());
+    h[..16].try_into().expect("16 bytes")
+}
+
+/// Encrypt `src` under fresh keys and put it at `params.object_key` (`UploadAsset`). The
+/// returned asset carries keys, nonce and both hashes; title, MIME type and metadata are the
+/// caller's.
+pub async fn upload_asset(
+    rpc: &Rpc,
+    params: &S3Params,
+    filename: &str,
+    src: Source,
+    nonce: [u8; 16],
+    progress: Progress<'_>,
+) -> Result<Asset> {
+    let size = sealed_size(src.size);
+    if size > MAX_PARTS * BLOCK as u64 {
+        return Err(att_err("file too large"));
+    }
+    let bucket = Bucket::for_upload(rpc, params)?;
+    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(random_bytes());
+    let signer = SigningKey::from_seed(&seed);
+    let mut enc = Encoder {
+        src: src.reader,
+        remaining: src.size,
+        key: Zeroizing::new(random_bytes()),
+        signer,
+        nonce,
+        index: 0,
+        done: false,
+        pt_hash: Sha256::new(),
+    };
+    let mut enc_hash = Sha256::new();
+    let key = &params.object_key;
+    let mut sent = 0u64;
+    progress(0, size);
+    if size <= MIN_MULTI {
+        let mut body = Vec::with_capacity(size as usize);
+        while let Some(p) = enc.next().await? {
+            body.extend_from_slice(&p);
+        }
+        enc_hash.update(&body);
+        let headers = vec![
+            ("Content-Type", "application/octet-stream".to_string()),
+            ("x-amz-acl", params.acl.clone()),
+        ];
+        bucket
+            .request_retry(
+                reqwest::Method::PUT,
+                key,
+                &[],
+                headers,
+                Some(body),
+                Some(S3_REQUEST_TIMEOUT),
+            )
+            .await?;
+        progress(size, size);
+    } else {
+        multipart(
+            &bucket,
+            params,
+            &mut enc,
+            &mut enc_hash,
+            size,
+            &mut sent,
+            progress,
+        )
+        .await?;
+    }
+    Ok(Asset {
+        filename: Path::new(filename)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        region: params.region_name.clone(),
+        endpoint: params.region_endpoint.clone(),
+        bucket: params.bucket.clone(),
+        path: key.clone(),
+        size: size as i64,
+        key: enc.key.to_vec(),
+        verify_key: enc.signer.public().to_vec(),
+        enc_hash: enc_hash.finalize().to_vec(),
+        pt_hash: enc.pt_hash.clone().finalize().to_vec(),
+        nonce: nonce.to_vec(),
+        ..Default::default()
+    })
+}
+
+/// `putMultiPipeline`: 5 MiB parts of the ciphertext stream, a few in flight at once.
+async fn multipart<R: AsyncRead + Unpin>(
+    bucket: &Bucket<'_>,
+    params: &S3Params,
+    enc: &mut Encoder<R>,
+    enc_hash: &mut Sha256,
+    size: u64,
+    sent: &mut u64,
+    progress: Progress<'_>,
+) -> Result<()> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let key = &params.object_key;
+    let init = bucket
+        .request_retry(
+            reqwest::Method::POST,
+            key,
+            &[("uploads", String::new())],
+            vec![
+                ("Content-Type", "application/octet-stream".to_string()),
+                ("x-amz-acl", params.acl.clone()),
+            ],
+            Some(Vec::new()),
+            Some(Duration::from_secs(60)),
+        )
+        .await?;
+    let text = init
+        .text()
+        .await
+        .map_err(|e| http_err("init multipart", e))?;
+    let upload_id = xml_tag(&text, "UploadId").ok_or_else(|| att_err("no UploadId"))?;
+    let put_part = |n: u64, block: Vec<u8>| {
+        let upload_id = upload_id.clone();
+        async move {
+            use base64::Engine;
+            use md5::Digest as _;
+            let md5 = md5::Md5::digest(&block);
+            let len = block.len() as u64;
+            let headers = vec![(
+                "Content-MD5",
+                base64::engine::general_purpose::STANDARD.encode(md5),
+            )];
+            let query = [("partNumber", n.to_string()), ("uploadId", upload_id)];
+            let resp = bucket
+                .request_retry(
+                    reqwest::Method::PUT,
+                    key,
+                    &query,
+                    headers,
+                    Some(block),
+                    Some(S3_REQUEST_TIMEOUT),
+                )
+                .await?;
+            let etag = resp
+                .headers()
+                .get("ETag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+                .ok_or_else(|| att_err("part upload succeeded with no ETag"))?;
+            if etag.trim_matches('"') != hex::encode(md5) {
+                return Err(att_err(format!("part {n}: ETag mismatch")));
+            }
+            Ok::<_, Error>((n, etag, len))
+        }
+    };
+    let mut parts: Vec<(u64, String)> = Vec::new();
+    let mut inflight = FuturesUnordered::new();
+    let mut pending: Vec<u8> = Vec::with_capacity(BLOCK + PACKET);
+    let mut n = 0u64;
+    let mut eof = false;
+    loop {
+        // Keep the pipeline full: blocks of exactly BLOCK bytes, the last one shorter.
+        while inflight.len() < PARALLEL_PARTS {
+            while !eof && pending.len() < BLOCK {
+                match enc.next().await? {
+                    Some(p) => pending.extend_from_slice(&p),
+                    None => eof = true,
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            let rest = if pending.len() > BLOCK {
+                pending.split_off(BLOCK)
+            } else {
+                Vec::new()
+            };
+            let block = std::mem::replace(&mut pending, rest);
+            enc_hash.update(&block);
+            n += 1;
+            inflight.push(put_part(n, block));
+        }
+        match inflight.next().await {
+            Some(r) => {
+                let (n, etag, len) = r?;
+                parts.push((n, etag));
+                *sent += len;
+                progress(*sent, size);
+            }
+            None => break,
+        }
+    }
+    parts.sort();
+    let xml: String = parts
+        .iter()
+        .map(|(n, etag)| {
+            format!(
+                "<Part><PartNumber>{n}</PartNumber><ETag>{}</ETag></Part>",
+                etag.replace('"', "&#34;")
+            )
+        })
+        .collect();
+    let xml = format!("<CompleteMultipartUpload>{xml}</CompleteMultipartUpload>");
+    let resp = bucket
+        .request_retry(
+            reqwest::Method::POST,
+            key,
+            &[("uploadId", upload_id.clone())],
+            vec![],
+            Some(xml.into_bytes()),
+            Some(Duration::from_secs(300)),
+        )
+        .await?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| http_err("complete multipart", e))?;
+    if text.contains("<Error>") {
+        return Err(att_err(format!(
+            "S3 complete: {} {}",
+            xml_tag(&text, "Code").unwrap_or_default(),
+            xml_tag(&text, "Message").unwrap_or_default()
+        )));
+    }
+    progress(size, size);
+    Ok(())
+}
+
+/// Upload a file and its preview (`Uploader.upload`): preprocess it, get S3 params, then put the
+/// object and the preview (at the object key plus "50", hex for "P") concurrently. Returns the
+/// ATTACHMENT message body to post. `progress` covers both.
+pub async fn upload_file(
+    rpc: &Rpc,
+    conv_id: &[u8],
+    outbox_id: &[u8],
+    path: &Path,
+    title: &str,
+    progress: Progress<'_>,
+) -> Result<Value> {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let filename = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .ok_or_else(|| att_err("not a file"))?;
+    let file = tokio::fs::File::open(path).await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        return Err(att_err("not a file"));
+    }
+    let pre = {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || preprocess(&path))
+            .await
+            .map_err(att_err)??
+    };
+    let params = get_s3_params(rpc, conv_id).await?;
+    let main_total = sealed_size(meta.len());
+    let prev_total = pre
+        .preview
+        .as_ref()
+        .map_or(0, |p| sealed_size(p.data.len() as u64));
+    let (main_done, prev_done) = (AtomicU64::new(0), AtomicU64::new(0));
+    let report = || {
+        progress(
+            main_done.load(SeqCst) + prev_done.load(SeqCst),
+            main_total + prev_total,
+        )
+    };
+    let main_progress = |d, _| {
+        main_done.store(d, SeqCst);
+        report()
+    };
+    let prev_progress = |d, _| {
+        prev_done.store(d, SeqCst);
+        report()
+    };
+    let main = upload_asset(
+        rpc,
+        &params,
+        &filename,
+        Source {
+            reader: Box::new(file),
+            size: meta.len(),
+        },
+        task_nonce(outbox_id, false),
+        &main_progress,
+    );
+    let preview = async {
+        let Some(p) = &pre.preview else {
+            return Ok(None);
+        };
+        let mut pp = params.clone();
+        pp.object_key.push_str("50");
+        let mut asset = upload_asset(
+            rpc,
+            &pp,
+            &filename,
+            Source::bytes(p.data.clone()),
+            task_nonce(outbox_id, true),
+            &prev_progress,
+        )
+        .await?;
+        asset.mime_type = p.mime_type.clone();
+        asset.metadata = p.metadata.clone();
+        asset.tag = 0;
+        Ok::<Option<Asset>, Error>(Some(asset))
+    };
+    let (mut object, preview) = tokio::try_join!(main, preview)?;
+    object.title = title.to_string();
+    object.mime_type = pre.mime_type.clone();
+    object.metadata = pre.metadata.clone();
+    Ok(attachment_body(&object, preview.as_ref()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Download (S3Store.DownloadAsset / DecryptAsset)
+
+/// Fetch `asset` (of conversation `conv_id`), verify and decrypt it into `out`. On error the
+/// sink may hold a verified prefix of the plaintext: callers must discard it. Returns the
+/// plaintext size.
+pub async fn download_asset(
+    rpc: &Rpc,
+    conv_id: &[u8],
+    asset: &Asset,
+    out: &mut (dyn AsyncWrite + Unpin + Send),
+    progress: Progress<'_>,
+) -> Result<u64> {
+    let (key, verify, nonce) = asset_keys(asset)?;
+    if asset.path.is_empty() {
+        return Err(att_err("the attachment has not been uploaded"));
+    }
+    let params = get_s3_params(rpc, conv_id).await?;
+    let bucket = Bucket::for_asset(rpc, &params, asset)?;
+    let mut resp = bucket
+        .request_retry(reqwest::Method::GET, &asset.path, &[], vec![], None, None)
+        .await?;
+    let total = asset.size.max(0) as u64;
+    let mut dec = Decoder::new(&key, &verify, nonce)?;
+    let (mut enc_hash, mut pt_hash) = (Sha256::new(), Sha256::new());
+    let (mut got, mut written) = (0u64, 0u64);
+    progress(0, total);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| http_err("download", e))? {
+        got += chunk.len() as u64;
+        if got > total {
+            return Err(att_err("more data than the attachment's size"));
+        }
+        enc_hash.update(&chunk);
+        let plain = dec.write(&chunk)?;
+        pt_hash.update(&plain[..]);
+        out.write_all(&plain).await?;
+        written += plain.len() as u64;
+        progress(got, total);
+    }
+    let last = dec.finish()?;
+    pt_hash.update(&last[..]);
+    out.write_all(&last).await?;
+    written += last.len() as u64;
+    check_hashes(asset, &enc_hash.finalize(), &pt_hash.finalize())?;
+    out.flush().await?;
+    Ok(written)
+}
+
+/// A preview asset, verified and decrypted into memory (size-capped).
+pub async fn fetch_preview(rpc: &Rpc, conv_id: &[u8], asset: &Asset) -> Result<Zeroizing<Vec<u8>>> {
+    if asset.size > MAX_PREVIEW_BYTES {
+        return Err(att_err("preview too large"));
+    }
+    let mut buf = Vec::new();
+    download_asset(rpc, conv_id, asset, &mut buf, &|_, _| {}).await?;
+    Ok(Zeroizing::new(buf))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Preprocessing: MIME type and preview (preprocess.go, preview.go)
+
+/// A preview image to upload with an attachment.
+#[derive(Clone, Debug)]
+pub struct Preview {
+    pub data: Vec<u8>,
+    pub mime_type: String,
+    pub metadata: Metadata,
+}
+
+/// What we learned about a file before uploading it (`Preprocess`).
+#[derive(Clone, Debug, Default)]
+pub struct Prepared {
+    pub mime_type: String,
+    /// Metadata of the object itself (image or video dimensions).
+    pub metadata: Metadata,
+    pub preview: Option<Preview>,
+}
+
+/// Content type like Go's `DetectMIMEType` (`http.DetectContentType` on the first 512 bytes,
+/// then the extension map when that says `application/octet-stream`).
+pub fn detect_mime(head: &[u8], filename: &str) -> String {
+    let head = &head[..head.len().min(512)];
+    let starts = |p: &[u8]| head.starts_with(p);
+    let sniffed = if starts(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if starts(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if starts(b"GIF87a") || starts(b"GIF89a") {
+        "image/gif"
+    } else if head.len() >= 14 && &head[..4] == b"RIFF" && &head[8..14] == b"WEBPVP" {
+        "image/webp"
+    } else if starts(b"BM") {
+        "image/bmp"
+    } else if starts(b"\x00\x00\x01\x00") || starts(b"\x00\x00\x02\x00") {
+        "image/x-icon"
+    } else if starts(b"%PDF-") {
+        "application/pdf"
+    } else if starts(b"PK\x03\x04") {
+        "application/zip"
+    } else if starts(b"\x1f\x8b\x08") {
+        "application/x-gzip"
+    } else if starts(b"Rar!\x1a\x07") {
+        "application/x-rar-compressed"
+    } else if starts(b"OggS\x00") {
+        "application/ogg"
+    } else if starts(b"ID3") {
+        "audio/mpeg"
+    } else if starts(b"\x1a\x45\xdf\xa3") {
+        "video/webm"
+    } else if head.len() >= 12 && &head[4..8] == b"ftyp" && !head[8..12].starts_with(b"qt") {
+        "video/mp4"
+    } else if starts(b"\xef\xbb\xbf") || (!head.is_empty() && !head.iter().any(|&b| is_binary(b))) {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+    if sniffed == "application/octet-stream" {
+        let ext = Path::new(filename)
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+            .unwrap_or_default();
+        if let Some((_, t)) = MIME_TYPES.iter().find(|(e, _)| *e == ext) {
+            return t.to_string();
+        }
+    }
+    sniffed.to_string()
+}
+
+/// The control bytes `http.DetectContentType` treats as binary.
+fn is_binary(b: u8) -> bool {
+    matches!(b, 0x00..=0x08 | 0x0b | 0x0e..=0x1a | 0x1c..=0x1f)
+}
+
+/// Part of Go's extension map (`mime_types.go`).
+const MIME_TYPES: &[(&str, &str)] = &[
+    (".3gp", "video/3gpp"),
+    (".7z", "application/x-7z-compressed"),
+    (".aac", "audio/aac"),
+    (".avi", "video/x-msvideo"),
+    (".bmp", "image/x-ms-bmp"),
+    (".css", "text/css"),
+    (".doc", "application/msword"),
+    (
+        ".docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+    (".flv", "video/x-flv"),
+    (".gif", "image/gif"),
+    (".heic", "image/heif"),
+    (".heif", "image/heif"),
+    (".htm", "text/html"),
+    (".html", "text/html"),
+    (".ico", "image/x-icon"),
+    (".jpeg", "image/jpeg"),
+    (".jpg", "image/jpeg"),
+    (".js", "application/javascript"),
+    (".json", "application/json"),
+    (".m4a", "audio/x-m4a"),
+    (".m4v", "video/x-m4v"),
+    (".mkv", "video/x-matroska"),
+    (".mov", "video/quicktime"),
+    (".mp3", "audio/mpeg"),
+    (".mp4", "video/mp4"),
+    (".mpeg", "video/mpeg"),
+    (".mpg", "video/mpeg"),
+    (".odt", "application/vnd.oasis.opendocument.text"),
+    (".ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    (".ogg", "audio/ogg"),
+    (".pdf", "application/pdf"),
+    (".png", "image/png"),
+    (".ppt", "application/vnd.ms-powerpoint"),
+    (
+        ".pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
+    (".rar", "application/x-rar-compressed"),
+    (".rtf", "application/rtf"),
+    (".svg", "image/svg+xml"),
+    (".tif", "image/tiff"),
+    (".tiff", "image/tiff"),
+    (".txt", "text/plain"),
+    (".webm", "video/webm"),
+    (".webp", "image/webp"),
+    (".wmv", "video/x-ms-wmv"),
+    (".xls", "application/vnd.ms-excel"),
+    (
+        ".xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    (".xml", "text/xml"),
+    (".zip", "application/zip"),
+];
+
+/// `previewDimensions`: fit into 640x640 keeping the aspect ratio; never upscale.
+fn preview_dims(w: u32, h: u32) -> (u32, u32) {
+    if w <= PREVIEW_SIZE && h <= PREVIEW_SIZE {
+        return (w, h);
+    }
+    let (mut nw, mut nh) = (w as u64, h as u64);
+    if nw > PREVIEW_SIZE as u64 {
+        nh = (nh * PREVIEW_SIZE as u64 / nw).max(1);
+        nw = PREVIEW_SIZE as u64;
+    }
+    if nh > PREVIEW_SIZE as u64 {
+        nw = (nw * PREVIEW_SIZE as u64 / nh).max(1);
+        nh = PREVIEW_SIZE as u64;
+    }
+    (nw as u32, nh as u32)
+}
+
+fn limits() -> image::Limits {
+    let mut l = image::Limits::default();
+    l.max_image_width = Some(MAX_IMAGE_SIDE);
+    l.max_image_height = Some(MAX_IMAGE_SIDE);
+    l.max_alloc = Some(MAX_IMAGE_ALLOC);
+    l
+}
+
+/// Decode a still image (the first frame of a GIF), applying the EXIF orientation as Go's
+/// camlistore decoder does.
+fn decode(data: &[u8]) -> Result<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut r = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| att_err(format!("image: {e}")))?;
+    r.limits(limits());
+    let mut dec = r
+        .into_decoder()
+        .map_err(|e| att_err(format!("image: {e}")))?;
+    let orientation = dec.orientation().ok();
+    let mut img =
+        image::DynamicImage::from_decoder(dec).map_err(|e| att_err(format!("image: {e}")))?;
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    Ok(img)
+}
+
+fn encode(img: &image::DynamicImage, format: image::ImageFormat) -> Result<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    match format {
+        image::ImageFormat::Jpeg => {
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+            img.to_rgb8()
+                .write_with_encoder(enc)
+                .map_err(|e| att_err(format!("image: {e}")))?;
+        }
+        f => {
+            // 8 bits per channel, like Go's encoders (keeps previews small).
+            let img = if img.color().has_alpha() {
+                image::DynamicImage::ImageRgba8(img.to_rgba8())
+            } else {
+                image::DynamicImage::ImageRgb8(img.to_rgb8())
+            };
+            img.write_to(&mut out, f)
+                .map_err(|e| att_err(format!("image: {e}")))?
+        }
+    }
+    Ok(out.into_inner())
+}
+
+/// `previewImage`: resized with a bicubic filter; PNG for PNG and icons, JPEG (q90) otherwise.
+fn preview_image(data: &[u8], mime: &str) -> Result<(Metadata, Preview)> {
+    let img = decode(data)?;
+    let (w, h) = (img.width(), img.height());
+    let (pw, ph) = preview_dims(w, h);
+    let small = if (pw, ph) == (w, h) {
+        img
+    } else {
+        img.resize_exact(pw, ph, image::imageops::FilterType::CatmullRom)
+    };
+    let (format, ptype) = match mime {
+        "image/png" | "image/x-icon" | "image/vnd.microsoft.icon" => {
+            (image::ImageFormat::Png, "image/png")
+        }
+        _ => (image::ImageFormat::Jpeg, "image/jpeg"),
+    };
+    Ok((
+        Metadata::Image {
+            width: w as i64,
+            height: h as i64,
+        },
+        Preview {
+            data: encode(&small, format)?,
+            mime_type: ptype.into(),
+            metadata: Metadata::Image {
+                width: pw as i64,
+                height: ph as i64,
+            },
+        },
+    ))
+}
+
+/// `previewGIF`: multi-frame GIFs under 10 MiB are their own preview; otherwise the first frame
+/// resized (a still GIF).
+fn preview_gif(data: &[u8]) -> Result<(Metadata, Preview)> {
+    use image::AnimationDecoder;
+    let mut dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(data))
+        .map_err(|e| att_err(format!("gif: {e}")))?;
+    image::ImageDecoder::set_limits(&mut dec, limits())
+        .map_err(|e| att_err(format!("gif: {e}")))?;
+    let (w, h) = image::ImageDecoder::dimensions(&dec);
+    let mut frames = 0u32;
+    let mut duration_ms = 0i64;
+    let mut first = None;
+    for f in dec.into_frames() {
+        let f = f.map_err(|e| att_err(format!("gif: {e}")))?;
+        frames += 1;
+        let (n, d) = f.delay().numer_denom_ms();
+        // Go sums the 1/100 s delays.
+        duration_ms += (n / d.max(1)) as i64 / 10 * 10;
+        if first.is_none() {
+            first = Some(f.into_buffer());
+        }
+        if frames > 1 && data.len() >= GIF_RAW_PREVIEW {
+            break;
+        }
+    }
+    let first = first.ok_or_else(|| att_err("no image frames in GIF"))?;
+    if frames > 1 && data.len() < GIF_RAW_PREVIEW {
+        let md = Metadata::Video {
+            width: w as i64,
+            height: h as i64,
+            duration_ms,
+            is_audio: false,
+        };
+        return Ok((
+            md.clone(),
+            Preview {
+                data: data.to_vec(),
+                mime_type: "image/gif".into(),
+                metadata: md,
+            },
+        ));
+    }
+    let img = image::DynamicImage::ImageRgba8(first);
+    let (pw, ph) = preview_dims(w, h);
+    let small = img.resize_exact(pw, ph, image::imageops::FilterType::CatmullRom);
+    let base = if frames > 1 {
+        Metadata::Video {
+            width: w as i64,
+            height: h as i64,
+            duration_ms,
+            is_audio: false,
+        }
+    } else {
+        Metadata::Image {
+            width: w as i64,
+            height: h as i64,
+        }
+    };
+    Ok((
+        base,
+        Preview {
+            data: encode(&small, image::ImageFormat::Gif)?,
+            mime_type: "image/gif".into(),
+            metadata: Metadata::Image {
+                width: pw as i64,
+                height: ph as i64,
+            },
+        },
+    ))
+}
+
+/// `previewVideoBlank`: without a video decoder Go uploads a black 300x150 PNG and marks the
+/// object as a video of 1 ms.
+fn preview_video_blank() -> Result<(Metadata, Preview)> {
+    let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        300,
+        150,
+        image::Rgba([0, 0, 0, 255]),
+    ));
+    Ok((
+        Metadata::Video {
+            width: 300,
+            height: 150,
+            duration_ms: 1,
+            is_audio: false,
+        },
+        Preview {
+            data: encode(&img, image::ImageFormat::Png)?,
+            mime_type: "image/png".into(),
+            metadata: Metadata::Image {
+                width: 300,
+                height: 150,
+            },
+        },
+    ))
+}
+
+/// `PreprocessAsset` for a file: its content type and, for images (and videos), a preview.
+/// Images that cannot be decoded just get no preview, as in Go. Blocking (reads and decodes).
+pub fn preprocess(path: &Path) -> Result<Prepared> {
+    use std::io::Read;
+    let filename = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let mut head = Vec::with_capacity(512);
+    (&mut f).take(512).read_to_end(&mut head)?;
+    let mime = detect_mime(&head, &filename);
+    let mut p = Prepared {
+        mime_type: mime.clone(),
+        ..Default::default()
+    };
+    let made = match mime.as_str() {
+        "image/jpeg" | "image/png" | "image/vnd.microsoft.icon" | "image/x-icon" | "image/gif"
+            if size <= MAX_PREVIEW_SOURCE =>
+        {
+            let data = std::fs::read(path)?;
+            if mime == "image/gif" {
+                preview_gif(&data)
+            } else {
+                preview_image(&data, &mime)
+            }
+        }
+        m if m.starts_with("video") => preview_video_blank(),
+        _ => return Ok(p),
+    };
+    if let Ok((md, preview)) = made {
+        p.metadata = md;
+        p.preview = Some(preview);
+    }
+    Ok(p)
+}
+
+/// A received preview (or image) decoded for display: RGBA pixels, scaled down to a sane size.
+/// Size and allocation limits guard against decompression bombs.
+pub fn decode_for_display(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let mut img = decode(data)?;
+    if img.width() > MAX_DISPLAY_SIDE || img.height() > MAX_DISPLAY_SIDE {
+        img = img.resize(
+            MAX_DISPLAY_SIDE,
+            MAX_DISPLAY_SIDE,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    let rgba = img.to_rgba8();
+    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sealed(plain: &[u8], key: &[u8; 32], signer: &SigningKey, nonce: &[u8; 16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunks: Vec<&[u8]> = plain.chunks(CHUNK).collect();
+        if plain.len().is_multiple_of(CHUNK) {
+            chunks.push(&[]);
+        }
+        for (i, c) in chunks.into_iter().enumerate() {
+            out.extend(seal_chunk(key, signer, nonce, i as u64, c));
+        }
+        out
+    }
+
+    fn asset_for(
+        plain: &[u8],
+        ct: &[u8],
+        key: &[u8; 32],
+        signer: &SigningKey,
+        nonce: &[u8; 16],
+    ) -> Asset {
+        Asset {
+            size: ct.len() as i64,
+            key: key.to_vec(),
+            verify_key: signer.public().to_vec(),
+            enc_hash: Sha256::digest(ct).to_vec(),
+            pt_hash: Sha256::digest(plain).to_vec(),
+            nonce: nonce.to_vec(),
+            path: "x".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sizes_match_go() {
+        for n in [
+            0u64,
+            1,
+            CHUNK as u64 - 1,
+            CHUNK as u64,
+            CHUNK as u64 + 1,
+            5 * CHUNK as u64 + 7,
+        ] {
+            let s = sealed_size(n);
+            assert_eq!(plaintext_size(s), n, "{n}");
+        }
+        assert_eq!(sealed_size(0), 80);
+        assert_eq!(sealed_size(CHUNK as u64), PACKET as u64 + 80);
+    }
+
+    #[tokio::test]
+    async fn encoder_matches_whole_seal_and_decoder_streams() {
+        for len in [0usize, 5, CHUNK, CHUNK + 3, 2 * CHUNK] {
+            let plain: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+            let key = [3u8; 32];
+            let signer = SigningKey::from_seed(&[9u8; 32]);
+            let nonce = task_nonce(&[1; 16], false);
+            let mut enc = Encoder {
+                src: std::io::Cursor::new(plain.clone()),
+                remaining: len as u64,
+                key: Zeroizing::new(key),
+                signer: signer.clone(),
+                nonce,
+                index: 0,
+                done: false,
+                pt_hash: Sha256::new(),
+            };
+            let mut ct = Vec::new();
+            while let Some(p) = enc.next().await.unwrap() {
+                ct.extend(p);
+            }
+            assert_eq!(ct, sealed(&plain, &key, &signer, &nonce));
+            assert_eq!(ct.len() as u64, sealed_size(len as u64));
+            let a = asset_for(&plain, &ct, &key, &signer, &nonce);
+            assert_eq!(&open_asset(&a, &ct).unwrap()[..], &plain[..]);
+            // Streamed in odd pieces.
+            let mut d = Decoder::new(&key, &signer.public(), nonce).unwrap();
+            let mut out = Vec::new();
+            for piece in ct.chunks(77_777) {
+                out.extend_from_slice(&d.write(piece).unwrap());
+            }
+            out.extend_from_slice(&d.finish().unwrap());
+            assert_eq!(out, plain);
+        }
+    }
+
+    #[test]
+    fn tampering_is_detected() {
+        let plain = vec![42u8; CHUNK + 10];
+        let key = [1u8; 32];
+        let signer = SigningKey::from_seed(&[2u8; 32]);
+        let nonce = NONCE_CONST;
+        let ct = sealed(&plain, &key, &signer, &nonce);
+        let mut a = asset_for(&plain, &ct, &key, &signer, &nonce);
+        a.nonce.clear(); // constant nonce
+        assert!(open_asset(&a, &ct).is_ok());
+        // Truncated to the full packets only: no terminal chunk.
+        assert!(open_asset(&a, &ct[..PACKET]).is_err());
+        // A flipped bit.
+        let mut bad = ct.clone();
+        bad[100] ^= 1;
+        assert!(open_asset(&a, &bad).is_err());
+        // Wrong verify key: a different signer with the same secretbox key.
+        let other = SigningKey::from_seed(&[3u8; 32]);
+        let forged = sealed(&plain, &key, &other, &nonce);
+        let mut fa = asset_for(&plain, &forged, &key, &signer, &nonce);
+        fa.nonce.clear();
+        assert!(open_asset(&fa, &forged).is_err());
+        // Hash mismatch.
+        let mut h = a.clone();
+        h.enc_hash[0] ^= 1;
+        assert!(open_asset(&h, &ct).is_err());
+        let mut h = a.clone();
+        h.pt_hash[0] ^= 1;
+        assert!(open_asset(&h, &ct).is_err());
+        // No hash at all: refused.
+        let mut h = a.clone();
+        h.enc_hash.clear();
+        assert!(open_asset(&h, &ct).is_err());
+    }
+
+    #[test]
+    fn asset_roundtrips_through_msgpack() {
+        let a = Asset {
+            filename: "a.png".into(),
+            region: "us-east-1".into(),
+            endpoint: "https://s3.amazonaws.com".into(),
+            bucket: "b".into(),
+            path: "p".into(),
+            size: 100,
+            mime_type: "image/png".into(),
+            enc_hash: vec![1; 32],
+            pt_hash: vec![2; 32],
+            key: vec![3; 32],
+            verify_key: vec![4; 32],
+            title: "t".into(),
+            nonce: vec![5; 16],
+            metadata: Metadata::Image {
+                width: 3,
+                height: 4,
+            },
+            tag: 0,
+        };
+        let v = msgpack::decode(&msgpack::encode(&a.to_value())).unwrap();
+        assert_eq!(Asset::from_value(&v), a);
+        let body = attachment_body(&a, Some(&a));
+        let att = Attachment::from_value(msgpack::get(&body, "attachment").unwrap());
+        assert!(att.uploaded);
+        assert_eq!(att.preview_asset(), Some(&a));
+        assert_eq!(att.meta().size, plaintext_size(100));
+    }
+
+    #[test]
+    fn s3_signing_string_matches_goamz() {
+        let headers = vec![
+            ("Content-MD5", "bWQ1".to_string()),
+            ("x-amz-security-token", "tok".to_string()),
+            ("Date", "Mon, 02 Jan 2006 15:04:05 UTC".to_string()),
+        ];
+        let q = [
+            ("uploadId", "U".to_string()),
+            ("partNumber", "3".to_string()),
+        ];
+        assert_eq!(
+            string_to_sign("PUT", &headers, "/bucket/key", &q),
+            "PUT\nbWQ1\n\nMon, 02 Jan 2006 15:04:05 UTC\nx-amz-security-token:tok\n/bucket/key?partNumber=3&uploadId=U"
+        );
+        assert_eq!(
+            string_to_sign("POST", &[], "/b/k", &[("uploads", String::new())]),
+            "POST\n\n\n\n/b/k?uploads"
+        );
+        assert_eq!(
+            http_date(std::time::UNIX_EPOCH + Duration::from_secs(1136214245)),
+            "Mon, 02 Jan 2006 15:04:05 UTC"
+        );
+    }
+
+    #[test]
+    fn endpoints_are_restricted() {
+        assert!(check_endpoint("https://s3.amazonaws.com").is_ok());
+        assert!(check_endpoint("https://s3-us-west-2.amazonaws.com").is_ok());
+        assert!(check_endpoint("https://s3.us-east-1.amazonaws.com/").is_ok());
+        assert!(check_endpoint("http://s3.amazonaws.com").is_err());
+        assert!(check_endpoint("https://evil.com").is_err());
+        assert!(check_endpoint("https://s3.amazonaws.com.evil.com").is_err());
+        assert!(check_endpoint("https://ec2.amazonaws.com").is_err());
+    }
+
+    #[test]
+    fn mime_and_previews() {
+        assert_eq!(detect_mime(b"\x89PNG\r\n\x1a\n....", "x"), "image/png");
+        assert_eq!(detect_mime(b"hello", "x.bin"), "text/plain; charset=utf-8");
+        assert_eq!(
+            detect_mime(b"\x00\x01\x02", "x.docx"),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            detect_mime(b"\x00\x01\x02", "x"),
+            "application/octet-stream"
+        );
+        assert_eq!(preview_dims(1280, 640), (640, 320));
+        assert_eq!(preview_dims(100, 2000), (32, 640));
+        assert_eq!(preview_dims(300, 200), (300, 200));
+        // A 1000x500 PNG gets a 640x320 PNG preview and its own dimensions.
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1000,
+            500,
+            image::Rgba([1, 2, 3, 255]),
+        ));
+        let png = encode(&img, image::ImageFormat::Png).unwrap();
+        let (md, p) = preview_image(&png, "image/png").unwrap();
+        assert_eq!(
+            md,
+            Metadata::Image {
+                width: 1000,
+                height: 500
+            }
+        );
+        assert_eq!(
+            p.metadata,
+            Metadata::Image {
+                width: 640,
+                height: 320
+            }
+        );
+        assert_eq!(p.mime_type, "image/png");
+        let (w, h, px) = decode_for_display(&p.data).unwrap();
+        assert_eq!((w, h, px.len()), (640, 320, 640 * 320 * 4));
+        let (_, p) = preview_image(
+            &encode(&img, image::ImageFormat::Jpeg).unwrap(),
+            "image/jpeg",
+        )
+        .unwrap();
+        assert_eq!(p.mime_type, "image/jpeg");
+        assert!(decode_for_display(b"not an image").is_err());
+    }
+}

@@ -31,6 +31,9 @@ sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time", "fs", "io-util", "io-std", "sync"] }
 zeroize = { version = "1", features = ["derive"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+webpki-roots = "1.0.12"
+md-5 = "0.10"
 
 
 [[bin]]

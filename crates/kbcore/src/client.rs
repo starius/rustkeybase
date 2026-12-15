@@ -9,6 +9,8 @@ use crate::puk::{self, PukRing};
 use crate::user::{self, User, UserRef};
 use std::sync::Arc;
 
+mod attach;
+
 /// A logged-in device: our own provisioned device, or the paper key itself (paper-only mode).
 pub struct LoggedIn {
     /// Authenticated API handle (NIST signed by the device's signing key).
@@ -263,6 +265,8 @@ pub struct ConvSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MsgBody {
     Text(String),
+    /// A file (`ready` once uploaded); fetch it with [`Client::download_attachment`].
+    Attachment(crate::attachments::AttachmentMeta),
     /// A description such as "[joined]", or why the message cannot be shown.
     Placeholder(String),
     Deleted,
@@ -1057,8 +1061,9 @@ impl Online {
                 Ok(m) => match m.body {
                     Body::Metadata { title } => s.channel = Some(title),
                     Body::Text { body, .. } => s.snippet = format!("{}: {body}", m.sender_name),
-                    Body::Attachment { filename } => {
-                        s.snippet = format!("{}: [attachment: {filename}]", m.sender_name)
+                    Body::Attachment(a) => {
+                        let text = chat::attachment_text(&a.object.title, &a.object.filename);
+                        s.snippet = format!("{}: {text}", m.sender_name)
                     }
                     Body::Join => s.snippet = format!("{} joined", m.sender_name),
                     Body::Leave => s.snippet = format!("{} left", m.sender_name),
@@ -1436,6 +1441,7 @@ struct Loaded {
 fn to_chat_message(s: chat::Shown) -> ChatMessage {
     let mut warnings = s.warnings;
     let body = match s.text {
+        Ok(_) if s.attachment.is_some() => MsgBody::Attachment(s.attachment.expect("checked")),
         Ok(t) if s.placeholder => MsgBody::Placeholder(t),
         Ok(t) => MsgBody::Text(t),
         Err(e) => {

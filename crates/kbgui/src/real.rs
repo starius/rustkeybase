@@ -67,6 +67,7 @@ fn message(m: kc::ChatMessage) -> ChatMessage {
         body: match m.body {
             kc::MsgBody::Text(t) => Body::Text(t),
             kc::MsgBody::Placeholder(p) => Body::Placeholder(p),
+            kc::MsgBody::Attachment(a) => Body::Placeholder(format!("[attachment: {}]", a.filename)),
             kc::MsgBody::Deleted => Body::Deleted,
         },
         edited: m.edited,
