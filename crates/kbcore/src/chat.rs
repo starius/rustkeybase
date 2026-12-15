@@ -2497,7 +2497,19 @@ pub async fn send(
     outbox_id: &[u8],
     draft: Draft,
 ) -> Result<Item> {
-    send_with(rpc, api, cx, recent, outbox_id, draft, None).await
+    send_with(rpc, api, cx, recent, outbox_id, draft, None, None).await
+}
+
+/// What [`send_with`] fails with when the live retention policy became stricter than the
+/// lifetime it was asked to send with (nothing was posted: prepare the send again).
+pub const RETENTION_TIGHTENED: &str =
+    "the conversation's retention policy changed while the message was prepared";
+
+/// The live check right before boxing: whether a message of type `typ`, to be sent with
+/// `lifetime` (`None`: not exploding), would outlive the policy now in force (`live`).
+pub fn outlives_policy(typ: i64, lifetime: Option<u64>, live: Option<u64>) -> bool {
+    retention::applies_to(typ)
+        && live.is_some_and(|f| lifetime.is_none_or(|l| l > f))
 }
 
 /// The keys of an exploding send.
@@ -2515,6 +2527,7 @@ pub struct EkSend<'a> {
 }
 
 /// [`send`], exploding if `ek` is given.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_with(
     rpc: &Rpc,
     api: &crate::api::Api,
@@ -2523,6 +2536,9 @@ pub async fn send_with(
     outbox_id: &[u8],
     draft: Draft,
     ek: Option<&EkSend<'_>>,
+    // The exploding lifetime the retention policy forces now (read again right before boxing,
+    // after the last await); see [`RETENTION_TIGHTENED`].
+    live_forced: Option<&(dyn Fn() -> Option<u64> + Sync)>,
 ) -> Result<Item> {
     if ek.is_some() && draft.bot_uid.is_some() {
         return Err(chat_err("exploding messages for bots are not supported"));
@@ -2604,6 +2620,12 @@ pub async fn send_with(
         return Ok(done);
     }
     let root = merkle_root(api, cx.merkle).await?;
+    // No await from here to the box: a stricter policy learned until now is honored.
+    if let Some(live) = live_forced
+        && outlives_policy(draft.typ, ek.map(|e| e.lifetime), live())
+    {
+        return Err(Error::Ephemeral(RETENTION_TIGHTENED.into()));
+    }
     let prev = unpreved_for(recent, ek.is_some());
     let max_msgid = recent
         .iter()
@@ -4406,6 +4428,22 @@ mod tests {
         assert_eq!(team_ids_of(rows), ["aa", "bb"]);
         assert_eq!(team_ids_of(br#"{"team_id":"cc","generation":2}"#), ["cc"]);
         assert!(team_ids_of(b"junk").is_empty());
+    }
+
+    #[test]
+    fn live_policy_check_before_boxing() {
+        // A text without a timer, or with a longer one, outlives a policy learned meanwhile.
+        assert!(outlives_policy(MT_TEXT, None, Some(300)));
+        assert!(outlives_policy(MT_TEXT, Some(3600), Some(300)));
+        assert!(outlives_policy(MT_ATTACHMENT, None, Some(300)));
+        // Within it, or no policy: box it.
+        assert!(!outlives_policy(MT_TEXT, Some(300), Some(300)));
+        assert!(!outlives_policy(MT_TEXT, Some(30), Some(300)));
+        assert!(!outlives_policy(MT_TEXT, None, None));
+        // Edits, reactions and others follow their own rules.
+        assert!(!outlives_policy(MT_EDIT, None, Some(300)));
+        assert!(!outlives_policy(MT_REACTION, Some(3600), Some(300)));
+        assert!(!outlives_policy(MT_JOIN, None, Some(300)));
     }
 
     #[test]

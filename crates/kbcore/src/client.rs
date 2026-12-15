@@ -1566,7 +1566,7 @@ impl Online {
                     return Ok(item);
                 }
                 // The policy tightened while the send was prepared: prepare it again.
-                Err(tightened) => lifetime = Some(tightened),
+                Err(tightened) => lifetime = tightened,
             }
         }
     }
@@ -1582,8 +1582,8 @@ impl Online {
     }
 
     /// One preparation of [`Self::post`]: `Ok(Err(lifetime))` if, just before boxing, the
-    /// policy known locally asks for a shorter lifetime than the one prepared (then nothing
-    /// was posted).
+    /// policy known locally asked for a shorter lifetime than the one prepared (then nothing
+    /// was posted; prepare again with `lifetime`).
     async fn post_once(
         &self,
         conv: &Conversation,
@@ -1591,7 +1591,7 @@ impl Online {
         outbox_id: &[u8],
         mut draft: chat::Draft,
         lifetime: Option<u64>,
-    ) -> Result<std::result::Result<Item, u64>> {
+    ) -> Result<std::result::Result<Item, Option<u64>>> {
         // An ephemeral retention policy makes texts (and attachments) explode, sooner if the
         // user asked for a shorter lifetime (Go's sender and the official composer).
         let typ = draft.typ;
@@ -1657,23 +1657,16 @@ impl Online {
             Some(l) => Some(self.ek_send(&u.team, l).await?),
             None => None,
         };
-        // Recheck the policy right before boxing: a stricter one learned meanwhile (a push)
-        // means preparing the send again.
-        let now = self.latest(conv);
-        let again = chat::retention::send_lifetime(
-            typ,
-            lifetime,
-            now.forced_lifetime()
-                .filter(|_| chat::retention::applies_to(typ)),
-        );
-        if again != lifetime
-            && let Some(l) = again
-        {
-            return Ok(Err(l));
+        // `send_with` reads the policy known locally again right before boxing (after its
+        // last await): a stricter one learned meanwhile (a push) means preparing it again.
+        let live = || self.latest(conv).forced_lifetime();
+        match chat::send_with(&rpc, &self.api, &cx, &newest, outbox_id, draft, ek.as_ref(), Some(&live)).await {
+            Err(Error::Ephemeral(m)) if m == chat::RETENTION_TIGHTENED => {
+                let tightened = self.latest(conv).forced_lifetime();
+                Ok(Err(shortest(lifetime, tightened)))
+            }
+            r => r.map(Ok),
         }
-        chat::send_with(&rpc, &self.api, &cx, &newest, outbox_id, draft, ek.as_ref())
-            .await
-            .map(Ok)
     }
 
     /// The restricted bot `draft` must be keyed for (Go's `applyTeamBotSettings`): a supersede
