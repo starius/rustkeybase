@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod dns;
 pub mod ephemeral;
 pub mod error;
+pub mod identify;
 pub mod impteam;
 pub mod merkle;
 pub mod msgpack;

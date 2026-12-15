@@ -25,6 +25,13 @@
 //!   kbcli users <query>         search Keybase users (username, full name)
 //!   kbcli newconv <a,b,...>     open the chat with these users, creating the implicit team
 //!                               and/or the conversation if needed (we are always included)
+//!   kbcli id <name>             identify: verify the sigchain, check proofs (with KB_VAULT also
+//!                               against our follow statement), like `keybase id`
+//!   kbcli follow <name>         identify, then sign and post a follow (track) statement
+//!   kbcli unfollow <name>       sign and post an unfollow (untrack) statement
+//!   kbcli devices               our devices (from our verified sigchain)
+//!   kbcli revoke <device>       revoke one of our devices (name or id), rotating the per-user key;
+//!                               refuses the current device and the last one
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
 //!
 //! Teams and channels (KB_VAULT only: they run through the app's client, as the GUI does):
@@ -750,6 +757,126 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn print_identity(id: &kbcore::identify::Identity) {
+    use kbcore::identify::TrackStatus;
+    let p = &id.profile;
+    println!("{} (uid {})", id.username, id.uid);
+    for (k, v) in [
+        ("name", &p.full_name),
+        ("location", &p.location),
+        ("bio", &p.bio),
+    ] {
+        if !v.is_empty() {
+            println!("  {k}: {}", v.replace('\n', " "));
+        }
+    }
+    for (_, fp) in &id.pgp_keys {
+        let up = fp.to_uppercase();
+        let groups: Vec<&str> = (0..up.len())
+            .step_by(4)
+            .map(|i| &up[i..(i + 4).min(up.len())])
+            .collect();
+        println!("  PGP key fingerprint: {}", groups.join(" "));
+    }
+    for (t, a) in &id.crypto {
+        println!("  {t}: {a}");
+    }
+    if let Some(s) = &id.stellar {
+        println!("  stellar: {s}");
+    }
+    for r in &id.proofs {
+        let what = format!("{} {}", r.kind.service(), r.kind.value());
+        let status = match &r.result {
+            None => "listed".to_string(),
+            Some(Ok(())) if r.snoozed.is_some() => "OK (recently; check failed now)".into(),
+            Some(Ok(())) => "OK".into(),
+            Some(Err(e)) => format!("FAILED {e}"),
+        };
+        let diff = match (&r.diff, &r.remote_diff) {
+            (Some(d), _) if d.breaks_tracking() => format!(" [{}]", d.text()),
+            (_, Some(d)) if !d.same_as_tracked() => format!(" [{}]", d.text()),
+            (Some(d), _) if !d.same_as_tracked() => format!(" [{}]", d.text()),
+            _ => String::new(),
+        };
+        let url = if r.human_url.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", r.human_url)
+        };
+        println!("  {what}: {status}{diff}{url}");
+    }
+    let active = id.devices.iter().filter(|d| d.active).count();
+    println!("  devices: {active} active ({} ever)", id.devices.len());
+    match id.following_since {
+        Some(t) => println!(
+            "  you follow {} (since {})",
+            id.username,
+            fmt_time(t * 1000)
+        ),
+        None => println!("  you do not follow {}", id.username),
+    }
+    for p in id.problems() {
+        println!("  WARNING: {p}");
+    }
+    let st = id.track_status();
+    if matches!(
+        st,
+        TrackStatus::UpdateBrokenFailedProofs | TrackStatus::UpdateBrokenRevoked
+    ) {
+        println!("  status: {st:?} (changed since you followed)");
+    } else {
+        println!("  status: {st:?}");
+    }
+}
+
+/// Identify `name` (checked, active mode), with our own follow state if logged in.
+async fn identify_cli(
+    name: &str,
+    li: Option<&kbcore::client::LoggedIn>,
+) -> Result<
+    (
+        kbcore::identify::Identity,
+        Option<kbcore::identify::IdTable>,
+    ),
+    String,
+> {
+    use kbcore::identify;
+    let e = |e: kbcore::Error| e.to_string();
+    let anon_api;
+    let anon_merkle;
+    let (api, merkle) = match li {
+        Some(li) => (&li.api, li.merkle.as_ref()),
+        None => {
+            anon_api = Api::new().map_err(e)?;
+            anon_merkle = kbcore::merkle::Merkle::new(None);
+            (&anon_api, &anon_merkle)
+        }
+    };
+    let mine = match li {
+        Some(li) => Some(identify::self_table(api, &li.user).await.map_err(e)?),
+        None => None,
+    };
+    let kits = identify::Kits::default();
+    let cache = identify::ProofCache::default();
+    let net = identify::Http::new().map_err(e)?;
+    let cx = identify::Ctx {
+        api,
+        merkle,
+        kits: &kits,
+        cache: &cache,
+        net: &net,
+    };
+    let (id, _) =
+        identify::identify_user(&cx, UserRef::Name(name), None, mine.as_ref(), true, true)
+            .await
+            .map_err(e)?;
+    eprintln!(
+        "sigchain verified, anchored in Merkle root {}",
+        merkle.pin().seqno
+    );
+    Ok((id, mine))
+}
+
 async fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some(
@@ -1313,6 +1440,38 @@ async fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        Some("id") => {
+            let name = args.get(1).ok_or("usage: kbcli id <name>")?;
+            let li = match vault_args()? {
+                Some(_) => Some(login().await?),
+                None => None,
+            };
+            let (id, _) = identify_cli(name, li.as_ref()).await?;
+            print_identity(&id);
+            Ok(())
+        }
+        Some(cmd @ ("follow" | "unfollow")) => {
+            let name = args.get(1).ok_or(format!("usage: kbcli {cmd} <name>"))?;
+            let li = login().await?;
+            let e = |e: kbcore::Error| e.to_string();
+            let (id, mine) = identify_cli(name, Some(&li)).await?;
+            let mine = mine.ok_or("no identity table of our own")?;
+            let signer = kbcore::identify::Signer { me: &li.user, key: &li.keys.sig };
+            let pin = li.user.eldest.clone();
+            if cmd == "follow" {
+                print_identity(&id);
+                kbcore::identify::follow(&li.api, &li.merkle, &signer, pin.as_ref(), &id)
+                    .await
+                    .map_err(e)?;
+                println!("now following {}", id.username);
+            } else {
+                kbcore::identify::unfollow(&li.api, &li.merkle, &signer, pin.as_ref(), &mine, &id.uid)
+                    .await
+                    .map_err(e)?;
+                println!("no longer following {}", id.username);
+            }
+            Ok(())
+        }
         Some("user") => {
             let name = args.get(1).ok_or("usage: kbcli user <name>")?;
             let api = Api::new().map_err(|e| e.to_string())?;
@@ -1328,7 +1487,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | user <name> | id <name> | follow <name> | unfollow <name> | devices | revoke <device> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }

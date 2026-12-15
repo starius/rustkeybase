@@ -444,6 +444,67 @@ enum LinkSig {
     Pgp(String, Vec<u8>),
 }
 
+/// An unstubbed link of a verified chain, for the identity table (identify.md §2).
+#[derive(Clone, Debug)]
+pub struct LinkView {
+    pub seqno: u64,
+    pub id: LinkId,
+    pub prev: Option<LinkId>,
+    pub sig_version: i64,
+    /// The inner payload.
+    pub json: Json,
+    pub typ: String,
+    pub ctime: i64,
+    /// Candidate signature bodies (the NaCl packet as Go encodes it, then the pre-1.0.16
+    /// encoding without the hash field; or the dearmored PGP message) and their SigID bases.
+    pub sig_bodies: Vec<(Vec<u8>, [u8; 32])>,
+}
+
+/// Parse the links of a chain that [`verify_anchored`]/[`verify_chain`] already accepted, from
+/// seqno `from` on (stubbed links are skipped).
+pub fn link_views(
+    uid: &str,
+    username: &str,
+    raw_links: &[Json],
+    from: u64,
+) -> Result<Vec<LinkView>> {
+    let start = (from.max(1) - 1) as usize;
+    let mut out = Vec::new();
+    for raw in raw_links.iter().skip(start) {
+        let l = parse_link(raw, uid, username)?;
+        let Some(b) = l.body else { continue };
+        let sig_bodies = match &b.sig {
+            LinkSig::Nacl(sig, msg) => {
+                let si = NaclSigInfo::new(b.kid.clone(), msg.clone(), *sig, 0, None);
+                [true, false]
+                    .into_iter()
+                    .map(|h| {
+                        let p = si.to_packet_with(h);
+                        let id = sha256(&p);
+                        (p, id)
+                    })
+                    .collect()
+            }
+            LinkSig::Pgp(armored, _) => {
+                let body = crate::pgp::dearmor(armored)?;
+                let id = sha256(&body);
+                vec![(body, id)]
+            }
+        };
+        out.push(LinkView {
+            seqno: l.seqno,
+            id: l.id,
+            prev: l.prev,
+            sig_version: l.sig_version,
+            json: b.json,
+            typ: b.typ,
+            ctime: b.ctime,
+            sig_bodies,
+        });
+    }
+    Ok(out)
+}
+
 pub(crate) fn jstr<'a>(j: &'a Json, path: &[&str]) -> Option<&'a str> {
     path.iter().try_fold(j, |j, k| j.get(k))?.as_str()
 }

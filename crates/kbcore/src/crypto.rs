@@ -546,7 +546,12 @@ impl NaclSigInfo {
 
     /// SigID base = sha256 of the packet bytes (`ComputeSigIDFromSigBody`).
     pub fn sig_id_base(&self, with_hash: bool) -> [u8; 32] {
-        sha256(&encode_packet(TAG_SIGNATURE, self.to_value(), with_hash))
+        sha256(&self.to_packet_with(with_hash))
+    }
+
+    /// The packet bytes, with or without the hash field (pre-1.0.16 Go clients omitted it).
+    pub fn to_packet_with(&self, with_hash: bool) -> Vec<u8> {
+        encode_packet(TAG_SIGNATURE, self.to_value(), with_hash)
     }
 }
 
