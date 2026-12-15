@@ -10,10 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 kbcore = { path = "../kbcore" }
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "thread-pool", "image-without-codecs", "advanced"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "image-without-codecs", "advanced"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 tokio = { version = "1.54.2", default-features = false, features = ["time", "sync", "macros", "rt"] }
-getrandom = "0.3"
+getrandom = "0.4"
 zeroize = "1.9.2"
 emojis = "0.9.1"
 open = "5.4.5"
