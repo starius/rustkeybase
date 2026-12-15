@@ -91,7 +91,7 @@ pub struct ConvSummary {
     pub left: bool,
     /// Last message id the user has read (for the "new messages" line).
     pub read_upto: MsgId,
-    /// The newest message id (any type): the conversation is unread while it is past
+    /// The newest visible message id: the conversation is unread while it is past
     /// `read_upto`.
     pub max_id: MsgId,
     pub last_ts: Timestamp,

@@ -28,10 +28,12 @@ impl ReadMarker {
     }
 }
 
-/// The server's read state of a conversation, from its last summary.
+/// The server's read state of a conversation, from its last summary (marker and count from the
+/// same observation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerRead {
     pub read_upto: MsgId,
+    /// The newest visible message: what decides unread.
     pub max_id: MsgId,
     pub unread: bool,
     pub count: u32,
@@ -54,6 +56,9 @@ pub struct Intent {
 pub struct ReadState {
     pub intent: Option<Intent>,
     pub server: ServerRead,
+    /// When `server` was observed: the request counter when its inbox fetch was requested, or
+    /// when its push arrived. Only observations after the intent's update finished confirm it.
+    pub server_at: u64,
     /// An update is under way.
     pub busy: bool,
     /// The update to send after it.
@@ -67,7 +72,8 @@ impl ReadState {
 }
 
 /// What to show, as `(read_upto, unread, count)`: the server's view, or with an intent, its
-/// read marker over the server's view. `loaded(lo, hi)` counts the loaded messages in `lo+1..=hi`.
+/// read marker over the server's view. Unread is decided by the server's newest visible message;
+/// `loaded(lo, hi)` (the loaded messages in `lo+1..=hi`, possibly none) only estimates counts.
 pub fn shown(intent: Option<ReadMarker>, s: ServerRead, loaded: impl Fn(MsgId, MsgId) -> u32) -> (MsgId, bool, u32) {
     match intent {
         None => (s.read_upto, s.unread, s.count),
@@ -75,8 +81,9 @@ pub fn shown(intent: Option<ReadMarker>, s: ServerRead, loaded: impl Fn(MsgId, M
         Some(ReadMarker::Read(upto)) if upto <= s.read_upto => (s.read_upto, s.unread, s.count),
         Some(ReadMarker::Read(upto)) => {
             // Messages past it (newer than what was read) stay unread.
-            let n = loaded(upto, s.max_id);
-            (upto, n > 0, n)
+            let unread = s.max_id > upto;
+            let n = if unread { loaded(upto, s.max_id).max(1) } else { 0 };
+            (upto, unread, n)
         }
         Some(op @ ReadMarker::Unread(_)) => {
             let read = op.target();
@@ -95,7 +102,7 @@ impl App {
     /// Make `op` the conversation's intent and send it (after the update under way).
     pub(super) fn set_read_marker(&mut self, id: ConvId, op: ReadMarker) -> Task<Msg> {
         let Some(server) = self.conv(&id).map(ServerRead::of) else { return Task::none() };
-        let st = self.reads.entry(id.clone()).or_insert(ReadState { intent: None, server, busy: false, next: None });
+        let st = self.reads.entry(id.clone()).or_insert(ReadState { intent: None, server, server_at: 0, busy: false, next: None });
         st.intent = Some(Intent { op, done: None });
         let task = if st.busy {
             st.next = Some(op);
@@ -163,18 +170,23 @@ impl App {
     /// with, `None` for pushes).
     pub(crate) fn read_summary(&mut self, id: &ConvId, req: Option<u64>) {
         let Some(server) = self.conv(id).map(ServerRead::of) else { return };
-        let Some(st) = self.reads.get_mut(id) else { return };
-        st.server = server;
+        if !self.reads.contains_key(id) {
+            return;
+        }
+        let at = req.unwrap_or_else(|| self.req());
+        let st = self.reads.get_mut(id).expect("checked above");
+        (st.server, st.server_at) = (server, at);
         self.settle_read(id, req);
     }
 
-    /// Drop the intent once the server shows it: confirmed (its marker, nothing under way), or
-    /// in an inbox fetch requested after its update finished.
+    /// Drop the intent once the server shows it: confirmed (its marker, observed after its update
+    /// finished, nothing under way), or in an inbox fetch requested after its update finished.
     fn settle_read(&mut self, id: &ConvId, req: Option<u64>) {
         let Some(st) = self.reads.get_mut(id) else { return };
         let idle = st.idle();
         if let Some(i) = st.intent {
             let confirmed = idle
+                && i.done.is_some_and(|d| st.server_at > d)
                 && match i.op {
                     ReadMarker::Unread(_) => st.server.read_upto == i.op.target(),
                     ReadMarker::Read(upto) => st.server.read_upto >= upto,
@@ -191,12 +203,12 @@ impl App {
         }
     }
 
-    /// The server's unread count or newest message changed (pushes).
-    pub(super) fn read_server_update(&mut self, id: &ConvId, count: Option<u32>, max_id: Option<MsgId>) {
+    /// A pushed unread count or new message.
+    pub(super) fn read_server_update(&mut self, id: &ConvId, max_id: Option<MsgId>) {
         let Some(st) = self.reads.get_mut(id) else { return };
-        if let Some(n) = count {
-            st.server.count = n;
-        }
+        // A newest message is a bound, whatever the marker. A pushed count is not combined with
+        // the marker seen earlier (it counts from the server's current one): the next summary
+        // brings both.
         if let Some(m) = max_id {
             st.server.max_id = st.server.max_id.max(m);
         }

@@ -270,7 +270,7 @@ pub struct ConvSummary {
     /// We left (or were removed from) this channel: drop it from the inbox.
     pub left: bool,
     pub read_upto: u64,
-    /// The newest message id (any type; the server's `maxMsgid`): unread past `read_upto`.
+    /// The newest visible message id: the conversation is unread while it is past `read_upto`.
     pub max_msgid: u64,
     /// Last activity (ms).
     pub last_ts: i64,
@@ -1280,7 +1280,7 @@ impl Online {
                 crate::channels::MEMBER_ACTIVE | crate::channels::MEMBER_PREVIEW | 4
             ),
             read_upto: conv.read_msgid,
-            max_msgid: conv.max_msgid,
+            max_msgid: conv.max_visible_msgid(),
             last_ts: conv.mtime,
             is_team: conv.members_type == chat::MEMBERS_TEAM,
             channel: None,

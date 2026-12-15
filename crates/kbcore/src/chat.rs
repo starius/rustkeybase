@@ -333,8 +333,24 @@ impl Conversation {
     pub fn public(&self) -> bool {
         self.visibility == VISIBILITY_PUBLIC
     }
+    /// Unread: a visible message past the read marker (Go's `IsUnread`; edits, reactions,
+    /// deletions, ... don't count).
     pub fn unread(&self) -> bool {
-        self.max_msgid > self.read_msgid
+        self.max_visible_msgid() > self.read_msgid
+    }
+    /// The newest visible message (Go's `MaxVisibleMsgID`, from the per-type newest-message
+    /// summaries); `max_msgid` if the server sent none.
+    pub fn max_visible_msgid(&self) -> u64 {
+        const VISIBLE: [i64; 10] = [MT_TEXT, MT_ATTACHMENT, MT_JOIN, MT_LEAVE, MT_SYSTEM, 14, 15, 17, MT_HEADLINE, 18];
+        if self.summaries.is_empty() {
+            return self.max_msgid;
+        }
+        self.summaries
+            .iter()
+            .filter(|s| VISIBLE.contains(&s.typ))
+            .map(|s| s.msg_id)
+            .max()
+            .unwrap_or(0)
     }
     /// The exploding lifetime (seconds) the retention policy forces on new messages here.
     pub fn forced_lifetime(&self) -> Option<u64> {
@@ -3356,6 +3372,21 @@ mod tests {
         conv: Conversation,
         users: HashMap<String, User>,
         signer: SigningKey,
+    }
+
+    #[test]
+    fn unread_counts_only_visible_messages() {
+        let mut c = fixture().conv;
+        let sum = |msg_id, typ| Summary { msg_id, typ, tlf_name: String::new(), ctime: 0 };
+        (c.read_msgid, c.max_msgid) = (5, 7);
+        c.summaries = vec![sum(5, MT_TEXT), sum(6, MT_EDIT), sum(7, MT_REACTION)];
+        assert_eq!(c.max_visible_msgid(), 5);
+        assert!(!c.unread());
+        c.summaries.push(sum(8, MT_ATTACHMENT));
+        assert!(c.unread());
+        // No summaries: the newest message of any type.
+        c.summaries.clear();
+        assert!(c.unread());
     }
 
     fn fixture() -> Fixture {

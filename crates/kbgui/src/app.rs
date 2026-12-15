@@ -1773,7 +1773,7 @@ impl App {
                 if let Some(c) = self.conv_mut(&id) {
                     c.unread_count = n;
                 }
-                self.read_server_update(&id, Some(n), None);
+                self.read_server_update(&id, None);
                 // Open and on screen: it is read (mark_read below).
             }
             Event::Typing(id, user, typing) => {
@@ -1806,7 +1806,7 @@ impl App {
                     }
                     let new = m.id;
                     t.msgs.push(m);
-                    self.read_server_update(&id, None, Some(new));
+                    self.read_server_update(&id, Some(new));
                 }
             }
             Event::ConvUpdated(s) => self.apply_summary(s),
@@ -2069,6 +2069,10 @@ mod tests {
         /// A new message from alice in `c` (with its count push).
         NewMsg(MsgId, u32),
         Select(&'static str),
+        /// A pushed unread count of `c` alone.
+        Count(u32),
+        /// `c`'s loaded messages are dropped (a resync drops background threads).
+        DropThread,
         /// Our send of this message completes.
         Sent(MsgId),
         /// Shown for `c`: (unread, count, read_upto), and whether an intent is kept.
@@ -2111,6 +2115,8 @@ mod tests {
                     drop(a.on_event(Event::Unread(id.clone(), n)));
                 }
                 Select(c) => drop(a.update(Msg::Select(ConvId(c.into())))),
+                Count(n) => drop(a.on_event(Event::Unread(id.clone(), n))),
+                DropThread => drop(a.threads.remove(&id)),
                 Sent(m) => drop(a.on_data(Data::Sent(id.clone(), OutboxId([m as u8; 16]), Ok(text(m, "me"))))),
                 Expect(unread, count, read_upto, intent) => {
                     let c = a.conv(&id).unwrap();
@@ -2201,6 +2207,27 @@ mod tests {
             ("a failed read is dropped behind a later one", vec![
                 MarkUnread(3), MarkUnread(4), Queue(Some(Unread(3)), Some(Unread(4))),
                 Done(Unread(3), false), Queue(Some(Unread(4)), None), Expect(true, 2, 3, true),
+            ]),
+            ("confirmation needs an observation after the update finished", vec![
+                Push(2, 5, true, 3), Focus, Queue(Some(Read(5)), None),
+                // A fetch requested before the updates finish.
+                Fetch,
+                Done(Read(5), true), Expect(false, 0, 5, true),
+                MarkUnread(3), Done(Unread(3), true), Expect(true, 3, 2, true),
+                // The cached marker 2 (seen before) doesn't confirm; the old snapshot shows 5.
+                Snapshot(5, 5, false, 0), Expect(true, 3, 2, true),
+                Push(2, 5, true, 3), Expect(true, 3, 2, false),
+            ]),
+            ("unread past a read without loaded messages", vec![
+                MarkUnread(3), Done(Unread(3), true), Push(2, 5, true, 3),
+                Select("d"), Select("c"), Select("d"), Expect(false, 0, 5, true),
+                DropThread, NewMsg(6, 4), Push(2, 6, true, 4), Expect(true, 1, 5, true),
+            ]),
+            ("pushed counts don't mix with an older marker", vec![
+                MarkUnread(3), Expect(true, 3, 2, true),
+                Count(3), Expect(true, 3, 2, true),
+                Done(Unread(3), true), Count(3), Expect(true, 3, 2, true),
+                Push(2, 5, true, 3), Expect(true, 3, 2, false),
             ]),
             ("send completions", vec![
                 MarkUnread(3),
