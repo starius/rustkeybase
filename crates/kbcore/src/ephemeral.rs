@@ -599,8 +599,10 @@ impl<H: EkHost> Ek<'_, H> {
                     })
                     .await
             }
-            // Definitively refused (an API status in a 2xx reply): never published.
-            Err(e) if crate::provision::is_rejection(&e) => {
+            // Definitively refused (an API status in a 2xx reply): a key made just now was
+            // never published. A replayed kept key stays (unpublished, until normal expiry):
+            // this refusal does not settle its first post.
+            Err(e) if kept.is_none() && crate::provision::is_rejection(&e) => {
                 let _ = self
                     .host
                     .ek_update(move |v| v.device.remove(&generation).is_some())
