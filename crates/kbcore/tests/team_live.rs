@@ -4,10 +4,11 @@
 //! Key boxes and masks are stripped from the fixtures; key opening is covered by unit tests.
 
 use kbcore::crypto::{Kid, NaclSigInfo, b64_encode};
-use kbcore::team::{Role, Team, verify_team};
+use kbcore::team::{Role, Team, verify_team, verify_team_in};
 use kbcore::user::{User, verify_chain};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const A: &str = "87616a9b7d025881c505a97a8558f819";
 const B: &str = "5620b02c0f303030303f7ffc7cfc0619";
@@ -157,4 +158,125 @@ fn tampering_is_rejected() {
     let mut u = users();
     u.remove(B);
     assert!(verify_team(&data("team/team_t.json"), NAMED, false, &u).is_err());
+}
+
+// Subteams (recorded 2026-12-15 as A): rkbsubt249306 (owner B, admin A, writer C) with
+// subteams `member` (A writer, C reader, B admin; it has the subteam `member.deep`, A reader)
+// and `implicit` (no members: A and B are implicit admins); rkbsubr249306.inner (A writer),
+// whose parent A is not in (recorded as a subteam reader: `read_subteam_id`).
+const SUB_PARENT: &str = "e9768fa927246a2025a48aca74dcd124";
+const SUB_MEMBER: &str = "3ec24d66f34335e01b1d5b2055a5fe25";
+const SUB_DEEP: &str = "ae895b97c7c8acc22e14c03461324825";
+const SUB_IMPLICIT: &str = "45404ea1e0585a618430423c16af6725";
+const SUB_INNER: &str = "5074eb0cf18e486a0eeda08c0f1fbb25";
+const SUB_INNER_PARENT: &str = "6e0ade6c8d9c98ae1927f419aaaae924";
+
+fn sub_tree() -> (Arc<Team>, Arc<Team>) {
+    let parent = Arc::new(verify(&data("team/sub_parent.json"), SUB_PARENT).unwrap());
+    let member = verify_team_in(
+        &data("team/sub_member.json"),
+        SUB_MEMBER,
+        false,
+        &users(),
+        std::slice::from_ref(&parent),
+    )
+    .unwrap();
+    (parent, Arc::new(member))
+}
+
+#[test]
+fn subteams_verify_against_their_parents() {
+    let (parent, member) = sub_tree();
+    assert_eq!(parent.name, "rkbsubt249306");
+    assert!(parent.has_subteams && !parent.is_subteam());
+    assert_eq!(
+        parent.subteams(),
+        vec![
+            (
+                SUB_IMPLICIT.to_string(),
+                "rkbsubt249306.implicit".to_string()
+            ),
+            (SUB_MEMBER.to_string(), "rkbsubt249306.member".to_string()),
+        ]
+    );
+    assert_eq!(member.name, "rkbsubt249306.member");
+    assert_eq!(member.parent_id.as_deref(), Some(SUB_PARENT));
+    assert_eq!(member.role(&format!("{A}%1")), Role::Writer);
+    assert_eq!(member.role(&format!("{B}%1")), Role::Admin);
+    assert_eq!(member.latest_generation(), 2);
+    // B (owner) and A (admin) of the parent are the implicit admins.
+    let admins: HashSet<String> = member
+        .implicit_admins()
+        .into_iter()
+        .map(|(uv, _, _)| uv)
+        .collect();
+    assert_eq!(admins, HashSet::from([format!("{A}%1"), format!("{B}%1")]));
+
+    let deep = verify_team_in(
+        &data("team/sub_deep.json"),
+        SUB_DEEP,
+        false,
+        &users(),
+        &[member.clone(), parent.clone()],
+    )
+    .unwrap();
+    assert_eq!(deep.name, "rkbsubt249306.member.deep");
+    assert_eq!(deep.role(&format!("{A}%1")), Role::Reader);
+
+    // No explicit members: its key rotation is by an implicit admin (A, admin of the parent).
+    let implicit = verify_team_in(
+        &data("team/sub_implicit.json"),
+        SUB_IMPLICIT,
+        false,
+        &users(),
+        std::slice::from_ref(&parent),
+    )
+    .unwrap();
+    assert!(implicit.members.is_empty());
+    assert_eq!(implicit.latest_generation(), 2);
+
+    // A parent we are not in, as a subteam reader sees it.
+    let reader =
+        Arc::new(verify(&data("team/sub_inner_parent_reader.json"), SUB_INNER_PARENT).unwrap());
+    assert!(reader.subteam_reader);
+    let inner = verify_team_in(
+        &data("team/sub_inner.json"),
+        SUB_INNER,
+        false,
+        &users(),
+        &[reader],
+    )
+    .unwrap();
+    assert_eq!(inner.name, "rkbsubr249306.inner");
+}
+
+#[test]
+fn subteams_need_their_real_parent() {
+    let (parent, member) = sub_tree();
+    let raw = data("team/sub_member.json");
+    // Without ancestors, or under another team.
+    assert!(verify(&raw, SUB_MEMBER).is_err());
+    let other = Arc::new(verify(&data("team/team_t.json"), NAMED).unwrap());
+    assert!(verify_team_in(&raw, SUB_MEMBER, false, &users(), &[other]).is_err());
+    // A parent chain that does not (yet) record the subteam.
+    let mut early = data("team/sub_parent.json");
+    early["chain"].as_array_mut().unwrap().truncate(3);
+    let early = Arc::new(verify(&early, SUB_PARENT).unwrap());
+    assert!(verify_team_in(&raw, SUB_MEMBER, false, &users(), &[early]).is_err());
+    // The parent's record of another subteam does not do.
+    assert!(
+        verify_team_in(
+            &data("team/sub_implicit.json"),
+            SUB_IMPLICIT,
+            false,
+            &users(),
+            std::slice::from_ref(&member),
+        )
+        .is_err()
+    );
+    // A subteam reader reply for a root team cannot hold hidden links.
+    let mut r = data("team/sub_inner_parent_reader.json");
+    r["hidden"] = serde_json::json!([{"o": "kQ=="}]);
+    assert!(verify(&r, SUB_INNER_PARENT).is_err());
+    let _ = parent;
 }

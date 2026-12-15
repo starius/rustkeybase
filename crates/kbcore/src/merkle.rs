@@ -278,6 +278,14 @@ pub struct Triple {
 /// value stored under `id`. Unlike Go, a path that does not end in a leaf containing `id` is an
 /// error, not an absence: we only look up users and teams that must exist.
 pub fn verify_path(top: &[u8], id: &str, path: &Json) -> Result<Json> {
+    verify_path_opt(top, id, path)?
+        .ok_or_else(|| merkle_err(format!("{id} is not in the Merkle tree")))
+}
+
+/// [`verify_path`], where absence is an answer (as in Go): an interior node without the
+/// child on `id`'s path, or the final leaf node without `id` (audit pre-probes look for
+/// absence).
+pub fn verify_path_opt(top: &[u8], id: &str, path: &Json) -> Result<Option<Json>> {
     let steps = path
         .as_array()
         .ok_or_else(|| merkle_err("path is not a list"))?;
@@ -300,16 +308,16 @@ pub fn verify_path(top: &[u8], id: &str, path: &Json) -> Result<Json> {
             return Err(merkle_err(format!("path prefix mismatch at level {i}")));
         }
         match node["type"].as_i64() {
-            Some(NODE_TYPE_INTERIOR) if !prefix.is_empty() => {
-                curr = hex::decode(node["tab"][prefix].as_str().unwrap_or(""))
-                    .map_err(|_| merkle_err(format!("no child {prefix:?} at level {i}")))?;
-            }
+            Some(NODE_TYPE_INTERIOR) if !prefix.is_empty() => match &node["tab"][prefix] {
+                Json::Null => return Ok(None),
+                c => {
+                    curr = hex::decode(c.as_str().unwrap_or(""))
+                        .map_err(|_| merkle_err(format!("bad child {prefix:?} at level {i}")))?;
+                }
+            },
             Some(NODE_TYPE_LEAF) if i == steps.len() - 1 => {
                 let leaf = &node["tab"][id];
-                if leaf.is_null() {
-                    return Err(merkle_err(format!("{id} is not in the Merkle tree")));
-                }
-                return Ok(leaf.clone());
+                return Ok((!leaf.is_null()).then(|| leaf.clone()));
             }
             _ => return Err(merkle_err(format!("bad node at level {i}"))),
         }
@@ -368,6 +376,97 @@ pub struct TeamLeaf {
     /// Server-asserted (not committed) hidden chain length, if the server sent it.
     pub last_hidden_seqno: Option<u64>,
     pub root_seqno: u64,
+}
+
+/// A leaf at a historical root (`MerkleGenericLeaf`): public and private chain tails.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GenericLeaf {
+    pub public: Option<Triple>,
+    pub private: Option<Triple>,
+}
+
+/// Which historical root to look up a leaf at.
+#[derive(Clone, Copy, Debug)]
+pub enum At {
+    /// A root by seqno (`LookupLeafAtSeqno`).
+    Seqno(u64),
+    /// The root a chain link names (`LookupLeafAtHashMeta`; roots before the checkpoint are
+    /// bumped to the checkpoint, as Go's `merkleLookupTripleInPast` does).
+    Root(crate::team::MerkleRef),
+}
+
+/// Parse a user or team leaf (`[2, public, private, ...]`, or a v1 user's bare triple).
+fn parse_generic_leaf(leaf: &Json) -> Result<GenericLeaf> {
+    let a = leaf
+        .as_array()
+        .filter(|a| a.len() >= 2)
+        .ok_or_else(|| merkle_err("bad leaf"))?;
+    if a[1].is_string() {
+        return Ok(GenericLeaf {
+            public: parse_triple(leaf)?,
+            private: None,
+        });
+    }
+    if a[0].as_i64() != Some(2) {
+        return Err(merkle_err(format!("unknown leaf version {}", a[0])));
+    }
+    Ok(GenericLeaf {
+        public: parse_triple(&a[1])?,
+        private: a.get(2).map(parse_triple).transpose()?.flatten(),
+    })
+}
+
+/// Verify a historical `merkle/path` reply (`lookupLeafHistorical`): the reply's root must be
+/// the one asked for (by seqno or hash), and `current` (a verified root) must link back to it
+/// through the reply's skip sequence, which binds the old root without its signature. Returns
+/// the old root and the leaf of `id` in it (`None`: absent).
+pub fn check_historical_reply(
+    current: &Root,
+    at: At,
+    id: &str,
+    r: &Json,
+) -> Result<(Root, Option<GenericLeaf>)> {
+    let payload = r["root"]["payload_json"].as_str();
+    let old = match payload {
+        Some(p) => Root::parse_payload(p)?,
+        // The server answers at our current root with its seqno only.
+        None if r["root"]["seqno"].as_u64() == Some(current.seqno) => current.clone(),
+        None => return Err(merkle_err("historical path without a root")),
+    };
+    match at {
+        At::Seqno(s) if old.seqno != s => {
+            return Err(merkle_err(format!("asked for root {s}, got {}", old.seqno)));
+        }
+        At::Root(m) if old.hash_meta != m.hash_meta || old.seqno != m.seqno => {
+            return Err(merkle_err(format!(
+                "root {} does not have the hash asked for",
+                old.seqno
+            )));
+        }
+        _ => {}
+    }
+    if old.seqno > current.seqno {
+        return Err(merkle_err(format!(
+            "historical root {} is newer than ours ({})",
+            old.seqno, current.seqno
+        )));
+    }
+    if old.seqno < current.seqno {
+        let skips: Vec<String> = match &r["skips"] {
+            Json::Null => Vec::new(),
+            v => serde_json::from_value(v.clone())?,
+        };
+        verify_skip_sequence(current, &skips, &old.pin())?;
+    } else if old.hash_meta != current.hash_meta {
+        return Err(merkle_err(format!(
+            "two different Merkle roots at seqno {}",
+            old.seqno
+        )));
+    }
+    let leaf = verify_path_opt(&old.root_hash, id, &r["path"])?
+        .map(|l| parse_generic_leaf(&l))
+        .transpose()?;
+    Ok((old, leaf))
 }
 
 /// Verify a user's reset chain (`MerkleResets.verifyAndLoad`) against the leaf's
@@ -777,6 +876,70 @@ impl Merkle {
     pub async fn lookup_team(&self, api: &Api, team_id: &str, public: bool) -> Result<TeamLeaf> {
         let (r, root) = self.path(api, &[("leaf_id", team_id)]).await?;
         check_team_reply(&root, team_id, public, &r)
+    }
+
+    /// The leaf of `id` (a user or team) at a historical root, bound to our current verified
+    /// root by skip pointers (`lookupLeafHistorical`). `None`: not in the tree then.
+    pub async fn lookup_leaf_at(&self, api: &Api, id: &str, at: At) -> Result<GenericLeaf> {
+        Ok(self
+            .lookup_historical(api, id, at)
+            .await?
+            .1
+            .unwrap_or_default())
+    }
+
+    /// [`Merkle::lookup_leaf_at`], also returning the historical root.
+    pub async fn lookup_historical(
+        &self,
+        api: &Api,
+        id: &str,
+        at: At,
+    ) -> Result<(Root, Option<GenericLeaf>)> {
+        let at = match at {
+            At::Root(m) if m.seqno < CHECKPOINT_SEQNO => At::Seqno(CHECKPOINT_SEQNO),
+            a => a,
+        };
+        let (want, start) = match at {
+            At::Seqno(s) => (s, ("start_seqno", s.to_string())),
+            At::Root(m) => (m.seqno, ("start_hash_meta", hex::encode(m.hash_meta))),
+        };
+        if want < CHECKPOINT_SEQNO {
+            return Err(merkle_err(format!(
+                "cannot look up root {want}, before the checkpoint"
+            )));
+        }
+        let mut max_age = FRESHNESS;
+        for _ in 0..MAX_PATH_RETRIES {
+            let current = self.root(api, max_age).await?;
+            if current.seqno < want {
+                // Go's `FetchRootFromServerByMinSeqno`.
+                max_age = Duration::ZERO;
+                continue;
+            }
+            let tail = current.seqno.to_string();
+            let q = [
+                ("c", "1"),
+                ("poll", "10"),
+                ("tail", tail.as_str()),
+                ("leaf_id", id),
+                ("no_root_sigs", "1"),
+                (start.0, start.1.as_str()),
+            ];
+            let r = api
+                .get_json(
+                    "merkle/path",
+                    &q,
+                    Auth::Optional,
+                    &[SC_OK, SC_MERKLE_UPDATE_ROOT],
+                )
+                .await?;
+            if r["status"]["code"].as_i64() == Some(SC_MERKLE_UPDATE_ROOT) {
+                max_age = Duration::ZERO;
+                continue;
+            }
+            return check_historical_reply(&current, at, id, &r);
+        }
+        Err(merkle_err("too many Merkle root refreshes"))
     }
 
     /// Forget the cached root, so the next lookup fetches a fresh one (the anchor stays).

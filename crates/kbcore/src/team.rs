@@ -1,6 +1,9 @@
 //! Teams (docs/protocol/teams.md): `team/get`, visible and hidden chain replay, per-team-key seeds
-//! and application keys. Only root teams (implicit or named) are supported; subteams and implicit
-//! admins are rejected.
+//! and application keys, for root teams (implicit or named) and subteams. A subteam's chain
+//! starts with `team.subteam_head`; its parent's chain (loaded as a "subteam reader" when we are
+//! not in the parent) must record the subteam (`team.new_subteam`), admins of ancestors act on
+//! it as implicit admins (`body.team.admin` pointing into an ancestor's chain), and its full
+//! name is the parent's name plus its own last part (Go's `calculateName`).
 //!
 //! Loading is split into an async fetch ([`load`], [`load_implicit`]) and pure verification
 //! ([`verify_team`], [`check_merkle_leaf`], [`Team::open_keys`]) so the latter can be tested offline.
@@ -22,6 +25,7 @@ use crate::user::{KeyStatus, LinkId, User, UserSource, verify_reverse_sig};
 use crate::vault::ChainTail;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub const APP_CHAT: u64 = 2;
@@ -137,9 +141,34 @@ pub struct Team {
     signed_len: usize,
     hidden_signed_len: usize,
     /// The chain has made a subteam (`team.new_subteam`, stubbed or not): admins of this team
-    /// are implicit admins of its descendants, whose keys we do not box (subteams are not
-    /// supported), so admin/owner grants are refused.
+    /// are implicit admins of its descendants, whose keys we do not box, so admin/owner grants
+    /// are refused.
     pub has_subteams: bool,
+    /// A subteam's parent (from `team.subteam_head`, checked against the parent's chain).
+    pub parent_id: Option<String>,
+    /// A subteam's verified ancestors, parent first (loaded as subteam readers when we are not
+    /// in them: membership only, no keys).
+    pub ancestors: Vec<Arc<Team>>,
+    /// Loaded through a descendant (`subteam_reader`): no keys, hidden chain not served.
+    pub subteam_reader: bool,
+    /// Name history: (seqno, last part of the name) (Go's `NameLog`).
+    name_log: Vec<(u64, String)>,
+    /// First part and number of parts of the name (`RootAncestor`, `NameDepth`).
+    root_ancestor: String,
+    name_depth: usize,
+    /// Subteams this chain names (unstubbed `new_subteam` / `rename_subteam` /
+    /// `delete_subteam`): id -> (seqno, full name or `None` once deleted) (`SubteamLog`).
+    pub subteam_log: BTreeMap<String, Vec<(u64, Option<String>)>>,
+    /// Child halves of parent-child operations (`subteam_head`, `rename_up_pointer`):
+    /// (parent seqno, name). Each must be recorded in the parent's subteam log.
+    parent_ops: Vec<(u64, String)>,
+    /// The Merkle root each signed visible link claims (`body.merkle_root`), by seqno.
+    pub merkle_roots: BTreeMap<u64, MerkleRef>,
+    /// The Merkle root each signed hidden link claims, by hidden seqno.
+    pub hidden_merkle_roots: BTreeMap<u64, MerkleRef>,
+    /// Ordering proofs the load must still check against the Merkle tree: links signed by
+    /// implicit admins who were demoted in the ancestor afterwards.
+    pub(crate) proofs: Vec<HappensBefore>,
     /// Verified usernames of the users loaded for this team (signers, implicit-team members).
     pub usernames: BTreeMap<String, String>,
     /// Hidden chain links pinned by ratchets in visible links: seqno -> link id.
@@ -160,6 +189,32 @@ pub struct Team {
     kbfs_chat_keys: BTreeMap<i64, Zeroizing<[u8; 32]>>,
 }
 
+/// A Merkle root as a chain link names it: `{seqno, ctime, hash_meta}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MerkleRef {
+    pub seqno: u64,
+    pub hash_meta: [u8; 32],
+}
+
+/// "Team `team`'s chain had reached `seqno` (link `link`) by Merkle root `root`" (Go's
+/// happens-before proofs, `teams/proofs.go`): a link signed by an implicit admin must predate
+/// their demotion in the ancestor, whose link names `root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HappensBefore {
+    pub team: String,
+    pub seqno: u64,
+    pub link: LinkId,
+    pub root: MerkleRef,
+}
+
+/// Where an admin link's signer claims admin power (`body.team.admin`).
+enum AdminAt {
+    /// This team's chain, at a seqno.
+    Own(u64),
+    /// An ancestor (index into `ancestors`) at a seqno: an implicit admin.
+    Ancestor(usize, u64),
+}
+
 /// `TeamLegacyTLFUpgradeChainInfo`.
 #[derive(Clone, Debug)]
 struct LegacyUpgrade {
@@ -170,6 +225,9 @@ struct LegacyUpgrade {
 }
 
 impl Team {
+    fn is_subteam_id(&self) -> bool {
+        matches!(self.id.get(30..), Some("25" | "2f"))
+    }
     pub fn latest_generation(&self) -> u32 {
         self.ptks.keys().next_back().copied().unwrap_or(0)
     }
@@ -182,6 +240,60 @@ impl Team {
     }
     pub fn role(&self, uv: &str) -> Role {
         self.members.get(uv).copied().unwrap_or(Role::None)
+    }
+    pub fn is_subteam(&self) -> bool {
+        self.parent_id.is_some()
+    }
+    /// `assertBecameAdminAt`: the UV's role changed to admin or owner exactly at `seqno`.
+    /// Returns the seqno of a later demotion below admin, if any.
+    fn became_admin_at(&self, uv: &str, seqno: u64) -> Result<Option<u64>> {
+        let points = self.log.get(uv).map(Vec::as_slice).unwrap_or_default();
+        let i = points
+            .iter()
+            .rposition(|(s, _)| *s == seqno)
+            .filter(|&i| points[i].1 >= Role::Admin)
+            .ok_or_else(|| {
+                team_err(format!(
+                    "{uv} did not become an admin of {} at seqno {seqno}",
+                    self.id
+                ))
+            })?;
+        Ok(points[i + 1..]
+            .iter()
+            .find(|(_, r)| *r < Role::Admin)
+            .map(|(s, _)| *s))
+    }
+    /// Admins and owners of the ancestors (a subteam's implicit admins, Go's `ImplicitAdmins`),
+    /// with the ancestor and the seqno of their latest promotion there.
+    pub fn implicit_admins(&self) -> Vec<(String, &Team, u64)> {
+        let mut out: Vec<(String, &Team, u64)> = Vec::new();
+        for a in &self.ancestors {
+            for (uv, role) in &a.members {
+                if *role >= Role::Admin && !out.iter().any(|(u, _, _)| u == uv) {
+                    let at = a.last_role_change(uv).map_or(0, |(s, _)| s);
+                    out.push((uv.clone(), a, at));
+                }
+            }
+        }
+        out
+    }
+    /// Current subteams named in this chain (not deleted), by full name.
+    pub fn subteams(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .subteam_log
+            .iter()
+            .filter_map(|(id, log)| Some((id.clone(), log.last()?.1.clone()?)))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    }
+    /// The last part of the name at visible seqno `seqno`.
+    fn last_part_at(&self, seqno: u64) -> &str {
+        self.name_log
+            .iter()
+            .take_while(|(s, _)| *s <= seqno)
+            .last()
+            .map_or("", |(_, p)| p.as_str())
     }
     /// `uid` (any incarnation) is currently a bot or restricted bot member (the official
     /// client's "bot" label: `authorRoleInTeam === 'bot' || 'restrictedbot'`).
@@ -614,16 +726,22 @@ fn parse_uv(s: &str) -> Result<String> {
 /// How often a load is retried when `team/get` is ahead of the Merkle leaf ("green links").
 const GREEN_LINK_RETRIES: usize = 2;
 
-async fn fetch_raw(api: &Api, id: &str, public: bool) -> Result<Json> {
+/// `team/get` with all lows at 0. `read_subteam` asks for the chain as a member of that
+/// descendant sees it (Go's `read_subteam_id`).
+async fn fetch_raw(api: &Api, id: &str, public: bool, read_subteam: Option<&str>) -> Result<Json> {
+    let mut args = vec![
+        ("id", id),
+        ("public", if public { "1" } else { "0" }),
+        ("low", "0"),
+        ("per_team_key_low", "0"),
+        ("hidden_low", "0"),
+    ];
+    if let Some(r) = read_subteam {
+        args.push(("read_subteam_id", r));
+    }
     api.get_json(
         "team/get",
-        &[
-            ("id", id),
-            ("public", if public { "1" } else { "0" }),
-            ("low", "0"),
-            ("per_team_key_low", "0"),
-            ("hidden_low", "0"),
-        ],
+        &args,
         if public {
             Auth::Optional
         } else {
@@ -659,7 +777,8 @@ pub async fn team_id_of_tlf(api: &Api, tlfid: &[u8]) -> Result<String> {
 
 /// Fetch, verify and (if we are a member with keys) unlock a team, anchored in the Merkle tree:
 /// the leaf is looked up first, and a `team/get` reply ahead of it is retried (Go's green links).
-/// `users` loads the signers and members (applying the vault's TOFU pins).
+/// `users` loads the signers and members (applying the vault's TOFU pins). A subteam's
+/// ancestors are loaded (and anchored) first, as its member sees them.
 pub async fn load(
     api: &Api,
     merkle: &Merkle,
@@ -667,42 +786,138 @@ pub async fn load(
     me: Option<(&User, &PukRing)>,
     users: &impl UserSource,
 ) -> Result<Team> {
-    let public = is_public_team_id(id);
-    let mut attempt = 0;
-    let (raw, leaf) = loop {
-        let leaf = merkle.lookup_team(api, id, public).await?;
-        let raw = fetch_raw(api, id, public).await?;
-        let served = raw["chain"].as_array().map_or(0, Vec::len) as u64;
-        if served > leaf.tail.map_or(0, |t| t.seqno) && attempt < GREEN_LINK_RETRIES {
-            attempt += 1;
-            merkle.expire();
-            continue;
+    load_in(api, merkle, id, me, users, None).await
+}
+
+/// The parent id a subteam's (unverified) first link names; checked by [`verify_team_in`].
+fn claimed_parent(raw: &Json) -> Option<String> {
+    let l = raw["chain"].as_array()?.first()?;
+    let p: Json = serde_json::from_str(l["payload_json"].as_str()?).ok()?;
+    p["body"]["team"]["parent"]["id"]
+        .as_str()
+        .map(str::to_lowercase)
+}
+
+/// [`load`], or (with `read_subteam`, the descendant we load for) an ancestor's chain without
+/// keys. Ancestors are at most a few levels deep; each is loaded once per load.
+fn load_in<'a, U>(
+    api: &'a Api,
+    merkle: &'a Merkle,
+    id: &'a str,
+    me: Option<(&'a User, &'a PukRing)>,
+    users: &'a U,
+    read_subteam: Option<&'a str>,
+) -> futures_util::future::BoxFuture<'a, Result<Team>>
+where
+    U: UserSource,
+{
+    Box::pin(async move {
+        let public = is_public_team_id(id);
+        let mut attempt = 0;
+        let (raw, leaf) = loop {
+            let leaf = merkle.lookup_team(api, id, public).await?;
+            let raw = fetch_raw(api, id, public, read_subteam).await?;
+            let served = raw["chain"].as_array().map_or(0, Vec::len) as u64;
+            if served > leaf.tail.map_or(0, |t| t.seqno) && attempt < GREEN_LINK_RETRIES {
+                attempt += 1;
+                merkle.expire();
+                continue;
+            }
+            break (raw, leaf);
+        };
+        let reader = raw["subteam_reader"].as_bool().unwrap_or(false);
+        if reader && read_subteam.is_none() {
+            return Err(team_err(format!("{id}: unexpected subteam reader reply")));
         }
-        break (raw, leaf);
-    };
-    let mut loaded = HashMap::new();
-    if let Some((u, _)) = me {
-        loaded.insert(u.uid.clone(), u.clone());
-    }
-    let need: Vec<String> = needed_uids(&raw)?
-        .into_iter()
-        .filter(|u| !loaded.contains_key(u))
-        .collect();
-    let got = futures_util::future::try_join_all(need.iter().map(|uid| users.user(uid))).await?;
-    loaded.extend(got.into_iter().map(|u| (u.uid.clone(), u)));
-    let mut team = verify_team(&raw, id, public, &loaded)?;
-    check_merkle_leaf(&team, &leaf, api.session().is_some())?;
-    // A public team may have no secrets for us (Go's `addSecrets` condition); its chat uses
-    // the zero key anyway.
-    if let Some((u, puks)) = me
-        && team
-            .members
-            .contains_key(&format!("{}%{}", u.uid, u.subchain_start))
-        && !(team.public && raw["box"].is_null())
+        let mut ancestors = Vec::new();
+        if matches!(id.get(30..), Some("25" | "2f")) {
+            let parent = claimed_parent(&raw)
+                .ok_or_else(|| team_err(format!("{id}: subteam without a parent")))?;
+            if parent == id {
+                return Err(team_err(format!("{id} is its own parent")));
+            }
+            let p = load_in(
+                api,
+                merkle,
+                &parent,
+                None,
+                users,
+                Some(read_subteam.unwrap_or(id)),
+            )
+            .await
+            .map_err(context(format!("{id}: parent {parent}")))?;
+            if p.ancestors.iter().any(|a| a.id == id) {
+                return Err(team_err(format!("{id}: cycle in the team tree")));
+            }
+            ancestors.push(Arc::new(p));
+            let up = ancestors[0].ancestors.clone();
+            ancestors.extend(up);
+        }
+        let mut loaded = HashMap::new();
+        if let Some((u, _)) = me {
+            loaded.insert(u.uid.clone(), u.clone());
+        }
+        let need: Vec<String> = needed_uids(&raw)?
+            .into_iter()
+            .filter(|u| !loaded.contains_key(u))
+            .collect();
+        let got =
+            futures_util::future::try_join_all(need.iter().map(|uid| users.user(uid))).await?;
+        loaded.extend(got.into_iter().map(|u| (u.uid.clone(), u)));
+        let mut team = verify_team_in(&raw, id, public, &loaded, &ancestors)?;
+        check_merkle_leaf(&team, &leaf, api.session().is_some() && !reader)?;
+        // Links by implicit admins who were later demoted in the ancestor must predate the
+        // demotion (Go's happens-before proofs).
+        for p in std::mem::take(&mut team.proofs) {
+            check_happens_before(api, merkle, &team, &p).await?;
+        }
+        // A public team may have no secrets for us (Go's `addSecrets` condition); its chat uses
+        // the zero key anyway. A subteam's implicit admins are not members: no chat keys.
+        if read_subteam.is_none()
+            && let Some((u, puks)) = me
+            && team
+                .members
+                .contains_key(&format!("{}%{}", u.uid, u.subchain_start))
+            && !(team.public && raw["box"].is_null())
+        {
+            team.open_keys(&raw, u, puks)?;
+        }
+        Ok(team)
+    })
+}
+
+/// Check that `p.team`'s chain had reached `p.seqno` (with link `p.link`) by Merkle root
+/// `p.root` (`proof.check`): the team's leaf at that historical root (bumped to the
+/// checkpoint for older roots, as Go does) must be at or past the seqno, and name a link of
+/// the chain we verified.
+async fn check_happens_before(
+    api: &Api,
+    merkle: &Merkle,
+    t: &Team,
+    p: &HappensBefore,
+) -> Result<()> {
+    let leaf = merkle
+        .lookup_leaf_at(api, &p.team, crate::merkle::At::Root(p.root))
+        .await?;
+    let tail = (if t.public { leaf.public } else { leaf.private }).ok_or_else(|| {
+        team_err(format!(
+            "{}: not in the Merkle tree at root {}",
+            p.team, p.root.seqno
+        ))
+    })?;
+    let ours = (tail.seqno as usize)
+        .checked_sub(1)
+        .and_then(|i| t.links.get(i));
+    if tail.seqno < p.seqno
+        || ours != Some(&tail.link_id)
+        || t.links.get(p.seqno as usize - 1) != Some(&p.link)
     {
-        team.open_keys(&raw, u, puks)?;
+        return Err(team_err(format!(
+            "{}: link {} by an implicit admin is not proven to predate their demotion",
+            p.team, p.seqno
+        )));
     }
-    Ok(team)
+    Ok(())
 }
 
 /// Check a verified team against its Merkle leaf (docs/protocol/merkle.md §4.2): the visible
@@ -710,6 +925,11 @@ pub async fn load(
 /// chain reaches the server's `last_hidden_seqno`. With a session the server must state that
 /// (`HiddenChainDataMissingError`); it is not committed in the tree, ratchets are what anchor it.
 pub fn check_merkle_leaf(t: &Team, leaf: &TeamLeaf, need_hidden_state: bool) -> Result<()> {
+    // A subteam reader is not served the hidden chain.
+    let leaf = &TeamLeaf {
+        last_hidden_seqno: leaf.last_hidden_seqno.filter(|_| !t.subteam_reader),
+        ..leaf.clone()
+    };
     let tail = leaf
         .tail
         .ok_or_else(|| Error::Merkle(format!("team {} is not in the Merkle tree", t.id)))?;
@@ -735,8 +955,9 @@ pub fn check_merkle_leaf(t: &Team, leaf: &TeamLeaf, need_hidden_state: bool) -> 
     }
 }
 
-/// Load a team by name (root teams only; the server's name -> id answer is checked against the
-/// name-derived id).
+/// Load a team by name. A root team's id derives from its name; a subteam's id comes from the
+/// server (`team/get lookup_only`) and the verified team must carry that name (computed from
+/// its parent's, Go's `calculateName`).
 pub async fn load_by_name(
     api: &Api,
     merkle: &Merkle,
@@ -744,15 +965,38 @@ pub async fn load_by_name(
     me: Option<(&User, &PukRing)>,
     users: &impl UserSource,
 ) -> Result<Team> {
-    let id = root_team_id(name, false);
+    let parts = parse_team_name(name)?;
+    let name = parts.join(".");
+    let id = if parts.len() == 1 {
+        root_team_id(&name, false)
+    } else {
+        subteam_id_of(api, &name).await?
+    };
     let team = load(api, merkle, &id, me, users).await?;
-    if !team.name.eq_ignore_ascii_case(name) {
+    if team.name != name {
         return Err(team_err(format!(
             "team {id} is named {:?}, not {name:?}",
             team.name
         )));
     }
     Ok(team)
+}
+
+/// The server's (unverified) id for a subteam name.
+pub async fn subteam_id_of(api: &Api, name: &str) -> Result<String> {
+    let r = api
+        .get_json(
+            "team/get",
+            &[("name", name), ("lookup_only", "1"), ("public", "0")],
+            Auth::Required,
+            &[SC_OK],
+        )
+        .await?;
+    let id = jstr(&r, "id")?.to_lowercase();
+    if id.len() != 32 || hex::decode(&id).is_err() || !id.ends_with("25") {
+        return Err(team_err(format!("bad subteam id for {name:?}")));
+    }
+    Ok(id)
 }
 
 /// Look up and load a private implicit team by display name (`alice,bob`) and check that the
@@ -929,25 +1173,46 @@ fn stub_ok(typ: i64) -> bool {
     matches!(typ, 34 | 39 | 40 | 43 | 46 | 47 | 48) || !KNOWN_TYPES.contains(&typ) || typ == 45
 }
 
-/// Verify a `team/get` reply. `users` must hold the verified sigchains of every uid from
-/// [`needed_uids`]. Keys are not opened here (see [`Team::open_keys`]).
+/// Verify a `team/get` reply of a root team. `users` must hold the verified sigchains of every
+/// uid from [`needed_uids`]. Keys are not opened here (see [`Team::open_keys`]).
 pub fn verify_team(
     raw: &Json,
     id: &str,
     public: bool,
     users: &HashMap<String, User>,
 ) -> Result<Team> {
+    verify_team_in(raw, id, public, users, &[])
+}
+
+/// [`verify_team`] for any team: `ancestors` are a subteam's verified ancestors, parent first
+/// (empty for a root team). A `subteam_reader` reply (the chain as a descendant's member sees
+/// it: no keys, no hidden chain) is accepted here; [`load`] only takes one for an ancestor.
+pub fn verify_team_in(
+    raw: &Json,
+    id: &str,
+    public: bool,
+    users: &HashMap<String, User>,
+    ancestors: &[Arc<Team>],
+) -> Result<Team> {
     if raw["id"].as_str() != Some(id) {
         return Err(team_err(format!("asked for team {id}, got {}", raw["id"])));
     }
-    match id.get(30..) {
-        Some("24" | "2e") if id.len() == 32 => {}
-        Some("25" | "2f") => return Err(team_err("subteams are not supported")),
+    let subteam = match id.get(30..) {
+        Some("24" | "2e") if id.len() == 32 && hex::decode(id).is_ok() => false,
+        Some("25") if id.len() == 32 && hex::decode(id).is_ok() => true,
+        Some("2f") => return Err(team_err("public subteams are not supported")),
         _ => return Err(team_err(format!("bad team id {id:?}"))),
+    };
+    if subteam == ancestors.is_empty() {
+        return Err(team_err(format!(
+            "{id}: a subteam needs its ancestors, a root team has none"
+        )));
     }
     let mut t = Team {
         id: id.into(),
         public,
+        subteam_reader: raw["subteam_reader"].as_bool().unwrap_or(false),
+        ancestors: ancestors.to_vec(),
         ..Default::default()
     };
     t.unblind = parse_blinding_keys(&raw["ratchet_blinding_keys"])
@@ -965,21 +1230,96 @@ pub fn verify_team(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    if t.subteam_reader && !hidden.is_empty() {
+        return Err(team_err(format!("{id}: hidden links for a subteam reader")));
+    }
     for (i, h) in hidden.iter().enumerate() {
         apply_hidden(&mut t, h, users).map_err(context(format!("{id} hidden seqno {}", i + 1)))?;
     }
-    check_ratchets(&t)?;
-    // Generations must be exactly 1..=N across both chains.
-    if t.ptks.keys().copied().ne(1..=t.latest_generation()) {
-        return Err(team_err(format!(
-            "{id}: per-team-key generations are not contiguous"
-        )));
+    // A subteam reader is not served the hidden chain (nor its blinding keys); it only uses
+    // the membership, never the keys.
+    if !t.subteam_reader {
+        check_ratchets(&t)?;
+        // Generations must be exactly 1..=N across both chains.
+        if t.ptks.keys().copied().ne(1..=t.latest_generation()) {
+            return Err(team_err(format!(
+                "{id}: per-team-key generations are not contiguous"
+            )));
+        }
+    }
+    if let Some(parent) = ancestors.first() {
+        check_parent_ops(&t, parent)?;
+        t.name = subteam_name(&t, parent)?;
     }
     t.usernames = users
         .values()
         .map(|u| (u.uid.clone(), u.username.clone()))
         .collect();
     Ok(t)
+}
+
+/// `checkParentChildOperations`: every child half (`subteam_head`, `rename_up_pointer`) must
+/// be recorded in the parent's chain at the seqno it names, with the same last name part.
+fn check_parent_ops(t: &Team, parent: &Team) -> Result<()> {
+    if t.parent_id.as_deref() != Some(parent.id.as_str()) {
+        return Err(team_err(format!(
+            "{}: parent is {:?}, not {}",
+            t.id, t.parent_id, parent.id
+        )));
+    }
+    let points = parent
+        .subteam_log
+        .get(&t.id)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for (seqno, name) in &t.parent_ops {
+        let last = name.rsplit('.').next().unwrap_or(name);
+        let found = points.iter().any(|(s, n)| {
+            s == seqno
+                && n.as_deref()
+                    .is_some_and(|n| n.rsplit('.').next() == Some(last))
+        });
+        if !found {
+            return Err(team_err(format!(
+                "{}: parent {} does not record {name:?} at seqno {seqno}",
+                t.id, parent.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `calculateName`: the parent's (verified) name plus our latest last part, with the root
+/// ancestor and depth our own chain committed to.
+fn subteam_name(t: &Team, parent: &Team) -> Result<String> {
+    let last = t.name_log.last().map(|(_, p)| p.as_str()).unwrap_or("");
+    let name = format!("{}.{last}", parent.name);
+    let parts = parse_team_name(&name)?;
+    if parts[0] != t.root_ancestor || parts.len() != t.name_depth {
+        return Err(team_err(format!(
+            "{}: subteam name {name:?} changed root or depth",
+            t.id
+        )));
+    }
+    Ok(name)
+}
+
+/// The parts of a team name (`TeamNameFromString`), lowercased: 2-16 characters each, letters,
+/// digits and underscores (implicit team names are longer, and root only).
+pub fn parse_team_name(name: &str) -> Result<Vec<String>> {
+    let name = name.to_lowercase();
+    let parts: Vec<String> = name.split('.').map(String::from).collect();
+    for (i, p) in parts.iter().enumerate() {
+        let implicit = i == 0 && parts.len() == 1 && p.starts_with(IMPLICIT_PREFIX);
+        let ok = (implicit || (2..=16).contains(&p.len()))
+            && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && !p.starts_with('_')
+            || implicit;
+        if !ok {
+            return Err(team_err(format!("bad team name {name:?}")));
+        }
+    }
+    Ok(parts)
 }
 
 /// Resolve a link signer to the user version (`uid%eldest_seqno`) of the incarnation whose
@@ -993,7 +1333,12 @@ fn signer_uv(users: &HashMap<String, User>, uid: &str, kid: &Kid, ctime: i64) ->
         .ok_or_else(|| team_err(format!("signer {uid} not loaded")))?;
     // Incarnations newest first, each past one with when it ended: the account reset (Merkle
     // reset chain), else its successor's eldest key; unknown ends refuse its keys.
-    let started = |i: &User| i.eldest.as_ref().and_then(|e| i.keys.get(e)).map(|k| k.delegated_ctime);
+    let started = |i: &User| {
+        i.eldest
+            .as_ref()
+            .and_then(|e| i.keys.get(e))
+            .map(|k| k.delegated_ctime)
+    };
     let mut incarnations = vec![(u, None)];
     let mut next = u;
     for p in u.past.iter().rev() {
@@ -1109,25 +1454,18 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
     if team["id"].as_str() != Some(t.id.as_str()) {
         return Err(team_err("link is for another team"));
     }
-    add_ratchets(t, &team["ratchets"])?;
+    if !t.subteam_reader {
+        add_ratchets(t, &team["ratchets"])?;
+    }
+    if let Some(m) = parse_merkle_ref(&body["merkle_root"])? {
+        t.merkle_roots.insert(seqno, m);
+    }
     let is_public = team["is_public"].as_bool().unwrap_or(false);
     let is_implicit = team["is_implicit"].as_bool().unwrap_or(false);
     if is_public != t.public || (seqno > 1 && is_implicit != t.implicit) {
         return Err(team_err("is_public/is_implicit changed"));
     }
-    let admin_at = match &team["admin"] {
-        Json::Null => None,
-        a if a["team_id"].as_str() == Some(t.id.as_str())
-            && a["seq_type"].as_i64() == Some(o.seqtype) =>
-        {
-            Some(ju64(&a["seqno"]).ok_or_else(|| team_err("bad admin seqno"))?)
-        }
-        _ => {
-            return Err(team_err(
-                "implicit admin links (from another team) are not supported",
-            ));
-        }
-    };
+    let admin_at = parse_admin(t, &team["admin"], o.seqtype)?;
     let Some((_, min_role)) = known else {
         // Unknown but ignorable: chained, not applied; still only from a current member.
         if seqno == 1 || t.role(&signer) == Role::None {
@@ -1141,47 +1479,62 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
     };
 
     let present = |k: &str| !team[k].is_null();
+    let mut implicit_admin = false;
     if seqno == 1 {
-        if typ != "team.root" || admin_at.is_some() {
-            return Err(team_err("first link is not a plain team.root"));
+        match typ {
+            "team.root" if !t.is_subteam_id() && admin_at.is_none() => {
+                apply_root_head(t, team, &signer, is_implicit)?
+            }
+            // Go checks no role here: the parent's `new_subteam`, signed by a parent admin,
+            // must match (checked once the parent is loaded).
+            "team.subteam_head" if t.is_subteam_id() => apply_subteam_head(t, team, is_implicit)?,
+            _ => return Err(team_err(format!("first link is a {typ}"))),
         }
-        let name = jstr(team, "name")?;
-        if name.contains('.') || root_team_id(name, t.public) != t.id {
-            return Err(team_err(format!("team id does not match name {name:?}")));
-        }
-        if name.starts_with(IMPLICIT_PREFIX) != is_implicit || (t.public && !is_implicit) {
-            return Err(team_err("bad implicit flag"));
-        }
-        if !present("members") || !present("per_team_key") {
-            return Err(team_err("root link without members or key"));
-        }
-        let owners = team["members"]["owner"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        if !owners
-            .iter()
-            .filter_map(Json::as_str)
-            .any(|o| parse_uv(o).is_ok_and(|u| u == signer))
-        {
-            return Err(team_err("root link not signed by an owner"));
-        }
-        if team["members"]["none"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-        {
-            return Err(team_err("root link removes members"));
-        }
-        t.name = name.into();
-        t.implicit = is_implicit;
     } else {
-        // An explicit admin location in this team must name a point where the signer was an
-        // admin. Go checks only that (plus deferred ordering proofs); we also require the role
-        // to still hold just before this link.
         let have = t.role(&signer);
-        if have < min_role
-            || admin_at.is_some_and(|s| s >= seqno || t.role_at(&signer, s) < Role::Admin)
-        {
+        match admin_at {
+            // An explicit admin location in this team must name a point where the signer was
+            // an admin. Go checks only that (plus deferred ordering proofs); we also require
+            // the role to still hold just before this link.
+            Some(AdminAt::Own(s)) => {
+                if s >= seqno || t.role_at(&signer, s) < Role::Admin || have < min_role {
+                    return Err(team_err(format!("{typ} by {signer} with role {have:?}")));
+                }
+            }
+            // An implicit admin: an admin of an ancestor at that point (`walkUpToAdmin`,
+            // `assertBecameAdminAt`). If they were demoted there later, this link must
+            // predate the demotion (Go's happens-before proof, checked by the loader).
+            Some(AdminAt::Ancestor(i, s)) => {
+                let anc = t.ancestors[i].clone();
+                if let Some(demoted) = anc.became_admin_at(&signer, s)? {
+                    let root = anc.merkle_roots.get(&demoted).copied().ok_or_else(|| {
+                        team_err(format!(
+                            "no Merkle root for the demotion at {} seqno {demoted}",
+                            anc.id
+                        ))
+                    })?;
+                    t.proofs.push(HappensBefore {
+                        team: t.id.clone(),
+                        seqno,
+                        link: link_id,
+                        root,
+                    });
+                }
+                implicit_admin = true;
+            }
+            None if have < min_role => {
+                return Err(team_err(format!("{typ} by {signer} with role {have:?}")));
+            }
+            None => {}
+        }
+        // Leaving and KBFS settings need an explicit role (`checkExplicitWriter`; implicit
+        // admins cannot leave a subteam).
+        let explicit = match typ {
+            "team.leave" => Role::RestrictedBot,
+            "team.kbfs" => Role::Writer,
+            _ => Role::None,
+        };
+        if have < explicit {
             return Err(team_err(format!("{typ} by {signer} with role {have:?}")));
         }
     }
@@ -1189,6 +1542,10 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
         "team.root" => (
             &["name", "members", "per_team_key"],
             &["invites", "settings", "box_summary_hash"],
+        ),
+        "team.subteam_head" => (
+            &["name", "members", "parent", "per_team_key"],
+            &["settings", "box_summary_hash"],
         ),
         "team.change_membership" => (
             &["members"],
@@ -1206,17 +1563,18 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
         "team.kbfs" => (&["kbfs"], &[]),
         "team.bot_settings" => (&["bot_settings"], &[]),
         "team.new_subteam" | "team.rename_subteam" | "team.delete_subteam" => (&["subteam"], &[]),
+        "team.rename_up_pointer" => (&["name", "parent"], &[]),
         "team.delete_root" | "team.delete_up_pointer" => return Err(team_err("team was deleted")),
-        _ => return Err(team_err(format!("{typ} is not supported (subteams)"))),
+        _ => return Err(team_err(format!("{typ} is not supported"))),
     };
     for k in team.as_object().into_iter().flat_map(|m| m.keys()) {
         let k = k.as_str();
+        // `entropy` only randomizes subteam links (Go ignores it).
         if !matches!(
             k,
-            "id" | "is_public" | "is_implicit" | "name" | "ratchets" | "admin"
+            "id" | "is_public" | "is_implicit" | "ratchets" | "admin" | "entropy"
         ) && !needs.contains(&k)
             && !allowed.contains(&k)
-            || (k == "name" && typ != "team.root")
         {
             return Err(team_err(format!("{typ} must not carry {k:?}")));
         }
@@ -1232,7 +1590,15 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
         check_implicit_change(t, &team["members"], &team["completed_invites"])?;
     }
     if present("members") {
-        apply_members(t, &team["members"], &signer, seqno, typ == "team.root")?;
+        let head = seqno == 1;
+        apply_members(t, &team["members"], &signer, seqno, head, implicit_admin)?;
+    }
+    match typ {
+        "team.new_subteam" | "team.rename_subteam" | "team.delete_subteam" => {
+            apply_subteam_op(t, typ, &team["subteam"], seqno)?
+        }
+        "team.rename_up_pointer" => apply_rename_up(t, team, seqno)?,
+        _ => {}
     }
     if present("invites") {
         apply_invites(t, &team["invites"])?;
@@ -1451,6 +1817,162 @@ fn apply_bot_settings(t: &mut Team, v: &Json) -> Result<()> {
     Ok(())
 }
 
+/// `{seqno, ctime, hash_meta}` of a link's `body.merkle_root` (absent in very old links).
+fn parse_merkle_ref(v: &Json) -> Result<Option<MerkleRef>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let seqno = ju64(&v["seqno"]).ok_or_else(|| team_err("bad merkle_root seqno"))?;
+    let hash_meta = hex::decode(jstr(v, "hash_meta")?)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| team_err("bad merkle_root hash_meta"))?;
+    Ok(Some(MerkleRef { seqno, hash_meta }))
+}
+
+/// `body.team.admin = {team_id, seqno, seq_type}`: this team or one of its ancestors.
+fn parse_admin(t: &Team, a: &Json, seqtype: i64) -> Result<Option<AdminAt>> {
+    if a.is_null() {
+        return Ok(None);
+    }
+    let seqno = ju64(&a["seqno"])
+        .filter(|&s| s > 0)
+        .ok_or_else(|| team_err("bad admin seqno"))?;
+    if a["seq_type"].as_i64() != Some(seqtype) {
+        return Err(team_err("admin location in a chain of another type"));
+    }
+    let id = jstr(a, "team_id")?;
+    if id == t.id {
+        return Ok(Some(AdminAt::Own(seqno)));
+    }
+    let i = t
+        .ancestors
+        .iter()
+        .position(|x| x.id == id)
+        .ok_or_else(|| team_err(format!("admin location in {id}, not an ancestor")))?;
+    Ok(Some(AdminAt::Ancestor(i, seqno)))
+}
+
+/// `team.root` (the chain's first link): the name derives the id, the signer is an owner.
+fn apply_root_head(t: &mut Team, team: &Json, signer: &str, is_implicit: bool) -> Result<()> {
+    let name = jstr(team, "name")?;
+    if name.contains('.') || root_team_id(name, t.public) != t.id {
+        return Err(team_err(format!("team id does not match name {name:?}")));
+    }
+    if name.starts_with(IMPLICIT_PREFIX) != is_implicit || (t.public && !is_implicit) {
+        return Err(team_err("bad implicit flag"));
+    }
+    let owners = team["members"]["owner"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !owners
+        .iter()
+        .filter_map(Json::as_str)
+        .any(|o| parse_uv(o).is_ok_and(|u| u == signer))
+    {
+        return Err(team_err("root link not signed by an owner"));
+    }
+    if team["members"]["none"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Err(team_err("root link removes members"));
+    }
+    t.name = name.to_lowercase();
+    t.implicit = is_implicit;
+    t.root_ancestor = t.name.clone();
+    t.name_depth = 1;
+    t.name_log = vec![(1, t.name.clone())];
+    Ok(())
+}
+
+/// `team.subteam_head`: a private, explicit subteam's first link, naming its parent and the
+/// parent's seqno that made it.
+fn apply_subteam_head(t: &mut Team, team: &Json, is_implicit: bool) -> Result<()> {
+    let name = jstr(team, "name")?;
+    let parts = parse_team_name(name)?;
+    if parts.len() < 2 || is_implicit || t.public {
+        return Err(team_err(format!("bad subteam head {name:?}")));
+    }
+    let (parent, pseq) = parse_parent(team)?;
+    t.parent_id = Some(parent);
+    t.root_ancestor = parts[0].clone();
+    t.name_depth = parts.len();
+    t.name_log = vec![(1, parts[parts.len() - 1].clone())];
+    t.name = parts.join(".");
+    t.parent_ops.push((pseq, t.name.clone()));
+    Ok(())
+}
+
+/// `{id, seqno, seq_type}` of `body.team.parent`.
+fn parse_parent(team: &Json) -> Result<(String, u64)> {
+    let p = &team["parent"];
+    let id = jstr(p, "id")?.to_lowercase();
+    if id.len() != 32
+        || hex::decode(&id).is_err()
+        || p["seq_type"].as_i64() != Some(SEQTYPE_SEMIPRIVATE)
+    {
+        return Err(team_err("bad parent"));
+    }
+    let seqno = ju64(&p["seqno"])
+        .filter(|&s| s > 0)
+        .ok_or_else(|| team_err("bad parent seqno"))?;
+    Ok((id, seqno))
+}
+
+/// `team.rename_up_pointer` (child half of a rename): same parent, root and depth.
+fn apply_rename_up(t: &mut Team, team: &Json, seqno: u64) -> Result<()> {
+    let (parent, pseq) = parse_parent(team)?;
+    let name = jstr(team, "name")?;
+    let parts = parse_team_name(name)?;
+    if t.parent_id.as_deref() != Some(parent.as_str())
+        || parts.len() != t.name_depth
+        || parts[0] != t.root_ancestor
+    {
+        return Err(team_err(format!("bad subteam rename to {name:?}")));
+    }
+    t.name_log.push((seqno, parts[parts.len() - 1].clone()));
+    t.parent_ops.push((pseq, parts.join(".")));
+    Ok(())
+}
+
+/// `new_subteam`, `rename_subteam`, `delete_subteam` (parent halves): the subteam's name is
+/// one level below ours, under our name's last part at this seqno (`assertSubteamName`), and
+/// its log moves forward (`informSubteam`, `informSubteamDelete`).
+fn apply_subteam_op(t: &mut Team, typ: &str, st: &Json, seqno: u64) -> Result<()> {
+    if t.implicit {
+        return Err(team_err("subteams of an implicit team"));
+    }
+    let id = jstr(st, "id")?.to_lowercase();
+    if id.len() != 32 || hex::decode(&id).is_err() || !matches!(&id[30..], "25" | "2f") {
+        return Err(team_err(format!("bad subteam id {id:?}")));
+    }
+    let name = jstr(st, "name")?;
+    let parts = parse_team_name(name)?;
+    if parts[0] != t.root_ancestor
+        || parts.len() != t.name_depth + 1
+        || parts[parts.len() - 2] != t.last_part_at(seqno)
+    {
+        return Err(team_err(format!(
+            "{name:?} is not a subteam name of {}",
+            t.name
+        )));
+    }
+    let log = t.subteam_log.entry(id.clone()).or_default();
+    if let Some((last, n)) = log.last() {
+        if *last >= seqno {
+            return Err(team_err(format!("subteam {id} log out of order")));
+        }
+        if n.is_none() && typ != "team.delete_subteam" {
+            return Err(team_err(format!("subteam {id} was deleted")));
+        }
+    }
+    let entry = (typ != "team.delete_subteam").then(|| parts.join("."));
+    log.push((seqno, entry));
+    Ok(())
+}
+
 fn set_role(t: &mut Team, uv: &str, role: Role, seqno: u64) {
     t.log.entry(uv.into()).or_default().push((seqno, role));
     // Go's `inform`: settings only apply to a restricted bot.
@@ -1464,14 +1986,28 @@ fn set_role(t: &mut Team, uv: &str, role: Role, seqno: u64) {
     }
 }
 
-fn apply_members(t: &mut Team, m: &Json, signer: &str, seqno: u64, root: bool) -> Result<()> {
-    let signer_owner = root || t.role(signer) == Role::Owner;
+/// Apply a `members` section. `head` is the chain's first link (whose signer need not be a
+/// member yet); an implicit admin is never an explicit owner. Subteams have no owners
+/// (`sanityCheckMembers` with `disallowOwners`).
+fn apply_members(
+    t: &mut Team,
+    m: &Json,
+    signer: &str,
+    seqno: u64,
+    head: bool,
+    implicit_admin: bool,
+) -> Result<()> {
+    let signer_owner =
+        (head && !t.is_subteam()) || (!implicit_admin && t.role(signer) == Role::Owner);
     let mut seen = BTreeSet::new();
     for (k, role) in ROLE_KEYS {
         for uv in m[k].as_array().into_iter().flatten() {
             let uv = parse_uv(uv.as_str().ok_or_else(|| team_err("bad member entry"))?)?;
             if !seen.insert(uv.clone()) {
                 return Err(team_err(format!("{uv} listed twice")));
+            }
+            if t.is_subteam() && (role == Role::Owner || (head && role == Role::None)) {
+                return Err(team_err(format!("subteam member {uv} with role {role:?}")));
             }
             if !signer_owner && (role == Role::Owner || t.role(&uv) == Role::Owner) {
                 return Err(team_err("only owners may add or change owners"));
@@ -1684,9 +2220,7 @@ fn apply_hidden(t: &mut Team, h: &Json, users: &HashMap<String, User>) -> Result
     {
         return Err(team_err("hidden link team section mismatch"));
     }
-    if msgpack::get(tm, "a").is_some_and(|a| !a.is_nil()) {
-        return Err(team_err("implicit admin hidden links are not supported"));
-    }
+    let admin = msgpack::get(tm, "a").filter(|a| !a.is_nil());
     let p = mget(&inner, "p")?;
     let pseq = mget(p, "s")?.as_u64().unwrap_or(0);
     let phash: LinkId = msgpack::as_array(mget(p, "h")?)?;
@@ -1707,10 +2241,51 @@ fn apply_hidden(t: &mut Team, h: &Json, users: &HashMap<String, User>) -> Result
     if mget(signer, "e")?.as_u64() != uv.split('%').nth(1).and_then(|e| e.parse().ok()) {
         return Err(team_err("signer eldest seqno mismatch"));
     }
-    if t.role_at(&uv, pseq) < Role::Writer {
-        return Err(team_err(format!(
-            "hidden rotation by {uv}, not a writer at seqno {pseq}"
-        )));
+    // The signer is a writer at the parent position, or an admin of this team or an ancestor
+    // at the location it names (Go does not check hidden signers; see teams.md §5.7).
+    match admin {
+        None if t.role_at(&uv, pseq) >= Role::Writer => {}
+        None => {
+            return Err(team_err(format!(
+                "hidden rotation by {uv}, not a writer at seqno {pseq}"
+            )));
+        }
+        Some(a) => {
+            let id = hex::encode(msgpack::as_array::<16>(mget(a, "i")?)?);
+            let s = mget(a, "s")?.as_u64().unwrap_or(0);
+            if id == t.id {
+                if s == 0 || s > pseq || t.role_at(&uv, s) < Role::Admin {
+                    return Err(team_err(format!("hidden rotation by {uv}, not an admin")));
+                }
+            } else {
+                let anc = t
+                    .ancestors
+                    .iter()
+                    .find(|x| x.id == id)
+                    .cloned()
+                    .ok_or_else(|| team_err("hidden admin location not in an ancestor"))?;
+                if let Some(demoted) = anc.became_admin_at(&uv, s)? {
+                    let root = anc.merkle_roots.get(&demoted).copied().ok_or_else(|| {
+                        team_err(format!("no Merkle root for the demotion at {id}"))
+                    })?;
+                    t.proofs.push(HappensBefore {
+                        team: t.id.clone(),
+                        seqno: pseq,
+                        link: phash,
+                        root,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(m) = msgpack::get(&inner, "m")
+        && let (Some(s), Some(h)) = (msgpack::get(m, "s"), msgpack::get(m, "h"))
+        && let (Some(seqno), Ok(hash_meta)) = (s.as_u64(), msgpack::as_array::<32>(h))
+    {
+        t.hidden_merkle_roots.insert(
+            t.hidden_links.len() as u64 + 1,
+            MerkleRef { seqno, hash_meta },
+        );
     }
 
     // PTKs and their reverse sigs, verified last to first as Go signs them.
@@ -1784,7 +2359,6 @@ mod tests {
     use super::*;
     use crate::crypto::PukKeys;
 
-
     #[test]
     fn signers_of_past_incarnations() {
         let key = |b: u8, delegated: i64| {
@@ -1823,8 +2397,14 @@ mod tests {
         user.past = vec![past];
         let users = HashMap::from([(uid.clone(), user)]);
         // Links signed before the reset resolve to the old user version.
-        assert_eq!(signer_uv(&users, &uid, &old_kid, 500).unwrap(), format!("{uid}%1"));
-        assert_eq!(signer_uv(&users, &uid, &new_kid, 2500).unwrap(), format!("{uid}%4"));
+        assert_eq!(
+            signer_uv(&users, &uid, &old_kid, 500).unwrap(),
+            format!("{uid}%1")
+        );
+        assert_eq!(
+            signer_uv(&users, &uid, &new_kid, 2500).unwrap(),
+            format!("{uid}%4")
+        );
         // The old key signs nothing after the reset.
         assert!(signer_uv(&users, &uid, &old_kid, 1000).is_err());
         // Without a reset time, the next incarnation's eldest key bounds it.
@@ -2255,6 +2835,93 @@ mod tests {
             serde_json::json!({"none": [format!("{b}%1")]}),
             Json::Null
         ));
+    }
+
+    fn fixture(name: &str) -> Json {
+        let p = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    /// The live test users A and B (tests/data/live).
+    fn live_users() -> HashMap<String, User> {
+        ["a", "b"]
+            .into_iter()
+            .map(|who| {
+                let them = fixture(&format!("live/lookup_{who}.json"))["them"].clone();
+                let keys: std::collections::HashSet<Kid> = them["public_keys"]["all_bundles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|k| Kid::from_hex(k.as_str().unwrap()).unwrap())
+                    .collect();
+                let sigs = fixture(&format!("live/sigs_{who}.json"));
+                let u = crate::user::verify_chain(
+                    them["id"].as_str().unwrap(),
+                    them["basics"]["username"].as_str().unwrap(),
+                    sigs["sigs"].as_array().unwrap(),
+                    &keys,
+                    None,
+                )
+                .unwrap();
+                (u.uid.clone(), u)
+            })
+            .collect()
+    }
+
+    /// A key rotation in a subteam by an implicit admin (A, made admin of the parent at seqno
+    /// 2): fine while A is still an admin there; once demoted, the link needs a happens-before
+    /// proof against the demotion's Merkle root; and it fails if A was no admin at seqno 2.
+    #[test]
+    fn implicit_admin_links() {
+        const A: &str = "87616a9b7d025881c505a97a8558f819%1";
+        let users = live_users();
+        let parent = || {
+            verify_team(
+                &fixture("team/sub_parent.json"),
+                "e9768fa927246a2025a48aca74dcd124",
+                false,
+                &users,
+            )
+            .unwrap()
+        };
+        let sub = |p: Team| {
+            verify_team_in(
+                &fixture("team/sub_implicit.json"),
+                "45404ea1e0585a618430423c16af6725",
+                false,
+                &users,
+                &[Arc::new(p)],
+            )
+        };
+        let p = parent();
+        assert_eq!(p.became_admin_at(A, 2).unwrap(), None);
+        assert!(p.became_admin_at(A, 1).is_err());
+        assert!(sub(p).unwrap().proofs.is_empty());
+
+        let mut demoted = parent();
+        demoted.log.get_mut(A).unwrap().push((6, Role::Writer));
+        let root = MerkleRef {
+            seqno: 27_934_999,
+            hash_meta: [9; 32],
+        };
+        demoted.merkle_roots.insert(6, root);
+        let t = sub(demoted).unwrap();
+        assert_eq!(t.proofs.len(), 1);
+        assert_eq!((t.proofs[0].seqno, t.proofs[0].root), (3, root));
+        assert_eq!(t.proofs[0].link, t.links[2]);
+
+        let mut never = parent();
+        never.log.get_mut(A).unwrap()[0].1 = Role::Writer;
+        assert!(sub(never).is_err());
+    }
+
+    #[test]
+    fn team_names() {
+        assert_eq!(parse_team_name("Ab_c.d2").unwrap(), vec!["ab_c", "d2"]);
+        for bad in ["a", "ab..cd", "_ab", "ab.c", "ab-c", "abcdefghijklmnopq"] {
+            assert!(parse_team_name(bad).is_err(), "{bad}");
+        }
+        assert!(parse_team_name(&format!("{IMPLICIT_PREFIX}00ff")).is_ok());
     }
 
     #[test]

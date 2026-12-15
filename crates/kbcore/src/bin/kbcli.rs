@@ -942,6 +942,24 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("leaf-at") => {
+            // Dev aid: a user's or team's Merkle leaf at a historical root, bound to the
+            // current root by skip pointers.
+            let usage = "usage: kbcli leaf-at <uid | team id> <root seqno>";
+            let (Some(id), Some(s)) = (args.get(1), args.get(2).and_then(|s| s.parse().ok()))
+            else {
+                return Err(usage.into());
+            };
+            let li = login().await?;
+            let (root, leaf) = li
+                .merkle
+                .lookup_historical(&li.api, id, kbcore::merkle::At::Seqno(s))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("root {} ({}), linked from {}", root.seqno, hex::encode(root.hash_meta), li.merkle.pin().seqno);
+            println!("{leaf:?}");
+            Ok(())
+        }
         Some("raw") => {
             // Dev aid: authenticated GET of an API endpoint, JSON to stdout.
             let endpoint = args.get(1).ok_or("usage: kbcli raw <endpoint> [k=v ...]")?;
