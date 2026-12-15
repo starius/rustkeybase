@@ -304,7 +304,7 @@ impl App {
     fn settings_view<'a>(&self) -> El<'a> {
         let p = self.pal();
         let opt = |label: &'static str, l: NotifyLevel| -> El<'a> {
-            radio(label, l, Some(self.notify), Msg::SetNotify).size(16).text_size(14).font(style::REGULAR).into()
+            radio(label, l, self.notify, Msg::SetNotify).size(16).text_size(14).font(style::REGULAR).into()
         };
         column![
             t("Settings", 20.0, style::BOLD, p.black),
@@ -789,11 +789,7 @@ impl App {
         for o in outbox {
             let mut c = Column::new();
             if let Some(r) = o.reply_to {
-                let parent = self.threads.get(id).and_then(|t| t.msgs.data.as_ref()?.iter().find(|m| m.id == r)).and_then(|m| match &m.body {
-                    Body::Text(t) => Some((m.sender.clone(), t.clone())),
-                    _ => None,
-                });
-                c = c.push(self.reply_quote(&ReplyRef { id: r, parent }));
+                c = c.push(self.reply_quote(&self.quote_of(id, r)));
             }
             c = c.push(self.markdown(&o.text, self.channels(), p.black_35, false));
             if let Some(e) = &o.error {
@@ -912,19 +908,45 @@ impl App {
     }
 
     /// The quoted parent of a reply, above the message (or the composer).
+    /// The quote of message `r` of the loaded thread `conv` (with its verification warning).
+    fn quote_of(&self, conv: &ConvId, r: MsgId) -> ReplyRef {
+        let m = self.threads.get(conv).and_then(|t| t.msgs.data.as_ref()?.iter().find(|m| m.id == r));
+        ReplyRef {
+            id: r,
+            parent: m.and_then(|m| match &m.body {
+                Body::Text(t) => Some((m.sender.clone(), t.clone())),
+                _ => None,
+            }),
+            warnings: match m.map(|m| &m.verification) {
+                Some(Verification::Warning(w)) => vec![w.clone()],
+                _ => vec![],
+            },
+        }
+    }
+
     fn reply_quote<'a>(&self, r: &ReplyRef) -> El<'a> {
         let p = self.pal();
         let inner: El<'a> = match &r.parent {
-            Some((who, txt)) => column![
-                row![avatar(p, who, 16.0, false), t(who.clone(), 12.0, style::BOLD, p.black)].spacing(4).align_y(Alignment::Center),
-                t(truncate(txt, 120), 13.0, style::REGULAR, p.black_50).wrapping(Wrapping::None),
-            ]
-            .spacing(2)
-            .into(),
+            Some((who, txt)) => {
+                let mut c = column![
+                    row![avatar(p, who, 16.0, false), t(who.clone(), 12.0, style::BOLD, p.black)].spacing(4).align_y(Alignment::Center),
+                    t(truncate(txt, 120), 13.0, style::REGULAR, p.black_50).wrapping(Wrapping::None),
+                ]
+                .spacing(2);
+                for w in &r.warnings {
+                    c = c.push(
+                        row![icon(Icon::Exclamation, 10.0, p.brown_75), t(truncate(w, 120), 11.0, style::SEMIBOLD, p.brown_75).wrapping(Wrapping::None)]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                    );
+                }
+                c.into()
+            }
             None => t("The original message is unavailable.", 13.0, style::REGULAR, p.black_35).into(),
         };
-        row![container(space()).width(3).height(36).style(style::rounded(p.black_20, 1.5, None)), container(inner).clip(true)]
+        row![container(space()).width(3).height(Length::Fill).style(style::rounded(p.black_20, 1.5, None)), container(inner).clip(true)]
             .spacing(8)
+            .height(Length::Shrink)
             .into()
     }
 
@@ -1083,13 +1105,9 @@ impl App {
         match compose {
             Some(Compose::Edit(_)) => col = col.push(bar(t("Editing message — Esc to cancel", 12.0, style::SEMIBOLD, p.blue_dark).into())),
             Some(Compose::Reply(r)) => {
-                let parent = self.threads.get(id).and_then(|t| t.msgs.data.as_ref()?.iter().find(|m| m.id == r)).and_then(|m| match &m.body {
-                    Body::Text(t) => Some((m.sender.clone(), t.clone())),
-                    _ => None,
-                });
                 col = col.push(bar(column![
                     t("Replying to", 11.0, style::SEMIBOLD, p.black_50),
-                    self.reply_quote(&ReplyRef { id: r, parent }),
+                    self.reply_quote(&self.quote_of(id, r)),
                 ].spacing(2).into()));
             }
             None => {}

@@ -154,16 +154,22 @@ impl Backend for MockBackend {
         })
     }
 
-    fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, bool)> {
+    fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {
         self.call(move |st| {
             let c = st.convs.get(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
             let end = c.msgs.iter().position(|m| m.id >= before).unwrap_or(c.msgs.len());
             let start = end.saturating_sub(PAGE);
-            Ok((c.msgs[start..end].to_vec(), start > 0))
+            let page = c.msgs[start..end].to_vec();
+            let next = page.first().map(|m| m.id).filter(|_| start > 0);
+            Ok((page, next))
         })
     }
 
     fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>> {
+        // Lets the failed-edit path be exercised by hand.
+        if text.starts_with("/fail") {
+            return Box::pin(async { fail("simulated edit failure") });
+        }
         self.change(conv, id, true, move |m| {
             m.body = Body::Text(text);
             m.edited = true;
@@ -228,6 +234,7 @@ impl Backend for MockBackend {
                     Body::Text(t) => Some((m.sender.clone(), t.clone())),
                     _ => None,
                 }),
+                warnings: vec![],
             });
             let msg = ChatMessage {
                 id: st.next_id,
@@ -367,7 +374,7 @@ fn seed(st: &mut State) {
     alice[o + 6].body = Body::Deleted;
     alice[o + 8].reactions = vec![(":+1:".into(), vec![me.clone()]), (":tada:".into(), vec!["bob".into(), "carol".into()])];
     alice[o + 9].verification = Verification::Warning("signed by device alice-phone, revoked after this message was sent".into());
-    alice[o + 11].reply_to = Some(ReplyRef { id: alice[o + 10].id, parent: Some((me.clone(), "*bold* _italic_ ~strike~ …".into())) });
+    alice[o + 11].reply_to = Some(ReplyRef { id: alice[o + 10].id, parent: Some((me.clone(), "*bold* _italic_ ~strike~ …".into())), warnings: vec![] });
 
     let group = vec![
         m("bob", t - 5 * hour, "who's bringing the projector?"),
@@ -399,6 +406,7 @@ fn seed(st: &mut State) {
             snippet,
             unread: unread > 0,
             unread_count: unread as u32,
+            muted: false,
             read_upto: msgs.len().checked_sub(unread + 1).map_or(0, |i| msgs[i].id),
             last_ts: last.ts,
             is_team: team,

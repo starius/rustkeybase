@@ -136,6 +136,8 @@ pub struct ConvSummary {
     pub unread: bool,
     /// Server-counted unread messages (the badge), 0 if unknown.
     pub unread_count: u32,
+    /// Muted by us: no notifications.
+    pub muted: bool,
     pub read_upto: u64,
     /// Last activity (ms).
     pub last_ts: i64,
@@ -184,6 +186,8 @@ pub struct ReplyRef {
     pub id: u64,
     /// Sender and current text; `None` if the parent is deleted or could not be verified.
     pub parent: Option<(String, String)>,
+    /// The parent's verification warnings (e.g. signed by a later-revoked device).
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -474,6 +478,10 @@ struct Online {
     /// Per conversation: hashes claimed by the messages verified so far (prev/replay checks
     /// across pages and pushes).
     index: Mutex<HashMap<Vec<u8>, chat::ThreadIndex>>,
+    /// Per conversation: the verified items of the history loaded so far (newest page, older
+    /// pages, pushes), so an older page is rendered with the newer edits, deletes and
+    /// reactions that target it. Reset when the thread is reloaded.
+    loaded: Mutex<HashMap<Vec<u8>, Loaded>>,
     /// Server badge counts per conversation.
     unread: Mutex<HashMap<Vec<u8>, u32>>,
     events: broadcast::Sender<Event>,
@@ -686,16 +694,50 @@ impl Online {
 
     async fn thread(&self, conv_id: &[u8]) -> Result<Vec<ChatMessage>> {
         let (conv, u) = self.recent(conv_id).await?;
+        self.remember(conv_id, &u, true);
         self.shown(&conv, &u, &u.items).await
     }
 
-    /// Messages older than `before`, oldest first, and whether there may be more.
-    async fn older(&self, conv_id: &[u8], before: u64) -> Result<(Vec<ChatMessage>, bool)> {
+    /// Add verified items to the loaded history of a conversation (`reset`: start it over;
+    /// otherwise only kept for a conversation whose thread was loaded).
+    fn remember(&self, conv_id: &[u8], u: &Unboxed, reset: bool) {
+        let mut all = self.loaded.lock().unwrap();
+        if reset {
+            all.insert(conv_id.to_vec(), Loaded::default());
+        }
+        let Some(l) = all.get_mut(conv_id) else {
+            return;
+        };
+        for it in &u.items {
+            l.items.insert(it.id, it.clone());
+        }
+        l.users
+            .extend(u.users.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+
+    /// Messages older than `before`, oldest first, rendered with everything loaded since (so
+    /// newer edits, deletes and reactions apply), and the cursor for the next page: the oldest
+    /// message id of the raw page, `None` at the beginning. A page of only edits/reactions
+    /// shows nothing but still moves the cursor.
+    async fn older(&self, conv_id: &[u8], before: u64) -> Result<(Vec<ChatMessage>, Option<u64>)> {
         let conv = self.conversation(conv_id).await?;
         let rpc = self.rpc().await?;
         let (boxed, more) = chat::get_thread_before(&rpc, conv_id, THREAD_PAGE, before).await?;
-        let u = self.unbox(&conv, &boxed).await?;
-        Ok((self.shown(&conv, &u, &u.items).await?, more))
+        let next = boxed.iter().filter_map(msg_id).min().filter(|_| more);
+        let page = self.unbox(&conv, &boxed).await?;
+        self.remember(conv_id, &page, false);
+        let union = {
+            let all = self.loaded.lock().unwrap();
+            all.get(conv_id).map(|l| Unboxed {
+                items: l.items.values().cloned().collect(),
+                team: page.team.clone(),
+                users: l.users.clone(),
+            })
+        };
+        let u = union.unwrap_or(page);
+        let mut shown = self.shown(&conv, &u, &u.items).await?;
+        shown.retain(|m| m.id < before);
+        Ok((shown, next))
     }
 
     /// Render `items` and fill in the quoted parents of replies (fetched if not among them).
@@ -705,11 +747,13 @@ impl Online {
         u: &Unboxed,
         items: &[Item],
     ) -> Result<Vec<ChatMessage>> {
+        type Parent = (String, String, Vec<String>);
         let shown = chat::render(items, Some(&u.team), &u.users);
-        let mut parents: HashMap<u64, Option<(String, String)>> = shown
-            .iter()
-            .filter_map(|m| Some((m.id, Some((m.sender.clone(), m.text.clone().ok()?)))))
-            .collect();
+        let quote = |m: &chat::Shown| -> Option<Parent> {
+            Some((m.sender.clone(), m.text.clone().ok()?, m.warnings.clone()))
+        };
+        let mut parents: HashMap<u64, Option<Parent>> =
+            shown.iter().map(|m| (m.id, quote(m))).collect();
         let missing: Vec<u64> = shown
             .iter()
             .filter_map(|m| m.reply_to)
@@ -718,8 +762,9 @@ impl Online {
             .into_iter()
             .collect();
         if !missing.is_empty() {
-            // Best effort: a parent that cannot be fetched shows as unavailable. Not run through
-            // the thread index: these are out of sequence and only quoted.
+            // Best effort: a parent that cannot be fetched shows as unavailable. Checked against
+            // the conversation's thread index like any page, so a replayed or forked message
+            // cannot appear as a trusted quote.
             if let Ok(boxed) = chat::get_messages(&self.rpc().await?, &conv.id, &missing).await {
                 let keys = chat::Keys::Team(&u.team);
                 let mut users = u.users.clone();
@@ -734,12 +779,15 @@ impl Online {
                     .iter()
                     .map(|b| chat::unbox(b, conv, &keys, &users))
                     .collect();
-                chat::check_thread(&mut fetched);
+                self.index
+                    .lock()
+                    .unwrap()
+                    .entry(conv.id.clone())
+                    .or_default()
+                    .check(&mut fetched);
                 for m in chat::render(&fetched, Some(&u.team), &users) {
-                    if let Ok(t) = m.text
-                        && !m.placeholder
-                    {
-                        parents.insert(m.id, Some((m.sender, t)));
+                    if let Some(q) = quote(&m).filter(|_| !m.placeholder) {
+                        parents.insert(m.id, Some(q));
                     }
                 }
             }
@@ -747,9 +795,13 @@ impl Online {
         Ok(shown
             .into_iter()
             .map(|s| {
-                let reply = s.reply_to.map(|id| ReplyRef {
-                    id,
-                    parent: parents.get(&id).cloned().flatten(),
+                let reply = s.reply_to.map(|id| {
+                    let p = parents.get(&id).cloned().flatten();
+                    ReplyRef {
+                        id,
+                        warnings: p.as_ref().map(|p| p.2.clone()).unwrap_or_default(),
+                        parent: p.map(|(who, text, _)| (who, text)),
+                    }
                 });
                 let mut m = to_chat_message(s);
                 m.reply_to = reply;
@@ -772,6 +824,7 @@ impl Online {
                 .get(&conv.id)
                 .copied()
                 .unwrap_or(0),
+            muted: conv.status == chat::CONV_STATUS_MUTED,
             read_upto: conv.read_msgid,
             last_ts: conv.mtime,
             is_team: conv.members_type == chat::MEMBERS_TEAM,
@@ -990,6 +1043,7 @@ impl Online {
         let id = conv.id_hex();
         if let Some(boxed) = boxed {
             let u = self.unbox(&conv, std::slice::from_ref(&boxed)).await?;
+            self.remember(&conv_id, &u, false);
             let targets = match u.items.first().map(|i| i.msg.as_ref().map(|m| &m.body)) {
                 Some(Ok(Body::Edit { target, .. } | Body::Reaction { target, .. })) => {
                     vec![*target]
@@ -1110,7 +1164,8 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                     let count = {
                         let mut m = o.unread.lock().unwrap();
                         let c = m.entry(conv_id.clone()).or_default();
-                        *c = if diff { c.saturating_add(count) } else { count };
+                        let n = if diff { *c as i64 + count } else { count };
+                        *c = n.clamp(0, u32::MAX as i64) as u32;
                         *c
                     };
                     o.emit(Event::Unread(hex::encode(conv_id), count));
@@ -1160,6 +1215,12 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
 struct Unboxed {
     items: Vec<Item>,
     team: Arc<Team>,
+    users: HashMap<String, User>,
+}
+
+#[derive(Default)]
+struct Loaded {
+    items: BTreeMap<u64, Item>,
     users: HashMap<String, User>,
 }
 
@@ -1236,6 +1297,7 @@ async fn start(
         teams: Cache::new(),
         convs: Default::default(),
         index: Default::default(),
+        loaded: Default::default(),
         unread: Default::default(),
         events,
         closed: watch::channel(false).0,
@@ -1522,7 +1584,9 @@ impl Client {
 
     /// Messages older than `before`, oldest first, and whether older ones may exist. They are
     /// checked against everything verified in this conversation so far.
-    pub async fn older(&self, conv: &str, before: u64) -> Result<(Vec<ChatMessage>, bool)> {
+    /// Messages older than `before` (a message id or a returned cursor), oldest first, and the
+    /// cursor of the next page (`None`: this is the beginning).
+    pub async fn older(&self, conv: &str, before: u64) -> Result<(Vec<ChatMessage>, Option<u64>)> {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
         o.guard(timed("older messages", o.older(&id, before))).await

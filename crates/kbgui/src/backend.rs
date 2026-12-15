@@ -80,6 +80,8 @@ pub struct ConvSummary {
     pub unread: bool,
     /// Server-counted unread messages (badge); 0 if unknown.
     pub unread_count: u32,
+    /// Muted: no notifications.
+    pub muted: bool,
     /// Last message id the user has read (for the "new messages" line).
     pub read_upto: MsgId,
     pub last_ts: Timestamp,
@@ -127,6 +129,8 @@ pub struct ReplyRef {
     pub id: MsgId,
     /// Sender and text; `None` if deleted or unavailable.
     pub parent: Option<(String, String)>,
+    /// The parent's verification warnings.
+    pub warnings: Vec<String>,
 }
 
 /// What desktop notifications may show.
@@ -176,8 +180,9 @@ pub trait Backend: Send + Sync + 'static {
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>>;
     /// The most recent messages, oldest first.
     fn thread(&self, conv: ConvId) -> BoxFuture<Vec<ChatMessage>>;
-    /// Messages older than `before`, oldest first, and whether there are more.
-    fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, bool)>;
+    /// Messages older than `before` (a message id or a cursor returned here), oldest first,
+    /// and the cursor of the next page (`None`: the beginning was reached).
+    fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)>;
     /// Send `text` (a reply if `reply_to`); calling again with the same
     /// `outbox_id` is a retry and must not produce a second message.
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage>;

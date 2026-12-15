@@ -134,6 +134,9 @@ pub struct Summary {
     pub ctime: i64,
 }
 
+/// `ConversationStatus_MUTED`.
+pub const CONV_STATUS_MUTED: i64 = 4;
+
 #[derive(Clone, Debug)]
 pub struct Conversation {
     pub id: Vec<u8>,
@@ -367,30 +370,31 @@ pub async fn unread_counts(rpc: &Rpc, session: &Session) -> Result<HashMap<Vec<u
     Ok(list(badge, "updates")
         .iter()
         .filter_map(unread_update)
-        .map(|(id, n, _)| (id, n))
+        .map(|(id, n, _)| (id, n.clamp(0, u32::MAX as i64) as u32))
         .collect())
 }
 
 /// `(convID, badge count, diff)` of an `UnreadUpdate`. The badge counts the messages that notify
-/// on desktop (`unreadNotifyingMessages[DESKTOP]`, as Go's badger); with `diff` it is an increment.
-fn unread_update(u: &Value) -> Option<(Vec<u8>, u32, bool)> {
+/// on desktop (`unreadNotifyingMessages[DESKTOP]`, as Go's badger); with `diff` it is a signed
+/// delta (reads decrement it).
+fn unread_update(u: &Value) -> Option<(Vec<u8>, i64, bool)> {
     let id = bytes(u, "convID");
     const DESKTOP: u64 = 0;
     let notifying = match field(u, "unreadNotifyingMessages") {
         Some(Value::Map(m)) => m
             .iter()
             .find(|(k, _)| k.as_u64() == Some(DESKTOP))
-            .and_then(|(_, v)| v.as_u64())
+            .and_then(|(_, v)| v.as_i64())
             .or(Some(0)),
         _ => None,
     };
     let n = notifying.or_else(|| {
         field(u, "unreadMessages")
             .or_else(|| field(u, "UnreadMessages"))
-            .and_then(Value::as_u64)
+            .and_then(Value::as_i64)
     })?;
     let diff = field(u, "diff").and_then(Value::as_bool).unwrap_or(false);
-    (!id.is_empty()).then_some((id, n as u32, diff))
+    (!id.is_empty()).then_some((id, n, diff))
 }
 
 /// Specific messages by id (`getMessagesRemote`).
@@ -869,8 +873,10 @@ pub struct ThreadIndex {
 }
 
 impl ThreadIndex {
-    /// [`check_thread`] against this index, which then also holds `items`.
+    /// [`check_thread`] against this index. Transactional: the index then also holds the claims
+    /// of the accepted items only, so a rejected message cannot poison later deliveries.
     pub fn check(&mut self, items: &mut [Item]) {
+        let mut staged = self.clone();
         let mut bad = BTreeSet::new();
         let mut seen = BTreeSet::new();
         for it in items.iter() {
@@ -878,18 +884,8 @@ impl ThreadIndex {
                 bad.insert(it.id);
             }
             let Ok(m) = &it.msg else { continue };
-            if let Some(bh) = m.body_hash
-                && *self.bodies.entry(bh).or_insert(m.id) != m.id
-            {
+            if !staged.claim(m) {
                 bad.insert(m.id);
-            }
-            if m.prev.iter().any(|(id, _)| *id >= m.id) {
-                bad.insert(m.id);
-            }
-            for (id, h) in std::iter::once((m.id, m.header_hash)).chain(m.prev.iter().copied()) {
-                if *self.headers.entry(id).or_insert(h) != h {
-                    bad.insert(m.id);
-                }
             }
         }
         for it in items.iter_mut() {
@@ -899,6 +895,27 @@ impl ThreadIndex {
                 );
             }
         }
+        for m in items.iter().filter_map(|i| i.msg.as_ref().ok()) {
+            let ok = self.claim(m);
+            debug_assert!(ok, "accepted items agree with the index");
+        }
+    }
+
+    /// Record `m`'s claims (body hash, own and prev header hashes); false if any conflicts with
+    /// what is recorded (the agreeing ones are recorded anyway).
+    fn claim(&mut self, m: &Message) -> bool {
+        let mut ok = !m.prev.iter().any(|(id, _)| *id >= m.id);
+        if let Some(bh) = m.body_hash
+            && *self.bodies.entry(bh).or_insert(m.id) != m.id
+        {
+            ok = false;
+        }
+        for (id, h) in std::iter::once((m.id, m.header_hash)).chain(m.prev.iter().copied()) {
+            if *self.headers.entry(id).or_insert(h) != h {
+                ok = false;
+            }
+        }
+        ok
     }
 }
 
@@ -1572,8 +1589,8 @@ pub enum Activity {
     /// A server-counted unread badge for a conversation (from a newMessage/readMessage push).
     Unread {
         conv_id: Vec<u8>,
-        count: u32,
-        /// `count` is an increment.
+        count: i64,
+        /// `count` is a signed delta.
         diff: bool,
     },
     /// Someone (`uid`, unverified server claim) started or stopped typing.
@@ -1841,6 +1858,16 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unread_deltas_are_signed() {
+        let u = msgpack::map([
+            ("convID", msgpack::bin(vec![1])),
+            ("unreadMessages", Value::from(-2)),
+            ("diff", Value::from(true)),
+        ]);
+        assert_eq!(unread_update(&u), Some((vec![1], -2, true)));
+    }
+
     #[test]
     fn mentions_like_go() {
         use super::*;
@@ -2429,6 +2456,13 @@ mod tests {
         let mut forked = vec![mk(4, "other")];
         index.check(&mut forked);
         assert!(forked[0].msg.is_err());
+        // Rejected messages (here: a duplicated id) leave no claims behind.
+        let mut dup = vec![mk(5, "e"), mk(5, "e2")];
+        index.check(&mut dup);
+        assert!(dup.iter().all(|i| i.msg.is_err()));
+        let mut later = vec![mk(5, "e2")];
+        index.check(&mut later);
+        assert!(later[0].msg.is_ok());
     }
 
     #[test]

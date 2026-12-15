@@ -128,15 +128,14 @@ fn emoji_at(s: &str) -> Option<(String, usize)> {
     let mut used = n + 2;
     let mut e = e;
     if let Some(tone) = s[used - 1..].strip_prefix(EMOJI_SKIN)
-        && let Some(d) = tone.chars().next()
-        && tone[1..].starts_with(':')
+        && let [d, b':', ..] = *tone.as_bytes()
     {
         let t = match d {
-            '2' => Some(emojis::SkinTone::Light),
-            '3' => Some(emojis::SkinTone::MediumLight),
-            '4' => Some(emojis::SkinTone::Medium),
-            '5' => Some(emojis::SkinTone::MediumDark),
-            '6' => Some(emojis::SkinTone::Dark),
+            b'2' => Some(emojis::SkinTone::Light),
+            b'3' => Some(emojis::SkinTone::MediumLight),
+            b'4' => Some(emojis::SkinTone::Medium),
+            b'5' => Some(emojis::SkinTone::MediumDark),
+            b'6' => Some(emojis::SkinTone::Dark),
             _ => None,
         };
         if let Some(toned) = t.and_then(|t| e.with_skin_tone(t)) {
@@ -289,6 +288,29 @@ pub fn emoji_only(blocks: &[Block]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Received text is arbitrary: parsing must never panic (e.g. slicing inside a character).
+    #[test]
+    fn never_panics() {
+        for t in [":+1::skin-tone-é:", ":+1::skin-tone-", ":+1::skin-tone-2", "*é*", "`é", "```é", "> é\n>", "http://é.", "@é #é :é:"] {
+            parse(t, true);
+            shortcode_glyph(t);
+        }
+        let parts = ["*", "_", "~", "`", "```", ">", "\n", ":", "::skin-tone-", "2", "+1", "joy", "@", "#", "é", "👍", "\\", "(", ")", "http://", "a.b", " ", "."];
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        for _ in 0..20_000 {
+            let mut t = String::new();
+            for _ in 0..(x % 12) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                t.push_str(parts[(x % parts.len() as u64) as usize]);
+            }
+            emoji_only(&parse(&t, true));
+            shortcode_glyph(&t);
+            x = x.wrapping_add(1);
+        }
+    }
 
     fn t(s: &str, st: Style) -> Inline {
         Inline::Text(s.into(), st)

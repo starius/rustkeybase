@@ -182,6 +182,27 @@ pub struct Thread {
     pub more: bool,
     pub older_loading: bool,
     pub older_error: Option<String>,
+    /// Where the next older page starts (the backend's cursor; `None`: before the oldest
+    /// loaded message).
+    cursor: Option<MsgId>,
+    /// Older-page request id: a page for an earlier request (before a reload) is dropped.
+    older_req: u64,
+    /// Pushed changes of messages older than the loaded window: they win over the page that
+    /// later brings those messages (which may have been fetched before the change).
+    below: HashMap<MsgId, ChatMessage>,
+}
+
+impl Thread {
+    /// A pushed change of a message: applied, or kept for when its page is loaded.
+    fn change(&mut self, m: ChatMessage) {
+        let first = self.msgs.data.as_ref().and_then(|d| d.first()).map(|f| f.id);
+        match first {
+            Some(f) if m.id < f && !self.msgs.loading() => {
+                self.below.insert(m.id, m);
+            }
+            _ => self.msgs.push(m),
+        }
+    }
 }
 
 /// Within this distance of the bottom, the thread follows new messages.
@@ -213,11 +234,22 @@ pub struct App {
     pub banner: Option<String>,
     pub about: bool,
     pub settings: bool,
-    pub notify: NotifyLevel,
+    /// The notification setting; `None` (nothing is notified) until loaded from the vault.
+    pub notify: Option<NotifyLevel>,
+    /// Bumped on every setting change: a load or failed save of an older generation is stale.
+    notify_gen: u64,
+    /// Bumped whenever the policy changes or the session ends: a queued notification job only
+    /// delivers if it is unchanged.
+    notify_fence: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The message under the mouse (shows its actions).
     pub hovered: Option<MsgId>,
     /// Editing or replying, per conversation.
     pub compose: HashMap<ConvId, Compose>,
+    /// The composer's text (and reply target) put aside while editing a message; restored
+    /// when the edit ends.
+    stash: HashMap<ConvId, (String, Option<Compose>)>,
+    /// An edit that failed while another was being composed: reopened when that one ends.
+    failed_edit: HashMap<ConvId, (MsgId, String)>,
     /// Emoji picker for a message, and its search text.
     pub picker: Option<(ConvId, MsgId)>,
     pub picker_query: String,
@@ -238,10 +270,14 @@ pub enum Data {
     Inbox(u64, Res<Vec<ConvSummary>>),
     Thread(ConvId, u64, Res<Vec<ChatMessage>>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
-    Older(ConvId, Res<(Vec<ChatMessage>, bool)>),
+    Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     /// Result of an edit, delete or reaction.
     Changed(ConvId, Res<Vec<ChatMessage>>),
-    Notify(Res<NotifyLevel>),
+    /// An edit's result: on failure its text goes back into the composer.
+    Edited(ConvId, MsgId, String, Res<Vec<ChatMessage>>),
+    /// The setting loaded, or a failed save (`Some(level before)`), for the setting generation
+    /// it was started at.
+    Notify(u64, Res<NotifyLevel>, Option<Option<NotifyLevel>>),
     Event(Event),
     Done,
 }
@@ -259,7 +295,7 @@ pub enum Msg {
     LoggedIn(Res<Account>),
     LockDone(Res<()>),
     /// A session-scoped result, tagged with its session generation.
-    Data(u64, Data),
+    Data(u64, Box<Data>),
     Resync,
     Filter(String),
     Select(ConvId),
@@ -320,9 +356,13 @@ impl App {
             banner: None,
             about: false,
             settings: false,
-            notify: NotifyLevel::default(),
+            notify: None,
+            notify_gen: 0,
+            notify_fence: Default::default(),
             hovered: None,
             compose: HashMap::new(),
+            stash: HashMap::new(),
+            failed_edit: HashMap::new(),
             picker: None,
             picker_query: String::new(),
             confirm_delete: None,
@@ -356,7 +396,7 @@ impl App {
         if let Some(s) = &self.session {
             subs.push(Subscription::run_with((self.backend.clone(), s.generation), |(b, g): &(Handle, u64)| {
                 let g = *g;
-                b.events().map(move |e| Msg::Data(g, Data::Event(e)))
+                b.events().map(move |e| Msg::Data(g, Box::new(Data::Event(e))))
             }));
         }
         if !self.typing.is_empty() {
@@ -391,7 +431,7 @@ impl App {
         let (g, cancelled) = (s.generation, s.cancelled.clone());
         Task::future(async move {
             match future::select(Box::pin(fut), cancelled).await {
-                Either::Left((v, _)) => Msg::Data(g, wrap(v)),
+                Either::Left((v, _)) => Msg::Data(g, Box::new(wrap(v))),
                 Either::Right(_) => Msg::Ignore,
             }
         })
@@ -410,7 +450,8 @@ impl App {
         self.connection = Connection::Connecting;
         self.was_connected = false;
         self.screen = Screen::Main;
-        let notify = self.spawn(self.backend.notify_level(), Data::Notify);
+        let g = self.notify_gen;
+        let notify = self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, None));
         Task::batch([self.load_inbox(), notify])
     }
 
@@ -422,7 +463,13 @@ impl App {
 
     fn load_thread(&mut self, id: ConvId) -> Task<Msg> {
         let req = self.req();
-        self.threads.entry(id.clone()).or_default().msgs.start(req);
+        let t = self.threads.entry(id.clone()).or_default();
+        t.msgs.start(req);
+        // In-flight older pages belong to the replaced history.
+        t.older_req = req;
+        t.older_loading = false;
+        t.cursor = None;
+        t.below.clear();
         self.spawn(self.backend.thread(id.clone()), move |r| Data::Thread(id, req, r))
     }
 
@@ -444,9 +491,13 @@ impl App {
         if !t.more || t.older_loading || t.msgs.loading() {
             return Task::none();
         }
+        let before = t.cursor.map_or(first, |c| c.min(first));
         t.older_loading = true;
         t.older_error = None;
-        self.spawn(self.backend.older(id.clone(), first), move |r| Data::Older(id, r))
+        let req = self.req();
+        let t = self.threads.get_mut(&id).expect("checked above");
+        t.older_req = req;
+        self.spawn(self.backend.older(id.clone(), before), move |r| Data::Older(id, req, r))
     }
 
     /// Mark the selected conversation read if it is loaded and unread (and the
@@ -503,6 +554,30 @@ impl App {
         self.spawn(self.backend.typing(conv.clone(), typing), |_| Data::Done)
     }
 
+    /// Edit `target` with `text` in the composer, putting the composer's own text aside.
+    fn enter_edit(&mut self, id: &ConvId, target: MsgId, text: &str) {
+        let current = self.drafts.get(id).map(|d| d.text()).unwrap_or_default();
+        let compose = self.compose.get(id).copied();
+        if !matches!(compose, Some(Compose::Edit(_))) && (!current.trim().is_empty() || compose.is_some()) {
+            self.stash.insert(id.clone(), (current, compose));
+        }
+        self.compose.insert(id.clone(), Compose::Edit(target));
+        self.set_draft(id, text);
+    }
+
+    /// Leave edit mode: the composer gets back what was put aside (then a failed edit, if any).
+    fn end_edit(&mut self, id: &ConvId) {
+        self.compose.remove(id);
+        let (text, compose) = self.stash.remove(id).unwrap_or_default();
+        self.set_draft(id, text.trim_end_matches('\n'));
+        if let Some(c) = compose {
+            self.compose.insert(id.clone(), c);
+        }
+        if let Some((target, text)) = self.failed_edit.remove(id) {
+            self.enter_edit(id, target, &text);
+        }
+    }
+
     fn set_draft(&mut self, id: &ConvId, text: &str) {
         self.drafts.insert(id.clone(), text_editor::Content::with_text(text));
         if let Some(d) = self.drafts.get_mut(id) {
@@ -513,26 +588,35 @@ impl App {
     /// A desktop notification for a new message, if the privacy setting and
     /// focus allow it. Off the UI thread (D-Bus on Linux).
     fn notify(&self, conv: &ConvId, m: &ChatMessage) {
-        if self.notify == NotifyLevel::Off || m.sender == self.me || (self.focused && self.selected.as_ref() == Some(conv)) {
+        let level = match self.notify {
+            None | Some(NotifyLevel::Off) => return,
+            Some(l) => l,
+        };
+        if self.session.is_none() || m.sender == self.me || (self.focused && self.selected.as_ref() == Some(conv)) {
             return;
         }
         let Body::Text(text) = &m.body else { return };
         let Some(c) = self.conv(conv) else { return };
-        if c.read_upto >= m.id {
+        if c.muted || c.read_upto >= m.id {
             return;
         }
         let place = match &c.channel {
             Some(ch) => format!("{}#{ch}", c.name),
             None => c.name.clone(),
         };
-        let (summary, body) = match self.notify {
+        let (summary, body) = match level {
             NotifyLevel::Full if place == m.sender => (m.sender.clone(), text.clone()),
             NotifyLevel::Full => (format!("{} in {place}", m.sender), text.clone()),
             _ if place == m.sender => ("Keybase".to_string(), format!("New message from {}", m.sender)),
             _ => (place, format!("New message from {}", m.sender)),
         };
+        let fence = self.notify_fence.clone();
+        let at = fence.load(std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
-            let _ = notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show();
+            // Locked or the setting changed since: drop it.
+            if fence.load(std::sync::atomic::Ordering::SeqCst) == at {
+                let _ = notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show();
+            }
         });
     }
 
@@ -597,7 +681,7 @@ impl App {
             }
             Msg::Data(g, d) => {
                 if self.session.as_ref().is_some_and(|s| s.generation == g) {
-                    return self.on_data(d);
+                    return self.on_data(*d);
                 }
             }
             Msg::Resync => return self.resync(),
@@ -644,23 +728,24 @@ impl App {
             }
             Msg::Send => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
-                let Some(draft) = self.drafts.get_mut(&id) else { return Task::none() };
+                let Some(draft) = self.drafts.get(&id) else { return Task::none() };
                 let text = draft.text().trim().to_string();
                 let compose = self.compose.get(&id).copied();
                 if text.is_empty() {
                     return Task::none();
                 }
-                *draft = text_editor::Content::new();
-                self.compose.remove(&id);
-                let stop = self.typing_update(&id, false);
                 if let Some(Compose::Edit(target)) = compose {
+                    self.end_edit(&id);
                     let unchanged = self.msg(&id, target).is_some_and(|m| m.body == Body::Text(text.clone()));
                     if unchanged {
-                        return stop;
+                        return Task::none();
                     }
-                    let fut = self.backend.edit(id.clone(), target, text);
-                    return Task::batch([stop, self.change(id, fut)]);
+                    let fut = self.backend.edit(id.clone(), target, text.clone());
+                    return self.spawn(fut, move |r| Data::Edited(id, target, text, r));
                 }
+                self.drafts.insert(id.clone(), text_editor::Content::new());
+                self.compose.remove(&id);
+                let stop = self.typing_update(&id, false);
                 let reply_to = match compose {
                     Some(Compose::Reply(p)) => Some(p),
                     _ => None,
@@ -686,9 +771,10 @@ impl App {
             Msg::StartEdit(target) => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 let Some(Body::Text(text)) = self.msg(&id, target).map(|m| m.body.clone()) else { return Task::none() };
-                self.compose.insert(id.clone(), Compose::Edit(target));
-                self.set_draft(&id, &text);
-                return operation::focus(COMPOSER_ID);
+                // Typing into the composer stops: what follows is an edit, not a message.
+                let stop = self.typing_update(&id, false);
+                self.enter_edit(&id, target, &text);
+                return Task::batch([stop, operation::focus(COMPOSER_ID)]);
             }
             Msg::EditLast => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
@@ -702,7 +788,7 @@ impl App {
             Msg::StartReply(target) => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
-                    self.drafts.insert(id.clone(), text_editor::Content::new());
+                    self.end_edit(&id);
                 }
                 self.compose.insert(id, Compose::Reply(target));
                 return operation::focus(COMPOSER_ID);
@@ -712,8 +798,12 @@ impl App {
                     return Task::none();
                 }
                 let Some(id) = self.selected.clone() else { return Task::none() };
-                if let Some(Compose::Edit(_)) = self.compose.remove(&id) {
-                    self.drafts.insert(id, text_editor::Content::new());
+                match self.compose.get(&id) {
+                    Some(Compose::Edit(_)) => self.end_edit(&id),
+                    Some(Compose::Reply(_)) => {
+                        self.compose.remove(&id);
+                    }
+                    None => {}
                 }
             }
             Msg::AskDelete(target) => {
@@ -724,7 +814,9 @@ impl App {
             Msg::CancelDelete => self.confirm_delete = None,
             Msg::ConfirmDelete => {
                 let Some((id, target)) = self.confirm_delete.take() else { return Task::none() };
-                if self.compose.get(&id) == Some(&Compose::Edit(target)) || self.compose.get(&id) == Some(&Compose::Reply(target)) {
+                if self.compose.get(&id) == Some(&Compose::Edit(target)) {
+                    self.end_edit(&id);
+                } else if self.compose.get(&id) == Some(&Compose::Reply(target)) {
                     self.compose.remove(&id);
                 }
                 let fut = self.backend.delete(id.clone(), target);
@@ -768,12 +860,15 @@ impl App {
             }
             Msg::ToggleSettings => self.settings = !self.settings,
             Msg::SetNotify(l) => {
-                let old = std::mem::replace(&mut self.notify, l);
-                if old != l {
+                let old = self.notify.replace(l);
+                if old != Some(l) {
+                    self.notify_gen += 1;
+                    self.notify_fence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let g = self.notify_gen;
                     let fut = self.backend.set_notify_level(l);
                     return self.spawn(fut, move |r| match r {
                         Ok(()) => Data::Done,
-                        Err(e) => Data::Notify(Err(BackendError(format!("Couldn't save the setting: {e}")))),
+                        Err(e) => Data::Notify(g, Err(BackendError(format!("Couldn't save the setting: {e}"))), Some(old)),
                     });
                 }
             }
@@ -783,7 +878,12 @@ impl App {
                 // End the session (cancels in-flight work, stale results are
                 // dropped by generation) and forget everything in memory.
                 self.session = None;
+                self.notify_fence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.notify = None;
+                self.notify_gen += 1;
                 self.compose.clear();
+                self.stash.clear();
+                self.failed_edit.clear();
                 self.picker = None;
                 self.confirm_delete = None;
                 self.typing.clear();
@@ -863,17 +963,25 @@ impl App {
                     }
                 }
             },
-            Data::Older(id, r) => {
+            Data::Older(id, req, r) => {
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+                // A reload (or another page request) started since: not ours to apply.
+                if t.older_req != req || !t.older_loading {
+                    return Task::none();
+                }
                 t.older_loading = false;
                 match r {
-                    // A reload started meanwhile: its result replaces the thread.
-                    Ok(_) if t.msgs.loading() => {}
-                    Ok((msgs, more)) => {
-                        t.more = more && !msgs.is_empty();
+                    Ok((msgs, next)) => {
+                        // Paging goes on by the raw cursor even if this page showed nothing.
+                        t.more = next.is_some();
+                        t.cursor = next;
                         if let Some(d) = &mut t.msgs.data {
                             for m in msgs {
-                                ChatMessage::merge(d, m);
+                                let m = t.below.remove(&m.id).unwrap_or(m);
+                                // Already there (pushed meanwhile): the push is newer.
+                                if d.binary_search_by_key(&m.id, |x| x.id).is_err() {
+                                    ChatMessage::merge(d, m);
+                                }
                             }
                         }
                     }
@@ -884,14 +992,40 @@ impl App {
                 Ok(msgs) => {
                     if let Some(t) = self.threads.get_mut(&id) {
                         for m in msgs {
-                            t.msgs.push(m);
+                            t.change(m);
                         }
                     }
                 }
                 Err(e) => self.banner = Some(e.0),
             },
-            Data::Notify(Ok(l)) => self.notify = l,
-            Data::Notify(Err(e)) => self.banner = Some(e.0),
+            Data::Edited(id, target, text, r) => match r {
+                Ok(msgs) => return self.on_data(Data::Changed(id, Ok(msgs))),
+                Err(e) => {
+                    self.banner = Some(format!("Couldn't edit the message: {}", e.0));
+                    if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
+                        self.failed_edit.insert(id, (target, text));
+                    } else {
+                        self.enter_edit(&id, target, &text);
+                    }
+                }
+            },
+            // A result for an older setting generation is stale (the user changed it since).
+            Data::Notify(g, _, _) if g != self.notify_gen => {}
+            Data::Notify(_, Ok(l), _) => self.notify = Some(l),
+            Data::Notify(_, Err(e), restore) => {
+                self.banner = Some(e.0);
+                if let Some(old) = restore {
+                    // The save failed: the vault still holds the old setting (reload it if it
+                    // was not known yet).
+                    self.notify_gen += 1;
+                    self.notify_fence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.notify = old;
+                    if old.is_none() {
+                        let g = self.notify_gen;
+                        return self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, None));
+                    }
+                }
+            }
             Data::Event(ev) => return self.on_event(ev),
             Data::Done => {}
         }
@@ -965,7 +1099,7 @@ impl App {
             Event::Connection(c) => return Task::batch([self.set_connection(c), self.mark_read()]),
             Event::Changed(id, m) => {
                 if let Some(t) = self.threads.get_mut(&id) {
-                    t.msgs.push(m);
+                    t.change(m);
                 }
             }
             Event::Unread(id, n) => {

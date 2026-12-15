@@ -48,6 +48,7 @@ fn summary(s: kc::ConvSummary) -> ConvSummary {
         snippet: s.snippet,
         unread: s.unread,
         unread_count: s.unread_count,
+        muted: s.muted,
         read_upto: s.read_upto,
         last_ts: s.last_ts,
         is_team: s.is_team,
@@ -74,7 +75,7 @@ fn message(m: kc::ChatMessage) -> ChatMessage {
             kc::Verification::Warning(w) => Verification::Warning(w),
         },
         reactions: m.reactions,
-        reply_to: m.reply_to.map(|r| ReplyRef { id: r.id, parent: r.parent }),
+        reply_to: m.reply_to.map(|r| ReplyRef { id: r.id, parent: r.parent, warnings: r.warnings }),
     }
 }
 
@@ -124,10 +125,10 @@ impl Backend for RealBackend {
         self.with(|c| async move { Ok(c.thread(&conv.0).await?.into_iter().map(message).collect()) })
     }
 
-    fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, bool)> {
+    fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {
         self.with(move |c| async move {
-            let (v, more) = c.older(&conv.0, before).await?;
-            Ok((messages(v), more))
+            let (v, next) = c.older(&conv.0, before).await?;
+            Ok((messages(v), next))
         })
     }
 
