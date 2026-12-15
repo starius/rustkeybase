@@ -367,16 +367,30 @@ pub async fn unread_counts(rpc: &Rpc, session: &Session) -> Result<HashMap<Vec<u
     Ok(list(badge, "updates")
         .iter()
         .filter_map(unread_update)
+        .map(|(id, n, _)| (id, n))
         .collect())
 }
 
-/// `(convID, unreadMessages)` of an `UnreadUpdate`.
-fn unread_update(u: &Value) -> Option<(Vec<u8>, u32)> {
+/// `(convID, badge count, diff)` of an `UnreadUpdate`. The badge counts the messages that notify
+/// on desktop (`unreadNotifyingMessages[DESKTOP]`, as Go's badger); with `diff` it is an increment.
+fn unread_update(u: &Value) -> Option<(Vec<u8>, u32, bool)> {
     let id = bytes(u, "convID");
-    let n = field(u, "unreadMessages")
-        .or_else(|| field(u, "UnreadMessages"))
-        .and_then(Value::as_u64)?;
-    (!id.is_empty()).then_some((id, n as u32))
+    const DESKTOP: u64 = 0;
+    let notifying = match field(u, "unreadNotifyingMessages") {
+        Some(Value::Map(m)) => m
+            .iter()
+            .find(|(k, _)| k.as_u64() == Some(DESKTOP))
+            .and_then(|(_, v)| v.as_u64())
+            .or(Some(0)),
+        _ => None,
+    };
+    let n = notifying.or_else(|| {
+        field(u, "unreadMessages")
+            .or_else(|| field(u, "UnreadMessages"))
+            .and_then(Value::as_u64)
+    })?;
+    let diff = field(u, "diff").and_then(Value::as_bool).unwrap_or(false);
+    (!id.is_empty()).then_some((id, n as u32, diff))
 }
 
 /// Specific messages by id (`getMessagesRemote`).
@@ -1368,7 +1382,12 @@ pub enum Activity {
     /// (all teams if empty).
     TeamChanged { team_ids: Vec<String> },
     /// A server-counted unread badge for a conversation (from a newMessage/readMessage push).
-    Unread { conv_id: Vec<u8>, count: u32 },
+    Unread {
+        conv_id: Vec<u8>,
+        count: u32,
+        /// `count` is an increment.
+        diff: bool,
+    },
     /// Someone (`uid`, unverified server claim) started or stopped typing.
     Typing {
         conv_id: Vec<u8>,
@@ -1445,8 +1464,14 @@ fn parse_oobm(oobm: &Value) -> Vec<Activity> {
                 _ if !conv_id.is_empty() => out.push(Activity::ConvChanged { conv_id, action }),
                 _ => {}
             }
-            if let Some((conv_id, count)) = field(&body, "unreadUpdate").and_then(unread_update) {
-                out.push(Activity::Unread { conv_id, count });
+            if let Some((conv_id, count, diff)) =
+                field(&body, "unreadUpdate").and_then(unread_update)
+            {
+                out.push(Activity::Unread {
+                    conv_id,
+                    count,
+                    diff,
+                });
             }
             out
         }

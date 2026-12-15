@@ -174,9 +174,11 @@ pub struct ReplyRef {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// A new message, or the new state of an existing one (same id) after an edit, reaction or
-    /// verified deletion (then `body` is [`MsgBody::Deleted`]).
+    /// A new message.
     NewMessage(String, ChatMessage),
+    /// The new state of an existing message (same id) after an edit, reaction or verified
+    /// deletion (then `body` is [`MsgBody::Deleted`]).
+    Changed(String, ChatMessage),
     ConvUpdated(ConvSummary),
     Connection(ConnState),
     /// The server's unread badge count of a conversation.
@@ -934,7 +936,7 @@ impl Online {
             };
             if !targets.is_empty() {
                 for m in self.changed(&conv, &boxed, &targets).await? {
-                    self.emit(Event::NewMessage(id.clone(), m));
+                    self.emit(Event::Changed(id.clone(), m));
                 }
             }
         }
@@ -1031,8 +1033,17 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                     o.team_changed(&team_ids);
                     continue;
                 }
-                ConnEvent::Activity(Activity::Unread { conv_id, count }) => {
-                    o.unread.lock().unwrap().insert(conv_id.clone(), count);
+                ConnEvent::Activity(Activity::Unread {
+                    conv_id,
+                    count,
+                    diff,
+                }) => {
+                    let count = {
+                        let mut m = o.unread.lock().unwrap();
+                        let c = m.entry(conv_id.clone()).or_default();
+                        *c = if diff { c.saturating_add(count) } else { count };
+                        *c
+                    };
                     o.emit(Event::Unread(hex::encode(conv_id), count));
                     continue;
                 }

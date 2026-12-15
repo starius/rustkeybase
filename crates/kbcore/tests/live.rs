@@ -157,7 +157,7 @@ async fn client_watch_updates() {
     let mut events = c.subscribe();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while let Ok(ev) = events.recv().await {
-            if let Event::NewMessage(..) = ev {
+            if let Event::NewMessage(..) | Event::Changed(..) = ev {
                 println!("{ev:?}");
             }
         }

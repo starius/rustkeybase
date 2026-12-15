@@ -11,6 +11,7 @@
 //!   kbcli delete <conv> <id>         delete our message <id> (with its edits and reactions)
 //!   kbcli react <conv> <id> <:emoji:>  add our reaction, or remove it if already there
 //!   kbcli older <conv> <id> [n]      page of n messages older than <id>, checked against newer
+//!   kbcli typing <conv> on|off       send a typing indicator
 //!   kbcli mark-read <conv>      mark everything read
 //!   kbcli watch                 print pushed messages (reconnects on its own)
 //!   kbcli raw <endpoint> [k=v]  authenticated GET, prints the JSON reply (dev aid)
@@ -493,6 +494,18 @@ async fn run(args: &[String]) -> Result<(), String> {
             })
             .await
         }
+        Some("typing") => {
+            let (Some(want), Some(on)) = (args.get(1), args.get(2)) else {
+                return Err("usage: kbcli typing <conv> on|off".into());
+            };
+            let mut c = Chat::connect().await?;
+            let conv = c.find(want).await?;
+            chat::update_typing(&c.rpc, &c.li.user.uid, &c.li.device_id, &conv.id, on == "on")
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("typing {on}");
+            Ok(())
+        }
         Some("older") => {
             // The newest page and an older page share one thread index (cross-page checks).
             let (Some(want), Some(before)) = (args.get(1), args.get(2).and_then(|i| i.parse::<u64>().ok())) else {
@@ -539,8 +552,9 @@ async fn run(args: &[String]) -> Result<(), String> {
                     kbcore::conn::ConnEvent::Activity(chat::Activity::TeamChanged { team_ids }) => {
                         println!("[team change: {team_ids:?}]");
                     }
-                    kbcore::conn::ConnEvent::Activity(chat::Activity::Unread { conv_id, count }) => {
-                        println!("[unread {count} in {}]", &hex::encode(&conv_id)[..16]);
+                    kbcore::conn::ConnEvent::Activity(chat::Activity::Unread { conv_id, count, diff }) => {
+                        let d = if diff { "+" } else { "" };
+                        println!("[unread badge {d}{count} in {}]", &hex::encode(&conv_id)[..16]);
                     }
                     kbcore::conn::ConnEvent::Activity(chat::Activity::Typing { conv_id, uid, typing, .. }) => {
                         println!("[typing={typing} uid {uid} in {}]", &hex::encode(&conv_id)[..16]);
@@ -578,7 +592,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send <conv> <text> | reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:> | older <conv> <id> [n] | watch | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | user <name> | team <name | a,b> | inbox | read <conv> [n] | send <conv> <text> | reply|edit <conv> <id> <text> | delete <conv> <id> | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }
