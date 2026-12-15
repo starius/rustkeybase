@@ -13,7 +13,7 @@ A standalone Keybase chat client in Rust. It is one binary with no Go daemon and
 ## Non-goals for v1 (follow-ups)
 - Provisioning a real new device. In v1 the app operates as the user's **paper-key device**, following the `engine/login_oneshot.go` model: nothing is posted to the sigchain. Done in F2 (`docs/protocol/auth-keys.md §3.3`): the login now provisions a device with the paper key; acting as the paper key remains as an explicit choice.
 - Creating new conversations or implicit teams, and team admin. v1 uses conversations that already exist, both implicit-team 1:1/group chats and team channels.
-- Attachments (shown as a placeholder with the filename), exploding messages (placeholder), reactions (shown read-only if cheap), search, KBFS, wallet, git, bots.
+- Attachments (shown as a placeholder with the filename), reactions (shown read-only if cheap), search, KBFS, wallet, git, bots.
 - Merkle-tree checks, team audits, box audits and hidden-chain ratchets. These gaps are documented and shown in an "About security" dialog.
 - Legacy V1 chat boxes and KBFS-era TLF keys (shown as "unsupported message").
 

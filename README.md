@@ -68,13 +68,31 @@ What is verified:
   official clients do).
 - Messages: signencrypt signature by the sender's device key, valid at the message time (Go's revocation cutoff). Header/body hash checks, conversation binding, prev/replay checks, and author-only edits.
 - Attachments: each asset is signencrypted in 1 MiB chunks with its own key and one-time signing key (as Go); downloads check the chunk signatures, the terminal chunk and the ciphertext/plaintext hashes, and a failed or cancelled download removes the partial file. Plaintext is written only to the file you choose (previews stay in memory); S3 endpoints are limited to `https://*.amazonaws.com`.
+- Exploding messages (docs/protocol/ephemeral.md), as the official client:
+  - This device's ephemeral key (device EK) is signed by its device key; its secret lives only in
+    the vault. User EKs are signed by our latest per-user key and boxed to our devices' EKs; team
+    EKs are signed by the team's latest key and boxed to the members' user EKs. Every statement is
+    checked against the verified sigchain or team, and new keys are made against a Merkle root at
+    most 30 seconds old.
+  - Pairwise MACs (V4): the header is signed with the shared dummy key (deniability); the sender
+    device is authenticated by an HMAC keyed by a DH between its encryption key and ours, which
+    must be present and correct.
+  - Messages explode at their time on screen and in memory (their text is wiped), and are never
+    decrypted afterwards. Expired key secrets are deleted from the vault on Go's schedule (device
+    EKs also offline by the local clock, at unlock), and all of them on an account reset.
+  - Exploding content stays out of notifications, conversation snippets and reply quotes.
 
 Known gaps, also shown in the app under *About security*:
 - **Not yet as strong as the official client:**
   - The hidden team chain's length is stated by the server, not committed in the tree; Go trusts it as well. The hidden chain is anchored only up to the newest ratchet in the visible chain.
   - Team audits, box audits and happens-before ordering proofs are not done yet (S4).
   - Identity proofs are not checked (S2).
-- Not supported yet: subteams, team invites (email/phone/seitan), performing server-requested key rotations (CLKR), video/audio playback of attachments, exploding messages (including the device ephemeral keys the official client creates for them), public chats, legacy (V1/KBFS-keyed) messages, search, and provisioning from another device (QR/secret phrase).
+- Exploding messages: the vault file is rewritten in place, so deleted key secrets may linger in
+  old disk blocks until overwritten (as with any file deletion). Paper-key-only mode has no
+  device EKs: exploding messages can be neither sent nor read there. Bots' ephemeral keys
+  (teambot EKs), sending exploding attachments and conversation-forced exploding retention are not
+  supported yet; new team members get the current team EK only when someone next makes one.
+- Not supported yet: subteams, team invites (email/phone/seitan), performing server-requested key rotations (CLKR), video/audio playback of attachments, public chats, legacy (V1/KBFS-keyed) messages, search, and provisioning from another device (QR/secret phrase).
 
 ## Layout
 
@@ -84,7 +102,6 @@ Known gaps, also shown in the app under *About security*:
 
 ## Follow-ups
 
-- Exploding messages.
 - Attachments: resuming interrupted uploads, aborting the multipart upload on cancel, and pasting from the clipboard.
 - An opt-in encrypted message cache.
 - A profile panel with lazy, non-blocking identity-proof checks.
