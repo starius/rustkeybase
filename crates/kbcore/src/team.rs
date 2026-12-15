@@ -3,7 +3,11 @@
 //! admins are rejected.
 //!
 //! Loading is split into an async fetch ([`load`], [`load_implicit`]) and pure verification
-//! ([`verify_team`], [`Team::open_keys`]) so the latter can be tested offline.
+//! ([`verify_team`], [`check_merkle_leaf`], [`Team::open_keys`]) so the latter can be tested offline.
+//!
+//! Loads are anchored in the Merkle tree (docs/protocol/merkle.md §4.2): the visible tail is the
+//! team leaf's, and the hidden chain must reach both the server's `last_hidden_seqno` and every
+//! ratchet in the (anchored) visible chain, which pins the hidden links it points at.
 
 use crate::api::{Api, Auth, SC_OK};
 use crate::crypto::{
@@ -11,6 +15,7 @@ use crate::crypto::{
     secretbox_open, sha256, team_derive,
 };
 use crate::error::{Error, Result, decode_err};
+use crate::merkle::{Merkle, TeamLeaf};
 use crate::msgpack::{self, Value};
 use crate::puk::PukRing;
 use crate::user::{KeyStatus, LinkId, User, UserSource, verify_reverse_sig};
@@ -110,6 +115,10 @@ pub struct Team {
     hidden_signed_len: usize,
     /// Verified usernames of the users loaded for this team (signers, implicit-team members).
     pub usernames: BTreeMap<String, String>,
+    /// Hidden chain links pinned by ratchets in visible links: seqno -> link id.
+    pub ratchets: BTreeMap<u64, LinkId>,
+    /// Unblinded ratchets from `ratchet_blinding_keys`: ratchet -> (hidden seqno, link id).
+    unblind: HashMap<[u8; 32], (u64, LinkId)>,
     /// Role history per UV: (seqno, role) points in chain order.
     log: HashMap<String, Vec<(u64, Role)>>,
     seeds: BTreeMap<u32, Zeroizing<[u8; 32]>>,
@@ -187,6 +196,28 @@ impl Team {
             }
         }
         Ok(())
+    }
+
+    /// Who a new key generation must be boxed for after removing `removing` (`rotateBoxes`,
+    /// `teams/teams.go:1992-2030`): every remaining member except restricted bots, each with the
+    /// per-user key of a fresh, Merkle-anchored load of their current incarnation
+    /// ([`crate::user::box_recipient`]). `users` maps uid -> such a load. This is the check the
+    /// PTK rotation write path runs before boxing anything (docs/protocol/merkle.md §4.4).
+    pub fn box_recipients(
+        &self,
+        removing: &BTreeSet<String>,
+        users: &HashMap<String, User>,
+    ) -> Result<BTreeMap<String, crate::user::PukPublic>> {
+        self.members
+            .iter()
+            .filter(|(uv, role)| **role >= Role::Bot && !removing.contains(*uv))
+            .map(|(uv, _)| {
+                let u = users
+                    .get(uv_uid(uv))
+                    .ok_or_else(|| team_err(format!("recipient {uv} not loaded")))?;
+                Ok((uv.clone(), crate::user::box_recipient(u, uv)?.clone()))
+            })
+            .collect()
     }
 
     /// Display name of an implicit team computed from the chain (teams.md §4.2): owners (and owner
@@ -412,33 +443,52 @@ fn parse_uv(s: &str) -> Result<String> {
 // ---------------------------------------------------------------------------------------------
 // Loading
 
-/// Fetch, verify and (if we are a member with keys) unlock a team. `user_pins` are the vault's
-/// TOFU eldest pins (uid -> eldest KID hex), applied to every user loaded on the way.
+/// How often a load is retried when `team/get` is ahead of the Merkle leaf ("green links").
+const GREEN_LINK_RETRIES: usize = 2;
+
+async fn fetch_raw(api: &Api, id: &str, public: bool) -> Result<Json> {
+    api.get_json(
+        "team/get",
+        &[
+            ("id", id),
+            ("public", if public { "1" } else { "0" }),
+            ("low", "0"),
+            ("per_team_key_low", "0"),
+            ("hidden_low", "0"),
+        ],
+        if public {
+            Auth::Optional
+        } else {
+            Auth::Required
+        },
+        &[SC_OK],
+    )
+    .await
+}
+
+/// Fetch, verify and (if we are a member with keys) unlock a team, anchored in the Merkle tree:
+/// the leaf is looked up first, and a `team/get` reply ahead of it is retried (Go's green links).
+/// `users` loads the signers and members (applying the vault's TOFU pins).
 pub async fn load(
     api: &Api,
+    merkle: &Merkle,
     id: &str,
     me: Option<(&User, &PukRing)>,
     users: &impl UserSource,
 ) -> Result<Team> {
     let public = matches!(id.get(30..), Some("2e" | "2f"));
-    let raw = api
-        .get_json(
-            "team/get",
-            &[
-                ("id", id),
-                ("public", if public { "1" } else { "0" }),
-                ("low", "0"),
-                ("per_team_key_low", "0"),
-                ("hidden_low", "0"),
-            ],
-            if public {
-                Auth::Optional
-            } else {
-                Auth::Required
-            },
-            &[SC_OK],
-        )
-        .await?;
+    let mut attempt = 0;
+    let (raw, leaf) = loop {
+        let leaf = merkle.lookup_team(api, id, public).await?;
+        let raw = fetch_raw(api, id, public).await?;
+        let served = raw["chain"].as_array().map_or(0, Vec::len) as u64;
+        if served > leaf.tail.map_or(0, |t| t.seqno) && attempt < GREEN_LINK_RETRIES {
+            attempt += 1;
+            merkle.expire();
+            continue;
+        }
+        break (raw, leaf);
+    };
     let mut loaded = HashMap::new();
     if let Some((u, _)) = me {
         loaded.insert(u.uid.clone(), u.clone());
@@ -450,6 +500,7 @@ pub async fn load(
     let got = futures_util::future::try_join_all(need.iter().map(|uid| users.user(uid))).await?;
     loaded.extend(got.into_iter().map(|u| (u.uid.clone(), u)));
     let mut team = verify_team(&raw, id, public, &loaded)?;
+    check_merkle_leaf(&team, &leaf, api.session().is_some())?;
     if let Some((u, puks)) = me
         && team
             .members
@@ -460,16 +511,47 @@ pub async fn load(
     Ok(team)
 }
 
+/// Check a verified team against its Merkle leaf (docs/protocol/merkle.md §4.2): the visible
+/// chain ends exactly at the leaf's tail (nothing hidden, no fork, no green links), and the hidden
+/// chain reaches the server's `last_hidden_seqno`. With a session the server must state that
+/// (`HiddenChainDataMissingError`); it is not committed in the tree, ratchets are what anchor it.
+pub fn check_merkle_leaf(t: &Team, leaf: &TeamLeaf, need_hidden_state: bool) -> Result<()> {
+    let tail = leaf
+        .tail
+        .ok_or_else(|| Error::Merkle(format!("team {} is not in the Merkle tree", t.id)))?;
+    if t.links.len() as u64 != tail.seqno || t.links.last() != Some(&tail.link_id) {
+        return Err(Error::Merkle(format!(
+            "team {}: chain ends at seqno {}, the Merkle tree has {} (hidden links or a fork)",
+            t.id,
+            t.links.len(),
+            tail.seqno
+        )));
+    }
+    match leaf.last_hidden_seqno {
+        Some(h) if (t.hidden_links.len() as u64) < h => Err(Error::Merkle(format!(
+            "team {}: server withholds hidden links ({} served, {h} promised)",
+            t.id,
+            t.hidden_links.len()
+        ))),
+        None if need_hidden_state => Err(Error::Merkle(format!(
+            "team {}: server sent no hidden chain state",
+            t.id
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Load a team by name (root teams only; the server's name -> id answer is checked against the
 /// name-derived id).
 pub async fn load_by_name(
     api: &Api,
+    merkle: &Merkle,
     name: &str,
     me: Option<(&User, &PukRing)>,
     users: &impl UserSource,
 ) -> Result<Team> {
     let id = root_team_id(name, false);
-    let team = load(api, &id, me, users).await?;
+    let team = load(api, merkle, &id, me, users).await?;
     if !team.name.eq_ignore_ascii_case(name) {
         return Err(team_err(format!(
             "team {id} is named {:?}, not {name:?}",
@@ -483,6 +565,7 @@ pub async fn load_by_name(
 /// verified chain's members produce exactly that name (teams.md §4.2).
 pub async fn load_implicit(
     api: &Api,
+    merkle: &Merkle,
     display_name: &str,
     me: Option<(&User, &PukRing)>,
     users: &impl UserSource,
@@ -497,7 +580,7 @@ pub async fn load_implicit(
         )
         .await?;
     let id = jstr(&r, "team_id")?.to_string();
-    let team = load(api, &id, me, users).await?;
+    let team = load(api, merkle, &id, me, users).await?;
     if !team.implicit || team.public {
         return Err(team_err(format!("{id} is not a private implicit team")));
     }
@@ -673,6 +756,8 @@ pub fn verify_team(
         public,
         ..Default::default()
     };
+    t.unblind = parse_blinding_keys(&raw["ratchet_blinding_keys"])
+        .map_err(context(format!("{id} ratchet blinding keys")))?;
     let chain = raw["chain"]
         .as_array()
         .ok_or_else(|| team_err("no chain"))?;
@@ -689,6 +774,7 @@ pub fn verify_team(
     for (i, h) in hidden.iter().enumerate() {
         apply_hidden(&mut t, h, users).map_err(context(format!("{id} hidden seqno {}", i + 1)))?;
     }
+    check_ratchets(&t)?;
     // Generations must be exactly 1..=N across both chains.
     if t.ptks.keys().copied().ne(1..=t.latest_generation()) {
         return Err(team_err(format!(
@@ -808,6 +894,7 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
     if team["id"].as_str() != Some(t.id.as_str()) {
         return Err(team_err("link is for another team"));
     }
+    add_ratchets(t, &team["ratchets"])?;
     let is_public = team["is_public"].as_bool().unwrap_or(false);
     let is_implicit = team["is_implicit"].as_bool().unwrap_or(false);
     if is_public != t.public || (seqno > 1 && is_implicit != t.implicit) {
@@ -973,6 +1060,102 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
     }
     t.links.push(link_id);
     t.signed_len = t.links.len();
+    Ok(())
+}
+
+/// Decode `ratchet_blinding_keys` (base64 msgpack `[{b: Tail{h, s, t}, r: {k, r}, v: 1}]`) and
+/// check each blinding: `HMAC-SHA512(k, msgpack(b))[..32] == r` (`teams/hidden/ratchet.go:135-234`).
+fn parse_blinding_keys(v: &Json) -> Result<HashMap<[u8; 32], (u64, LinkId)>> {
+    let mut out = HashMap::new();
+    let s = match v {
+        Json::Null => return Ok(out),
+        Json::String(s) if s.is_empty() => return Ok(out),
+        Json::String(s) => s,
+        _ => return Err(team_err("ratchet blinding keys are not a string")),
+    };
+    let list = msgpack::decode(&b64_decode(s)?)?;
+    for o in list
+        .as_array()
+        .ok_or_else(|| team_err("ratchet blinding keys are not a list"))?
+    {
+        if mget(o, "v")?.as_u64() != Some(1) {
+            return Err(team_err("unknown ratchet version"));
+        }
+        let b = mget(o, "b")?;
+        let tail = (
+            msgpack::as_array::<32>(mget(b, "h")?)?,
+            mget(b, "s")?
+                .as_u64()
+                .ok_or_else(|| team_err("bad ratchet seqno"))?,
+            msgpack::as_i64(mget(b, "t")?)?,
+        );
+        let r = mget(o, "r")?;
+        let key: [u8; 32] = msgpack::as_array(mget(r, "k")?)?;
+        let ratchet: [u8; 32] = msgpack::as_array(mget(r, "r")?)?;
+        if ratchet_of(&key, tail) != ratchet {
+            return Err(team_err("ratchet blinding check failed"));
+        }
+        if tail.2 != SEQTYPE_TEAM_HIDDEN {
+            return Err(team_err("ratchet for another chain type"));
+        }
+        out.insert(ratchet, (tail.1, tail.0));
+    }
+    Ok(out)
+}
+
+/// `HMAC-SHA512(key, msgpack({h, s, t}))[..32]` (`RatchetBlind.compute`).
+fn ratchet_of(key: &[u8; 32], (h, s, t): ([u8; 32], u64, i64)) -> [u8; 32] {
+    let tail = msgpack::map([
+        ("h", msgpack::bin(h.to_vec())),
+        ("s", Value::from(s)),
+        ("t", Value::from(t)),
+    ]);
+    *team_derive(key, &msgpack::encode(&tail))
+}
+
+/// Record the ratchets of a visible link (`consumeRatchets`): each must be unblinded, and two
+/// ratchets must not disagree about a hidden link.
+fn add_ratchets(t: &mut Team, ratchets: &Json) -> Result<()> {
+    for r in ratchets.as_array().into_iter().flatten() {
+        let r: [u8; 32] = hex::decode(r.as_str().unwrap_or(""))
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| team_err("bad ratchet"))?;
+        let &(seqno, id) = t.unblind.get(&r).ok_or_else(|| {
+            team_err(format!("missing unblinding for ratchet {}", hex::encode(r)))
+        })?;
+        if seqno == 0 {
+            return Err(team_err("ratchet to hidden seqno 0"));
+        }
+        if *t.ratchets.entry(seqno).or_insert(id) != id {
+            return Err(team_err(format!(
+                "ratchets disagree about hidden link {seqno}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The hidden chain must reach every ratchet and contain the ratcheted links
+/// (`checkExpectedHighSeqno`, `checkRatchet`).
+fn check_ratchets(t: &Team) -> Result<()> {
+    for (&seqno, id) in &t.ratchets {
+        match t.hidden_links.get(seqno as usize - 1) {
+            Some(have) if have == id => {}
+            Some(_) => {
+                return Err(team_err(format!(
+                    "{}: hidden link {seqno} contradicts a ratchet",
+                    t.id
+                )));
+            }
+            None => {
+                return Err(team_err(format!(
+                    "{}: server withholds the hidden chain up to ratcheted seqno {seqno}",
+                    t.id
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1465,6 +1648,67 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("reverse signature"), "{err}");
+    }
+
+    /// The example from `teams/hidden/ratchet.go:24` (Go-encoded blinding key set).
+    #[test]
+    fn ratchet_blinding_from_go() {
+        let keys = Json::from(
+            "kYOhYoOhaMQgV2dLp8XOVd9wzL/jbWJOVsIUp7qK+oTe0HCH1K2dEeihcwKhdBGhcoKha8QgX8+MXRs5K99h5pRAYz3qNQOKkdH0lzr8WUe+xEPiYeOhcsQgHh45Qnk4qg3/4q3GMjST+e3L1MCfSwW0uISwnumP0rGhdgE=",
+        );
+        let m = parse_blinding_keys(&keys).unwrap();
+        let r: [u8; 32] =
+            hex::decode("1e1e39427938aa0dffe2adc6323493f9edcbd4c09f4b05b4b884b09ee98fd2b1")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let (seqno, id) = m[&r];
+        assert_eq!(seqno, 2);
+        assert_eq!(hex::encode(&id[..4]), "57674ba7");
+        // A blinding that does not hash to its ratchet is refused.
+        let mut raw = b64_decode(keys.as_str().unwrap()).unwrap();
+        let n = raw.len();
+        raw[n - 10] ^= 1;
+        let bad = Json::from(crate::crypto::b64_encode(&raw));
+        assert!(parse_blinding_keys(&bad).is_err());
+    }
+
+    /// Ratchets in the (Merkle-anchored) visible chain pin hidden links.
+    #[test]
+    fn ratchets_pin_the_hidden_chain() {
+        let (_, hidden, users) = hidden_fixture();
+        let applied = |ratchet_seqno: u64, flip: bool| -> Result<Team> {
+            let (mut t, _, _) = hidden_fixture();
+            let mut probe = hidden_fixture().0;
+            apply_all(&mut probe, &hidden, &users).unwrap();
+            let mut id = probe.hidden_links[(ratchet_seqno.min(2) - 1) as usize];
+            if flip {
+                id[0] ^= 1;
+            }
+            let key = [9u8; 32];
+            let r = ratchet_of(&key, (id, ratchet_seqno, SEQTYPE_TEAM_HIDDEN));
+            t.unblind.insert(r, (ratchet_seqno, id));
+            add_ratchets(&mut t, &Json::from(vec![hex::encode(r)]))?;
+            apply_all(&mut t, &hidden, &users)?;
+            check_ratchets(&t)?;
+            Ok(t)
+        };
+        assert_eq!(applied(2, false).unwrap().ratchets.len(), 1);
+        assert!(applied(1, false).is_ok());
+        let e = applied(2, true).unwrap_err().to_string();
+        assert!(e.contains("contradicts a ratchet"), "{e}");
+        let e = applied(3, false).unwrap_err().to_string();
+        assert!(e.contains("withholds"), "{e}");
+        // Unknown ratchets, and two ratchets for one hidden link that disagree.
+        let (mut t, _, _) = hidden_fixture();
+        assert!(add_ratchets(&mut t, &Json::from(vec!["00".repeat(32)])).is_err());
+        let (a, b) = (([1; 32], 1, 17), ([2; 32], 1, 17));
+        for (h, s, ty) in [a, b] {
+            let r = ratchet_of(&[5; 32], (h, s, ty));
+            t.unblind.insert(r, (s, h));
+            let res = add_ratchets(&mut t, &Json::from(vec![hex::encode(r)]));
+            assert_eq!(res.is_ok(), h == a.0);
+        }
     }
 
     /// Box, prevs, seed checks and reader key masks over the hidden fixture.

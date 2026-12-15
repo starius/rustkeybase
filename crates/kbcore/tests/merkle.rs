@@ -5,15 +5,19 @@
 
 use kbcore::crypto::Kid;
 use kbcore::merkle::{
-    Reset, Root, RootPin, Triple, UserLeaf, check_advance, check_user_reply, verify_path,
-    verify_reset_chain, verify_skip_sequence,
+    Reset, Root, RootPin, Triple, UserLeaf, check_advance, check_team_reply, check_user_reply,
+    verify_path, verify_reset_chain, verify_skip_sequence,
 };
+use kbcore::team::{check_merkle_leaf, verify_team};
 use kbcore::user::{Lookup, User, verify_anchored, verify_chain};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 const A: &str = "87616a9b7d025881c505a97a8558f819";
 const B: &str = "5620b02c0f303030303f7ffc7cfc0619";
 const MAX: &str = "dbb165b7879fe7b1174df73bed0b9500";
+const NAMED: &str = "f4f862a71aab7cf1e9cb3bc2f450bd24";
+const IMP: &str = "c572860f931a187ca3d7fe555b606e24";
 
 fn data(name: &str) -> Value {
     let p = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -326,4 +330,72 @@ fn reset_chains() {
             .unwrap()
             .is_empty()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Teams
+
+fn users() -> HashMap<String, User> {
+    [
+        ("live/lookup_a.json", "live/sigs_a.json"),
+        ("merkle/lookup_b.json", "merkle/sigs_b.json"),
+    ]
+    .into_iter()
+    .map(|(l, s)| {
+        let lk = lookup(l);
+        let u = verify_chain(&lk.uid, &lk.username, &sigs(s), &lk.bundles, None).unwrap();
+        (u.uid.clone(), u)
+    })
+    .collect()
+}
+
+#[test]
+fn teams_are_anchored() {
+    let r = root();
+    for (id, path, team) in [
+        (NAMED, "merkle/path_team.json", "team/team_t.json"),
+        (IMP, "merkle/path_imp.json", "team/imp_team.json"),
+    ] {
+        let leaf = check_team_reply(&r, id, false, &data(path)).unwrap();
+        assert_eq!(leaf.last_hidden_seqno, Some(0));
+        let t = verify_team(&data(team), id, false, &users()).unwrap();
+        check_merkle_leaf(&t, &leaf, true).unwrap();
+        // A public lookup of a private team finds no public chain.
+        let public = check_team_reply(&r, id, true, &data(path)).unwrap();
+        assert!(is_merkle_err(check_merkle_leaf(&t, &public, false)));
+    }
+}
+
+#[test]
+fn team_rollback_and_withholding_are_detected() {
+    let leaf = check_team_reply(&root(), NAMED, false, &data("merkle/path_team.json")).unwrap();
+    // The server hides the last link (A's re-add) from us.
+    let mut raw = data("team/team_t.json");
+    raw["chain"].as_array_mut().unwrap().pop();
+    let t = verify_team(&raw, NAMED, false, &users()).unwrap();
+    assert!(is_merkle_err(check_merkle_leaf(&t, &leaf, true)));
+    // The server promises hidden links it does not serve.
+    let t = verify_team(&data("team/team_t.json"), NAMED, false, &users()).unwrap();
+    let mut promised = leaf.clone();
+    promised.last_hidden_seqno = Some(1);
+    assert!(is_merkle_err(check_merkle_leaf(&t, &promised, true)));
+    // With a session the server must say how long the hidden chain is.
+    let mut silent = leaf.clone();
+    silent.last_hidden_seqno = None;
+    assert!(is_merkle_err(check_merkle_leaf(&t, &silent, true)));
+    check_merkle_leaf(&t, &silent, false).unwrap();
+}
+
+#[test]
+fn box_recipients_of_a_rotation() {
+    let us = users();
+    let t = verify_team(&data("team/team_t.json"), NAMED, false, &us).unwrap();
+    let all = t.box_recipients(&Default::default(), &us).unwrap();
+    assert_eq!(all.len(), 2);
+    let removing: std::collections::BTreeSet<String> = [format!("{A}%1")].into();
+    let rest = t.box_recipients(&removing, &us).unwrap();
+    assert_eq!(rest.keys().collect::<Vec<_>>(), vec![&format!("{B}%1")]);
+    // A recipient that was not loaded (fresh) is an error, not a silent skip.
+    let only_a: HashMap<String, User> = us.into_iter().filter(|(k, _)| k == A).collect();
+    assert!(t.box_recipients(&Default::default(), &only_a).is_err());
 }

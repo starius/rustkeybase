@@ -143,6 +143,7 @@ impl Chat {
             }
             let t = kbcore::team::load(
                 &self.li.api,
+                &self.li.merkle,
                 &id,
                 Some((&self.li.user, &self.li.puks)),
                 &user::Direct {
@@ -363,9 +364,9 @@ async fn run(args: &[String]) -> Result<(), String> {
                 pins: &pins,
             };
             let t = if name.contains(',') {
-                kbcore::team::load_implicit(&li.api, name, me, &pins).await
+                kbcore::team::load_implicit(&li.api, &li.merkle, name, me, &pins).await
             } else {
-                kbcore::team::load_by_name(&li.api, name, me, &pins).await
+                kbcore::team::load_by_name(&li.api, &li.merkle, name, me, &pins).await
             }
             .map_err(|e| e.to_string())?;
             println!("team verified: {} ({})", t.id, t.name);
@@ -390,6 +391,12 @@ async fn run(args: &[String]) -> Result<(), String> {
             if let Some(tail) = t.tail() {
                 println!("chain tail: seqno {} {}", tail.seqno, tail.hash);
             }
+            println!(
+                "anchored in Merkle root {} (hidden chain: {} links, {} ratchets)",
+                li.merkle.pin().seqno,
+                t.hidden_links.len(),
+                t.ratchets.len()
+            );
             match t.chat_key(t.latest_generation()) {
                 Ok(_) => println!(
                     "CHAT key: generation {} derived (seed + RKM)",

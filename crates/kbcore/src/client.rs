@@ -517,7 +517,14 @@ impl Online {
 
     async fn load_team(&self, id: &str) -> Result<Team> {
         let me = self.me();
-        crate::team::load(&self.api, id, Some((&me.user, &me.puks)), self).await
+        crate::team::load(
+            &self.api,
+            &self.merkle,
+            id,
+            Some((&me.user, &me.puks)),
+            self,
+        )
+        .await
     }
 
     async fn team(&self, id: &str) -> Result<Arc<Team>> {
