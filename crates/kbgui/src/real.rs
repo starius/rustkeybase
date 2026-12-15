@@ -103,11 +103,33 @@ impl Backend for RealBackend {
         })
     }
 
-    fn login(&self, username: String, paper_key: Secret) -> BoxFuture<Account> {
+    fn login(&self, username: String, paper_key: Secret, device_name: Option<String>) -> BoxFuture<Account> {
         self.with(|c| async move {
-            let a = c.login(&username, &paper_key, kbcore::client::LoginMode::PaperOnly).await?;
+            let mode = match device_name {
+                Some(n) => kc::LoginMode::Provision(n),
+                None => kc::LoginMode::PaperOnly,
+            };
+            let a = c.login(&username, &paper_key, mode).await?;
             Ok(Account { username: a.username })
         })
+    }
+
+    fn device(&self) -> BoxFuture<DeviceInfo> {
+        self.with(|c| async move {
+            let d = c.device().await?;
+            Ok(DeviceInfo { name: d.name, paper_only: d.paper_only })
+        })
+    }
+
+    fn provision(&self, name: String) -> BoxFuture<()> {
+        self.with(|c| async move {
+            c.provision(&name).await?;
+            Ok(())
+        })
+    }
+
+    fn logout(&self) -> BoxFuture<()> {
+        self.with(|c| async move { c.logout().await })
     }
 
     fn lock(&self) -> BoxFuture<()> {

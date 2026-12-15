@@ -23,6 +23,8 @@ struct Conv {
 struct State {
     password: Option<String>,
     account: Option<Account>,
+    /// `None`: paper-key-only mode.
+    device: Option<String>,
     convs: BTreeMap<String, Conv>,
     /// Outbox ids already sent, so retries are idempotent.
     sent: HashMap<OutboxId, ChatMessage>,
@@ -53,6 +55,7 @@ impl MockBackend {
         if std::env::var("RUSTKEYBASE_MOCK").as_deref() == Ok("locked") {
             st.password = Some("password123".into());
             st.account = Some(Account { username: "you".into() });
+            st.device = Some("Linux Device".into());
             seed(&mut st);
         }
         Self { st: Arc::new(Mutex::new(st)) }
@@ -116,8 +119,14 @@ impl Backend for MockBackend {
         })
     }
 
-    fn login(&self, username: String, paper_key: Secret) -> BoxFuture<Account> {
+    fn login(&self, username: String, paper_key: Secret, device_name: Option<String>) -> BoxFuture<Account> {
         self.call(move |st| {
+            if let Some(n) = &device_name
+                && let Err(e) = kbcore::provision::check_device_name(n)
+            {
+                return Err(BackendError(e.to_string()));
+            }
+            st.device = device_name;
             let username = username.trim().to_lowercase();
             if username.is_empty() {
                 return fail("Please enter a username.");
@@ -129,6 +138,27 @@ impl Backend for MockBackend {
             st.account = Some(acct.clone());
             seed(st);
             Ok(acct)
+        })
+    }
+
+    fn device(&self) -> BoxFuture<DeviceInfo> {
+        self.call(|st| {
+            Ok(DeviceInfo { name: st.device.clone().unwrap_or_default(), paper_only: st.device.is_none() })
+        })
+    }
+
+    fn provision(&self, name: String) -> BoxFuture<()> {
+        self.call(move |st| {
+            let name = kbcore::provision::check_device_name(&name).map_err(|e| BackendError(e.to_string()))?;
+            st.device = Some(name);
+            Ok(())
+        })
+    }
+
+    fn logout(&self) -> BoxFuture<()> {
+        self.call(|st| {
+            *st = State { next_id: 1000, ..Default::default() };
+            Ok(())
         })
     }
 

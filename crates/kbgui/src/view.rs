@@ -83,9 +83,9 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 const ABOUT: [&str; 5] = [
-    "This app operates as your paper-key device: it never provisions a new device or posts to your sigchain.",
+    "At login this computer becomes a new device of your account, signed in by your paper key (its keys never leave the encrypted vault, and the paper key is not kept). Only if you choose so, the app acts as the paper key itself.",
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Not yet done: team and box audits, and identity-proof checks. The hidden team chain's length is stated by the server, as in the official client.",
-    "Chat messages are kept in memory only and never written to disk. The vault holds only your account, paper key, pins, the last Merkle root and settings, encrypted with your password.",
+    "Chat messages are kept in memory only and never written to disk. The vault holds only your account, device keys (or the paper key in paper-key-only mode), pins, the last Merkle root and settings, encrypted with your password.",
     "Signatures of every message are verified; messages from later-revoked keys are flagged.",
     "Not supported yet: downloading attachments, exploding messages, public chats, creating new conversations.",
 ];
@@ -266,11 +266,19 @@ impl App {
     }
 
     fn login_view<'a>(&'a self, f: &'a Form) -> El<'a> {
-        let fields = vec![
+        let p = self.pal();
+        let link = |label: &'static str| -> El<'a> {
+            button(t(label, 13.0, style::SEMIBOLD, p.blue_dark))
+                .padding(0)
+                .on_press_maybe((!f.busy).then_some(Msg::TogglePaperOnly))
+                .style(style::plain(None))
+                .into()
+        };
+        let mut fields = vec![
             self.field("Username", &f.a, false, true),
             row![
                 container(self.field("Paper key", &f.b, !f.reveal, false)).width(Fill),
-                button(t(if f.reveal { "Hide" } else { "Show" }, 13.0, style::SEMIBOLD, self.pal().blue_dark))
+                button(t(if f.reveal { "Hide" } else { "Show" }, 13.0, style::SEMIBOLD, p.blue_dark))
                     .on_press(Msg::ToggleReveal)
                     .style(style::plain(None)),
             ]
@@ -278,13 +286,28 @@ impl App {
             .align_y(Alignment::Center)
             .into(),
         ];
-        self.card(
-            "Log in",
-            "Use your username and a paper key. This app acts as that paper key device.".into(),
-            fields,
-            f,
-            "Log in",
-        )
+        let subtitle = if f.paper_only {
+            fields.push(link("Provision this computer as a device instead"));
+            "This app will act as your paper key itself: nothing is added to your account, the paper key is kept in this app's encrypted vault, and revoking it stops this app."
+        } else {
+            fields.push(
+                column![
+                    text_input("Device name", &f.c)
+                        .on_input(Msg::FieldC)
+                        .on_submit(Msg::Submit)
+                        .padding([10, 12])
+                        .size(15)
+                        .font(style::REGULAR)
+                        .style(style::input(p)),
+                    t("Your device name will be public and can not be changed in the future.", 12.0, style::REGULAR, p.black_50),
+                ]
+                .spacing(4)
+                .into(),
+            );
+            fields.push(link("Use the paper key without provisioning a device"));
+            "Your paper key signs in this computer as a new device of your account. The paper key itself is not kept."
+        };
+        self.card("Log in", subtitle.into(), fields, f, "Log in")
     }
 
     // ---------- main ----------
@@ -301,10 +324,54 @@ impl App {
         .into()
     }
 
-    fn settings_view<'a>(&self) -> El<'a> {
+    fn settings_view<'a>(&'a self) -> El<'a> {
         let p = self.pal();
         let opt = |label: &'static str, l: NotifyLevel| -> El<'a> {
             radio(label, l, self.notify, Msg::SetNotify).size(16).text_size(14).font(style::REGULAR).into()
+        };
+        let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
+        let mut device = Column::new().spacing(8).push(t("Device", 15.0, style::SEMIBOLD, p.black));
+        match &self.device {
+            Some(d) if d.paper_only => {
+                device = device
+                    .push(small("This app acts as your paper key; this computer has no device of its own. Provision it to stop keeping the paper key here.".into()))
+                    .push(
+                        row![
+                            text_input("Device name", &self.provision_name)
+                                .on_input(Msg::ProvisionName)
+                                .on_submit(Msg::Provision)
+                                .padding([8, 10])
+                                .size(14)
+                                .font(style::REGULAR)
+                                .style(style::input(p)),
+                            button(t(if self.provision_busy { "…" } else { "Provision this computer" }, 14.0, style::SEMIBOLD, Color::WHITE))
+                                .padding([8, 16])
+                                .on_press_maybe((!self.provision_busy).then_some(Msg::Provision))
+                                .style(style::btn(p, Btn::Primary)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                if let Some(e) = &self.provision_error {
+                    device = device.push(t(e, 13.0, style::SEMIBOLD, p.red_dark));
+                }
+            }
+            Some(d) => device = device.push(small(format!("This computer is the device \u{201c}{}\u{201d} of {}.", d.name, self.me))),
+            None => {}
+        }
+        let logout: El<'a> = if self.confirm_logout {
+            column![
+                small("Logging out deletes this app's vault, including its device keys. The device is not revoked: it stays on your account until you revoke it from another device.".into()),
+                row![
+                    button(t("Log out", 14.0, style::SEMIBOLD, Color::WHITE)).padding([8, 16]).on_press(Msg::Logout).style(style::btn(p, Btn::Danger)),
+                    button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark)).padding([8, 16]).on_press(Msg::AskLogout(false)).style(style::btn(p, Btn::Secondary)),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            button(t("Log out…", 14.0, style::SEMIBOLD, p.blue_dark)).padding([8, 16]).on_press(Msg::AskLogout(true)).style(style::btn(p, Btn::Secondary)).into()
         };
         column![
             t("Settings", 20.0, style::BOLD, p.black),
@@ -318,6 +385,8 @@ impl App {
             opt("Show sender and message text", NotifyLevel::Full),
             opt("Show only the sender", NotifyLevel::SenderOnly),
             opt("No notifications", NotifyLevel::Off),
+            device,
+            logout,
             row![
                 space::horizontal(),
                 button(t("Close", 14.0, style::SEMIBOLD, Color::WHITE)).padding([8, 24]).on_press(Msg::ToggleSettings).style(style::btn(p, Btn::Primary)),

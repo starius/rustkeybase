@@ -33,6 +33,19 @@ pub struct Form {
     /// Unlock screen only: the backend failed to lock; unlocking stays
     /// disabled and the button retries locking.
     pub lock_failed: bool,
+    /// Login screen only: the name of the device to provision (c), or the
+    /// explicit choice to act as the paper key itself instead.
+    pub c: String,
+    pub paper_only: bool,
+}
+
+impl Form {
+    /// The login form, with the official client's default device name.
+    pub fn login() -> Self {
+        let mut f = Self::default();
+        f.c = kbcore::provision::default_device_name().into();
+        f
+    }
 }
 
 impl Drop for Form {
@@ -56,7 +69,7 @@ pub enum Screen {
     /// First run: choose a password (a) and confirm it (b).
     Setup(Form),
     Unlock(Form),
-    /// Username (a) and paper key (b).
+    /// Username (a), paper key (b) and the new device's name (c).
     Login(Form),
     Main,
 }
@@ -234,6 +247,13 @@ pub struct App {
     pub banner: Option<String>,
     pub about: bool,
     pub settings: bool,
+    /// The device we act as (loaded with the session).
+    pub device: Option<DeviceInfo>,
+    /// Settings: provisioning this computer from paper-key-only mode.
+    pub provision_name: String,
+    pub provision_busy: bool,
+    pub provision_error: Option<String>,
+    pub confirm_logout: bool,
     /// The notification setting; `None` (nothing is notified) until loaded from the vault.
     pub notify: Option<NotifyLevel>,
     /// Bumped on every setting change: a load or failed save of an older generation is stale.
@@ -278,6 +298,8 @@ pub enum Data {
     /// The setting loaded, or (`true`) a failed save, for the setting generation it was
     /// started at.
     Notify(u64, Res<NotifyLevel>, bool),
+    Device(Res<DeviceInfo>),
+    Provisioned(Res<()>),
     Event(Event),
     Done,
 }
@@ -288,6 +310,10 @@ pub enum Msg {
     RetryVault,
     FieldA(String),
     FieldB(String),
+    /// Login: the new device's name.
+    FieldC(String),
+    /// Login: act as the paper key instead of provisioning a device.
+    TogglePaperOnly,
     ToggleReveal,
     Submit,
     SetupDone(Res<()>),
@@ -325,6 +351,13 @@ pub enum Msg {
     /// Expire typing indicators.
     Tick,
     ToggleSettings,
+    /// Settings (paper-key-only mode): the name of the device to provision.
+    ProvisionName(String),
+    Provision,
+    /// Settings: ask to log out (true) or cancel (false).
+    AskLogout(bool),
+    Logout,
+    LoggedOut(Res<()>),
     SetNotify(NotifyLevel),
     Resend(ConvId, OutboxId),
     ToggleTheme,
@@ -356,6 +389,11 @@ impl App {
             banner: None,
             about: false,
             settings: false,
+            device: None,
+            provision_name: kbcore::provision::default_device_name().into(),
+            provision_busy: false,
+            provision_error: None,
+            confirm_logout: false,
             notify: None,
             notify_gen: 0,
             notifier: Notifier::new(),
@@ -452,7 +490,8 @@ impl App {
         self.screen = Screen::Main;
         let g = self.notify_gen;
         let notify = self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false));
-        Task::batch([self.load_inbox(), notify])
+        let device = self.spawn(self.backend.device(), Data::Device);
+        Task::batch([self.load_inbox(), notify, device])
     }
 
     fn load_inbox(&mut self) -> Task<Msg> {
@@ -644,6 +683,20 @@ impl App {
                     f.error = None;
                 }
             }
+            Msg::FieldC(s) => {
+                if let Screen::Login(f) = &mut self.screen {
+                    f.c = s;
+                    f.error = None;
+                }
+            }
+            Msg::TogglePaperOnly => {
+                if let Screen::Login(f) = &mut self.screen
+                    && !f.busy
+                {
+                    f.paper_only = !f.paper_only;
+                    f.error = None;
+                }
+            }
             Msg::ToggleReveal => {
                 if let Some(f) = self.form() {
                     f.reveal = !f.reveal;
@@ -652,7 +705,7 @@ impl App {
             Msg::Submit => return self.submit(),
             Msg::SetupDone(r) => match r {
                 Ok(()) => {
-                    self.screen = Screen::Login(Form::default());
+                    self.screen = Screen::Login(Form::login());
                     return operation::focus(FIRST_FIELD);
                 }
                 Err(e) => self.fail_form(e),
@@ -660,7 +713,7 @@ impl App {
             Msg::Unlocked(r) => match r {
                 Ok(Some(acct)) => return self.enter_main(acct),
                 Ok(None) => {
-                    self.screen = Screen::Login(Form::default());
+                    self.screen = Screen::Login(Form::login());
                     return operation::focus(FIRST_FIELD);
                 }
                 Err(e) => self.fail_form(e),
@@ -856,7 +909,46 @@ impl App {
                 }
                 self.typing.retain(|_, v| !v.is_empty());
             }
-            Msg::ToggleSettings => self.settings = !self.settings,
+            Msg::ToggleSettings => {
+                self.settings = !self.settings;
+                self.confirm_logout = false;
+            }
+            Msg::ProvisionName(s) => {
+                self.provision_name = s;
+                self.provision_error = None;
+            }
+            Msg::Provision if !self.provision_busy => {
+                if let Err(e) = kbcore::provision::check_device_name(&self.provision_name) {
+                    self.provision_error = Some(e.to_string().trim_start_matches("login: ").to_string());
+                    return Task::none();
+                }
+                self.provision_busy = true;
+                self.provision_error = None;
+                let fut = self.backend.provision(self.provision_name.trim().to_string());
+                return self.spawn(fut, Data::Provisioned);
+            }
+            Msg::Provision => {}
+            Msg::AskLogout(ask) => self.confirm_logout = ask,
+            Msg::Logout => {
+                self.end_session();
+                self.screen = Screen::Loading;
+                let fenced = self.notifier.fence();
+                let logout = self.backend.logout();
+                return Task::perform(
+                    async move {
+                        let (_, r) = tokio::join!(fenced, logout);
+                        r
+                    },
+                    Msg::LoggedOut,
+                );
+            }
+            Msg::LoggedOut(r) => {
+                self.screen = match r {
+                    Ok(()) => Screen::Setup(Form::default()),
+                    Err(e) => Screen::VaultError(format!("Logging out failed: {e}")),
+                };
+                return operation::focus(FIRST_FIELD);
+            }
             Msg::SetNotify(l) => {
                 let old = self.notify.replace(l);
                 if old != Some(l) {
@@ -874,26 +966,7 @@ impl App {
             Msg::ToggleTheme => self.dark = !self.dark,
             Msg::ToggleAbout => self.about = !self.about,
             Msg::Lock => {
-                // End the session (cancels in-flight work, stale results are
-                // dropped by generation) and forget everything in memory.
-                self.session = None;
-                self.notify = None;
-                self.notify_gen += 1;
-                self.compose.clear();
-                self.stash.clear();
-                self.failed_edit.clear();
-                self.picker = None;
-                self.confirm_delete = None;
-                self.typing.clear();
-                self.typing_sent = None;
-                self.settings = false;
-                self.hovered = None;
-                self.inbox = Loadable::default();
-                self.threads.clear();
-                self.outboxes.clear();
-                self.drafts.clear();
-                self.selected = None;
-                self.me.clear();
+                self.end_session();
                 // Unlocking is allowed only once the backend has locked.
                 let mut form = Form::default();
                 form.busy = true;
@@ -1041,6 +1114,18 @@ impl App {
                 }
             }
             Data::Event(ev) => return self.on_event(ev),
+            Data::Device(r) => self.device = r.ok(),
+            Data::Provisioned(r) => {
+                self.provision_busy = false;
+                match r {
+                    Ok(()) => {
+                        // The backend now acts as the new device: reload everything.
+                        let device = self.spawn(self.backend.device(), Data::Device);
+                        return Task::batch([device, self.resync()]);
+                    }
+                    Err(e) => self.provision_error = Some(e.0),
+                }
+            }
             Data::Done => {}
         }
         Task::none()
@@ -1063,6 +1148,33 @@ impl App {
             return self.load_older(id);
         }
         Task::none()
+    }
+
+    /// End the session (cancels in-flight work, stale results are dropped by
+    /// generation) and forget everything in memory.
+    fn end_session(&mut self) {
+        self.session = None;
+        self.notify = None;
+        self.notify_gen += 1;
+        self.compose.clear();
+        self.stash.clear();
+        self.failed_edit.clear();
+        self.picker = None;
+        self.confirm_delete = None;
+        self.typing.clear();
+        self.typing_sent = None;
+        self.settings = false;
+        self.hovered = None;
+        self.inbox = Loadable::default();
+        self.threads.clear();
+        self.outboxes.clear();
+        self.drafts.clear();
+        self.selected = None;
+        self.me.clear();
+        self.device = None;
+        self.provision_busy = false;
+        self.provision_error = None;
+        self.confirm_logout = false;
     }
 
     fn set_connection(&mut self, c: Connection) -> Task<Msg> {
@@ -1099,9 +1211,17 @@ impl App {
                 return Task::perform(b.unlock(Zeroizing::new(std::mem::take(&mut f.a))), Msg::Unlocked);
             }
             Screen::Login(f) if !f.busy => {
+                let device = if f.paper_only {
+                    None
+                } else if let Err(e) = kbcore::provision::check_device_name(&f.c) {
+                    f.error = Some(e.to_string().trim_start_matches("login: ").to_string());
+                    return Task::none();
+                } else {
+                    Some(f.c.trim().to_string())
+                };
                 f.busy = true;
                 let paper = Zeroizing::new(f.b.split_whitespace().collect::<Vec<_>>().join(" "));
-                return Task::perform(b.login(f.a.clone(), paper), Msg::LoggedIn);
+                return Task::perform(b.login(f.a.clone(), paper, device), Msg::LoggedIn);
             }
             _ => {}
         }

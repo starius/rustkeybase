@@ -149,6 +149,15 @@ pub enum Connection {
     Offline,
 }
 
+/// The device the app acts as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Our own device's name (empty in paper-key-only mode).
+    pub name: String,
+    /// Acting as the paper key, without a device of its own.
+    pub paper_only: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A new message arrived.
@@ -172,8 +181,15 @@ pub trait Backend: Send + Sync + 'static {
     fn create_vault(&self, password: Secret) -> BoxFuture<()>;
     /// Unlock the vault. `Ok(None)` means it holds no account yet (show login).
     fn unlock(&self, password: Secret) -> BoxFuture<Option<Account>>;
-    /// Log in as the user's paper-key device and store it in the vault.
-    fn login(&self, username: String, paper_key: Secret) -> BoxFuture<Account>;
+    /// Log in with a paper key: with `device_name`, provision this computer as a new device
+    /// (the phrase is not kept); with `None`, act as the paper key itself (explicit choice).
+    fn login(&self, username: String, paper_key: Secret, device_name: Option<String>) -> BoxFuture<Account>;
+    /// The device this app acts as.
+    fn device(&self) -> BoxFuture<DeviceInfo>;
+    /// Paper-key-only login: provision this computer as a new device named `name`.
+    fn provision(&self, name: String) -> BoxFuture<()>;
+    /// Delete the vault (the device stays on the account, as with the official client).
+    fn logout(&self) -> BoxFuture<()>;
     /// Drop all secrets from memory and stop pushing events; `unlock` is needed
     /// again. The GUI waits for this before allowing a new unlock.
     fn lock(&self) -> BoxFuture<()>;
