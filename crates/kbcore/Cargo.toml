@@ -3,6 +3,7 @@ name = "kbcore"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

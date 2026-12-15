@@ -1,0 +1,78 @@
+# cargo-deny policy: `cargo deny check` (see README, "Dependencies and supply chain").
+
+[graph]
+# The only platforms built (flake.nix). Windows/macOS-only crates in Cargo.lock are never
+# compiled and are not checked.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = false
+
+[advisories]
+# Every advisory fails the check unless ignored below with a reason; yanked versions too.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = [
+    # curve25519-dalek 4.1.3: wrong scalar multiplication in the AVX-512 (IFMA) backend.
+    # In 4.0.0-4.1.3 that backend only exists when build.rs detects a *nightly* rustc
+    # (src/backend/mod.rs: `cfg(all(curve25519_dalek_backend = "simd", nightly))`); we
+    # build with stable rustc (nixpkgs, rustup stable), which compiles only the serial and
+    # AVX2 backends, both unaffected. The fix is in 5.1.0, but pgp 0.22 (latest) still
+    # requires 4.x, and moving our own x25519/ed25519-dalek to 3.x would add a second
+    # curve25519-dalek plus RustCrypto 0.11 hashes without removing this one.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is compiled only on nightly rustc; we build on stable. pgp 0.22 pins 4.x" },
+    # crypto-bigint 0.5.5: non-constant-time arithmetic. Reached only through pgp 0.22
+    # (cx448 = X448/Ed448 and elliptic-curve 0.13 = NIST/secp256k1 ECDSA/ECDH). kbcore
+    # uses pgp solely to parse public keys and verify signatures (src/pgp.rs): no secret
+    # key ever exists outside a test, and verification inputs are public, so there is
+    # no secret to leak through timing. pgp exposes no feature to drop these curves.
+    { id = "RUSTSEC-2026-0387", reason = "only via pgp, used for public-key signature verification; no secret operands" },
+    # rsa 0.9.10: Marvin timing attack on RSA *decryption/signing* with a private key.
+    # Reached only through pgp; we only verify RSA signatures with public keys
+    # (src/pgp.rs `verify`), never decrypt or sign, so no private-key operation exists.
+    { id = "RUSTSEC-2023-0071", reason = "only via pgp; RSA used for public-key signature verification only, no private-key ops" },
+    # ttf-parser 0.25: unmaintained (superseded by skrifa/read-fonts). Pulled in by
+    # cosmic-text 0.15 / fontdb inside iced 0.14 (latest iced); parses only system fonts
+    # and our bundled fonts, never attacker-supplied data. Revisit with the next iced.
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained; via iced 0.14 -> cosmic-text, parses local fonts only; no maintained iced release without it" },
+]
+
+[licenses]
+# Permissive licenses actually present in the Linux build graph. MPL-2.0 (file-level
+# copyleft) covers cssparser/selectors (scraper) and option-ext (dirs), used unmodified.
+# CDLA-Permissive-2.0 is the data license of webpki-roots (Mozilla's CA list).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+# Workspace path dependencies have no version requirement; that is fine.
+allow-wildcard-paths = true
+deny = [
+    # Superseded here: chrono by jiff (GUI local time). Keep them out.
+    { crate = "chrono", reason = "unmaintained advisory; jiff is used for local time" },
+    # No OpenSSL/native-tls: TLS is rustls with the pinned Keybase CA.
+    { crate = "openssl-sys", reason = "TLS is rustls only" },
+    { crate = "native-tls", reason = "TLS is rustls only" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

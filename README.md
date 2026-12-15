@@ -127,6 +127,24 @@ Known gaps, also shown in the app under *About security*:
   pure KBFS conversations (never upgraded to an implicit team), public KBFS-upgraded
   conversations, and letting reset members back in ("Let them in").
 
+## Dependencies and supply chain
+
+- **Pinned:** every dependency comes from crates.io and `Cargo.lock` records each one's SHA-256 checksum. `nix build` vendors exactly those crates through `cargoLock.lockFile = ./Cargo.lock`, so it verifies the same checksums and nothing floats. `deny.toml` rejects any other registry and every git source.
+- **Kept small:** default features are off wherever they pull in code we don't use. iced uses `tiny-skia` (no wgpu) and `image-without-codecs`. The GUI hands iced decoded RGBA only, and the `image` crate is built with PNG, JPEG, GIF and WebP decoders and nothing else. `kbcore`'s `decode()` also refuses any other guessed format, so untrusted attachments never reach another decoder. Local time is `jiff`, not `chrono`.
+- **Checks** (`nix develop` provides both tools):
+
+  ```sh
+  cargo deny check          # advisories (RustSec), licenses, bans, sources: must pass
+  cargo audit               # RustSec advisories over all of Cargo.lock
+  ```
+
+  `cargo deny` checks the Linux graph that is actually compiled. `Cargo.lock` lists a few more crates: Windows/macOS-only crates, and iced's wgpu renderer, which cargo locks because of a weak feature but never builds. `cargo audit` reads the whole lock file, so it also reports `lru` (RUSTSEC-2026-0253, unsound), which is only reachable through wgpu's text renderer and is not compiled here.
+- **Ignored advisories** (`deny.toml` gives each one's reason):
+  - `RUSTSEC-2026-0620` (curve25519-dalek 4.1.3, AVX-512 backend bug): in 4.x the AVX-512 backend is compiled only when `build.rs` detects a nightly rustc. We build on stable (nixpkgs), which gets the unaffected serial/AVX2 backends. pgp 0.22 (latest) still requires 4.x.
+  - `RUSTSEC-2023-0071` (rsa, Marvin timing attack) and `RUSTSEC-2026-0387` (crypto-bigint 0.5, timing): both come only through `pgp`. `kbcore` uses `pgp` only to parse public keys and verify signatures (`src/pgp.rs`). Nothing decrypts or signs, and no secret key exists outside a test, so these operations never handle secret data. pgp has no feature that drops RSA, X448 or the ECDSA curves.
+  - `RUSTSEC-2026-0192` (ttf-parser unmaintained): comes in through iced 0.14 → cosmic-text and only parses system and bundled fonts.
+- When adding or upgrading a dependency, run both checks. Prefer crates that are already in the tree, and look at the diff of `Cargo.lock` (`cargo tree -d` lists duplicate versions).
+
 ## Layout
 
 - `crates/kbcore`: protocol core (crypto, msgpack, api, merkle, user, puk, team, teamops, impteam, channels, rpc, chat, vault, client) and `kbcli`.
