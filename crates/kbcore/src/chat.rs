@@ -695,6 +695,9 @@ pub struct Item {
     pub msg: std::result::Result<Message, String>,
     /// Set for exploding messages (from the header: signed, and verified if `msg` is `Ok`).
     pub explode: Option<Explode>,
+    /// For an `Err` whose header was authenticated (signature or pairwise MAC checked, sender
+    /// key valid) but whose exploding body has no key here: (username, device name).
+    pub sender: Option<(String, String)>,
 }
 
 /// When an exploding message explodes.
@@ -964,10 +967,14 @@ pub fn unbox_with(
 ) -> Item {
     let sh = field(boxed, "serverHeader").cloned().unwrap_or(Value::Nil);
     let explode = explode_of(boxed, ek.now);
+    let mut sender = None;
+    let msg = unbox_inner(boxed, &sh, conv, keys, users, ek, &mut sender)
+        .map_err(|e| e.to_string());
     Item {
         id: uint(&sh, "messageID"),
         ctime: int(&sh, "ctime"),
-        msg: unbox_inner(boxed, &sh, conv, keys, users, ek, explode).map_err(|e| e.to_string()),
+        sender: sender.filter(|_| msg.is_err()),
+        msg,
         explode,
     }
 }
@@ -979,8 +986,9 @@ fn unbox_inner(
     keys: &Keys,
     users: &HashMap<String, User>,
     ek: &EkKeys,
-    explode: Option<Explode>,
+    authenticated_sender: &mut Option<(String, String)>,
 ) -> Result<Message> {
+    let explode = explode_of(boxed, ek.now);
     if sh.is_nil() {
         return Err(chat_err("no server header"));
     }
@@ -1176,6 +1184,10 @@ fn unbox_inner(
             return Err(chat_err("body hash mismatch"));
         }
         // Exploding: the body key comes from the team EK; exploded bodies are not opened.
+        // Without it the (authenticated) sender is still known.
+        if explode.is_some() {
+            *authenticated_sender = Some((user.username.clone(), device.name.clone()));
+        }
         let body_key = match explode {
             None => key.clone(),
             Some(x) if x.etime <= ek.now => return message(Body::Exploded, Some(bh)),
@@ -2762,11 +2774,12 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                 Err(e) => vec![e.clone()],
             };
             index.insert(it.id, out.len());
+            let (sender, device) = who(it, m);
             out.push(Shown {
                 id: it.id,
                 ctime: it.ctime,
-                sender: m.map_or(String::new(), |m| m.sender_name.clone()),
-                device: m.map_or(String::new(), |m| m.device_name.clone()),
+                sender,
+                device,
                 text: Ok(String::new()),
                 placeholder: true,
                 edited: false,
@@ -2807,11 +2820,12 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
         if let Some(m) = m.filter(|m| m.past_incarnation) {
             w.push(past_note(m, "sent"));
         }
+        let (sender, device) = who(it, m);
         out.push(Shown {
             id: it.id,
             ctime: it.ctime,
-            sender: m.map_or(String::new(), |m| m.sender_name.clone()),
-            device: m.map_or(String::new(), |m| m.device_name.clone()),
+            sender,
+            device,
             placeholder: m.is_some_and(|m| !matches!(m.body, Body::Text { .. })),
             text,
             edited: false,
@@ -2913,6 +2927,16 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
         }
     }
     out
+}
+
+/// Who sent an item: the verified sender, or for an exploding message we have no key for, its
+/// authenticated sender; else nobody.
+fn who(it: &Item, m: Option<&Message>) -> (String, String) {
+    match (m, &it.sender) {
+        (Some(m), _) => (m.sender_name.clone(), m.device_name.clone()),
+        (None, Some((name, device))) => (name.clone(), device.clone()),
+        (None, None) => (String::new(), String::new()),
+    }
 }
 
 /// Attribute a change (edit, upload) to its device, and warn if that device was revoked later.
@@ -3859,6 +3883,8 @@ mod tests {
             &users,
             &keys(Some(other), true, 0),
         );
+        // No MAC for this device: the sender is not authenticated, so not shown.
+        assert_eq!(e.sender, None);
         assert!(
             e.msg
                 .unwrap_err()
@@ -3871,6 +3897,12 @@ mod tests {
             &users,
             &keys(Some(ours), false, 0),
         );
+        // The MAC authenticated the sender; only the team EK is missing.
+        assert_eq!(e.sender, Some(("alice".into(), "laptop".into())));
+        let mut pending = e.clone();
+        pending.explode.as_mut().unwrap().etime = now_ms() + 60_000;
+        let shown = render(&[pending], None, &users);
+        assert_eq!((shown[0].sender.as_str(), shown[0].device.as_str()), ("alice", "laptop"));
         assert!(
             e.msg
                 .unwrap_err()
@@ -3915,7 +3947,9 @@ mod tests {
         let third = unbox_with(&b3, &f.conv, &Keys::Public, &users, &keys(None, true, 0));
         assert!(third.msg.is_ok());
         // Without keys, V3/V4 bodies are unavailable but the explosion time is known.
-        assert!(unbox(&b3, &f.conv, &Keys::Public, &users).explode.is_some());
+        let no_keys = unbox(&b3, &f.conv, &Keys::Public, &users);
+        assert!(no_keys.explode.is_some() && no_keys.msg.is_err());
+        assert_eq!(no_keys.sender, Some(("alice".into(), "laptop".into())));
 
         // Prev pointers: the regular view does not see exploding messages.
         let second = unbox_with(
