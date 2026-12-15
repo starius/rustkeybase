@@ -1324,7 +1324,7 @@ impl Online {
 
     async fn open_or_create(&self, names: &[String]) -> Result<crate::impteam::Opened> {
         // Creating an implicit team boxes its key for our per-user key.
-        self.revoke_barrier().await?;
+        let _keys = self.publish_fence().await?;
         let me = self.me();
         let rpc = self.rpc().await?;
         let s = crate::impteam::Session {

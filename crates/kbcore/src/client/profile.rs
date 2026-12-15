@@ -42,6 +42,8 @@ pub(super) struct Ident {
     mine: tokio::sync::Mutex<Option<(u64, Arc<IdTable>)>>,
     /// Held while a revocation runs (one at a time; the barrier sees it in flight).
     revoking: tokio::sync::Mutex<()>,
+    /// Key publication (read) against revocation (write), see [`Online::publish_fence`].
+    publish: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Online {
@@ -250,8 +252,17 @@ impl Client {
     }
 }
 
-/// An unsettled revocation older than this whose lease can be cancelled never landed.
-const REVOKE_SETTLE: i64 = 120;
+fn revoke_pending(p: &PendingRevoke) -> Error {
+    Error::Device(format!(
+        "the revocation of {} is not confirmed yet; keys are not published until our \
+         sigchain shows it (Devices checks again)",
+        if p.device_name.is_empty() {
+            &p.device_id
+        } else {
+            &p.device_name
+        }
+    ))
+}
 
 impl Online {
     async fn set_pending_revoke(&self, p: Option<PendingRevoke>) -> Result<()> {
@@ -278,53 +289,44 @@ impl Online {
     }
 
     /// The key publication barrier: while a revocation of ours is recorded and our anchored
-    /// chain does not settle it (the device revoked, or the chain past the link without it),
-    /// no per-user, user EK, team EK or team keys are published (they could reach the device
-    /// being revoked). A record that never got a lease was never posted; one whose lease we
-    /// can cancel a while later will never land.
+    /// chain does not settle it (the device's keys revoked: done; the chain past the link with
+    /// them still active: it failed), no per-user, user EK, team EK or team keys are published
+    /// (they could reach the device being revoked). Nothing else clears it: no timeout, no
+    /// lease cancellation. A record without a lease, with no revocation running, was never
+    /// posted. Our refreshed self is installed before the record is cleared.
     pub(super) async fn revoke_barrier(&self) -> Result<()> {
         let Some(p) = self.store.read(|d| d.pending_revoke.clone()) else {
             return Ok(());
         };
-        let in_flight = self.ident.revoking.try_lock().is_err();
-        let blocked = || {
-            Err(Error::Device(format!(
-                "the revocation of {} is not confirmed yet; keys are not published until it is \
-                 (Devices shows it once settled)",
-                if p.device_name.is_empty() {
-                    &p.device_id
-                } else {
-                    &p.device_name
-                }
-            )))
-        };
         if p.lease_id.is_empty() {
-            if in_flight {
-                return blocked();
+            if self.ident.revoking.try_lock().is_err() {
+                return Err(revoke_pending(&p));
             }
             return self.settle_revoke(&p).await;
         }
         self.reload_me().await?;
         match devices::settled(&self.me().user, &p) {
             devices::Settled::Applied | devices::Settled::NotApplied => {
-                return self.settle_revoke(&p).await;
+                self.settle_revoke(&p).await
             }
-            devices::Settled::Unknown => {}
+            devices::Settled::Unknown => Err(revoke_pending(&p)),
         }
-        if in_flight || crate::provision::unix_now() - p.at < REVOKE_SETTLE {
-            return blocked();
-        }
-        if devices::cancel_lease(&self.api, &p.lease_id).await.is_err() {
-            return blocked();
-        }
-        // The lease is gone: a post under it can no longer land (and one that did shows in our
-        // chain from now on, the keys published then going to the remaining devices).
-        self.reload_me().await?;
-        self.settle_revoke(&p).await
+    }
+
+    /// Hold off revocations while publishing keys: the returned guard (held through the post)
+    /// is taken only when no revocation is unsettled. A revocation holds the write side from
+    /// recording through its post and settlement.
+    pub(super) async fn publish_fence(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let g = self.ident.publish.clone().read_owned().await;
+        self.revoke_barrier().await?;
+        Ok(g)
     }
 
     async fn revoke(&self, device_id: &str, this_device: bool) -> Result<()> {
         let _one = self.ident.revoking.lock().await;
+        // Lock order: EK keygen, then the publication fence (publish_user_ek takes them so).
+        let keygen = self.ephemeral.lib.lock_keygen().await;
+        let _fence = self.ident.publish.write().await;
         self.revoke_barrier().await?;
         self.reload_me().await?;
         let me = self.me();
@@ -350,6 +352,7 @@ impl Online {
             device_id,
             this_device,
             ek.as_ref(),
+            &keygen,
         )
         .await;
         let prepared = match prepared {
@@ -377,13 +380,12 @@ impl Online {
             ek.as_ref(),
         )
         .await;
-        if r.is_ok() {
-            self.settle_revoke(&record).await?;
-            if !this_device {
-                self.reload_me().await?;
-            }
+        r?;
+        // Our new self (and per-user keys) first, then the barrier goes.
+        if !this_device {
+            self.reload_me().await?;
         }
-        r.map(drop)
+        self.settle_revoke(&record).await
     }
 }
 

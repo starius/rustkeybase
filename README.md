@@ -66,7 +66,7 @@ What is verified:
 - Devices: revoking a device posts the revoke link together with a new per-user key boxed for the
   remaining devices (with the previous key in its prev box) and a new user ephemeral key for their
   device EKs, under a downgrade lease, as Go does. The revocation is recorded in the vault before
-  it is posted; until our Merkle-anchored chain settles it (or its lease is cancelled), no keys
+  it is posted; until our Merkle-anchored chain settles it, no keys
   are published (per-user, user/team EKs, team keys), so none can go to the device being revoked.
 - Teams: the visible and hidden chains are replayed with role rules and generation continuity.
   - The visible tail must be the team's Merkle leaf.

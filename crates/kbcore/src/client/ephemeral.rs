@@ -78,8 +78,10 @@ impl EkHost for Online {
         self.user(uid).await
     }
 
-    async fn may_publish(&self) -> Result<()> {
-        self.revoke_barrier().await
+    type Fence = tokio::sync::OwnedRwLockReadGuard<()>;
+
+    async fn may_publish(&self) -> Result<Self::Fence> {
+        self.publish_fence().await
     }
 
     async fn team(&self, id: &str, fresh: bool) -> Result<Arc<Team>> {

@@ -18,13 +18,17 @@ static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// Run expensive PGP work `f` on a bounded blocking worker.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    let _permit = WORKERS
+    let permit = WORKERS
         .acquire()
         .await
         .map_err(|_| pgp_err("workers closed"))?;
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| pgp_err(format!("worker failed: {e}")))
+    // The permit goes with the work: a cancelled caller does not free it while it still runs.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| pgp_err(format!("worker failed: {e}")))
 }
 
 /// Signed data larger than this is refused whatever the caller expects.

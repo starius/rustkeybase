@@ -224,9 +224,12 @@ security decisions. Follower counts: `user/list_followers_for_display` / `user/l
   A revocation is recorded in the vault (`pending_revoke`: device, KIDs, link seqno, lease) before the lease is
   taken and again with the lease before `key/multi` is posted. While it is recorded, key publication waits (user and
   team EKs, team changes and creation, implicit team creation, another revoke): it settles when our anchored chain
-  shows the device's keys revoked (applied) or moves past the link's seqno with them active (never landed), or, two
-  minutes on, when the lease can be cancelled (a post under it can no longer land). A definitive refusal clears it at
-  once. A self-revoke logs out only if the session it started in is still current.
+  shows the device's keys revoked (applied) or moves past the link's seqno with them active (never landed); nothing
+  else clears it (no timeout; a cancelled lease proves nothing while the chain may lag). A definitive refusal clears
+  it at once; a record without a lease (and no revocation running) was never posted. Publishers hold the read side of
+  a lock through their post, a revocation the write side from recording through settlement (after the EK keygen
+  lock), and our refreshed self is installed before the record is cleared. A self-revoke logs out only if the
+  session it started in is still current.
   As Go's `RevokeEngine`, a new user EK signed by the new PUK goes in the same `key/multi` call (`user_ek:
   {sig, boxes}`), boxed for the non-stale device EKs of our devices except the revoked one, under the EK keygen
   lock; if it cannot be made (no device EKs, paper-key-only mode, a failed request) the revocation goes ahead

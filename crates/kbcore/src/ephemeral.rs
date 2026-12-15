@@ -360,9 +360,11 @@ pub trait EkHost: UserSource {
     fn me(&self, fresh: bool) -> impl Future<Output = Result<(User, PukRing)>> + Send;
     /// A user reloaded from the server (not from a cache).
     fn user_fresh(&self, uid: &str) -> impl Future<Output = Result<User>> + Send;
-    /// Whether keys may be published now (not while a device revocation of ours is unsettled:
-    /// they could be boxed for the device being revoked).
-    fn may_publish(&self) -> impl Future<Output = Result<()>> + Send;
+    /// Keys may be published while the returned guard is held (not while a device revocation
+    /// of ours is unsettled: they could be boxed for the device being revoked; and no
+    /// revocation starts meanwhile). Hold it through the post.
+    fn may_publish(&self) -> impl Future<Output = Result<Self::Fence>> + Send;
+    type Fence: Send;
     /// A verified team with its keys; `fresh` reloads it.
     fn team(&self, id: &str, fresh: bool) -> impl Future<Output = Result<Arc<Team>>> + Send;
 }
@@ -384,6 +386,11 @@ impl EkLib {
             .entry(id.to_string())
             .or_default()
             .clone()
+    }
+    /// The keygen lock (user EK generations): a revocation holds it while it makes and posts
+    /// its user EK.
+    pub async fn lock_keygen(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.keygen.lock().await
     }
     /// Forget the cached latest generation of a team (e.g. after a membership change).
     pub fn forget_team(&self, id: &str) {
@@ -738,7 +745,7 @@ impl<H: EkHost> Ek<'_, H> {
     /// our devices, by our sigchain as reloaded against a fresh Merkle root (a replayed
     /// statement of a revoked device or an old PUK gets nothing).
     async fn publish_user_ek(&self, root: &Root) -> Result<()> {
-        self.host.may_publish().await?;
+        let _fence = self.host.may_publish().await?;
         let (me, puks) = self.host.me(true).await?;
         let (_, puk) = puks
             .latest()
@@ -814,23 +821,23 @@ impl<H: EkHost> Ek<'_, H> {
 
     /// The user EK a device revocation posts with the new per-user key (Go's `RevokeEngine`):
     /// signed by the new PUK's signing key, boxed for the device EKs of our devices except the
-    /// one being revoked. `None` if no device would get it. Holds off our own key generation
-    /// (`keygen` lock) until the returned guard is dropped, so the generation is not raced.
+    /// one being revoked. `None` if no device would get it. The caller holds the keygen lock
+    /// ([`EkLib::lock_keygen`]) until it is posted, so the generation is not raced.
     pub async fn user_ek_for_revoke(
         &self,
         me: &User,
         root: &Root,
         new_puk_sig: &SigningKey,
         revoking: &str,
-    ) -> Result<(Option<NewUserEk>, tokio::sync::MutexGuard<'_, ()>)> {
-        let guard = self.lib.keygen.lock().await;
+        _keygen: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<Option<NewUserEk>> {
         let ek = self
             .prepare_user_ek(me, root, new_puk_sig, Some(revoking))
             .await?;
         let has = ek.section["boxes"]
             .as_array()
             .is_some_and(|b| !b.is_empty());
-        Ok((has.then_some(ek), guard))
+        Ok(has.then_some(ek))
     }
 
     /// Our user EK seed of `generation` (`UserEKBoxStorage.Get`): from the vault, else fetched
@@ -939,7 +946,7 @@ impl<H: EkHost> Ek<'_, H> {
     /// `publishNewTeamEK`: signed with the team's latest PTK, boxed for every member's current
     /// user EK. Returns the new generation.
     async fn publish_team_ek(&self, team_id: &str, root: &Root) -> Result<u64> {
-        self.host.may_publish().await?;
+        let _fence = self.host.may_publish().await?;
         let team = self.host.team(team_id, true).await?;
         let signer = team.signing_key()?;
         let members = self.member_statements(&team, root).await?;

@@ -137,8 +137,7 @@ pub struct PendingRevoke {
     pub kids: Vec<String>,
     /// The seqno of our revoke link.
     pub seqno: u64,
-    /// The downgrade lease it was posted under (cancelling it settles a post that never
-    /// landed).
+    /// The downgrade lease it was posted under (empty: not posted yet).
     pub lease_id: String,
     /// Unix seconds when it was recorded.
     pub at: i64,

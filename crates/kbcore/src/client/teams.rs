@@ -177,6 +177,9 @@ impl Online {
     async fn retry_change(&self, name: &str) -> Result<()> {
         let lock = self.named_team_lock(name)?;
         let _fence = lock.write().await;
+        // Team changes box keys for our per-user key: not while a revocation is unsettled
+        // (and none starts until this change is posted).
+        let _keys = self.publish_fence().await?;
         let t = self.team_for_write(name).await?;
         let Some(p) = self.store.read(|d| d.pending_links.get(&t.id).cloned()) else {
             return Err(Error::Team(format!("{} has no unconfirmed change", t.name)));
@@ -267,8 +270,6 @@ impl Online {
     /// A team that is fresh enough to write to; reloaded once with newer per-user keys if its
     /// keys cannot be opened yet.
     async fn team_for_write(&self, name: &str) -> Result<Arc<Team>> {
-        // Team changes box keys for our per-user key: not while a revocation is unsettled.
-        self.revoke_barrier().await?;
         // A refresh of our own chain first: the links we sign must be by live keys.
         let _ = self.refresh_me().await;
         self.named_team(name, true).await
@@ -336,6 +337,9 @@ impl Online {
         // check, record and post our link.
         let lock = self.named_team_lock(name)?;
         let _fence = lock.write().await;
+        // Team changes box keys for our per-user key: not while a revocation is unsettled
+        // (and none starts until this change is posted).
+        let _keys = self.publish_fence().await?;
         self.change_members_locked(name, change).await
     }
 
@@ -545,6 +549,9 @@ impl Online {
         let my_uv = format!("{}%{}", me.user.uid, me.user.subchain_start);
         let lock = self.named_team_lock(name)?;
         let _fence = lock.write().await;
+        // Team changes box keys for our per-user key: not while a revocation is unsettled
+        // (and none starts until this change is posted).
+        let _keys = self.publish_fence().await?;
         let t = self.team_for_write(name).await?;
         let t = self.settle_pending(t).await?;
         // Admins and owners step down to writer first (`downgradeIfOwnerOrAdmin`).
@@ -569,7 +576,7 @@ impl Online {
     /// Create team `name`, its #general channel and the "created the team" message.
     async fn create_team(&self, name: &str) -> Result<ConvSummary> {
         let name = teamops::check_team_name(name)?;
-        self.revoke_barrier().await?;
+        let _keys = self.publish_fence().await?;
         let _ = self.refresh_me().await;
         let me = self.me();
         let id = teamops::create_team(&self.api, &self.merkle, &self.signer(&me), &name).await?;

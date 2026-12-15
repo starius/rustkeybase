@@ -311,12 +311,12 @@ pub fn settled(me: &User, p: &PendingRevoke) -> Settled {
 }
 
 /// A revocation ready to post: the links, the new per-user key and user EK, under a lease.
-pub struct Prepared<'a> {
+pub struct Prepared {
     body: Json,
     pub record: PendingRevoke,
     link_id: [u8; 32],
     kids: Vec<Kid>,
-    user_ek: Option<(NewUserEk, tokio::sync::MutexGuard<'a, ()>)>,
+    user_ek: Option<NewUserEk>,
 }
 
 /// Free a downgrade lease (Go's `CancelDowngradeLease`): a post under it can no longer land.
@@ -340,7 +340,7 @@ pub async fn cancel_lease(api: &Api, lease_id: &str) -> Result<()> {
 /// The caller records [`Prepared::record`] durably before [`post_revoke`] (key publication
 /// waits until our chain settles it), then calls [`finish_revoke`].
 #[allow(clippy::too_many_arguments)]
-pub async fn prepare_revoke<'a, H: EkHost>(
+pub async fn prepare_revoke<H: EkHost>(
     api: &Api,
     merkle: &Merkle,
     me: &User,
@@ -349,8 +349,9 @@ pub async fn prepare_revoke<'a, H: EkHost>(
     current: &str,
     device_id: &str,
     force_self: bool,
-    ek: Option<&'a Ek<'a, H>>,
-) -> Result<Prepared<'a>> {
+    ek: Option<&Ek<'_, H>>,
+    keygen: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<Prepared> {
     check_revocable(me, current, device_id, force_self)?;
     if !me.is_active_sibkey(&ours.sig.kid()) {
         return Err(dev_err("this device is no longer active"));
@@ -386,12 +387,12 @@ pub async fn prepare_revoke<'a, H: EkHost>(
         let mut user_ek = None;
         if let (Some(ek), Some(p)) = (ek, &puk) {
             // An EK failure must not stop revoking a lost device.
-            if let Ok((Some(u), guard)) = ek
-                .user_ek_for_revoke(me, &root, &p.keys.sig, device_id)
+            if let Ok(Some(u)) = ek
+                .user_ek_for_revoke(me, &root, &p.keys.sig, device_id, keygen)
                 .await
             {
                 body["user_ek"] = u.section.clone();
-                user_ek = Some((u, guard));
+                user_ek = Some(u);
             }
         }
         Ok::<_, Error>((body, seqno, link_id, user_ek))
@@ -428,7 +429,7 @@ pub async fn prepare_revoke<'a, H: EkHost>(
 /// Post a prepared revocation. On a definitive refusal the lease is freed (nothing was done)
 /// and the error says so ([`crate::provision::is_rejection`]); any other error leaves the
 /// outcome unknown.
-pub async fn post_revoke(api: &Api, p: &Prepared<'_>) -> Result<()> {
+pub async fn post_revoke(api: &Api, p: &Prepared) -> Result<()> {
     match api
         .post_json("key/multi", &p.body, Auth::Required, &[0])
         .await
@@ -450,11 +451,11 @@ pub async fn finish_revoke<H: EkHost>(
     merkle: &Merkle,
     me: &User,
     current: &str,
-    p: Prepared<'_>,
+    p: Prepared,
     ek: Option<&Ek<'_, H>>,
 ) -> Result<User> {
     let device_id = p.record.device_id.clone();
-    if let (Some(ek), Some((u, _guard))) = (ek, p.user_ek)
+    if let (Some(ek), Some(u)) = (ek, p.user_ek)
         && device_id != current
     {
         let _ = ek.store_user_ek(u).await;
