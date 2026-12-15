@@ -240,7 +240,7 @@ pub struct App {
     notify_gen: u64,
     /// Bumped whenever the policy changes or the session ends: a queued notification job only
     /// delivers if it is unchanged.
-    notify_fence: std::sync::Arc<std::sync::Mutex<u64>>,
+    notifier: Notifier,
     /// The message under the mouse (shows its actions).
     pub hovered: Option<MsgId>,
     /// Editing or replying, per conversation.
@@ -358,7 +358,7 @@ impl App {
             settings: false,
             notify: None,
             notify_gen: 0,
-            notify_fence: Default::default(),
+            notifier: Notifier::new(),
             hovered: None,
             compose: HashMap::new(),
             stash: HashMap::new(),
@@ -554,9 +554,9 @@ impl App {
         self.spawn(self.backend.typing(conv.clone(), typing), |_| Data::Done)
     }
 
-    /// Invalidate queued notifications; returns once no submission is in progress.
-    fn bump_notify_fence(&self) {
-        *self.notify_fence.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    /// Invalidate queued notifications (policy changed). The UI does not wait for it.
+    fn bump_notify_fence(&self) -> Task<Msg> {
+        Task::perform(self.notifier.fence(), |_| Msg::Ignore)
     }
 
     /// Edit `target` with `text` in the composer, putting the composer's own text aside.
@@ -615,17 +615,7 @@ impl App {
             _ if place == m.sender => ("Keybase".to_string(), format!("New message from {}", m.sender)),
             _ => (place, format!("New message from {}", m.sender)),
         };
-        let fence = self.notify_fence.clone();
-        let at = *fence.lock().unwrap_or_else(|e| e.into_inner());
-        std::thread::spawn(move || {
-            // Submitted while holding the fence: a lock or setting change (which bumps it under
-            // the same mutex) waits for a submission in progress, and later ones see the bump
-            // and are dropped.
-            let now = fence.lock().unwrap_or_else(|e| e.into_inner());
-            if *now == at {
-                let _ = notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show();
-            }
-        });
+        self.notifier.show(summary, body);
     }
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -871,13 +861,14 @@ impl App {
                 let old = self.notify.replace(l);
                 if old != Some(l) {
                     self.notify_gen += 1;
-                    self.bump_notify_fence();
+                    let fence = self.bump_notify_fence();
                     let g = self.notify_gen;
                     let fut = self.backend.set_notify_level(l);
-                    return self.spawn(fut, move |r| match r {
+                    let save = self.spawn(fut, move |r| match r {
                         Ok(()) => Data::Done,
                         Err(e) => Data::Notify(g, Err(BackendError(format!("Couldn't save the setting: {e}"))), true),
                     });
+                    return Task::batch([fence, save]);
                 }
             }
             Msg::ToggleTheme => self.dark = !self.dark,
@@ -886,7 +877,6 @@ impl App {
                 // End the session (cancels in-flight work, stale results are
                 // dropped by generation) and forget everything in memory.
                 self.session = None;
-                self.bump_notify_fence();
                 self.notify = None;
                 self.notify_gen += 1;
                 self.compose.clear();
@@ -908,7 +898,16 @@ impl App {
                 let mut form = Form::default();
                 form.busy = true;
                 self.screen = Screen::Unlock(form);
-                return Task::perform(self.backend.lock(), Msg::LockDone);
+                // Lock completes only once no notification of this session is being delivered.
+                let fenced = self.notifier.fence();
+                let lock = self.backend.lock();
+                return Task::perform(
+                    async move {
+                        fenced.await;
+                        lock.await
+                    },
+                    Msg::LockDone,
+                );
             }
             Msg::DismissBanner => self.banner = None,
             Msg::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
@@ -1033,10 +1032,10 @@ impl App {
                 if save {
                     // The save failed: nothing is notified until the durable setting is reloaded.
                     self.notify_gen += 1;
-                    self.bump_notify_fence();
+                    let fence = self.bump_notify_fence();
                     self.notify = None;
                     let g = self.notify_gen;
-                    return self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false));
+                    return Task::batch([fence, self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false))]);
                 }
             }
             Data::Event(ev) => return self.on_event(ev),
@@ -1176,5 +1175,62 @@ pub fn composer_keys(empty: bool, composing: bool) -> impl Fn(text_editor::KeyPr
             }
         }
         text_editor::Binding::from_key_press(kp)
+    }
+}
+
+/// Desktop notifications, delivered one at a time by a worker thread: the D-Bus call may block
+/// (e.g. a slow notification proxy), so the UI never waits on it. Each notification carries the
+/// policy generation it was queued under; the worker drops it unless that is still current.
+struct Notifier {
+    tx: std::sync::mpsc::Sender<NotifyJob>,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+enum NotifyJob {
+    Show { generation: u64, summary: String, body: String },
+    /// Acknowledged once every job queued before it is done.
+    Fence(oneshot::Sender<()>),
+}
+
+impl Notifier {
+    fn new() -> Notifier {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tx, rx) = std::sync::mpsc::channel::<NotifyJob>();
+        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let current = generation.clone();
+        std::thread::Builder::new()
+            .name("notifications".into())
+            .spawn(move || {
+                for job in rx {
+                    match job {
+                        NotifyJob::Show { generation, summary, body } => {
+                            if generation == current.load(SeqCst) {
+                                let _ = notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show();
+                            }
+                        }
+                        NotifyJob::Fence(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .expect("spawn the notification thread");
+        Notifier { tx, generation }
+    }
+
+    fn show(&self, summary: String, body: String) {
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = self.tx.send(NotifyJob::Show { generation, summary, body });
+    }
+
+    /// Invalidate everything queued so far (now, not when awaited); the future completes once
+    /// a delivery in progress, if any, has finished.
+    fn fence(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (ack, done) = oneshot::channel();
+        let _ = self.tx.send(NotifyJob::Fence(ack));
+        async move {
+            let _ = done.await;
+        }
     }
 }
