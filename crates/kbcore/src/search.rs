@@ -183,7 +183,7 @@ pub struct Progress {
 
 /// Search conversation `conv` from its newest message back: up to `max_hits` hits (newest
 /// first), with progress after every page. Stops early when `cancel` is set (returning what was
-/// found) or when older messages cannot match (`after:`).
+/// found) or when older messages cannot match (`after:`). The pages scanned are not kept.
 pub async fn search_history(
     c: &crate::client::Client,
     conv: &str,
@@ -200,23 +200,22 @@ pub async fn search_history(
         oldest: None,
         done: false,
     };
-    let (mut page, mut cursor) = c.thread_page(conv).await?;
-    loop {
-        p.scanned += page.len();
-        if let Some(o) = page.iter().map(|m| m.ts).min() {
+    let mut scan = c.scan(conv, None)?;
+    while let Some(page) = c.scan_page(&mut scan).await? {
+        p.scanned += page.raw;
+        if let Some(o) = page.oldest {
             p.oldest = Some(p.oldest.map_or(o, |x: i64| x.min(o)));
         }
-        for m in page.into_iter().filter(|m| q.matches(m)) {
+        for m in page.messages.into_iter().filter(|m| q.matches(m)) {
             hits.insert(m.id, m);
         }
         p.hits = hits.len();
-        let exhausted = cursor.is_none() || p.oldest.is_some_and(|o| !q.reaches(o));
+        let exhausted = page.next.is_none() || p.oldest.is_some_and(|o| !q.reaches(o));
         p.done = exhausted;
         progress(&p);
         if exhausted || hits.len() >= max_hits || cancel.load(Relaxed) {
             break;
         }
-        (page, cursor) = c.older(conv, cursor.expect("checked")).await?;
     }
     Ok((hits.into_values().rev().take(max_hits).collect(), p))
 }

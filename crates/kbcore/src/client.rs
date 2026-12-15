@@ -13,7 +13,9 @@ mod add_device;
 mod attach;
 mod kex2;
 mod profile;
+mod scan;
 pub use add_device::{AddDevice, AddDeviceReadiness, NEED_PASSWORD, NO_PASSWORD, NewDeviceInfo};
+pub use scan::{Scan, ScanPage};
 pub use attach::SaveMode;
 pub use kex2::{DeviceLogin, OtherDevice};
 pub use profile::IdentifyMode;
@@ -213,7 +215,16 @@ const CONNECT_WAIT: Duration = Duration::from_secs(30);
 const CACHE_TTL: Duration = Duration::from_secs(600);
 /// Minimum spacing of refreshes of our own sigchain and per-user keys.
 const SELF_REFRESH: Duration = Duration::from_secs(30);
+/// The newest page, shown when a conversation is opened (small: the first paint waits for it).
 const THREAD_PAGE: u32 = 50;
+/// Older and newer pages (scrolling, jumps, search): fewer round trips.
+const PAGE: u32 = 100;
+/// A page is unboxed (signatures checked, bodies decrypted) on up to this many blocking
+/// workers; smaller batches (pushes) are unboxed in place.
+const UNBOX_WORKERS: usize = 4;
+const UNBOX_PARALLEL_MIN: usize = 16;
+/// At most this many server-named superseders are fetched for one page.
+const MAX_SUPERSEDERS: usize = 300;
 /// User search results asked for (the official client asks for up to 100; the list shows ~10).
 const SEARCH_RESULTS: usize = 20;
 /// Pages of 100 searched back for the history of a changed message.
@@ -844,6 +855,9 @@ struct Online {
     /// pages, pushes), so an older page is rendered with the newer edits, deletes and
     /// reactions that target it. Reset when the thread is reloaded.
     loaded: Mutex<HashMap<Vec<u8>, Loaded>>,
+    /// The raw older page fetched ahead while the thread is scrolled (one conversation at a
+    /// time).
+    prefetch: Mutex<Option<Prefetch>>,
     /// Server badge counts per conversation.
     unread: Mutex<HashMap<Vec<u8>, u32>>,
     /// Per team: sends hold it shared while boxing and posting, membership changes exclusively
@@ -1103,17 +1117,30 @@ impl Online {
         let team = self.conv_team(conv, need).await?;
         let me = self.me();
         let mut users = HashMap::from([(me.user.uid.clone(), me.user.clone())]);
-        for uid in chat::sender_uids(boxed) {
-            if let Ok(u) = self.user(&uid).await {
+        let uids: Vec<String> = chat::sender_uids(boxed)
+            .into_iter()
+            .filter(|u| !users.contains_key(u))
+            .collect();
+        let found = futures_util::future::join_all(uids.iter().map(|u| self.user(u))).await;
+        for (uid, u) in uids.into_iter().zip(found) {
+            if let Ok(u) = u {
                 users.insert(uid, u);
             }
         }
-        let keys = chat::Keys::of(conv, &team);
         let ek = self.ek_keys(conv, boxed).await;
-        let mut items: Vec<Item> = boxed
-            .iter()
-            .map(|b| chat::unbox_with(b, conv, &keys, &users, &ek))
-            .collect();
+        let mut items: Vec<Item> = if boxed.len() < UNBOX_PARALLEL_MIN {
+            let keys = chat::Keys::of(conv, &team);
+            boxed
+                .iter()
+                .map(|b| chat::unbox_with(b, conv, &keys, &users, &ek))
+                .collect()
+        } else {
+            let (items, back) =
+                chat::unbox_parallel(conv, &team, users, ek, boxed, UNBOX_WORKERS).await?;
+            users = back;
+            items
+        };
+        // The checks across messages (replays, forks) run in order, after the parallel part.
         self.index
             .lock()
             .unwrap()
@@ -1187,29 +1214,179 @@ impl Online {
         ephemeral::wipe_exploded(l, Some(&u.team), chat::now_ms());
     }
 
-    /// Messages older than `before`, oldest first, rendered with everything loaded since (so
-    /// newer edits, deletes and reactions apply), and the cursor for the next page: the oldest
-    /// message id of the raw page, `None` at the beginning. A page of only edits/reactions
-    /// shows nothing but still moves the cursor.
+    /// Messages older than `before`, oldest first, rendered with the newer edits, deletes and
+    /// reactions that target them (loaded, or fetched as the server names them), and the cursor
+    /// for the next page: the oldest message id of the raw page, `None` at the beginning. A page
+    /// of only edits/reactions shows nothing but still moves the cursor. The next page is
+    /// fetched ahead.
     async fn older(&self, conv_id: &[u8], before: u64) -> Result<(Vec<ChatMessage>, Option<u64>)> {
         let conv = self.conversation(conv_id).await?;
         let rpc = self.rpc().await?;
-        let (boxed, more) = chat::get_thread_before(&rpc, conv_id, THREAD_PAGE, before).await?;
+        let (boxed, more) = self.raw_before(&rpc, conv_id, before).await?;
         let next = boxed.iter().filter_map(msg_id).min().filter(|_| more);
+        if let Some(n) = next {
+            self.prefetch_before(&rpc, conv_id, n);
+        }
         let page = self.unbox(&conv, &boxed).await?;
-        self.remember(conv_id, &page, false);
-        let union = {
-            let all = self.loaded.lock().unwrap();
-            all.get(conv_id).map(|l| Unboxed {
-                items: l.items.values().cloned().collect(),
-                team: page.team.clone(),
-                users: l.users.clone(),
-            })
-        };
-        let u = union.unwrap_or(page);
-        let mut shown = self.shown(&conv, &u, &u.items).await?;
-        shown.retain(|m| m.id < before);
+        let shown = self.show_page(&conv, page, &boxed).await?;
         Ok((shown, next))
+    }
+
+    /// Up to [`PAGE`] messages newer than `after`, oldest first, and the cursor for the next
+    /// newer page (`None`: this page reaches the newest message).
+    async fn newer(&self, conv_id: &[u8], after: u64) -> Result<(Vec<ChatMessage>, Option<u64>)> {
+        let conv = self.conversation(conv_id).await?;
+        let rpc = self.rpc().await?;
+        let end = after.saturating_add(u64::from(PAGE));
+        let (boxed, _) = chat::get_thread_before(&rpc, conv_id, PAGE, end.saturating_add(1)).await?;
+        let boxed: Vec<Value> = boxed
+            .into_iter()
+            .filter(|b| msg_id(b).is_some_and(|id| id > after))
+            .collect();
+        let top = boxed.iter().filter_map(msg_id).max().unwrap_or(after);
+        let next = self.newer_cursor(&conv, top, end).await?;
+        let page = self.unbox(&conv, &boxed).await?;
+        let shown = self.show_page(&conv, page, &boxed).await?;
+        Ok((shown, next))
+    }
+
+    /// The cursor after a newer page that went up to `top` of the ids up to `end`: `None` if
+    /// nothing newer exists (the conversation is refreshed to know).
+    async fn newer_cursor(&self, conv: &Conversation, top: u64, end: u64) -> Result<Option<u64>> {
+        if top >= end {
+            return Ok(Some(end));
+        }
+        let fresh = self.refresh_conversation(&conv.id).await?;
+        Ok((fresh.max_msgid > top).then_some(end))
+    }
+
+    /// The page of history around message `id` (which replaces what is loaded), oldest first,
+    /// with the cursors for older (as [`Self::older`]) and newer (as [`Self::newer`]) pages.
+    async fn around(&self, conv_id: &[u8], id: u64) -> Result<Around> {
+        let conv = self.conversation(conv_id).await?;
+        let rpc = self.rpc().await?;
+        let end = id.saturating_add(u64::from(PAGE) / 2);
+        let (boxed, more) =
+            chat::get_thread_before(&rpc, conv_id, PAGE, end.saturating_add(1)).await?;
+        let top = boxed.iter().filter_map(msg_id).max().unwrap_or(id);
+        let older = boxed.iter().filter_map(msg_id).min().filter(|_| more);
+        let newer = self.newer_cursor(&conv, top, end).await?;
+        self.forget(conv_id);
+        self.loaded
+            .lock()
+            .unwrap()
+            .insert(conv_id.to_vec(), Loaded::default());
+        let page = self.unbox(&conv, &boxed).await?;
+        let shown = self.show_page(&conv, page, &boxed).await?;
+        Ok((shown, older, newer))
+    }
+
+    /// A raw page of up to [`PAGE`] messages older than `before`: the one fetched ahead if it
+    /// is that one.
+    async fn raw_before(&self, rpc: &Rpc, conv_id: &[u8], before: u64) -> Result<(Vec<Value>, bool)> {
+        let ahead = self.prefetch.lock().unwrap().take();
+        if let Some(p) = ahead {
+            if p.conv == conv_id && p.before == before {
+                if let Ok(Ok(page)) = p.task.await {
+                    return Ok(page);
+                }
+            } else {
+                p.task.abort();
+            }
+        }
+        chat::get_thread_before(rpc, conv_id, PAGE, before).await
+    }
+
+    /// Fetch the raw page before `before` in the background, for the next [`Self::older`].
+    fn prefetch_before(&self, rpc: &Rpc, conv_id: &[u8], before: u64) {
+        let (rpc, conv) = (rpc.clone(), conv_id.to_vec());
+        let task =
+            tokio::spawn(async move { chat::get_thread_before(&rpc, &conv, PAGE, before).await });
+        let old = self.prefetch.lock().unwrap().replace(Prefetch {
+            conv: conv_id.to_vec(),
+            before,
+            task,
+        });
+        if let Some(old) = old {
+            old.task.abort();
+        }
+    }
+
+    /// Keep a verified page with what is loaded of its conversation and render it: with the
+    /// superseders of its messages that are loaded or that the server names (fetched and
+    /// verified, as Go does), and the parents its replies quote. Only the page's messages are
+    /// returned.
+    async fn show_page(&self, conv: &Conversation, page: Unboxed, boxed: &[Value]) -> Result<Vec<ChatMessage>> {
+        let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
+        self.loaded
+            .lock()
+            .unwrap()
+            .entry(conv.id.clone())
+            .or_default();
+        self.remember(&conv.id, &page, false);
+        let missing: Vec<u64> = {
+            let all = self.loaded.lock().unwrap();
+            let have = all.get(&conv.id).map(|l| &l.items);
+            chat::superseder_ids(boxed)
+                .into_iter()
+                .filter(|id| !have.is_some_and(|h| h.contains_key(id)))
+                .take(MAX_SUPERSEDERS)
+                .collect()
+        };
+        if !missing.is_empty() {
+            let rpc = self.rpc().await?;
+            for chunk in missing.chunks(PAGE as usize) {
+                let fetched = chat::get_messages(&rpc, &conv.id, chunk).await?;
+                let u = self.unbox(conv, &fetched).await?;
+                self.remember(&conv.id, &u, false);
+            }
+        }
+        let u = {
+            let all = self.loaded.lock().unwrap();
+            match all.get(&conv.id) {
+                Some(l) => Unboxed {
+                    items: chat::related(&l.items, &ids),
+                    team: page.team.clone(),
+                    users: l.users.clone(),
+                },
+                None => page,
+            }
+        };
+        let mut shown = self.shown(conv, &u, &u.items).await?;
+        shown.retain(|m| ids.contains(&m.id));
+        Ok(shown)
+    }
+
+    /// Keep only the loaded messages with ids in `keep` (none: forget the conversation's
+    /// history), wiping the plaintext of the others.
+    fn trim(&self, conv_id: &[u8], keep: Option<std::ops::RangeInclusive<u64>>) {
+        let Some(keep) = keep else {
+            return self.forget(conv_id);
+        };
+        let mut all = self.loaded.lock().unwrap();
+        if let Some(l) = all.get_mut(conv_id) {
+            let gone: Vec<u64> = l.items.keys().copied().filter(|id| !keep.contains(id)).collect();
+            for id in gone {
+                if let Some(mut it) = l.items.remove(&id) {
+                    it.wipe();
+                }
+            }
+        }
+    }
+
+    /// Drop (and wipe) everything loaded of a conversation and the page fetched ahead for it.
+    fn forget(&self, conv_id: &[u8]) {
+        if let Some(mut l) = self.loaded.lock().unwrap().remove(conv_id) {
+            for it in l.items.values_mut() {
+                it.wipe();
+            }
+        }
+        let mut p = self.prefetch.lock().unwrap();
+        if p.as_ref().is_some_and(|p| p.conv == conv_id)
+            && let Some(p) = p.take()
+        {
+            p.task.abort();
+        }
     }
 
     /// Render `items` and fill in the quoted parents of replies (fetched if not among them).
@@ -2150,6 +2327,16 @@ struct Unboxed {
     users: HashMap<String, User>,
 }
 
+/// The messages around a message and the cursors for older and newer pages.
+type Around = (Vec<ChatMessage>, Option<u64>, Option<u64>);
+
+/// A raw older page being fetched ahead.
+struct Prefetch {
+    conv: Vec<u8>,
+    before: u64,
+    task: tokio::task::JoinHandle<Result<(Vec<Value>, bool)>>,
+}
+
 #[derive(Default)]
 struct Loaded {
     items: BTreeMap<u64, Item>,
@@ -2556,6 +2743,7 @@ async fn open_session(
         teambot_keys: Default::default(),
         index: Default::default(),
         loaded: Default::default(),
+        prefetch: Default::default(),
         unread: Default::default(),
         events,
         closed: watch::channel(false).0,
@@ -3047,6 +3235,35 @@ impl Client {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
         o.guard(timed("older messages", o.older(&id, before))).await
+    }
+
+    /// Messages newer than `after`, oldest first, and the cursor of the next newer page
+    /// (`None`: the newest message was reached).
+    pub async fn newer(&self, conv: &str, after: u64) -> Result<(Vec<ChatMessage>, Option<u64>)> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let o = self.online().await?;
+        o.guard(timed("newer messages", o.newer(&id, after))).await
+    }
+
+    /// The messages around message `msg` (for jumping to it), oldest first, and the cursors for
+    /// [`Self::older`] and [`Self::newer`] (`None`: none older / this reaches the newest).
+    /// What was loaded of the conversation is replaced by this page.
+    pub async fn around(
+        &self,
+        conv: &str,
+        msg: u64,
+    ) -> Result<(Vec<ChatMessage>, Option<u64>, Option<u64>)> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let o = self.online().await?;
+        o.guard(timed("messages around", o.around(&id, msg))).await
+    }
+
+    /// Keep in memory only the loaded messages of `conv` with ids in `keep` (`None`: forget its
+    /// history); the plaintext of the others is wiped. Older or newer pages load them again.
+    pub async fn trim(&self, conv: &str, keep: Option<std::ops::RangeInclusive<u64>>) -> Result<()> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        self.online().await?.trim(&id, keep);
+        Ok(())
     }
 
     /// Send a text, optionally as a reply to message `reply_to`. Calling again with the same

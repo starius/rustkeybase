@@ -838,6 +838,89 @@ pub struct Item {
     pub sender: Option<(String, String)>,
 }
 
+impl Item {
+    /// Wipe the plaintext this item holds (texts, edits, captions), for an item that is dropped
+    /// from memory.
+    pub fn wipe(&mut self) {
+        use zeroize::Zeroize;
+        if let Ok(m) = &mut self.msg {
+            match &mut m.body {
+                Body::Text { body, .. } | Body::Edit { body, .. } => body.zeroize(),
+                Body::Headline { headline } => headline.zeroize(),
+                Body::Reaction { emoji, .. } => emoji.zeroize(),
+                Body::Attachment(a) | Body::AttachmentUploaded { attachment: a, .. } => {
+                    a.object.title.zeroize();
+                    a.object.filename.zeroize();
+                }
+                _ => {}
+            }
+            m.body = Body::Empty;
+        }
+    }
+}
+
+/// The messages a verified message changes (edits, reactions, uploads, deletes), by the ids in
+/// its signed body.
+pub fn targets(m: &Message) -> Vec<u64> {
+    match &m.body {
+        Body::Edit { target, .. }
+        | Body::Reaction { target, .. }
+        | Body::AttachmentUploaded { target, .. } => vec![*target],
+        Body::Delete { targets } => targets.clone(),
+        _ => vec![],
+    }
+}
+
+/// The ids of the messages the server says supersede `boxed` (`supersededBy`: the latest edit
+/// or delete; `r`: reactions), as Go's supersedes transform fetches them. Server data: what
+/// they claim is checked when they are unboxed and applied by [`render`].
+pub fn superseder_ids(boxed: &[Value]) -> BTreeSet<u64> {
+    boxed
+        .iter()
+        .filter_map(|b| field(b, "serverHeader"))
+        .flat_map(|h| std::iter::once(uint(h, "supersededBy")).chain(uints(h, "r")))
+        .filter(|&id| id > 0)
+        .collect()
+}
+
+/// The items among `items` that a page of messages `page` is rendered with: the page, the
+/// parents its replies quote, the superseders (edits, reactions, uploads, deletes) of those, the
+/// deletes of the superseders, and delete-history markers. Rendering a page with these shows it
+/// as rendering everything would.
+pub fn related(items: &BTreeMap<u64, Item>, page: &BTreeSet<u64>) -> Vec<Item> {
+    let mut want = page.clone();
+    for id in page {
+        if let Some(Ok(Message {
+            body: Body::Text {
+                reply_to: Some(p), ..
+            },
+            ..
+        })) = items.get(id).map(|i| &i.msg)
+        {
+            want.insert(*p);
+        }
+    }
+    let first = want.first().copied().unwrap_or(0);
+    // Superseders, then deletes of superseders; both are newer than what they change.
+    for _ in 0..2 {
+        let add: Vec<u64> = items
+            .range(first..)
+            .filter(|(id, _)| !want.contains(id))
+            .filter_map(|(id, i)| {
+                let m = i.msg.as_ref().ok()?;
+                let hit = matches!(m.body, Body::DeleteHistory { .. })
+                    || targets(m).iter().any(|t| want.contains(t));
+                hit.then_some(*id)
+            })
+            .collect();
+        if add.is_empty() {
+            break;
+        }
+        want.extend(add);
+    }
+    want.iter().filter_map(|id| items.get(id).cloned()).collect()
+}
+
 /// When an exploding message explodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Explode {
@@ -1085,6 +1168,67 @@ fn sealed_hash(d: &Value, nonce_len: usize) -> Result<[u8; 32]> {
     }
     let v = i32::try_from(int(d, "v")).map_err(|_| chat_err("bad version"))?;
     Ok(sha256(&[&v.to_be_bytes()[..], &n, &bytes(d, "e")].concat()))
+}
+
+/// [`unbox_with`] for each of `boxed` (in order) on `workers` blocking workers; returns the
+/// items and the users back. Each worker unboxes a contiguous chunk with the same keys, so the
+/// result is what unboxing one by one gives (checks across messages, [`ThreadIndex`], run after,
+/// in order).
+pub async fn unbox_parallel(
+    conv: &Conversation,
+    team: &std::sync::Arc<Team>,
+    users: HashMap<String, User>,
+    ek: EkKeys<'_>,
+    boxed: &[Value],
+    workers: usize,
+) -> Result<(Vec<Item>, HashMap<String, User>)> {
+    struct Job {
+        conv: Conversation,
+        team: std::sync::Arc<Team>,
+        users: HashMap<String, User>,
+        /// Our device key (a copy, wiped on drop) for pairwise MACs.
+        dh: Option<crate::crypto::DhKey>,
+        ek_team: HashMap<u64, std::result::Result<Zeroizing<[u8; 32]>, String>>,
+        now: i64,
+        device_ctime: i64,
+    }
+    let job = std::sync::Arc::new(Job {
+        conv: conv.clone(),
+        team: team.clone(),
+        users,
+        dh: ek.device_dh.cloned(),
+        ek_team: ek.team,
+        now: ek.now,
+        device_ctime: ek.device_ctime,
+    });
+    let boxed: std::sync::Arc<[Value]> = boxed.into();
+    let n = boxed.len();
+    let chunk = n.div_ceil(workers.max(1)).max(1);
+    let workers: Vec<_> = (0..n)
+        .step_by(chunk)
+        .map(|start| {
+            let (job, boxed) = (job.clone(), boxed.clone());
+            tokio::task::spawn_blocking(move || {
+                let keys = Keys::of(&job.conv, &job.team);
+                let ek = EkKeys {
+                    device_dh: job.dh.as_ref(),
+                    team: job.ek_team.clone(),
+                    now: job.now,
+                    device_ctime: job.device_ctime,
+                };
+                boxed[start..(start + chunk).min(n)]
+                    .iter()
+                    .map(|b| unbox_with(b, &job.conv, &keys, &job.users, &ek))
+                    .collect::<Vec<Item>>()
+            })
+        })
+        .collect();
+    let mut items = Vec::with_capacity(n);
+    for w in workers {
+        items.extend(w.await.map_err(|e| chat_err(format!("unboxing: {e}")))?);
+    }
+    let users = std::sync::Arc::try_unwrap(job).map_or_else(|j| j.users.clone(), |j| j.users);
+    Ok((items, users))
 }
 
 /// Unbox one message of `conv` (any failure becomes the `Err` of the item). Exploding messages
@@ -4439,6 +4583,152 @@ mod tests {
         assert!(check_editable(&items, 4, &me).is_err());
         let del = Draft::delete(vec![1, 3, 4]);
         assert_eq!((del.supersedes, del.deletes.clone()), (1, vec![1, 3, 4]));
+    }
+
+    /// Text 1 (edited by 3, reacted to by 5), text 2 (deleted by 4), text 6 replying to 1,
+    /// reaction 7 to 6 (removed by delete 8), text 9.
+    fn superseded_thread(f: &Fixture) -> Vec<Item> {
+        let body = |typ: i64, key: &str, v: Value| {
+            msgpack::map([("messageType", Value::from(typ)), (key, v)])
+        };
+        let reply = msgpack::map([
+            ("messageType", Value::from(MT_TEXT)),
+            (
+                "text",
+                msgpack::map([("body", "six".into()), ("replyTo", Value::from(1))]),
+            ),
+        ]);
+        let msgs = [
+            (1, text("one"), MT_TEXT),
+            (2, text("two"), MT_TEXT),
+            (
+                3,
+                body(MT_EDIT, "edit", msgpack::map([("messageID", Value::from(1)), ("body", "one!".into())])),
+                MT_EDIT,
+            ),
+            (
+                4,
+                body(MT_DELETE, "delete", msgpack::map([("messageIDs", Value::Array(vec![2.into()]))])),
+                MT_DELETE,
+            ),
+            (
+                5,
+                body(MT_REACTION, "reaction", msgpack::map([("m", Value::from(1)), ("b", ":+1:".into())])),
+                MT_REACTION,
+            ),
+            (6, reply, MT_TEXT),
+            (
+                7,
+                body(MT_REACTION, "reaction", msgpack::map([("m", Value::from(6)), ("b", ":tada:".into())])),
+                MT_REACTION,
+            ),
+            (
+                8,
+                body(MT_DELETE, "delete", msgpack::map([("messageIDs", Value::Array(vec![7.into()]))])),
+                MT_DELETE,
+            ),
+            (9, text("nine"), MT_TEXT),
+        ];
+        msgs.into_iter()
+            .map(|(id, b, t)| unbox(&boxed(f, id, b, t), &f.conv, &Keys::Public, &f.users))
+            .collect()
+    }
+
+    #[test]
+    fn a_page_renders_as_the_whole_thread_does() {
+        let f = fixture();
+        let items = superseded_thread(&f);
+        let all: BTreeMap<u64, Item> = items.iter().map(|i| (i.id, i.clone())).collect();
+        let whole = render(&items, None, &f.users);
+        let show = |v: &[Shown], page: &BTreeSet<u64>| -> Vec<String> {
+            v.iter().filter(|s| page.contains(&s.id)).map(|s| format!("{s:?}")).collect()
+        };
+        for page in [vec![1, 2], vec![6], vec![9], vec![1, 2, 3, 4, 5], vec![6, 7, 8, 9]] {
+            let page: BTreeSet<u64> = page.into_iter().collect();
+            let rel = related(&all, &page);
+            // The page's own render needs only the related items.
+            assert_eq!(show(&render(&rel, None, &f.users), &page), show(&whole, &page), "{page:?}");
+        }
+        let ids = |p: &[u64]| -> Vec<u64> {
+            related(&all, &p.iter().copied().collect()).iter().map(|i| i.id).collect()
+        };
+        // The reply's parent and its superseders come along; unrelated messages do not.
+        assert_eq!(ids(&[6]), [1, 3, 5, 6, 7, 8]);
+        assert_eq!(ids(&[2]), [2, 4]);
+        assert_eq!(ids(&[9]), [9]);
+        let m = items[2].msg.as_ref().unwrap();
+        assert_eq!(targets(m), [1]);
+        let mut wiped = items[0].clone();
+        wiped.wipe();
+        assert!(matches!(wiped.msg.as_ref().unwrap().body, Body::Empty));
+    }
+
+    #[test]
+    fn server_named_superseders() {
+        let header = |h: Value| msgpack::map([("serverHeader", h)]);
+        let b = header(msgpack::map([
+            ("messageID", Value::from(1)),
+            ("supersededBy", Value::from(7)),
+            ("r", Value::Array(vec![Value::from(9), Value::from(8)])),
+        ]));
+        let plain = header(msgpack::map([("messageID", Value::from(2)), ("supersededBy", Value::from(0))]));
+        assert_eq!(superseder_ids(&[b, plain]), BTreeSet::from([7, 8, 9]));
+    }
+
+    fn many_boxed(f: &Fixture, n: u64) -> Vec<Value> {
+        (1..=n)
+            .map(|id| {
+                let t = format!("message {id} {}", "lorem ipsum ".repeat((id % 40) as usize));
+                boxed(f, id, text(&t), MT_TEXT)
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_unboxing_matches_one_by_one() {
+        let f = fixture();
+        let mut b = many_boxed(&f, 97);
+        // A tampered message fails in place.
+        set(&mut b[40], &["serverHeader", "messageID"], Value::from(999));
+        let team = std::sync::Arc::new(Team::default());
+        let one: Vec<String> = b
+            .iter()
+            .map(|x| format!("{:?}", unbox(x, &f.conv, &Keys::Public, &f.users)))
+            .collect();
+        for workers in [1, 3, 4, 8] {
+            let (items, users) =
+                unbox_parallel(&f.conv, &team, f.users.clone(), EkKeys::none(), &b, workers)
+                    .await
+                    .unwrap();
+            let par: Vec<String> = items.iter().map(|i| format!("{i:?}")).collect();
+            assert_eq!(par, one, "{workers} workers");
+            assert_eq!(users.len(), f.users.len());
+        }
+    }
+
+    /// `cargo test -p kbcore --release unboxing_speed -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn unboxing_speed() {
+        let f = fixture();
+        let b = many_boxed(&f, 100);
+        let team = std::sync::Arc::new(Team::default());
+        let reps = 20;
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            for x in &b {
+                std::hint::black_box(unbox(x, &f.conv, &Keys::Public, &f.users));
+            }
+        }
+        let one = t.elapsed() / reps;
+        for workers in [2, 4] {
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                let r = unbox_parallel(&f.conv, &team, f.users.clone(), EkKeys::none(), &b, workers);
+                std::hint::black_box(r.await.unwrap());
+            }
+            println!("page of 100: one by one {one:?}, {workers} workers {:?}", t.elapsed() / reps);
+        }
     }
 
     #[test]
