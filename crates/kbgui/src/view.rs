@@ -1002,7 +1002,8 @@ impl App {
 
     fn thread_view<'a>(&'a self, id: &'a ConvId, outbox: &'a [Outgoing]) -> El<'a> {
         let p = self.pal();
-        let mut col = Column::new().padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO });
+        // The notes above the rows are one child, so the children below keep their places.
+        let mut head = Column::new();
         if let Some(th) = self.threads.get(id) {
             let note: Option<El<'a>> = if th.older_loading {
                 Some(t("Loading older messages…", 12.0, style::REGULAR, p.black_50).into())
@@ -1042,12 +1043,12 @@ impl App {
                 None
             };
             if let Some(n) = note {
-                col = col.push(container(n).center_x(Fill).padding([4, 0]));
+                head = head.push(container(n).center_x(Fill).padding([4, 0]));
             }
             // The official top notice of a conversation that replaced one closed by a reset.
             if let Some((older, c)) = self.conv(id).and_then(|c| c.supersedes.clone().map(|o| (o, c))).filter(|_| !th.more) {
                 let who = c.finalized_by.clone().unwrap_or_else(|| "Someone".into());
-                col = col.push(
+                head = head.push(
                     container(
                         column![
                             t(format!("{who} reset their profile"), 12.0, style::SEMIBOLD, p.black_50),
@@ -1063,6 +1064,7 @@ impl App {
                 );
             }
         }
+        let mut col = Column::new().padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO }).push(head);
         // Only the rows in and near the viewport are laid out; spacers stand for the others
         // (see `app::window`). Deleted messages have no rows, as in the official client.
         let mut first = true;
@@ -1072,16 +1074,13 @@ impl App {
             let n = th.rows.len();
             let range = th.render_range();
             let (top_gap, bottom_gap) = (pos.span(0..range.start), pos.span(range.end..n));
-            if top_gap > 0.0 {
-                col = col.push(space().height(top_gap));
-            }
-            for i in range {
-                let (Some(r), Some(m)) = (th.rows.get(i), th.row_msg(i)) else { continue };
-                col = col.push(self.row_view(id, r, m));
-            }
-            if bottom_gap > 0.0 {
-                col = col.push(space().height(bottom_gap));
-            }
+            // The same structure whatever is laid out, and rows keyed by message: widget state
+            // (a row's measured size) stays with its row as the range moves.
+            let rows = range.filter_map(|i| Some((th.rows.get(i)?.id, self.row_view(id, th.rows.get(i)?, th.row_msg(i)?))));
+            col = col
+                .push(space().height(top_gap))
+                .push(iced::widget::keyed_column(rows).width(Fill))
+                .push(space().height(bottom_gap));
             first = n.checked_sub(1).and_then(|i| th.row_msg(i)).is_none_or(|m| m.sender != self.me);
             // A window that stops short of the newest messages pages down.
             let note: Option<El<'a>> = if th.newer_loading {
@@ -1153,9 +1152,11 @@ impl App {
             .on_scroll(move |vp| Msg::Scrolled(conv.clone(), vp))
             .into();
         // Far from the newest messages (or not holding them): a way back.
+        // Always a stack (an empty one when not needed): the list's state (its offset) would
+        // be lost if its place in the widget tree changed.
         let away = self.threads.get(id).is_some_and(|th| th.newer || th.from_bottom > 3.0 * th.viewport_h());
         if !away {
-            return list;
+            return stack![list, space()].into();
         }
         let back = button(
             row![t("Jump to recent messages", 12.0, style::SEMIBOLD, p.white), icon(Icon::ArrowDown, 11.0, p.white)]

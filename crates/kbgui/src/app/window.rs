@@ -265,6 +265,12 @@ fn scroll_to(from_bottom: f32) -> Task<Msg> {
     operation::scroll_to(THREAD_ID, scrollable::AbsoluteOffset { x: None, y: Some(from_bottom) })
 }
 
+/// Move the view up by `dy` (down if negative). Relative, so it composes with a wheel scroll
+/// not reported yet (an absolute offset would undo it).
+fn scroll_by(dy: f32) -> Task<Msg> {
+    operation::scroll_by(THREAD_ID, scrollable::AbsoluteOffset { x: 0.0, y: dy })
+}
+
 /// Wipe the plaintext of a message dropped from memory.
 pub fn wipe(m: &mut ChatMessage) {
     match &mut m.body {
@@ -410,7 +416,7 @@ impl App {
         }
         if below && t.from_bottom > STICK_PX {
             t.from_bottom += delta;
-            return scroll_to(t.from_bottom);
+            return scroll_by(delta);
         }
         Task::none()
     }
@@ -516,7 +522,7 @@ impl App {
         if let Some(j) = &mut t.jump {
             j.at += added;
         }
-        let keep = scroll_to(t.from_bottom);
+        let keep = scroll_by(added);
         Task::batch([keep, self.cap_window(&conv, true)])
     }
 
@@ -561,7 +567,7 @@ impl App {
             if let Some(j) = &mut t.jump {
                 j.at -= removed;
             }
-            task = scroll_to(t.from_bottom);
+            task = scroll_by(-removed);
             gone
         };
         kbcore::log_debug!("thread window: dropped {} messages", gone.len());
@@ -644,7 +650,7 @@ impl App {
         if let Some(j) = &mut t.jump {
             j.at += h;
         }
-        scroll_to(t.from_bottom)
+        scroll_by(h)
     }
 }
 
