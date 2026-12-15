@@ -837,7 +837,7 @@ impl Online {
         conv: &Conversation,
         u: &Unboxed,
         outbox_id: &[u8],
-        draft: chat::Draft,
+        mut draft: chat::Draft,
     ) -> Result<Item> {
         let me = self.me();
         let cx = chat::SendCtx {
@@ -848,6 +848,7 @@ impl Online {
             signer: &self.paper.sig,
             users: &u.users,
         };
+        chat::resolve_mentions(&self.api, &cx, self, &mut draft).await;
         let rpc = self.rpc().await?;
         // Prev pointers come from the newest page only (Go's window), even when `u` reaches
         // further back.

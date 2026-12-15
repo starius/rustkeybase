@@ -262,7 +262,7 @@ impl Chat {
     ) -> Result<(), String> {
         let conv = self.find(want).await?;
         let items = self.history(&conv, target).await?;
-        let draft = make(&items, &self.li.user.uid).map_err(|e| e.to_string())?;
+        let mut draft = make(&items, &self.li.user.uid).map_err(|e| e.to_string())?;
         let mut newest = items.clone();
         newest.sort_by_key(|i| std::cmp::Reverse(i.id));
         newest.truncate(50);
@@ -275,6 +275,11 @@ impl Chat {
             signer: &self.li.paper.sig,
             users: &self.users,
         };
+        let src = user::Direct {
+            api: &self.li.api,
+            pins: &Default::default(),
+        };
+        chat::resolve_mentions(&self.li.api, &cx, &src, &mut draft).await;
         let item = chat::send(&self.rpc, &self.li.api, &cx, &newest, &outbox, draft)
             .await
             .map_err(|e| e.to_string())?;
@@ -462,7 +467,9 @@ async fn run(args: &[String]) -> Result<(), String> {
                 signer: &c.li.paper.sig,
                 users: &c.users,
             };
-            let draft = chat::Draft::text(text, None).map_err(|e| e.to_string())?;
+            let mut draft = chat::Draft::text(text, None).map_err(|e| e.to_string())?;
+            let src = user::Direct { api: &c.li.api, pins: &Default::default() };
+            chat::resolve_mentions(&c.li.api, &cx, &src, &mut draft).await;
             let item = chat::send(&c.rpc, &c.li.api, &cx, &recent, &outbox, draft)
                 .await
                 .map_err(|e| e.to_string())?;

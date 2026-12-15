@@ -796,7 +796,7 @@ impl App {
                 });
                 c = c.push(self.reply_quote(&ReplyRef { id: r, parent }));
             }
-            c = c.push(self.markdown(&o.text, self.channels(), p.black_35));
+            c = c.push(self.markdown(&o.text, self.channels(), p.black_35, false));
             if let Some(e) = &o.error {
                 c = c.push(
                     row![
@@ -838,7 +838,8 @@ impl App {
     }
 
     /// Markdown body of a message.
-    fn markdown<'a>(&self, src: &str, channels: bool, color: Color) -> El<'a> {
+    /// Rendered markdown; `edited` adds the official client's inline "EDITED" after the text.
+    fn markdown<'a>(&self, src: &str, channels: bool, color: Color, edited: bool) -> El<'a> {
         let p = self.pal();
         let blocks = markdown::parse(src, channels);
         let big = markdown::emoji_only(&blocks);
@@ -877,13 +878,20 @@ impl App {
                 })
                 .collect()
         };
-        let para = |inl: &[Inline]| -> El<'a> {
-            rich_text(spans(inl)).size(14).on_link_click(Msg::OpenUrl).width(Fill).into()
+        let edited_span = || span("  EDITED".to_string()).font(style::SEMIBOLD).size(10.0).color(p.black_20);
+        let para = |inl: &[Inline], suffix: bool| -> El<'a> {
+            let mut sp = spans(inl);
+            if suffix {
+                sp.push(edited_span());
+            }
+            rich_text(sp).size(14).on_link_click(Msg::OpenUrl).width(Fill).into()
         };
+        let suffix_inline = edited && matches!(blocks.last(), Some(Block::Para(_)));
         let mut col = Column::new().spacing(4);
-        for b in &blocks {
+        for (i, b) in blocks.iter().enumerate() {
+            let last = i + 1 == blocks.len();
             col = col.push(match b {
-                Block::Para(inl) => para(inl),
+                Block::Para(inl) => para(inl, last && suffix_inline),
                 Block::Code(code) => container(text(code.clone()).font(style::MONO).size(13).color(color))
                     .padding([6, 8])
                     .width(Fill)
@@ -891,12 +899,15 @@ impl App {
                     .into(),
                 Block::Quote(inl) => row![
                     container(space()).width(3).height(Length::Fill).style(style::rounded(p.black_20, 1.5, None)),
-                    para(inl),
+                    para(inl, false),
                 ]
                 .spacing(8)
                 .height(Length::Shrink)
                 .into(),
             });
+        }
+        if edited && !suffix_inline {
+            col = col.push(rich_text(vec![edited_span()]));
         }
         col.into()
     }
@@ -929,15 +940,11 @@ impl App {
             body = body.push(container(self.reply_quote(r)).padding(Padding { bottom: 4.0, ..Padding::ZERO }));
         }
         let content: El<'a> = match &m.body {
-            Body::Text(s) => self.markdown(s, self.channels(), p.black),
+            Body::Text(s) => self.markdown(s, self.channels(), p.black, m.edited),
             Body::Placeholder(s) => t(s.as_str(), 14.0, style::REGULAR, p.black_50).into(),
             Body::Deleted => t("This message was deleted.", 14.0, style::REGULAR, p.black_35).into(),
         };
-        if m.edited {
-            body = body.push(row![container(content).width(Length::Fill), t("EDITED", 10.0, style::SEMIBOLD, p.black_20)].spacing(6).align_y(Alignment::End));
-        } else {
-            body = body.push(content);
-        }
+        body = body.push(content);
         if let Verification::Warning(w) = &m.verification {
             body = body.push(
                 container(

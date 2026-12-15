@@ -9,7 +9,7 @@ use crate::error::{Error, Result, decode_err};
 use crate::msgpack::{self, Value};
 use crate::rpc::{CALL_TIMEOUT, Rpc};
 use crate::team::{Role, Team};
-use crate::user::{KeyStatus, User};
+use crate::user::{KeyStatus, User, UserSource};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
@@ -1048,6 +1048,82 @@ pub struct Draft {
     pub body: Value,
     pub supersedes: u64,
     pub deletes: Vec<u64>,
+    /// Mentioned users `(text, uid)`: the body's `userMentions` and `postRemote`'s `atMentions`
+    /// (the server notifies them). Set by `Draft::mention`.
+    pub mentions: Vec<(String, Vec<u8>)>,
+    /// `postRemote`'s `channelMention`: `CHANNEL_MENTION_*`.
+    pub channel: i64,
+}
+
+pub const CHANNEL_MENTION_NONE: i64 = 0;
+pub const CHANNEL_MENTION_ALL: i64 = 1;
+pub const CHANNEL_MENTION_HERE: i64 = 2;
+
+/// The `@` mentions of a text as Go's `ParseAtMentionedItems`: the mentioned names (as typed,
+/// without `@` and `#channel`; `@channel`/`@everyone`/`@here` excluded) and the channel mention.
+/// Code (``` blocks and `spans`) is skipped; quoted lines are not.
+pub fn parse_mentions(body: &str) -> (Vec<String>, i64) {
+    // utils.ReplaceQuotedSubstrings: blank out ```…``` then `…` (non-greedy, across lines).
+    let mut b = body.as_bytes().to_vec();
+    for fence in [&b"```"[..], &b"`"[..]] {
+        let mut i = 0;
+        while let Some(start) = find_bytes(&b[i..], fence).map(|o| i + o) {
+            let Some(end) = find_bytes(&b[start + fence.len()..], fence)
+                .map(|o| start + fence.len() + o + fence.len())
+            else {
+                break;
+            };
+            b[start..end].fill(b'$');
+            i = end;
+        }
+    }
+    // atMentionRegExp: (?:^|[\s([/{:;.,!?"'])(@[a-zA-Z0-9][a-zA-Z0-9._]*[a-zA-Z0-9_]+(?:#[a-z0-9A-Z_-]+)?)
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let (mut names, mut channel) = (Vec::new(), CHANNEL_MENTION_NONE);
+    let mut i = 0;
+    while i < b.len() {
+        let at_ok = b[i] == b'@'
+            && (i == 0 || b[i - 1].is_ascii_whitespace() || b"([/{:;.,!?\"'".contains(&b[i - 1]));
+        if !at_ok || !b.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start + 1;
+        while end < b.len() && (word(b[end]) || b[end] == b'.') {
+            end += 1;
+        }
+        while b[end - 1] == b'.' {
+            end -= 1;
+        }
+        if end - start < 2 {
+            i += 1;
+            continue;
+        }
+        let name = String::from_utf8_lossy(&b[start..end]).into_owned();
+        let mut next = end;
+        if b.get(end) == Some(&b'#') {
+            let mut e = end + 1;
+            while e < b.len() && (word(b[e]) || b[e] == b'-') {
+                e += 1;
+            }
+            if e > end + 1 {
+                next = e;
+            }
+        }
+        match name.to_lowercase().as_str() {
+            "channel" | "everyone" => channel = CHANNEL_MENTION_ALL,
+            "here" if channel != CHANNEL_MENTION_ALL => channel = CHANNEL_MENTION_HERE,
+            "here" => {}
+            _ => names.push(name),
+        }
+        i = next;
+    }
+    (names, channel)
+}
+
+fn find_bytes(h: &[u8], n: &[u8]) -> Option<usize> {
+    h.windows(n.len()).position(|w| w == n)
 }
 
 impl Draft {
@@ -1062,6 +1138,11 @@ impl Draft {
                 msgpack::bin(hex::decode(uid).map_err(chat_err)?),
             ));
         }
+        // Go's GetTextAtMentionedItems: the parent's sender is mentioned (with empty text).
+        let mentions = match reply_to {
+            Some((_, uid)) => vec![(String::new(), hex::decode(uid).map_err(chat_err)?)],
+            None => vec![],
+        };
         Ok(Draft {
             typ: MT_TEXT,
             body: msgpack::map([
@@ -1070,6 +1151,8 @@ impl Draft {
             ]),
             supersedes: reply_to.map_or(0, |r| r.0),
             deletes: vec![],
+            mentions,
+            channel: CHANNEL_MENTION_NONE,
         })
     }
 
@@ -1083,6 +1166,8 @@ impl Draft {
             body: msgpack::map([("messageType", Value::from(MT_EDIT)), ("edit", e)]),
             supersedes: target,
             deletes: vec![],
+            mentions: vec![],
+            channel: CHANNEL_MENTION_NONE,
         }
     }
 
@@ -1097,6 +1182,8 @@ impl Draft {
             body: msgpack::map([("messageType", Value::from(MT_DELETE)), ("delete", d)]),
             supersedes: ids.first().copied().unwrap_or(0),
             deletes: ids,
+            mentions: vec![],
+            channel: CHANNEL_MENTION_NONE,
         }
     }
 
@@ -1115,7 +1202,53 @@ impl Draft {
             body: msgpack::map([("messageType", Value::from(MT_REACTION)), ("reaction", r)]),
             supersedes: target,
             deletes: vec![],
+            mentions: vec![],
+            channel: CHANNEL_MENTION_NONE,
         })
+    }
+
+    /// The text of a text or edit draft (what mentions are parsed from).
+    pub fn text_of(&self) -> Option<&str> {
+        let inner = match self.typ {
+            MT_TEXT => field(&self.body, "text"),
+            MT_EDIT => field(&self.body, "edit"),
+            _ => None,
+        }?;
+        field(inner, "body").and_then(Value::as_str)
+    }
+
+    /// Add the resolved user mentions `(text as typed, uid)` and the channel mention, as Go's
+    /// `handleMentions`: into the text/edit body's `userMentions` (with `teamMentions` empty) and
+    /// `postRemote`'s `atMentions`/`channelMention`.
+    pub fn mention(&mut self, users: Vec<(String, Vec<u8>)>, channel: i64) {
+        let key = match self.typ {
+            MT_TEXT => "text",
+            MT_EDIT => "edit",
+            _ => return,
+        };
+        self.mentions.extend(users);
+        self.channel = channel;
+        let known = Value::Array(
+            self.mentions
+                .iter()
+                .map(|(t, uid)| {
+                    msgpack::map([
+                        ("text", Value::from(t.as_str())),
+                        ("uid", msgpack::bin(uid.clone())),
+                    ])
+                })
+                .collect(),
+        );
+        if let Value::Map(top) = &mut self.body
+            && let Some((_, Value::Map(inner))) =
+                top.iter_mut().find(|(k, _)| k.as_str() == Some(key))
+        {
+            inner.retain(|(k, _)| {
+                !matches!(k.as_str(), Some("userMentions") | Some("teamMentions"))
+            });
+            inner.push(("userMentions".into(), known));
+            inner.push(("teamMentions".into(), Value::Nil));
+        }
     }
 }
 
@@ -1233,12 +1366,23 @@ pub fn box_message(o: &Outgoing, typ: i64, body: Value) -> Result<Value> {
 }
 
 /// `postRemote`; returns the boxed message with the server header filled in (ready to unbox).
-pub async fn post(rpc: &Rpc, conv_id: &[u8], mut boxed: Value) -> Result<Value> {
+pub async fn post(
+    rpc: &Rpc,
+    conv_id: &[u8],
+    mut boxed: Value,
+    at_mentions: &[Vec<u8>],
+    channel_mention: i64,
+) -> Result<Value> {
+    let at = if at_mentions.is_empty() {
+        Value::Nil
+    } else {
+        Value::Array(at_mentions.iter().cloned().map(msgpack::bin).collect())
+    };
     let arg = msgpack::map([
         ("conversationID", msgpack::bin(conv_id.to_vec())),
         ("messageBoxed", boxed.clone()),
-        ("atMentions", Value::Nil),
-        ("channelMention", Value::from(0)),
+        ("atMentions", at),
+        ("channelMention", Value::from(channel_mention)),
     ]);
     let res = rpc
         .call("chat.1.remote.postRemote", arg, CALL_TIMEOUT)
@@ -1272,6 +1416,44 @@ pub struct SendCtx<'a> {
     pub signer: &'a SigningKey,
     /// Verified users for unboxing (must include `me`).
     pub users: &'a HashMap<String, User>,
+}
+
+/// Resolve the `@` mentions of a text or edit draft (Go's `handleMentions`/`parseItemAsUID`)
+/// and add them: a user of the conversation by verified username, else any Keybase user,
+/// verified through `src`. Names that are no user (maybe teams) are left out.
+pub async fn resolve_mentions(
+    api: &crate::api::Api,
+    cx: &SendCtx<'_>,
+    src: &impl UserSource,
+    draft: &mut Draft,
+) {
+    let Some(text) = draft.text_of() else { return };
+    let (names, channel) = parse_mentions(text);
+    let mut users = Vec::new();
+    for name in names {
+        let lower = name.to_lowercase();
+        let known = std::iter::once((&cx.me.uid, &cx.me.username))
+            .chain(cx.users.values().map(|u| (&u.uid, &u.username)))
+            .chain(cx.team.into_iter().flat_map(|t| t.usernames.iter()))
+            .find(|(_, n)| n.to_lowercase() == lower)
+            .map(|(uid, _)| uid.clone());
+        let uid = match known {
+            Some(uid) => Some(uid),
+            None => match crate::user::lookup(api, crate::user::UserRef::Name(&lower)).await {
+                Ok(l) => src
+                    .user(&l.uid)
+                    .await
+                    .ok()
+                    .filter(|v| v.username.to_lowercase() == lower)
+                    .map(|v| v.uid),
+                Err(_) => None,
+            },
+        };
+        if let Some(uid) = uid.and_then(|u| hex::decode(u).ok()) {
+            users.push((name, uid));
+        }
+    }
+    draft.mention(users, channel);
 }
 
 /// Prepare, box and post a message. `recent` is the unboxed newest page of the thread (prev
@@ -1336,8 +1518,14 @@ pub async fn send(
         supersedes: draft.supersedes,
         deletes: &draft.deletes,
     };
+    let mut at: Vec<Vec<u8>> = Vec::new();
+    for (_, uid) in &draft.mentions {
+        if !at.contains(uid) {
+            at.push(uid.clone());
+        }
+    }
     let boxed = box_message(&o, draft.typ, draft.body)?;
-    match post(rpc, &cx.conv.id, boxed).await {
+    match post(rpc, &cx.conv.id, boxed, &at, draft.channel).await {
         Ok(posted) => {
             let item = unbox(&posted, cx.conv, &keys, cx.users);
             item.msg.as_ref().map_err(chat_err)?;
@@ -1653,6 +1841,27 @@ pub fn render(items: &[Item], team: Option<&Team>, users: &HashMap<String, User>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mentions_like_go() {
+        use super::*;
+        let (n, c) =
+            parse_mentions("hi @Alice, @bob.x. and @here (@carol#general) `@code` mail a@b.c");
+        assert_eq!(n, ["Alice", "bob.x", "carol"]);
+        assert_eq!(c, CHANNEL_MENTION_HERE);
+        let (n, c) = parse_mentions("```\n@nope\n``` @a @channel @here\n> @quoted");
+        assert_eq!(n, ["quoted"]);
+        assert_eq!(c, CHANNEL_MENTION_ALL);
+        let mut d = Draft::text("@x", Some((5, "aa"))).unwrap();
+        d.mention(vec![("x".into(), vec![1])], CHANNEL_MENTION_NONE);
+        assert_eq!(
+            d.mentions,
+            [(String::new(), vec![0xaa]), ("x".into(), vec![1])]
+        );
+        let um = field(field(&d.body, "text").unwrap(), "userMentions").unwrap();
+        assert!(matches!(um, Value::Array(a) if a.len() == 2));
+        assert_eq!(Draft::edit(3, "@y z").text_of(), Some("@y z"));
+    }
+
     use super::*;
 
     #[test]
