@@ -84,8 +84,10 @@ Others (`hash`, `hash_meta`, `ctime`, `txid`, ...) are unauthenticated copies of
   cancelling the caller cannot separate them; a root behind (or forking from) the stored one is
   refused and the in-memory anchor catches up with the stored one. So a restart can never fall
   back behind a root this client relied on, even when the lookup that fetched it failed or was
-  cancelled. User and team loads and chat sends all share
-  one Merkle client per session.
+  cancelled. The stored root is also the floor on every return path (fresh, cached or
+  unchanged root): the client first catches up with it, and refuses a different root at its
+  seqno. There is exactly one Merkle client per unlocked vault, shared by user and team loads
+  and chat sends.
 - Roots older than 7 days by local clock are rejected (also stricter than Go). Roots are
   normally minutes old. This is only an outer bound against a frozen server: a root up to a week
   old is accepted, so it does **not** prove that the loaded keys are not revoked or rotated as of

@@ -3,7 +3,7 @@
 use crate::api::{Api, Auth, SC_OK, Session};
 use crate::crypto::{PaperKeys, derive_paper_keys};
 use crate::error::{Error, Result};
-use crate::merkle::{Merkle, Persist, RootPin};
+use crate::merkle::{Merkle, RootPin, RootStore};
 use crate::puk::{self, PukRing};
 use crate::user::{self, User, UserRef};
 use std::sync::Arc;
@@ -95,8 +95,8 @@ use crate::vault::{ChainTail, NotifyLevel, SecretString, Vault, VaultState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{OnceCell, broadcast, mpsc, watch};
 use zeroize::Zeroizing;
@@ -278,15 +278,31 @@ struct Store {
     /// possibly cancelled caller) until the write and its in-memory commit are done.
     writer: Arc<tokio::sync::Mutex<()>>,
     cancel: watch::Sender<bool>,
+    /// The one Merkle client of this state (see [`Store::merkle`]).
+    merkle: OnceLock<Arc<Merkle>>,
 }
 
 impl Store {
+    /// The Merkle client of this unlocked state, shared by every session started on it: it
+    /// starts from the vault's root and saves every newer root through [`Store::update`] before
+    /// using it (failing once the state is closed).
+    fn merkle(self: &Arc<Self>) -> Arc<Merkle> {
+        self.merkle
+            .get_or_init(|| {
+                Arc::new(Merkle::with_store(Arc::new(VaultRoots(Arc::downgrade(
+                    self,
+                )))))
+            })
+            .clone()
+    }
+
     fn new(vault: Vault, data: VaultState) -> Arc<Store> {
         Arc::new(Store {
             vault: Arc::new(Mutex::new(vault)),
             data: Mutex::new(data),
             writer: Default::default(),
             cancel: watch::channel(false).0,
+            merkle: OnceLock::new(),
         })
     }
 
@@ -398,18 +414,21 @@ fn store_root(d: &mut VaultState, p: RootPin) -> bool {
     true
 }
 
-/// A Merkle client for this unlocked state: starts from the vault's root and writes every newer
-/// root through the serialized vault update before using it (fails once the state is closed).
-fn vault_merkle(store: &Arc<Store>) -> Merkle {
-    let s = store.clone();
-    let persist: Persist = Arc::new(move |p: RootPin| {
-        let s = s.clone();
+/// The vault as the Merkle client's durable root (weak: the store owns its client).
+struct VaultRoots(Weak<Store>);
+
+impl RootStore for VaultRoots {
+    fn stored(&self) -> Option<RootPin> {
+        self.0.upgrade().and_then(|s| s.read(|d| d.merkle.clone()))
+    }
+
+    fn save(&self, p: RootPin) -> futures_util::future::BoxFuture<'static, Result<()>> {
+        let s = self.0.upgrade();
         Box::pin(async move {
-            s.update(move |d| Ok(store_root(d, p))).await?;
-            Ok(s.read(|d| d.merkle.clone()))
+            let s = s.ok_or_else(locked)?;
+            s.update(move |d| Ok(store_root(d, p))).await
         })
-    });
-    Merkle::with_persist(store.read(|d| d.merkle.clone()), persist)
+    }
 }
 
 /// TOFU for a verified team: genesis pin, and visible/hidden tails (signed prefixes only).
@@ -1176,7 +1195,7 @@ async fn start(
     username: &str,
     phrase: &str,
 ) -> Result<Arc<Online>> {
-    let merkle = Arc::new(vault_merkle(&store));
+    let merkle = store.merkle();
     let li = login_paper_key_with(username, phrase, merkle).await?;
     let stored = store.read(|d| d.uid.clone());
     if !stored.is_empty() && stored != li.user.uid {

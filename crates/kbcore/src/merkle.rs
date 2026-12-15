@@ -3,8 +3,8 @@
 //!
 //! [`Merkle`] holds the last verified root. Every newer root must link back to it by skip
 //! pointers. Before any root has been stored, the hard-coded checkpoint plays that role (stricter
-//! than Go, which trusts its first root on the signature alone). Callers persist [`Merkle::pin`]
-//! (the vault does), so a server cannot roll the tree back across restarts either.
+//! than Go, which trusts its first root on the signature alone). With a [`RootStore`] (the vault)
+//! every newer root is saved before use, so a server cannot roll the tree back across restarts either.
 //!
 //! The pure parts ([`Root::from_reply`], [`verify_skip_sequence`], [`check_user_reply`],
 //! [`check_team_reply`]) are separate from the fetching so they can be tested offline on
@@ -539,23 +539,23 @@ struct State {
     root: Option<(Root, Instant)>,
 }
 
-/// Durably stores a newly accepted root before it is used (the client's serialized vault
-/// update; it must never move the stored root backwards) and returns the stored root afterwards.
-/// An error rejects the root.
-pub type Persist = Arc<
-    dyn Fn(RootPin) -> futures_util::future::BoxFuture<'static, Result<Option<RootPin>>>
-        + Send
-        + Sync,
->;
+/// Durable storage of the newest verified root (the vault). It is the floor for every root a
+/// [`Merkle`] returns; use one `Merkle` per store.
+pub trait RootStore: Send + Sync {
+    /// The stored root, if any.
+    fn stored(&self) -> Option<RootPin>;
+    /// Store `pin` (the client's serialized vault update; never moves the stored root
+    /// backwards). An error rejects the root.
+    fn save(&self, pin: RootPin) -> futures_util::future::BoxFuture<'static, Result<()>>;
+}
 
 /// Make a verified `root` the anchor (and cached root). `stored` is the durable (vault) root:
 /// the anchor first catches up with it, and a root behind it (or a different root at its seqno)
 /// is refused.
 fn commit(state: &Mutex<State>, root: Root, stored: Option<RootPin>) -> Result<Root> {
     let mut st = state.lock().unwrap();
-    if let Some(p) = stored.filter(|p| p.seqno > st.anchor.seqno) {
-        st.anchor = p;
-        st.root = None;
+    if let Some(p) = stored {
+        catch_up(&mut st, p)?;
     }
     if root.seqno < st.anchor.seqno
         || (root.seqno == st.anchor.seqno && root.pin().hash_meta != st.anchor.hash_meta)
@@ -570,12 +570,26 @@ fn commit(state: &Mutex<State>, root: Root, stored: Option<RootPin>) -> Result<R
     Ok(root)
 }
 
+/// Move the anchor up to the durable root `p`; a different root at the same seqno is a fork.
+fn catch_up(st: &mut State, p: RootPin) -> Result<()> {
+    if p.seqno > st.anchor.seqno {
+        st.anchor = p;
+        st.root = None;
+    } else if p.seqno == st.anchor.seqno && p.hash_meta != st.anchor.hash_meta {
+        return Err(merkle_err(format!(
+            "the stored Merkle root {} differs from the verified one",
+            p.seqno
+        )));
+    }
+    Ok(())
+}
+
 /// Merkle client state: the newest verified root. Shared by all loads (and sends) of one session.
 pub struct Merkle {
     state: Arc<Mutex<State>>,
     /// Only one root fetch at a time (`latestRootLock`); held until the root is committed.
     fetching: Arc<tokio::sync::Mutex<()>>,
-    persist: Option<Persist>,
+    durable: Option<Arc<dyn RootStore>>,
 }
 
 impl Merkle {
@@ -584,20 +598,21 @@ impl Merkle {
         Self::build(stored, None)
     }
 
-    /// Like [`Merkle::new`], but every newer root is first handed to `persist`, and only used
-    /// once that succeeded: a restart can never fall back behind a root this client relied on.
-    pub fn with_persist(stored: Option<RootPin>, persist: Persist) -> Merkle {
-        Self::build(stored, Some(persist))
+    /// Start from `store`'s root; every newer root is first saved there, and only used once
+    /// that succeeded, and no root behind the stored one is ever returned: a restart can never
+    /// fall back behind a root this client relied on.
+    pub fn with_store(store: Arc<dyn RootStore>) -> Merkle {
+        Self::build(store.stored(), Some(store))
     }
 
-    fn build(stored: Option<RootPin>, persist: Option<Persist>) -> Merkle {
+    fn build(stored: Option<RootPin>, durable: Option<Arc<dyn RootStore>>) -> Merkle {
         let anchor = stored
             .filter(|p| p.seqno >= CHECKPOINT_SEQNO)
             .unwrap_or_else(RootPin::checkpoint);
         Merkle {
             state: Arc::new(Mutex::new(State { anchor, root: None })),
             fetching: Default::default(),
-            persist,
+            durable,
         }
     }
 
@@ -606,35 +621,53 @@ impl Merkle {
         self.state.lock().unwrap().anchor.clone()
     }
 
-    fn cached(&self, max_age: Duration) -> Option<Root> {
+    /// The durable root (`None` without a store).
+    fn floor(&self) -> Option<RootPin> {
+        self.durable.as_ref().and_then(|d| d.stored())
+    }
+
+    /// Catch the anchor up with the durable root (dropping a cached root behind it); a
+    /// different root at the anchor's seqno is a fork.
+    fn reconcile(&self) -> Result<()> {
+        let Some(p) = self.floor() else {
+            return Ok(());
+        };
+        let mut st = self.state.lock().unwrap();
+        catch_up(&mut st, p)
+    }
+
+    fn cached(&self, max_age: Duration) -> Result<Option<Root>> {
+        self.reconcile()?;
         let st = self.state.lock().unwrap();
-        st.root
+        Ok(st
+            .root
             .as_ref()
-            .filter(|(_, at)| at.elapsed() < max_age)
-            .map(|(r, _)| r.clone())
+            .filter(|(r, at)| at.elapsed() < max_age && r.seqno == st.anchor.seqno)
+            .map(|(r, _)| r.clone()))
     }
 
     /// The full root at the anchor, if in memory (lets the server answer `skip_last`).
-    fn anchor_root(&self) -> (RootPin, Option<Root>) {
+    fn anchor_root(&self) -> Result<(RootPin, Option<Root>)> {
+        self.reconcile()?;
         let st = self.state.lock().unwrap();
         let have = st
             .root
             .as_ref()
             .filter(|(r, _)| r.seqno == st.anchor.seqno)
             .map(|(r, _)| r.clone());
-        (st.anchor.clone(), have)
+        Ok((st.anchor.clone(), have))
     }
 
     /// A verified root fetched less than `max_age` ago (`FetchRootFromServer`).
     pub async fn root(&self, api: &Api, max_age: Duration) -> Result<Root> {
-        if let Some(r) = self.cached(max_age) {
+        if let Some(r) = self.cached(max_age)? {
             return Ok(r);
         }
         let f = self.fetching.clone().lock_owned().await;
-        if let Some(r) = self.cached(max_age) {
+        if let Some(r) = self.cached(max_age)? {
             return Ok(r);
         }
-        let (anchor, have) = self.anchor_root();
+        let (anchor, have) = self.anchor_root()?;
         let last = anchor.seqno.to_string();
         let mut args = vec![("c", "1"), ("last", last.as_str())];
         if have.is_some() {
@@ -660,7 +693,7 @@ impl Merkle {
         r: &Json,
         now: i64,
     ) -> Result<Root> {
-        let (anchor, have) = self.anchor_root();
+        let (anchor, have) = self.anchor_root()?;
         let root = match (&have, r["seqno"].as_u64()) {
             (Some(h), Some(s)) if s == h.seqno && r["payload_json"].is_null() => h.clone(),
             _ => {
@@ -679,16 +712,19 @@ impl Merkle {
                 root.seqno
             )));
         }
-        let Some(persist) = self.persist.clone().filter(|_| root.seqno > anchor.seqno) else {
+        let Some(durable) = self.durable.clone() else {
             return commit(&self.state, root, None);
         };
+        if root.seqno <= anchor.seqno {
+            return commit(&self.state, root, durable.stored());
+        }
         // The save and the commit run to completion together even if the caller is cancelled,
         // still under the fetch lock: the in-memory anchor never lags behind the stored one.
         let state = self.state.clone();
         tokio::spawn(async move {
             let _fetch = fetch;
-            let stored = persist(root.pin()).await?;
-            commit(&state, root, stored)
+            durable.save(root.pin()).await?;
+            commit(&state, root, durable.stored())
         })
         .await
         .map_err(|e| merkle_err(format!("saving the Merkle root: {e}")))?

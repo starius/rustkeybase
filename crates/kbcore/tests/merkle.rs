@@ -3,9 +3,10 @@
 //! test users A and B, the team rkbt249306, the implicit team of A and B, and the legacy user
 //! `max` (uid not derived from the name: proved through the username tree). Plus tampering.
 
+use futures_util::future::BoxFuture;
 use kbcore::crypto::Kid;
 use kbcore::merkle::{
-    Merkle, Persist, Reset, Root, RootPin, Triple, UserLeaf, check_advance, check_team_reply,
+    Merkle, Reset, Root, RootPin, RootStore, Triple, UserLeaf, check_advance, check_team_reply,
     check_user_reply, verify_path, verify_reset_chain, verify_skip_sequence,
 };
 use kbcore::team::{check_merkle_leaf, verify_team};
@@ -78,55 +79,80 @@ fn root_links_back_to_the_checkpoint() {
 
 const WEEK: i64 = 7 * 24 * 3600;
 
-/// A persister that records what it was asked to store (or refuses).
-fn recorder(fail: bool) -> (Persist, Arc<Mutex<Vec<RootPin>>>) {
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let l = log.clone();
-    let p: Persist = Arc::new(move |pin: RootPin| {
-        let l = l.clone();
+/// An in-memory [`RootStore`] that records its saves (or refuses them, or is slow).
+#[derive(Default)]
+struct TestStore {
+    stored: Mutex<Option<RootPin>>,
+    saves: Mutex<Vec<RootPin>>,
+    fail: bool,
+    delay_ms: u64,
+}
+
+impl RootStore for TestStore {
+    fn stored(&self) -> Option<RootPin> {
+        self.stored.lock().unwrap().clone()
+    }
+
+    fn save(&self, pin: RootPin) -> BoxFuture<'static, kbcore::Result<()>> {
+        let (fail, delay) = (self.fail, self.delay_ms);
+        if !fail {
+            self.saves.lock().unwrap().push(pin.clone());
+            let mut s = self.stored.lock().unwrap();
+            if s.as_ref().is_none_or(|o| o.seqno < pin.seqno) {
+                *s = Some(pin);
+            }
+        }
         Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             if fail {
                 return Err(kbcore::Error::Vault("closed".into()));
             }
-            l.lock().unwrap().push(pin.clone());
-            Ok(Some(pin))
+            Ok(())
         })
-    });
-    (p, log)
+    }
+}
+
+fn store(t: TestStore) -> (Merkle, Arc<TestStore>) {
+    let t = Arc::new(t);
+    (Merkle::with_store(t.clone()), t)
+}
+
+fn ahead_of(r: &Root) -> RootPin {
+    let mut p = r.pin();
+    p.seqno += 1;
+    p
 }
 
 #[tokio::test]
 async fn accepted_roots_are_persisted_before_use() {
     let raw = data("merkle/root.json");
     let r = root();
-    let (p, log) = recorder(false);
-    let m = Merkle::with_persist(None, p);
+    let (m, t) = store(TestStore::default());
     m.accept_reply(&raw, r.ctime + 5).await.unwrap();
-    assert_eq!(*log.lock().unwrap(), vec![r.pin()]);
+    assert_eq!(*t.saves.lock().unwrap(), vec![r.pin()]);
     assert_eq!(m.pin(), r.pin());
     // The same root again is not stored again.
     m.accept_reply(&raw, r.ctime + 5).await.unwrap();
-    assert_eq!(log.lock().unwrap().len(), 1);
+    assert_eq!(t.saves.lock().unwrap().len(), 1);
 
     // A failed save rejects the root: it is neither returned nor the new anchor.
-    let (p, _) = recorder(true);
-    let m = Merkle::with_persist(None, p);
+    let (m, _) = store(TestStore {
+        fail: true,
+        ..Default::default()
+    });
     assert!(m.accept_reply(&raw, r.ctime + 5).await.is_err());
     assert_eq!(m.pin(), RootPin::checkpoint());
 }
 
 #[tokio::test]
-async fn cancelled_saves_still_commit_and_the_vault_anchor_wins() {
+async fn cancelled_saves_still_commit() {
     let raw = data("merkle/root.json");
     let r = root();
     // A slow save whose caller gives up: the save and the in-memory anchor still move together.
-    let slow: Persist = Arc::new(|pin: RootPin| {
-        Box::pin(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            Ok(Some(pin))
-        })
+    let (m, _) = store(TestStore {
+        delay_ms: 100,
+        ..Default::default()
     });
-    let m = Merkle::with_persist(None, slow);
     let t = std::time::Duration::from_millis(10);
     assert!(
         tokio::time::timeout(t, m.accept_reply(&raw, r.ctime + 5))
@@ -136,18 +162,27 @@ async fn cancelled_saves_still_commit_and_the_vault_anchor_wins() {
     // Waiting for the fetch lock waits for the commit.
     m.accept_reply(&raw, r.ctime + 5).await.unwrap();
     assert_eq!(m.pin(), r.pin());
+}
 
-    // The vault already holds a newer root (saved elsewhere): this one is behind it.
-    let mut ahead = r.pin();
-    ahead.seqno += 1;
-    let a = ahead.clone();
-    let vault: Persist = Arc::new(move |_| {
-        let a = a.clone();
-        Box::pin(async move { Ok(Some(a)) })
-    });
-    let m = Merkle::with_persist(None, vault);
+#[tokio::test]
+async fn the_durable_root_is_the_floor_on_every_path() {
+    let raw = data("merkle/root.json");
+    let r = root();
+    let api = kbcore::api::Api::new().unwrap();
+    // Verified and cached at r; then the vault moves past r (another writer): the equal-anchor
+    // path catches up with the vault and refuses r.
+    let (m, t) = store(TestStore::default());
+    m.accept_reply(&raw, r.ctime + 5).await.unwrap();
+    *t.stored.lock().unwrap() = Some(ahead_of(&r));
     assert!(is_merkle_err(m.accept_reply(&raw, r.ctime + 5).await));
-    assert_eq!(m.pin(), ahead);
+    assert_eq!(m.pin(), ahead_of(&r));
+    // The cached path checks the vault too: a different root at r's seqno is refused (offline).
+    let (m, t) = store(TestStore::default());
+    m.accept_reply(&raw, r.ctime + 5).await.unwrap();
+    let mut fork = r.pin();
+    fork.hash_meta = "00".repeat(32);
+    *t.stored.lock().unwrap() = Some(fork);
+    assert!(is_merkle_err(kbcore::chat::merkle_root(&api, &m).await));
 }
 
 #[tokio::test]
@@ -155,19 +190,20 @@ async fn stale_or_rolled_back_roots_are_rejected() {
     let raw = data("merkle/root.json");
     let r = root();
     // Older than the root this client (or a previous session) already accepted.
-    let mut ahead = r.pin();
-    ahead.seqno += 1;
-    let (p, log) = recorder(false);
-    let m = Merkle::with_persist(Some(ahead.clone()), p);
+    let (m, t) = store(TestStore {
+        stored: Mutex::new(Some(ahead_of(&r))),
+        ..Default::default()
+    });
     assert!(is_merkle_err(m.accept_reply(&raw, r.ctime + 5).await));
-    assert_eq!(m.pin(), ahead);
+    assert_eq!(m.pin(), ahead_of(&r));
+    assert!(t.saves.lock().unwrap().is_empty());
     // More than a week old: a frozen server.
-    let m = Merkle::with_persist(None, recorder(false).0);
+    let (m, t) = store(TestStore::default());
     assert!(is_merkle_err(
         m.accept_reply(&raw, r.ctime + WEEK + 1).await
     ));
     assert_eq!(m.pin(), RootPin::checkpoint());
-    assert!(log.lock().unwrap().is_empty());
+    assert!(t.saves.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
