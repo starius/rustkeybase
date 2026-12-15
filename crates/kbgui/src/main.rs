@@ -20,7 +20,7 @@ fn main() -> iced::Result {
     } else {
         Handle(Arc::new(real::RealBackend::new()))
     };
-    let mut a = iced::application(move || App::new(backend.clone()), App::update, App::view)
+    let mut a = iced::application(move || App::new(backend.clone()), timed_update, timed_view)
         .title(|_: &App| "Keybase".to_string())
         .subscription(App::subscription)
         .theme(|app: &App| if app.dark { iced::Theme::Dark } else { iced::Theme::Light })
@@ -33,6 +33,34 @@ fn main() -> iced::Result {
         a = a.font(f);
     }
     a.run()
+}
+
+/// [`App::update`], timed at debug level (`RUSTKEYBASE_LOG=debug`): the kind of message and how
+/// long it took.
+fn timed_update(app: &mut App, msg: app::Msg) -> iced::Task<app::Msg> {
+    if !kbcore::log::enabled(kbcore::log::Level::Debug) {
+        return app.update(msg);
+    }
+    let kind = msg.kind();
+    let start = std::time::Instant::now();
+    let task = app.update(msg);
+    kbcore::log_debug!("update {kind}: {} us", start.elapsed().as_micros());
+    task
+}
+
+/// [`App::view`], timed at debug level: how long building the view took and the time since the
+/// previous view (while scrolling continuously: the frame time, layout and drawing included).
+fn timed_view(app: &App) -> iced::Element<'_, app::Msg> {
+    if !kbcore::log::enabled(kbcore::log::Level::Debug) {
+        return app.view();
+    }
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let start = std::time::Instant::now();
+    let el = app.view();
+    let end = std::time::Instant::now();
+    let since = LAST.lock().unwrap().replace(end).map_or(0, |l| (start - l).as_micros());
+    kbcore::log_debug!("view: {} us, {since} us after the previous one", (end - start).as_micros());
+    el
 }
 
 /// Extra fonts (the color emoji font): every `.ttf`/`.otf` in the directories of

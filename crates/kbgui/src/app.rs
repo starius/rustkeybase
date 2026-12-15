@@ -513,6 +513,27 @@ pub enum Msg {
     Ignore,
 }
 
+impl Msg {
+    /// What kind of message this is (for timing logs; no content).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Msg::Scrolled(..) => "scrolled",
+            Msg::Select(_) => "select",
+            Msg::Tick => "tick",
+            Msg::Hover(_) | Msg::Unhover(_) => "hover",
+            Msg::Search(_) => "search",
+            Msg::Data(_, d) => match **d {
+                Data::Thread(..) => "data thread",
+                Data::Older(..) => "data older",
+                Data::Event(_) => "data event",
+                Data::Attach(_) => "data attach",
+                _ => "data",
+            },
+            _ => "other",
+        }
+    }
+}
+
 impl App {
     pub fn new(backend: Handle) -> (Self, Task<Msg>) {
         let dark = std::env::var("RUSTKEYBASE_THEME").is_ok_and(|t| t == "dark");

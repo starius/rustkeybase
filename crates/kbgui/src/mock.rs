@@ -11,7 +11,17 @@ use iced::futures::{StreamExt, stream};
 
 use crate::backend::*;
 
-const LATENCY: Duration = Duration::from_millis(400);
+/// Simulated network latency of every call (`RUSTKEYBASE_MOCK_LATENCY_MS` overrides it, e.g.
+/// for benchmarks).
+fn latency() -> Duration {
+    static L: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *L.get_or_init(|| {
+        let ms = std::env::var("RUSTKEYBASE_MOCK_LATENCY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+        Duration::from_millis(ms)
+    })
+}
+/// The long conversation (`RUSTKEYBASE_MOCK_BIG=<messages>`, for performance work).
+const BIG_CONV: &str = "big";
 const BROKEN_CONV: &str = "c5";
 /// Users the mock search knows (username, full name). `oldie` has no per-user key.
 const MOCK_USERS: &[(&str, &str)] = &[
@@ -147,6 +157,9 @@ impl MockBackend {
             st.account = Some(Account { username: "you".into() });
             st.device = Some("Linux Device".into());
             seed(&mut st);
+            if let Some(n) = std::env::var("RUSTKEYBASE_MOCK_BIG").ok().and_then(|v| v.parse().ok()) {
+                seed_big(&mut st, n);
+            }
         }
         Self { st: Arc::new(Mutex::new(st)) }
     }
@@ -178,7 +191,7 @@ impl MockBackend {
     ) -> BoxFuture<T> {
         let st = self.st.clone();
         Box::pin(async move {
-            tokio::time::sleep(LATENCY).await;
+            tokio::time::sleep(latency()).await;
             f(&mut st.lock().unwrap())
         })
     }
@@ -450,10 +463,10 @@ impl Backend for MockBackend {
         let st = self.st.clone();
         Box::pin(async move {
             if conv.0 == BROKEN_CONV {
-                tokio::time::sleep(LATENCY * 5).await;
+                tokio::time::sleep(latency() * 5).await;
                 return fail("failed to load team keys: hidden chain verification failed (timeout)");
             }
-            tokio::time::sleep(LATENCY).await;
+            tokio::time::sleep(latency()).await;
             let st = st.lock().unwrap();
             let c = st.convs.get(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
             let start = c.msgs.len().saturating_sub(PAGE);
@@ -865,7 +878,9 @@ impl Backend for MockBackend {
                 let mut s = st.lock().unwrap();
                 s.next_id += 1;
                 let msg = text_msg(s.next_id, "alice", now(), lines[n % lines.len()]);
-                let Some(c) = s.convs.get_mut("c1") else { return stream::iter(vec![]) };
+                // With the long conversation, alice talks there.
+                let conv = if s.convs.contains_key(BIG_CONV) { BIG_CONV } else { "c1" };
+                let Some(c) = s.convs.get_mut(conv) else { return stream::iter(vec![]) };
                 c.msgs.push(msg.clone());
                 c.summary.snippet = format!("alice: {}", lines[n % lines.len()]);
                 c.summary.last_ts = msg.ts;
@@ -875,9 +890,9 @@ impl Backend for MockBackend {
                 c.summary.unread = true;
                 c.summary.unread_count += 1;
                 vec![
-                    Event::Typing(ConvId("c1".into()), "alice".into(), false),
-                    Event::NewMessage(ConvId("c1".into()), msg),
-                    Event::Unread(ConvId("c1".into()), c.summary.unread_count),
+                    Event::Typing(ConvId(conv.into()), "alice".into(), false),
+                    Event::NewMessage(ConvId(conv.into()), msg),
+                    Event::Unread(ConvId(conv.into()), c.summary.unread_count),
                     Event::ConvUpdated(c.summary()),
                 ]
             };
@@ -1143,6 +1158,101 @@ fn seed(st: &mut State) {
     st.next_id = 1000;
 }
 
+/// A conversation of `n` messages over many months for performance work: mixed lengths,
+/// markdown, attachments (some with previews), reactions, edits and replies. Every 400th
+/// message mentions "needle" (for search).
+fn seed_big(st: &mut State, n: u64) {
+    let me = st.me();
+    let t = now();
+    let mut rng: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    const WORDS: &[&str] = &[
+        "the", "build", "keys", "merkle", "tree", "is", "green", "again", "lunch", "release", "chat", "device",
+        "paper", "sigchain", "team", "ok", "maybe", "tomorrow", "server", "verify", "fast", "slow", "scroll",
+    ];
+    let people = [me.as_str(), "alice", "bob", "carol"];
+    let mut msgs = Vec::with_capacity(n as usize);
+    for id in 1..=n {
+        let r = next();
+        let sender = people[(r % 4) as usize];
+        // About one message every 12 minutes, ending an hour ago.
+        let ts = t - 3_600_000 - (n - id) as i64 * 12 * 60_000 + (r % 600_000) as i64 / 10;
+        let words = match r >> 8 & 15 {
+            0..=7 => 1 + (r >> 12) % 8,
+            8..=12 => 10 + (r >> 12) % 40,
+            _ => 60 + (r >> 12) % 200,
+        };
+        let mut text: String = (0..words)
+            .map(|k| WORDS[((r >> 20).wrapping_add(k * 7) % WORDS.len() as u64) as usize])
+            .collect::<Vec<_>>()
+            .join(" ");
+        if id % 400 == 0 {
+            text.push_str(" needle");
+        }
+        if r >> 30 & 31 == 0 {
+            text.push_str("\n```\nfn main() {\n    println!(\"hi\");\n}\n```");
+        }
+        if r >> 36 & 15 == 0 {
+            text = format!("**{text}**\n> quoted line\nand a second paragraph");
+        }
+        let mut m = text_msg(id, sender, ts, &text);
+        m.edited = r >> 40 & 31 == 0;
+        if r >> 46 & 7 == 0 {
+            m.reactions = vec![(":+1:".into(), vec!["alice".into()]), (":tada:".into(), vec![me.clone(), "bob".into()])];
+        }
+        if r >> 50 & 63 == 0 {
+            let image = r >> 56 & 1 == 0;
+            m.body = Body::Attachment(Attachment {
+                filename: if image { format!("photo{id}.jpg") } else { format!("notes{id}.pdf") },
+                title: String::new(),
+                size: 100_000 + (r >> 20) % 3_000_000,
+                mime_type: if image { "image/jpeg".into() } else { "application/pdf".into() },
+                dims: image.then_some((1600, 1000)),
+                preview: image.then_some(Some((640, 400))),
+                ready: true,
+            });
+        }
+        if id > 10 && r >> 58 & 15 == 0 {
+            let p = id - 1 - (r >> 4) % 9;
+            m.reply_to = Some(ReplyRef { id: p, parent: Some(("alice".into(), "an earlier message".into())), warnings: vec![] });
+        }
+        msgs.push(m);
+    }
+    let last = msgs.last().cloned();
+    let summary = ConvSummary {
+        id: ConvId(BIG_CONV.into()),
+        name: "alice,bob,carol".into(),
+        snippet: "a long conversation".into(),
+        snippet_warning: None,
+        unread: true,
+        unread_count: 30,
+        muted: false,
+        hidden: false,
+        left: false,
+        read_upto: n.saturating_sub(30),
+        max_id: n,
+        last_ts: last.map_or(t, |m| m.ts),
+        is_team: false,
+        channel: None,
+        headline: None,
+        participants: vec![me.clone(), "alice".into(), "bob".into(), "carol".into()],
+        reset: vec![],
+        public: false,
+        finalized_by: None,
+        superseded_by: None,
+        supersedes: None,
+        retention: Default::default(),
+        error: None,
+    };
+    st.convs.insert(BIG_CONV.into(), Conv { summary, msgs });
+    st.next_id = st.next_id.max(n + 10);
+}
+
 impl MockBackend {
     fn send_inner(
         &self,
@@ -1213,7 +1323,7 @@ impl DeviceLoginOps for MockDeviceLogin {
     fn enter_phrase(&self, phrase: Secret) -> BoxFuture<()> {
         let done = self.done.clone();
         Box::pin(async move {
-            tokio::time::sleep(LATENCY).await;
+            tokio::time::sleep(latency()).await;
             let p = kbcore::kex2::normalize_phrase(&phrase);
             kbcore::kex2::phrase_type(&p).map_err(|_| BackendError(kbcore::kex2::BAD_PHRASE.into()))?;
             done.send_replace(Some(true));
@@ -1271,7 +1381,7 @@ impl AddDeviceOps for MockAddDevice {
     fn enter_phrase(&self, phrase: Secret) -> BoxFuture<()> {
         let state = self.state.clone();
         Box::pin(async move {
-            tokio::time::sleep(LATENCY).await;
+            tokio::time::sleep(latency()).await;
             let p = kbcore::kex2::normalize_phrase(&phrase);
             kbcore::kex2::phrase_type(&p).map_err(|_| BackendError(kbcore::kex2::BAD_PHRASE.into()))?;
             state.send_replace(Some(true));
@@ -1297,7 +1407,7 @@ impl AddDeviceOps for MockAddDevice {
             if !approve {
                 return fail("cancelled");
             }
-            tokio::time::sleep(LATENCY * 3).await;
+            tokio::time::sleep(latency() * 3).await;
             st.lock().unwrap().added.push((dev.name.clone(), dev.typ.clone()));
             Ok(dev)
         })
