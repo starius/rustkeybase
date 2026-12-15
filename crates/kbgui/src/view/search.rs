@@ -143,7 +143,7 @@ impl App {
             .iter()
             .map(|m| (m.id, m))
             .collect();
-        let today = jiff::ZonedDateTime::now().date();
+        let today = jiff::Zoned::now().date();
         let rows = s.hits.iter().enumerate().filter_map(|(i, id)| {
             let m = msgs.get(id)?;
             let summary = match &m.body {

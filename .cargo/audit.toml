@@ -7,5 +7,8 @@ ignore = [
     "RUSTSEC-2026-0387", # crypto-bigint 0.5 timing: only via pgp, public-key verification only
     "RUSTSEC-2023-0071", # rsa Marvin: only via pgp, no private-key operations
     "RUSTSEC-2026-0192", # ttf-parser unmaintained: via iced/cosmic-text, local fonts only
+    "RUSTSEC-2026-0370", # zvariant: merged into zbus 6; we stay on zbus 5 on purpose
+    "RUSTSEC-2026-0371", # zbus_names: same
+    "RUSTSEC-2026-0372", # zvariant_derive: same
     "RUSTSEC-2026-0253", # lru 0.16 unsound: only via iced_wgpu/cryoglyph, locked but never compiled
 ]

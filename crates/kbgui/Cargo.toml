@@ -12,12 +12,12 @@ path = "src/main.rs"
 [dependencies]
 kbcore = { path = "../kbcore" }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "image-without-codecs", "advanced"] }
-jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
-tokio = { version = "1.54.2", default-features = false, features = ["time", "sync", "macros", "rt"] }
+jiff = { version = "0.2.43", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+tokio = { version = "1.54", default-features = false, features = ["time", "sync", "macros", "rt"] }
 getrandom = "0.4"
-zeroize = "1.9.2"
+zeroize = "1.9"
 emojis = "0.9.1"
 open = "5.4.5"
-notify-rust = "4.19.0"
+notify-rust = { version = "~4.18.2", default-features = false, features = ["z-with-tokio"] }
 dirs = "6"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }

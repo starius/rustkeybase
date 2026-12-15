@@ -16,11 +16,11 @@ ignore = [
     # In 4.0.0-4.1.3 that backend only exists when build.rs detects a *nightly* rustc
     # (src/backend/mod.rs: `cfg(all(curve25519_dalek_backend = "simd", nightly))`); we
     # build with stable rustc (nixpkgs, rustup stable), which compiles only the serial and
-    # AVX2 backends, both unaffected. The fix is in 5.1.0, but pgp 0.22 (latest) still
+    # AVX2 backends, both unaffected. The fix is in 5.1.0, but pgp (0.21 here; 0.22 is the latest) still
     # requires 4.x, and moving our own x25519/ed25519-dalek to 3.x would add a second
     # curve25519-dalek plus RustCrypto 0.11 hashes without removing this one.
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is compiled only on nightly rustc; we build on stable. pgp 0.22 pins 4.x" },
-    # crypto-bigint 0.5.5: non-constant-time arithmetic. Reached only through pgp 0.22
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is compiled only on nightly rustc; we build on stable. pgp 0.21/0.22 pin 4.x" },
+    # crypto-bigint 0.5.5: non-constant-time arithmetic. Reached only through pgp
     # (cx448 = X448/Ed448 and elliptic-curve 0.13 = NIST/secp256k1 ECDSA/ECDH). kbcore
     # uses pgp solely to parse public keys and verify signatures (src/pgp.rs): no secret
     # key ever exists outside a test, and verification inputs are public, so there is
@@ -33,6 +33,13 @@ ignore = [
     # ttf-parser 0.25: unmaintained (superseded by skrifa/read-fonts). Pulled in by
     # cosmic-text 0.15 / fontdb inside iced 0.14 (latest iced); parses only system fonts
     # and our bundled fonts, never attacker-supplied data. Revisit with the next iced.
+    # zvariant, zbus_names, zvariant_derive (zbus 5 parts): "unmaintained" only because
+    # zbus 6 (Oct 2026) absorbed them. We stay on the long-established zbus 5 line on
+    # purpose (see [bans]); they are the same maintainers' code, years in use. They only
+    # build and parse D-Bus messages to and from the local session bus (notifications).
+    { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; we deliberately stay on mature zbus 5 (zbus 6 stack too young)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; see RUSTSEC-2026-0370" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; see RUSTSEC-2026-0370" },
     { id = "RUSTSEC-2026-0192", reason = "unmaintained; via iced 0.14 -> cosmic-text, parses local fonts only; no maintained iced release without it" },
 ]
 
@@ -69,6 +76,14 @@ deny = [
     # No OpenSSL/native-tls: TLS is rustls with the pinned Keybase CA.
     { crate = "openssl-sys", reason = "TLS is rustls only" },
     { crate = "native-tls", reason = "TLS is rustls only" },
+    # D-Bus (notifications) stays on the established zbus 5 line. zbus 6 (Oct 2026) came
+    # with brand-new crates (zocket first published Dec 2026, zruntime Oct 2026, zbus_utils);
+    # notify-rust is held at 4.18 (zbus 5) in crates/kbgui/Cargo.toml.
+    { crate = "zbus:>=6", reason = "zbus 6 and its new runtime crates are too young; stay on zbus 5" },
+    { crate = "zbus_macros:>=6", reason = "goes with zbus 6" },
+    { crate = "zocket", reason = "first published 2026-12; only reachable via zbus 6" },
+    { crate = "zruntime", reason = "first published 2026-10; only reachable via zbus 6" },
+    { crate = "zbus_utils", reason = "first published 2026-08; only reachable via zbus 6" },
 ]
 
 [sources]

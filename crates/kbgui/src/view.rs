@@ -1,7 +1,7 @@
 //! Views, laid out after the official desktop client (shared/chat/*,
 //! shared/router-v2/tab-bar.*).
 
-use jiff::ZonedDateTime;
+use jiff::Zoned;
 use iced::widget::text::Wrapping;
 use iced::widget::text::Span;
 use iced::widget::{
@@ -50,14 +50,14 @@ fn avatar<'a>(p: Pal, name: &str, size: f32, square: bool) -> El<'a> {
 }
 
 /// `ts` in the system's local time zone.
-fn local(ts: Timestamp) -> ZonedDateTime {
+fn local(ts: Timestamp) -> Zoned {
     jiff::Timestamp::from_millisecond(ts)
         .unwrap_or_default()
-        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .to_zoned(jiff::tz::TimeZone::system())
 }
 
 /// Whole calendar days from `d` to `now` (local dates).
-fn days_ago(d: &ZonedDateTime, now: &ZonedDateTime) -> i32 {
+fn days_ago(d: &Zoned, now: &Zoned) -> i32 {
     d.date().until(now.date()).map_or(0, |s| s.get_days())
 }
 
@@ -72,7 +72,7 @@ fn clock(ts: Timestamp) -> String {
 
 /// Inbox timestamp, like formatTimeForConversationList.
 fn inbox_time(ts: Timestamp) -> String {
-    let (d, now) = (local(ts), ZonedDateTime::now());
+    let (d, now) = (local(ts), Zoned::now());
     match days_ago(&d, &now) {
         0 => clock(ts),
         1..=6 => d.strftime("%a").to_string(),
@@ -82,7 +82,7 @@ fn inbox_time(ts: Timestamp) -> String {
 }
 
 fn day_label(ts: Timestamp) -> String {
-    let (d, now) = (local(ts), ZonedDateTime::now());
+    let (d, now) = (local(ts), Zoned::now());
     match days_ago(&d, &now) {
         0 => "Today".into(),
         1 => "Yesterday".into(),
@@ -2050,7 +2050,7 @@ mod time_tests {
     fn date_patterns() {
         let d = jiff::Timestamp::from_millisecond(1_700_000_000_000)
             .unwrap()
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+            .to_zoned(jiff::tz::TimeZone::UTC);
         let f = |p: &str| d.strftime(p).to_string();
         assert_eq!(f("%-I:%M %p"), "10:13 PM");
         assert_eq!(f("%a"), "Tue");
@@ -2060,7 +2060,7 @@ mod time_tests {
         assert_eq!(f("%B %-d, %Y"), "November 14, 2023");
         let earlier = jiff::Timestamp::from_millisecond(1_699_000_000_000)
             .unwrap()
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+            .to_zoned(jiff::tz::TimeZone::UTC);
         assert_eq!(super::days_ago(&earlier, &d), 11);
         assert!(super::now_ms() > 1_700_000_000_000);
     }
