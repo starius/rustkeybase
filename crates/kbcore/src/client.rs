@@ -542,10 +542,11 @@ impl Store {
     }
 
     /// Cancel everything started under this state; returns once no write is in progress, and
-    /// none can follow.
+    /// none can follow. Gives up the vault's process lock.
     async fn close(&self) {
         self.cancel.send_replace(true);
         let _w = self.writer.lock().await;
+        self.vault.lock().unwrap().release();
     }
 }
 
@@ -3111,6 +3112,28 @@ mod tests {
         );
         let (_, data) = Vault::open(&path, "password1").unwrap();
         assert_eq!(data.username, "c");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn closing_the_store_releases_the_vault_lock() {
+        let dir = std::env::temp_dir().join(format!("kbcore-vlock-{}", std::process::id()));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let vault = Vault::create_with(&path, "password1", &VaultState::default(), fast).unwrap();
+        let store = Store::new(vault, VaultState::default());
+        // Another process's view of the lock file (flock is per open file description).
+        let other = || std::fs::File::open(dir.join("v.bin.lock")).unwrap();
+        assert!(other().try_lock().is_err());
+        // The Store outlives the lock (background tasks may still hold it): closing releases.
+        let keep = store.clone();
+        store.close().await;
+        other().try_lock().unwrap();
+        drop(keep);
         let _ = std::fs::remove_dir_all(dir);
     }
 

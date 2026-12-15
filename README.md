@@ -4,7 +4,7 @@ rustkeybase is a standalone Keybase chat client written in Rust: **one binary, n
 It speaks the Keybase protocol itself. It verifies sigchains, team chains, and message signatures and encryption, and its desktop UI is modelled on the official client.
 
 - **CPU rendering only:** iced uses the `tiny-skia` software renderer, so there is no GPU and no wgpu. It works in QubesOS AppVMs and over remote displays.
-- **Mandatory password:** on first start you choose a password. All local state lives in one Argon2id + XChaCha20-Poly1305 vault: account, device keys, identity pins and chain tails. No password, no data.
+- **Mandatory password:** on first start you choose a password. All local state lives in one Argon2id + XChaCha20-Poly1305 vault: account, device keys, identity pins and chain tails. No password, no data. While unlocked, the vault is locked against other processes (`<vault>.lock`): a second app or `kbcli` on the same vault refuses to start instead of overwriting it with stale state.
 - **No plaintext chat on disk:** messages are kept only in memory.
 - **Private notifications:** desktop notifications leave the encrypted vault, so Settings offers full preview, sender only (the default) or none. Nothing is notified while locked.
 - **Nothing slow blocks the UI:** every network operation is async with a timeout. A conversation that fails to load is marked on its own and doesn't block the others. Identity proofs (twitter, github, …) are checked only in the background, each with its own timeout: opening a conversation or a profile never waits for them.

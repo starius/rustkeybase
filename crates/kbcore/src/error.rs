@@ -12,6 +12,9 @@ pub enum Error {
     Vault(String),
     #[error("wrong password or corrupted vault")]
     VaultAuth,
+    /// Another process holds the vault's lock.
+    #[error("the vault is in use by another rustkeybase/kbcli process")]
+    VaultInUse,
     #[error("sigchain: {0}")]
     Chain(String),
     /// A TOFU pin (eldest key, team genesis, chain tail) does not match what the server sent.
