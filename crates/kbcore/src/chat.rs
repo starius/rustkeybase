@@ -19,8 +19,12 @@ use zeroize::Zeroizing;
 pub const TOPIC_CHAT: i64 = 1;
 /// `TopicType_DEV`: bot command advertisements live in such conversations.
 pub const TOPIC_DEV: i64 = 2;
+/// A KBFS TLF conversation (keys from KBFS; not supported).
+pub const MEMBERS_KBFS: i64 = 0;
 pub const MEMBERS_TEAM: i64 = 1;
 pub const MEMBERS_IMPTEAM: i64 = 2;
+/// An implicit team upgraded from a KBFS TLF: older messages use the TLF's KBFS keys.
+pub const MEMBERS_IMPTEAMUPGRADE: i64 = 3;
 pub const VISIBILITY_PUBLIC: i64 = 1;
 pub const VISIBILITY_PRIVATE: i64 = 2;
 const HEADER_KEY_REASON: &str = "Keybase-Chat-Message-1";
@@ -30,6 +34,9 @@ pub(crate) const PACKET: usize = CHUNK + 16 + 64;
 /// `keybase1.TeamApplication_CHAT`.
 pub(crate) const TEAM_APP_CHAT: u8 = 2;
 const INBOX_TIMEOUT: Duration = Duration::from_secs(120);
+
+mod system;
+mod v1;
 
 pub const MT_TEXT: i64 = 1;
 pub const MT_ATTACHMENT: i64 = 2;
@@ -160,6 +167,9 @@ pub struct Conversation {
     pub max_msgid: u64,
     pub mtime: i64,
     pub summaries: Vec<Summary>,
+    /// Members who reset their accounts and wait to be let back in (`metadata.resetList`, hex
+    /// uids; server data, unverified).
+    pub reset_uids: Vec<String>,
 }
 
 impl Conversation {
@@ -188,6 +198,12 @@ impl Conversation {
                     tlf_name: string(s, "tlfName"),
                     ctime: int(s, "ctime"),
                 })
+                .collect(),
+            reset_uids: list(md, "resetList")
+                .iter()
+                .filter_map(|u| msgpack::as_bytes(u).ok())
+                .filter(|u| u.len() == 16)
+                .map(hex::encode)
                 .collect(),
         };
         if !derivable(&conv.tlfid, conv.topic_type, &conv.topic_id, &conv.id) {
@@ -658,6 +674,9 @@ pub struct Message {
     pub device_name: String,
     /// The signing device key was revoked after this message was sent.
     pub revoked_later: bool,
+    /// Sent with a key of the sender's account from before it was reset (Go accepts it as
+    /// "deleted", revoked since the beginning of time).
+    pub past_incarnation: bool,
     pub body: Body,
     pub header_hash: [u8; 32],
     pub body_hash: Option<[u8; 32]>,
@@ -788,6 +807,132 @@ pub enum Keys<'a> {
     Public,
 }
 
+/// The key a message of `conv` is encrypted with at `generation` (Go's `FindForDecryption`):
+/// zero for public conversations, the team's chat key (or the restricted bot's teambot key),
+/// or for a conversation upgraded from KBFS a legacy KBFS key kept in its team
+/// (`kbfsCryptKeysUsed` unset or true, `getEffectiveMembersType`).
+fn base_key(
+    keys: &Keys,
+    conv: &Conversation,
+    ch: &Value,
+    generation: u32,
+    bot_uid: &[u8],
+) -> Result<Zeroizing<[u8; 32]>> {
+    match keys {
+        // The zero key only for conversations that are public by the server's flag, the
+        // (public-team) TLF id, and the signed header's tlfPublic (compared later).
+        Keys::Public => {
+            if !conv.public() || !matches!(conv.tlfid.last(), Some(0x2e | 0x2f)) {
+                return Err(chat_err("public key for a private conversation"));
+            }
+            if generation != 1 {
+                return Err(chat_err("public message with key generation != 1"));
+            }
+            Ok(Zeroizing::new([0; 32]))
+        }
+        Keys::Team(t) => {
+            let kbfs_flag = field(ch, "kbfsCryptKeysUsed").and_then(Value::as_bool);
+            if conv.public() || t.public {
+                return Err(chat_err("conversation key source mismatch"));
+            }
+            if conv.members_type == MEMBERS_IMPTEAMUPGRADE {
+                if !t.implicit || !t.kbfs_tlf_ids.contains(&hex::encode(&conv.tlfid)) {
+                    return Err(chat_err("conversation is not a TLF of its team"));
+                }
+                if kbfs_flag != Some(false) {
+                    if !bot_uid.is_empty() {
+                        return Err(chat_err("KBFS-keyed message for a bot"));
+                    }
+                    return Ok(Zeroizing::new(*t.kbfs_chat_key(generation)?));
+                }
+            } else if hex::encode(&conv.tlfid) != t.id {
+                return Err(chat_err("conversation key source mismatch"));
+            } else if kbfs_flag == Some(true) {
+                return Err(chat_err("KBFS-keyed message in a team conversation"));
+            }
+            let app = t.chat_key(generation)?;
+            Ok(if bot_uid.is_empty() {
+                Zeroizing::new(*app)
+            } else {
+                crate::crypto::teambot_key(app, bot_uid, TEAM_APP_CHAT)
+            })
+        }
+    }
+}
+
+impl<'a> Keys<'a> {
+    /// The key source of `conv` with its verified team `team`.
+    pub fn of(conv: &Conversation, team: &'a Team) -> Keys<'a> {
+        if conv.public() {
+            Keys::Public
+        } else {
+            Keys::Team(team)
+        }
+    }
+}
+
+/// The newest team key generation `boxed` (messages of `conv`) need: none for public
+/// conversations and for KBFS-keyed messages (their generations are KBFS ones).
+pub fn team_generation_needed(conv: &Conversation, boxed: &[Value]) -> u32 {
+    if conv.public() {
+        return 0;
+    }
+    boxed
+        .iter()
+        .filter(|b| {
+            let kbfs = field(b, "clientHeader")
+                .and_then(|ch| field(ch, "kbfsCryptKeysUsed"))
+                .and_then(Value::as_bool);
+            conv.members_type != MEMBERS_IMPTEAMUPGRADE || kbfs == Some(false)
+        })
+        .filter_map(|b| field(b, "keyGeneration").and_then(Value::as_u64))
+        .max()
+        .unwrap_or(0) as u32
+}
+
+/// How a message's sender key checked out.
+struct SenderKey<'a> {
+    device: &'a crate::user::Device,
+    revoked_later: bool,
+    past_incarnation: bool,
+}
+
+/// `ValidSenderKey` plus the device binding: `key` (a sibkey, or with pairwise MACs the device's
+/// encryption subkey) of the sender's current incarnation, else of an incarnation from before an
+/// account reset (Go's `CheckKID` "deleted" keys), must belong to `device_id` and must not have
+/// been revoked at or before the (server-supplied) `ctime`.
+fn check_sender_key<'a>(
+    user: &'a User,
+    key: &Kid,
+    sibkey: bool,
+    device_id: &str,
+    ctime: i64,
+) -> Result<SenderKey<'a>> {
+    let (inc, ki, past_incarnation) = std::iter::once((user, false))
+        .chain(user.past.iter().rev().map(|u| (u, true)))
+        .find_map(|(u, past)| {
+            u.keys
+                .get(key)
+                .filter(|k| k.sibkey == sibkey)
+                .map(|k| (u, k, past))
+        })
+        .ok_or_else(|| chat_err(format!("sender key not found for {}", user.username)))?;
+    let device = inc
+        .device_of(key)
+        .filter(|d| d.id == device_id)
+        .ok_or_else(|| chat_err("sender key does not belong to the sender device"))?;
+    let revoked_later = match (ki.status, ki.revoked_at) {
+        (KeyStatus::Active, _) => false,
+        (KeyStatus::Revoked, Some((_, at))) if at.saturating_mul(1000) > ctime => true,
+        _ => return Err(chat_err("key invalid for sender at message ctime")),
+    };
+    Ok(SenderKey {
+        device,
+        revoked_later,
+        past_incarnation,
+    })
+}
+
 /// Hash over `int32_BE(v) || n || e` (`makeHeaderHash`/`makeBodyHash`).
 fn sealed_hash(d: &Value, nonce_len: usize) -> Result<[u8; 32]> {
     let n = bytes(d, "n");
@@ -840,7 +985,7 @@ fn unbox_inner(
         return Err(chat_err("no server header"));
     }
     let version = int(boxed, "version");
-    if !matches!(version, 2..=4) {
+    if !matches!(version, 0..=4) {
         return Err(chat_err(format!(
             "unsupported message box version {version}"
         )));
@@ -854,9 +999,8 @@ fn unbox_inner(
         return Err(chat_err("public flag does not match the conversation"));
     }
     if explode.is_some() && version < 3 {
-        return Err(chat_err("exploding message in a V2 box"));
+        return Err(chat_err("exploding message in a V1/V2 box"));
     }
-    let macs = pairwise_macs(ch)?;
     // Keyed for a restricted bot (`botUID`): encrypted with the teambot key of that bot, which
     // every member derives from the team's chat key. Go signs it in the header of every version
     // (`boxV2orV3orV4`) but compares it only from V3; we compare it always (below).
@@ -868,38 +1012,18 @@ fn unbox_inner(
     if !bot_uid.is_empty() && explode.is_some() {
         return Err(chat_err("exploding messages for bots are not supported"));
     }
+    let generation = uint(boxed, "keyGeneration") as u32;
+    let base = base_key(keys, conv, ch, generation, &bot_uid)?;
+    if version < 2 {
+        // MBv1 (and VNONE): from before teams; never for bots.
+        if !bot_uid.is_empty() {
+            return Err(chat_err("V1 message for a bot"));
+        }
+        return v1::unbox(boxed, sh, ch, conv, &base, users);
+    }
+    let macs = pairwise_macs(ch)?;
     let hc = field(boxed, "headerCiphertext").ok_or_else(|| chat_err("no header ciphertext"))?;
     let header_hash = sealed_hash(hc, 16)?;
-
-    // Key for the message's generation.
-    let generation = uint(boxed, "keyGeneration") as u32;
-    let base: Zeroizing<[u8; 32]> = match keys {
-        // The zero key only for conversations that are public by the server's flag, the
-        // (public-team) TLF id, and the signed header's tlfPublic (compared below).
-        Keys::Public => {
-            if !conv.public() || !matches!(conv.tlfid.last(), Some(0x2e | 0x2f)) {
-                return Err(chat_err("public key for a private conversation"));
-            }
-            Zeroizing::new([0; 32])
-        }
-        Keys::Team(t) => {
-            if conv.public() || t.public || hex::encode(&conv.tlfid) != t.id {
-                return Err(chat_err("conversation key source mismatch"));
-            }
-            if field(ch, "kbfsCryptKeysUsed").and_then(Value::as_bool) == Some(true) {
-                return Err(chat_err("legacy KBFS-keyed message"));
-            }
-            let app = t.chat_key(generation)?;
-            if bot_uid.is_empty() {
-                Zeroizing::new(*app)
-            } else {
-                crate::crypto::teambot_key(app, &bot_uid, TEAM_APP_CHAT)
-            }
-        }
-    };
-    if matches!(keys, Keys::Public) && generation != 1 {
-        return Err(chat_err("public message with key generation != 1"));
-    }
     let key = derive_symmetric_key(&base, HEADER_KEY_REASON);
 
     // Sender key: an Ed25519 sibkey of the claimed sender that belongs to the claimed device and
@@ -934,8 +1058,9 @@ fn unbox_inner(
             .find(|(k, _)| *k == ours.kid().to_hex())
             .map(|(_, m)| m)
             .ok_or_else(|| ek.unavailable(ctime))?;
-        let enc = user
-            .device_enc_kid(&sender_device)
+        let enc = std::iter::once(user)
+            .chain(user.past.iter().rev())
+            .find_map(|u| u.device_enc_kid(&sender_device))
             .ok_or_else(|| chat_err("no encryption key for the sender device"))?;
         let public = enc
             .nacl_public(KID_TYPE_DH)
@@ -945,20 +1070,11 @@ fn unbox_inner(
         }
         enc.clone()
     };
-    let ki = user
-        .keys
-        .get(&sender_key)
-        .filter(|k| k.sibkey == macs.is_empty())
-        .ok_or_else(|| chat_err(format!("sender key not found for {}", user.username)))?;
-    let device = user
-        .device_of(&sender_key)
-        .filter(|d| d.id == sender_device)
-        .ok_or_else(|| chat_err("sender key does not belong to the sender device"))?;
-    let revoked_later = match (ki.status, ki.revoked_at) {
-        (KeyStatus::Active, _) => false,
-        (KeyStatus::Revoked, Some((_, at))) if at.saturating_mul(1000) > ctime => true,
-        _ => return Err(chat_err("key invalid for sender at message ctime")),
-    };
+    let SenderKey {
+        device,
+        revoked_later,
+        past_incarnation,
+    } = check_sender_key(user, &sender_key, macs.is_empty(), &sender_device, ctime)?;
 
     // Header: signencrypt, then compare with the unsigned copy.
     let hn: [u8; 16] = bytes(hc, "n").try_into().unwrap();
@@ -1021,6 +1137,7 @@ fn unbox_inner(
             sender_name: user.username.clone(),
             device_name: device.name.clone(),
             revoked_later,
+            past_incarnation,
             body,
             header_hash,
             body_hash,
@@ -1139,41 +1256,12 @@ fn parse_body(mb: &Value, typ: i64) -> Body {
         MT_JOIN => Body::Join,
         MT_LEAVE => Body::Leave,
         MT_SYSTEM => Body::System {
-            text: system_text(&case("system")),
+            text: system::text(&case("system")),
         },
         MT_DELETEHISTORY => Body::DeleteHistory {
             upto: uint(&case("deletehistory"), "upto"),
         },
         _ => Body::Unsupported { typ },
-    }
-}
-
-/// What a system message says (the official client's wording for the common ones).
-fn system_text(sys: &Value) -> String {
-    let at = |v: &Value, k: &str| format!("@{}", string(v, k));
-    let case = |k: &str| field(sys, k).cloned().unwrap_or(Value::Nil);
-    match int(sys, "systemType") {
-        0 => {
-            let a = case("addedtoteam");
-            format!("{} added {} to the team", at(&a, "adder"), at(&a, "addee"))
-        }
-        3 => {
-            let c = case("createteam");
-            format!(
-                "{} created the team {}",
-                at(&c, "creator"),
-                string(&c, "team")
-            )
-        }
-        9 => {
-            let c = case("newchannel");
-            format!(
-                "{} created a new channel #{}",
-                at(&c, "creator"),
-                string(&c, "nameAtCreation")
-            )
-        }
-        _ => "system message".into(),
     }
 }
 
@@ -1820,7 +1908,12 @@ impl Draft {
             return self.text_of().unwrap_or_default().to_string();
         }
         let object = field(&self.body, "attachment").and_then(|a| field(a, "object"));
-        let get = |k| object.and_then(|o| field(o, k)).and_then(Value::as_str).unwrap_or("");
+        let get = |k| {
+            object
+                .and_then(|o| field(o, k))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        };
         match get("title") {
             "" => go_base(get("filename")),
             title => title.to_string(),
@@ -2127,6 +2220,7 @@ pub async fn new_conversation(
             max_msgid: 0,
             mtime: 0,
             summaries: Vec::new(),
+            reset_uids: Vec::new(),
         };
         let root = merkle_root(api, me.merkle).await?;
         let outbox_id = crate::crypto::random_bytes::<8>();
@@ -2208,7 +2302,7 @@ pub async fn mark_as_read(rpc: &Rpc, conv_id: &[u8], msg_id: u64) -> Result<()> 
 /// Who sends, into what.
 pub struct SendCtx<'a> {
     pub conv: &'a Conversation,
-    /// The conversation's verified team (`None` for public conversations).
+    /// The conversation's verified team (for public conversations without keys).
     pub team: Option<&'a Team>,
     pub me: &'a User,
     pub device_id: &'a str,
@@ -2228,7 +2322,9 @@ pub async fn resolve_mentions(
     src: &impl UserSource,
     draft: &mut Draft,
 ) {
-    let Some(text) = draft.mention_text() else { return };
+    let Some(text) = draft.mention_text() else {
+        return;
+    };
     let (names, channel) = parse_mentions(&text);
     let mut users = Vec::new();
     for name in names {
@@ -2315,6 +2411,24 @@ pub async fn send_with(
         }
     };
     let (keys, key, generation, tlf_name) = match cx.team {
+        // Public (implicit-team) conversations: the all-zero key at generation 1
+        // (`publicCryptKey`); never exploding, never for bots.
+        Some(t) if cx.conv.public() => {
+            if !t.public || !t.implicit || hex::encode(&cx.conv.tlfid) != t.id {
+                return Err(chat_err("conversation key source mismatch"));
+            }
+            if ek.is_some() || draft.bot_uid.is_some() {
+                return Err(chat_err(
+                    "public conversations have no exploding or bot messages",
+                ));
+            }
+            (
+                Keys::Public,
+                Zeroizing::new([0; 32]),
+                1,
+                t.implicit_display_name()?,
+            )
+        }
         Some(t) => {
             let g = t.latest_generation();
             let name = if t.implicit {
@@ -2329,10 +2443,7 @@ pub async fn send_with(
             };
             (Keys::Team(t), key, g, name)
         }
-        None if cx.conv.public() => {
-            return Err(chat_err("sending to public conversations is not supported"));
-        }
-        None => return Err(chat_err("no team for a private conversation")),
+        None => return Err(chat_err("no verified team for the conversation")),
     };
     // Our own earlier attempt with this outbox id may already be in the thread.
     let ours = |items: &[Item]| {
@@ -2693,6 +2804,9 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
         if m.is_some_and(|m| m.revoked_later) {
             w.push("sent from a device that has since been revoked".into());
         }
+        if let Some(m) = m.filter(|m| m.past_incarnation) {
+            w.push(past_note(m, "sent"));
+        }
         out.push(Shown {
             id: it.id,
             ctime: it.ctime,
@@ -2810,6 +2924,18 @@ fn attribute(s: &mut Shown, m: &Message, what: &str) {
     if m.revoked_later && !s.warnings.contains(&w) {
         s.warnings.push(w);
     }
+    let w = past_note(m, what);
+    if m.past_incarnation && !s.warnings.contains(&w) {
+        s.warnings.push(w);
+    }
+}
+
+/// The note on a message (or change) signed by a key from before its sender's account reset.
+fn past_note(m: &Message, what: &str) -> String {
+    format!(
+        "{what} with keys from before {} reset their account",
+        m.sender_name
+    )
 }
 
 #[cfg(test)]
@@ -2848,12 +2974,21 @@ mod tests {
             bot_uid: None,
         };
         assert_eq!(att("", "tmp/weather.png").searchable_text(), "weather.png");
-        assert_eq!(att("forecast", "tmp/weather.png").searchable_text(), "forecast");
+        assert_eq!(
+            att("forecast", "tmp/weather.png").searchable_text(),
+            "forecast"
+        );
         // Mentions of an uncaptioned attachment come from its filename, as Go's GetTitle().
         let m = att("", "tmp/ask @botty now.png").mention_text().unwrap();
         assert_eq!(parse_mentions(&m).0, ["botty"]);
-        assert_eq!(parse_mentions(&att("hi @carol", "@botty.png").mention_text().unwrap()).0, ["carol"]);
-        assert_eq!(Draft::edit(3, "@y z").mention_text().as_deref(), Some("@y z"));
+        assert_eq!(
+            parse_mentions(&att("hi @carol", "@botty.png").mention_text().unwrap()).0,
+            ["carol"]
+        );
+        assert_eq!(
+            Draft::edit(3, "@y z").mention_text().as_deref(),
+            Some("@y z")
+        );
     }
 
     #[test]
@@ -2949,6 +3084,7 @@ mod tests {
             max_msgid: 0,
             mtime: 0,
             summaries: vec![],
+            reset_uids: vec![],
         };
         let signer = SigningKey::from_seed(&[5; 32]);
         let mut u = User {
@@ -2987,7 +3123,20 @@ mod tests {
 
     /// Box a message the way `boxV2orV3orV4` does.
     fn boxed(f: &Fixture, id: u64, body: Value, typ: i64) -> Value {
-        let key = derive_symmetric_key(&[0; 32], HEADER_KEY_REASON);
+        boxed_with(f, id, body, typ, &[0; 32], 1, None)
+    }
+
+    /// [`boxed`] with conversation key `base` at `generation` and the `kbfsCryptKeysUsed` flag.
+    fn boxed_with(
+        f: &Fixture,
+        id: u64,
+        body: Value,
+        typ: i64,
+        base: &[u8; 32],
+        generation: u32,
+        kbfs: Option<bool>,
+    ) -> Value {
+        let key = derive_symmetric_key(base, HEADER_KEY_REASON);
         let u = f.users.values().next().unwrap();
         let bp = msgpack::encode(&msgpack::map([
             ("version", Value::from(1)),
@@ -3008,7 +3157,7 @@ mod tests {
         let common = vec![
             ("conv", triple),
             ("tlfName", Value::from("alice")),
-            ("tlfPublic", Value::from(true)),
+            ("tlfPublic", Value::from(f.conv.public())),
             ("messageType", Value::from(typ)),
             ("prev", Value::Nil),
             ("sender", msgpack::bin(hex::decode(&u.uid).unwrap())),
@@ -3024,6 +3173,10 @@ mod tests {
                 ]),
             ),
         ];
+        let mut common = common;
+        if let Some(k) = kbfs {
+            common.push(("kbfsCryptKeysUsed", Value::from(k)));
+        }
         let mut hv = common.clone();
         hv.push((
             "bodyHash",
@@ -3060,8 +3213,68 @@ mod tests {
                 "verifyKey",
                 msgpack::bin(f.signer.kid().as_bytes().to_vec()),
             ),
-            ("keyGeneration", Value::from(1)),
+            ("keyGeneration", Value::from(generation)),
         ])
+    }
+
+    #[test]
+    fn kbfs_keyed_messages_of_upgraded_conversations() {
+        // An implicit team upgraded from KBFS TLF `tlf`: messages without the flag (or with it
+        // set) use the team's legacy KBFS keys, messages with it unset the team's chat keys.
+        let mut f = fixture();
+        let tlf = vec![7u8; 16];
+        f.conv.tlfid = tlf.clone();
+        f.conv.visibility = VISIBILITY_PRIVATE;
+        f.conv.members_type = MEMBERS_IMPTEAMUPGRADE;
+        f.conv.id = sha256(&[&tlf[..], &f.conv.topic_id, b"1"].concat()).to_vec();
+        let (kbfs_key, chat_key) = ([8u8; 32], [9u8; 32]);
+        let team = Team::with_test_keys(
+            &("ab".repeat(15) + "25"),
+            &[(1, chat_key)],
+            &[(3, kbfs_key)],
+            &[hex::encode(&tlf)],
+        );
+        let keys = Keys::Team(&team);
+        let ok = |b: &Value| unbox(b, &f.conv, &keys, &f.users).msg;
+        assert!(ok(&boxed_with(&f, 1, text("old"), MT_TEXT, &kbfs_key, 3, None)).is_ok());
+        assert!(
+            ok(&boxed_with(
+                &f,
+                2,
+                text("old"),
+                MT_TEXT,
+                &kbfs_key,
+                3,
+                Some(true)
+            ))
+            .is_ok()
+        );
+        assert!(
+            ok(&boxed_with(
+                &f,
+                3,
+                text("new"),
+                MT_TEXT,
+                &chat_key,
+                1,
+                Some(false)
+            ))
+            .is_ok()
+        );
+        // Wrong key for the flag, unknown KBFS generation.
+        assert!(ok(&boxed_with(&f, 4, text("x"), MT_TEXT, &chat_key, 1, None)).is_err());
+        assert!(ok(&boxed_with(&f, 5, text("x"), MT_TEXT, &kbfs_key, 2, None)).is_err());
+        // The TLF must be in the team's chain; a plain implicit-team conversation never uses
+        // KBFS keys.
+        let other = Team::with_test_keys(&team.id, &[(1, chat_key)], &[(3, kbfs_key)], &[]);
+        let b = boxed_with(&f, 6, text("old"), MT_TEXT, &kbfs_key, 3, None);
+        assert!(
+            unbox(&b, &f.conv, &Keys::Team(&other), &f.users)
+                .msg
+                .is_err()
+        );
+        f.conv.members_type = MEMBERS_IMPTEAM;
+        assert!(unbox(&b, &f.conv, &keys, &f.users).msg.is_err());
     }
 
     fn text(s: &str) -> Value {
@@ -3083,6 +3296,37 @@ mod tests {
         } else {
             set(e, &path[1..], x);
         }
+    }
+
+    #[test]
+    fn past_incarnation_keys() {
+        // The sender reset: the signing key now belongs to an earlier incarnation. Accepted as Go
+        // does ("deleted" key), flagged; a key revoked before ctime in that incarnation is not.
+        let mut f = fixture();
+        let u = f.users.values_mut().next().unwrap();
+        let old = std::mem::take(u);
+        u.uid = old.uid.clone();
+        u.username = old.username.clone();
+        u.devices = old.devices.clone(); // (only for `boxed`; the key is in the past)
+        u.past = vec![old];
+        let b = boxed(&f, 1, text("hi"), MT_TEXT);
+        let m = unbox(&b, &f.conv, &Keys::Public, &f.users).msg.unwrap();
+        assert!(m.past_incarnation && !m.revoked_later);
+        let shown = render(
+            &[unbox(&b, &f.conv, &Keys::Public, &f.users)],
+            None,
+            &f.users,
+        );
+        assert_eq!(
+            shown[0].warnings,
+            ["sent with keys from before alice reset their account"]
+        );
+        let u = f.users.values_mut().next().unwrap();
+        for k in u.past[0].keys.values_mut() {
+            k.status = KeyStatus::Revoked;
+            k.revoked_at = Some((3, 1_700_000_000));
+        }
+        assert!(unbox(&b, &f.conv, &Keys::Public, &f.users).msg.is_err());
     }
 
     #[test]

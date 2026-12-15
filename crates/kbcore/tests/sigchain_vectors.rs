@@ -65,6 +65,40 @@ fn keybase_chain_test_vectors() {
                         u.subchain_start
                     ));
                 }
+                // Past incarnations (Go's `PastIncarnations`): each earlier subchain replayed on
+                // its own, with its own active keys.
+                let want = t["previous_subchains"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let got: Vec<(u64, u64, u64)> = u
+                    .past
+                    .iter()
+                    .map(|p| {
+                        let n = |sib: bool| {
+                            p.keys
+                                .values()
+                                .filter(|k| {
+                                    k.sibkey == sib && k.status == kbcore::user::KeyStatus::Active
+                                })
+                                .count() as u64
+                        };
+                        (p.subchain_start, n(true), n(false))
+                    })
+                    .collect();
+                let want: Vec<(u64, u64, u64)> = want
+                    .iter()
+                    .map(|w| {
+                        (
+                            w["eldest_seqno"].as_u64().unwrap(),
+                            w["sibkeys"].as_u64().unwrap(),
+                            w["subkeys"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect();
+                if got != want {
+                    failures.push(format!("{name}: past incarnations {got:?} != {want:?}"));
+                }
             }
         }
     }

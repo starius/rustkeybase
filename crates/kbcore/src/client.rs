@@ -571,8 +571,9 @@ fn advance_tail(
 /// and the chain tail.
 fn pin_user(d: &mut VaultState, u: &User) -> Result<bool> {
     let mut changed = false;
+    // A changed eldest key reached here only through a verified account reset.
     if let Some(e) = &u.eldest
-        && !d.user_pins.contains_key(&u.uid)
+        && d.user_pins.get(&u.uid) != Some(&e.to_hex())
     {
         d.user_pins.insert(u.uid.clone(), e.to_hex());
         changed = true;
@@ -771,6 +772,8 @@ struct Online {
     users: Cache<User>,
     teams: Cache<Arc<Team>>,
     convs: Mutex<HashMap<Vec<u8>, Conversation>>,
+    /// Team ids of KBFS TLFs (`team/id`; server data, checked against the loaded team's chain).
+    tlf_teams: Mutex<HashMap<Vec<u8>, String>>,
     /// Per conversation: hashes claimed by the messages verified so far (prev/replay checks
     /// across pages and pushes).
     index: Mutex<HashMap<Vec<u8>, chat::ThreadIndex>>,
@@ -959,38 +962,64 @@ impl Online {
         Ok(c)
     }
 
-    /// The conversation's team; reloaded once if it lacks the key generation `need`.
+    /// The conversation's team; reloaded once if it lacks the key generation `need`. A public
+    /// conversation's team is loaded without keys (its messages use the zero key); a
+    /// conversation upgraded from KBFS (`IMPTEAMUPGRADE`) has its TLF id signed into the
+    /// implicit team's chain.
     async fn conv_team(&self, conv: &Conversation, need: u32) -> Result<Arc<Team>> {
-        if conv.public() {
-            return Err(client_err("public conversations are not supported"));
+        let id = match conv.members_type {
+            chat::MEMBERS_TEAM | chat::MEMBERS_IMPTEAM => hex::encode(&conv.tlfid),
+            chat::MEMBERS_IMPTEAMUPGRADE if !conv.public() => {
+                let cached = self.tlf_teams.lock().unwrap().get(&conv.tlfid).cloned();
+                match cached {
+                    Some(id) => id,
+                    None => {
+                        let id = crate::team::team_id_of_tlf(&self.api, &conv.tlfid).await?;
+                        self.tlf_teams
+                            .lock()
+                            .unwrap()
+                            .insert(conv.tlfid.clone(), id.clone());
+                        id
+                    }
+                }
+            }
+            chat::MEMBERS_KBFS => {
+                return Err(client_err(
+                    "KBFS conversations (not upgraded to a team) are not supported",
+                ));
+            }
+            t => return Err(client_err(format!("unsupported conversation type {t}"))),
+        };
+        if conv.public() != crate::team::is_public_team_id(&id) {
+            return Err(client_err(
+                "conversation visibility does not match its team",
+            ));
         }
-        if !matches!(
-            conv.members_type,
-            chat::MEMBERS_TEAM | chat::MEMBERS_IMPTEAM
-        ) {
-            return Err(client_err(format!(
-                "unsupported conversation type {}",
-                conv.members_type
-            )));
-        }
-        let id = hex::encode(&conv.tlfid);
+        let check = |t: &Team| -> Result<()> {
+            if conv.members_type == chat::MEMBERS_IMPTEAMUPGRADE
+                && (!t.implicit || !t.kbfs_tlf_ids.contains(&hex::encode(&conv.tlfid)))
+            {
+                return Err(client_err(
+                    "the conversation's TLF is not in its team's chain",
+                ));
+            }
+            Ok(())
+        };
         let t = self.team(&id).await?;
-        if t.latest_generation() >= need {
+        if t.latest_generation() >= need && check(&t).is_ok() {
             return Ok(t);
         }
         self.invalidate_team(&id);
-        self.team(&id).await
+        let t = self.team(&id).await?;
+        check(&t)?;
+        Ok(t)
     }
 
     /// Verify and decrypt messages of one conversation. A sender that cannot be verified only
     /// fails that sender's messages.
     async fn unbox(&self, conv: &Conversation, boxed: &[Value]) -> Result<Unboxed> {
-        let need = boxed
-            .iter()
-            .filter_map(|b| crate::msgpack::get(b, "keyGeneration").and_then(Value::as_u64))
-            .max()
-            .unwrap_or(0);
-        let team = self.conv_team(conv, need as u32).await?;
+        let need = chat::team_generation_needed(conv, boxed);
+        let team = self.conv_team(conv, need).await?;
         let me = self.me();
         let mut users = HashMap::from([(me.user.uid.clone(), me.user.clone())]);
         for uid in chat::sender_uids(boxed) {
@@ -998,7 +1027,7 @@ impl Online {
                 users.insert(uid, u);
             }
         }
-        let keys = chat::Keys::Team(&team);
+        let keys = chat::Keys::of(conv, &team);
         let ek = self.ek_keys(conv, boxed).await;
         let mut items: Vec<Item> = boxed
             .iter()
@@ -1134,7 +1163,7 @@ impl Online {
             // the conversation's thread index like any page, so a replayed or forked message
             // cannot appear as a trusted quote.
             if let Ok(boxed) = chat::get_messages(&self.rpc().await?, &conv.id, &missing).await {
-                let keys = chat::Keys::Team(&u.team);
+                let keys = chat::Keys::of(conv, &u.team);
                 let mut users = u.users.clone();
                 for uid in chat::sender_uids(&boxed) {
                     if !users.contains_key(&uid)
@@ -1584,12 +1613,9 @@ impl Online {
         let keys = if conv.public() {
             chat::Keys::Public
         } else {
-            let need = boxed
-                .iter()
-                .filter_map(|b| crate::msgpack::get(b, "keyGeneration").and_then(Value::as_u64))
-                .max()
-                .unwrap_or(0);
-            team = self.conv_team(&conv, need as u32).await?;
+            team = self
+                .conv_team(&conv, chat::team_generation_needed(&conv, &boxed))
+                .await?;
             chat::Keys::Team(&team)
         };
         let newest = boxed
@@ -2226,6 +2252,7 @@ async fn open_session(
         users: Cache::new(),
         teams: Cache::new(),
         convs: Default::default(),
+        tlf_teams: Default::default(),
         team_locks: Default::default(),
         bot_commands: Default::default(),
         teambot_keys: Default::default(),

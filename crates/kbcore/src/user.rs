@@ -73,6 +73,11 @@ pub struct User {
     pub subchain_start: u64,
     /// Lowercase hex fingerprints of the active PGP sibkeys (by KID).
     pub pgp_fingerprints: BTreeMap<Kid, String>,
+    /// Incarnations from before account resets, oldest first: their keys and devices as their
+    /// subchains left them (Go's `PastIncarnations`). Only to recognise old messages; the
+    /// account's keys are those of the current subchain. Incarnations whose replay fails are
+    /// left out.
+    pub past: Vec<User>,
 }
 
 impl User {
@@ -379,7 +384,8 @@ pub fn verify_anchored(
     if leaf.eldest.is_none() || leaf.resets.last().is_some_and(|r| r.delete) {
         // Reset (or deleted) with no new eldest link: no current subchain and no keys
         // (`cropToRightmostSubchain` with the leaf's eldest). Old links are only chained.
-        let (user, _) = chain_links(&lk.uid, &lk.username, raw_links)?;
+        let (mut user, links) = chain_links(&lk.uid, &lk.username, raw_links)?;
+        user.past = past_incarnations(&lk.uid, &lk.username, raw_links, &links, &lk.bundles, &lk.pgp, None);
         if user.tail != tail {
             return Err(merkle_err(format!(
                 "chain tail of {} is not the Merkle leaf's",
@@ -405,6 +411,12 @@ pub fn verify_anchored(
     if user.eldest != leaf.eldest {
         return Err(merkle_err(format!(
             "eldest key of {} is not the Merkle leaf's",
+            lk.username
+        )));
+    }
+    if pinned_eldest.is_some_and(|p| user.eldest.as_ref() != Some(p)) && leaf.resets.is_empty() {
+        return Err(Error::PinMismatch(format!(
+            "eldest key of {} changed without a reset in the Merkle tree",
             lk.username
         )));
     }
@@ -916,9 +928,78 @@ pub fn verify_chain_with_pgp(
     pgp: &[PgpKey],
     pinned_eldest: Option<&Kid>,
 ) -> Result<User> {
+    let (mut user, links) = replay_current(uid, username, raw_links, bundles, pgp)?;
+    let current = (user.subchain_start > 0).then_some(user.subchain_start);
+    user.past = past_incarnations(uid, username, raw_links, &links, bundles, pgp, current);
+    if let (Some(pin), Some(eldest)) = (pinned_eldest, &user.eldest)
+        && pin != eldest
+        && !user.past.iter().any(|p| p.eldest.as_ref() == Some(pin))
+    {
+        // A substituted identity: never accepted silently. (An account reset keeps the pinned
+        // eldest key as the eldest of an earlier subchain of the same chain.)
+        return Err(Error::PinMismatch(format!(
+            "eldest key of {username} changed from pinned {pin} to {eldest}"
+        )));
+    }
+    Ok(user)
+}
+
+/// Index of the first link of each subchain (`cropToRightmostSubchain`'s rule): an `eldest`
+/// link, or between two v1 links a change of the eldest KID.
+fn subchain_starts(links: &[Link]) -> Vec<usize> {
+    let mut starts = vec![0];
+    starts.extend((1..links.len()).filter(|&i| {
+        let (cur, prev) = (&links[i], &links[i - 1]);
+        let is_eldest = cur
+            .body
+            .as_ref()
+            .map_or(cur.outer_type == Some(1), |b| b.typ == "eldest");
+        let both_v1 = cur.sig_version == 1 && prev.sig_version == 1;
+        is_eldest
+            || (both_v1
+                && matches!((&cur.body, &prev.body), (Some(c), Some(p)) if c.eldest != p.eldest))
+    }));
+    starts
+}
+
+/// Replay every subchain before the current one (starting at seqno `current`; all of them if
+/// there is no current subchain) on its own, as Go keeps past incarnations.
+fn past_incarnations(
+    uid: &str,
+    username: &str,
+    raw_links: &[Json],
+    links: &[Link],
+    bundles: &HashSet<Kid>,
+    pgp: &[PgpKey],
+    current: Option<u64>,
+) -> Vec<User> {
+    let mut ends: Vec<usize> = subchain_starts(links).into_iter().skip(1).collect();
+    match current {
+        Some(seqno) => ends.retain(|&e| (e as u64) < seqno),
+        None if !links.is_empty() => ends.push(links.len()),
+        None => {}
+    }
+    ends.into_iter()
+        .filter_map(|end| {
+            replay_current(uid, username, &raw_links[..end], bundles, pgp)
+                .ok()
+                .map(|(u, _)| u)
+                .filter(|u| u.eldest.is_some())
+        })
+        .collect()
+}
+
+/// [`verify_chain`] without the past incarnations: the rightmost subchain of `raw_links`.
+fn replay_current(
+    uid: &str,
+    username: &str,
+    raw_links: &[Json],
+    bundles: &HashSet<Kid>,
+    pgp: &[PgpKey],
+) -> Result<(User, Vec<Link>)> {
     let (mut user, links) = chain_links(uid, username, raw_links)?;
     let Some(last) = links.last() else {
-        return Ok(user);
+        return Ok((user, links));
     };
 
     // Current subchain (cropToRightmostSubchain).
@@ -927,26 +1008,7 @@ pub fn verify_chain_with_pgp(
         .as_ref()
         .ok_or_else(|| chain_err("last link is stubbed"))?;
     let eldest = &last_body.eldest;
-    if let Some(pin) = pinned_eldest
-        && pin != eldest
-    {
-        // Account reset (or a substituted identity): never accept silently, the caller has to
-        // repin deliberately.
-        return Err(Error::PinMismatch(format!(
-            "eldest key of {username} changed from pinned {pin} to {eldest}"
-        )));
-    }
-    let start = (1..links.len())
-        .rev()
-        .find(|&i| {
-            let (cur, prev) = (&links[i], &links[i - 1]);
-            let is_eldest = cur.body.as_ref().map_or(cur.outer_type == Some(1), |b| b.typ == "eldest");
-            let both_v1 = cur.sig_version == 1 && prev.sig_version == 1;
-            is_eldest
-                || (both_v1
-                    && matches!((&cur.body, &prev.body), (Some(c), Some(p)) if c.eldest != p.eldest))
-        })
-        .unwrap_or(0);
+    let start = subchain_starts(&links).last().copied().unwrap_or(0);
     let sub = &links[start..];
     user.subchain_start = sub[0].seqno;
 
@@ -1194,7 +1256,7 @@ pub fn verify_chain_with_pgp(
                 .insert(k.kid.clone(), p.fingerprint.clone());
         }
     }
-    Ok(user)
+    Ok((user, links))
 }
 
 fn kid_at(j: &Json, section: &str, field: &str) -> Result<Kid> {

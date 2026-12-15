@@ -150,6 +150,23 @@ pub struct Team {
     log: HashMap<String, Vec<(u64, Role)>>,
     seeds: BTreeMap<u32, Zeroizing<[u8; 32]>>,
     chat_keys: BTreeMap<u32, Zeroizing<[u8; 32]>>,
+    /// KBFS TLF ids associated with the team (`team.kbfs` links, `kbfs.tlf.id`): the TLFs of
+    /// conversations upgraded from KBFS (`IMPTEAMUPGRADE`).
+    pub kbfs_tlf_ids: BTreeSet<String>,
+    /// Signed facts about the legacy KBFS keys stored with the team, per application
+    /// (`kbfs.legacy_tlf_upgrade`; Go's `TlfLegacyUpgrade`).
+    legacy_upgrades: BTreeMap<u64, LegacyUpgrade>,
+    /// The legacy KBFS chat keys by KBFS key generation (Go's `TlfCryptKeys[CHAT]`).
+    kbfs_chat_keys: BTreeMap<i64, Zeroizing<[u8; 32]>>,
+}
+
+/// `TeamLegacyTLFUpgradeChainInfo`.
+#[derive(Clone, Debug)]
+struct LegacyUpgrade {
+    /// Hex SHA-256 of the base64 encrypted keyset.
+    keyset_hash: String,
+    team_generation: u32,
+    legacy_generation: i64,
 }
 
 impl Team {
@@ -172,6 +189,19 @@ impl Team {
         self.members
             .iter()
             .any(|(uv, r)| uv_uid(uv) == uid && matches!(r, Role::Bot | Role::RestrictedBot))
+    }
+    /// A legacy KBFS chat key of a team upgraded from a KBFS TLF (`KBFSCryptKeys`), by KBFS
+    /// key generation.
+    pub fn kbfs_chat_key(&self, generation: u32) -> Result<&[u8; 32]> {
+        self.kbfs_chat_keys
+            .get(&i64::from(generation))
+            .map(|k| &**k)
+            .ok_or_else(|| {
+                team_err(format!(
+                    "{}: no KBFS chat key for generation {generation}",
+                    self.id
+                ))
+            })
     }
     /// The CHAT application key of a generation (seed-derived secret XOR reader key mask).
     pub fn chat_key(&self, generation: u32) -> Result<&[u8; 32]> {
@@ -414,7 +444,95 @@ impl Team {
         }
         self.seeds = seeds;
         self.chat_keys = chat_keys;
+        self.kbfs_chat_keys = self.open_kbfs_keys(&raw["legacy_tlf_upgrade"])?;
         Ok(())
+    }
+
+    /// The legacy KBFS chat keys stored with a team upgraded from KBFS (`addKBFSCryptKeys`,
+    /// `unboxKBFSCryptKeys`): the server's `legacy_tlf_upgrade` keyset must hash to the one the
+    /// chain signed, opens with the team's chat key at the chain's team generation, and ends at
+    /// the chain's legacy generation. Other applications' keysets are not used and not opened.
+    fn open_kbfs_keys(&self, upgrades: &Json) -> Result<BTreeMap<i64, Zeroizing<[u8; 32]>>> {
+        let mut out = BTreeMap::new();
+        for u in upgrades.as_array().into_iter().flatten() {
+            if ju64(&u["app_type"]) != Some(APP_CHAT) {
+                continue;
+            }
+            let chain = self
+                .legacy_upgrades
+                .get(&APP_CHAT)
+                .ok_or_else(|| team_err("legacy TLF upgrade without a chain link"))?;
+            if ju64(&u["team_generation"]) != Some(u64::from(chain.team_generation)) {
+                return Err(team_err("legacy TLF upgrade team generation mismatch"));
+            }
+            let keyset = jstr(u, "encrypted_keyset")?;
+            out = open_kbfs_keyset(
+                keyset,
+                &chain.keyset_hash,
+                self.chat_key(chain.team_generation)?,
+                chain.legacy_generation,
+            )?;
+        }
+        Ok(out)
+    }
+}
+
+/// Open a `TeamEncryptedKBFSKeyset` (base64 msgpack `{v: 1, e, n}`, secretbox under the team's
+/// application key) whose base64 string hashes to `hash`: the KBFS `CryptKey`s
+/// (`[{KeyGeneration, Key}]`), the last one at `legacy_generation`.
+pub(crate) fn open_kbfs_keyset(
+    keyset: &str,
+    hash: &str,
+    key: &[u8; 32],
+    legacy_generation: i64,
+) -> Result<BTreeMap<i64, Zeroizing<[u8; 32]>>> {
+    if hex::encode(sha256(keyset.as_bytes())) != hash {
+        return Err(team_err(
+            "encrypted TLF upgrade does not match sigchain hash",
+        ));
+    }
+    let rec = msgpack::decode(&b64_decode(keyset)?)?;
+    let nonce: [u8; 24] = msgpack::as_array(msgpack::req(&rec, "n")?)?;
+    let plain = secretbox_open(key, &nonce, &msgpack::as_bytes(msgpack::req(&rec, "e")?)?)?;
+    let keys = msgpack::decode(&plain)?;
+    let mut out = BTreeMap::new();
+    let mut last = None;
+    for k in keys
+        .as_array()
+        .ok_or_else(|| team_err("KBFS keyset is not a list"))?
+    {
+        let g = msgpack::req(k, "KeyGeneration")?
+            .as_i64()
+            .ok_or_else(|| team_err("bad KBFS key generation"))?;
+        let key: [u8; 32] = msgpack::as_array(msgpack::req(k, "Key")?)?;
+        out.insert(g, Zeroizing::new(key));
+        last = Some(g);
+    }
+    if last != Some(legacy_generation) {
+        return Err(team_err(format!(
+            "legacy tlf upgrade legacy generation mismatch: {legacy_generation} != {last:?}"
+        )));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+impl Team {
+    /// An implicit private team with the given chat keys, legacy KBFS chat keys and KBFS TLFs.
+    pub(crate) fn with_test_keys(
+        id: &str,
+        chat: &[(u32, [u8; 32])],
+        kbfs: &[(i64, [u8; 32])],
+        tlfs: &[String],
+    ) -> Team {
+        Team {
+            id: id.into(),
+            implicit: true,
+            chat_keys: chat.iter().map(|(g, k)| (*g, Zeroizing::new(*k))).collect(),
+            kbfs_chat_keys: kbfs.iter().map(|(g, k)| (*g, Zeroizing::new(*k))).collect(),
+            kbfs_tlf_ids: tlfs.iter().cloned().collect(),
+            ..Default::default()
+        }
     }
 }
 
@@ -516,6 +634,29 @@ async fn fetch_raw(api: &Api, id: &str, public: bool) -> Result<Json> {
     .await
 }
 
+/// A public team's id ends in `0x2e` (root) or `0x2f` (subteam).
+pub fn is_public_team_id(id: &str) -> bool {
+    matches!(id.get(30..), Some("2e" | "2f"))
+}
+
+/// The team a KBFS TLF was upgraded to (`team/id`, Go's `tlfIDToTeamID`). Server data: the
+/// team's chain must list the TLF (`kbfs.tlf.id`) before it is used for the TLF.
+pub async fn team_id_of_tlf(api: &Api, tlfid: &[u8]) -> Result<String> {
+    let r = api
+        .get_json(
+            "team/id",
+            &[("tlf_id", hex::encode(tlfid).as_str())],
+            Auth::Required,
+            &[SC_OK],
+        )
+        .await?;
+    let id = jstr(&r, "team_id")?.to_lowercase();
+    if id.len() != 32 || hex::decode(&id).is_err() {
+        return Err(team_err("bad team id for TLF"));
+    }
+    Ok(id)
+}
+
 /// Fetch, verify and (if we are a member with keys) unlock a team, anchored in the Merkle tree:
 /// the leaf is looked up first, and a `team/get` reply ahead of it is retried (Go's green links).
 /// `users` loads the signers and members (applying the vault's TOFU pins).
@@ -526,7 +667,7 @@ pub async fn load(
     me: Option<(&User, &PukRing)>,
     users: &impl UserSource,
 ) -> Result<Team> {
-    let public = matches!(id.get(30..), Some("2e" | "2f"));
+    let public = is_public_team_id(id);
     let mut attempt = 0;
     let (raw, leaf) = loop {
         let leaf = merkle.lookup_team(api, id, public).await?;
@@ -551,10 +692,13 @@ pub async fn load(
     loaded.extend(got.into_iter().map(|u| (u.uid.clone(), u)));
     let mut team = verify_team(&raw, id, public, &loaded)?;
     check_merkle_leaf(&team, &leaf, api.session().is_some())?;
+    // A public team may have no secrets for us (Go's `addSecrets` condition); its chat uses
+    // the zero key anyway.
     if let Some((u, puks)) = me
         && team
             .members
             .contains_key(&format!("{}%{}", u.uid, u.subchain_start))
+        && !(team.public && raw["box"].is_null())
     {
         team.open_keys(&raw, u, puks)?;
     }
@@ -1078,6 +1222,9 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
     if present("bot_settings") {
         apply_bot_settings(t, &team["bot_settings"])?;
     }
+    if present("kbfs") {
+        apply_kbfs(t, &team["kbfs"])?;
+    }
     if let Some(done) = team["completed_invites"].as_object() {
         for id in done.keys() {
             t.invites.remove(id);
@@ -1217,6 +1364,37 @@ fn check_ratchets(t: &Team) -> Result<()> {
 
 /// `parseTeamBotSettings`: `[{bot: {uid, eldest_seqno}, cmds, mentions, triggers?, convs?}]`,
 /// each for a current restricted bot.
+/// `parseKBFSTLFUpgrade`: a TLF id associated with the team, and/or the hash of the legacy KBFS
+/// keyset stored with it (one per application; a later link replaces it).
+fn apply_kbfs(t: &mut Team, v: &Json) -> Result<()> {
+    if let Some(id) = v["tlf"]["id"].as_str() {
+        if id.len() != 32 || hex::decode(id).is_err() {
+            return Err(team_err("bad KBFS TLF id"));
+        }
+        t.kbfs_tlf_ids.insert(id.to_lowercase());
+    }
+    let k = &v["legacy_tlf_upgrade"];
+    if !k.is_null() {
+        let app = ju64(&k["app_type"]).ok_or_else(|| team_err("bad legacy upgrade app"))?;
+        let team_generation = ju64(&k["team_generation"])
+            .and_then(|g| u32::try_from(g).ok())
+            .ok_or_else(|| team_err("bad legacy upgrade generation"))?;
+        let legacy_generation = k["legacy_generation"]
+            .as_i64()
+            .ok_or_else(|| team_err("bad legacy KBFS generation"))?;
+        let keyset_hash = jstr(k, "encrypted_keyset_hash")?.to_lowercase();
+        t.legacy_upgrades.insert(
+            app,
+            LegacyUpgrade {
+                keyset_hash,
+                team_generation,
+                legacy_generation,
+            },
+        );
+    }
+    Ok(())
+}
+
 fn apply_bot_settings(t: &mut Team, v: &Json) -> Result<()> {
     let strings = |j: &Json| -> Result<Vec<String>> {
         match j {
@@ -1812,6 +1990,67 @@ mod tests {
     }
 
     /// Box, prevs, seed checks and reader key masks over the hidden fixture.
+    /// `boxKBFSCryptKeys`: base64 of msgpack `{v: 1, e, n}` sealing msgpack `[CryptKey]`.
+    fn kbfs_keyset(key: &[u8; 32], keys: &[(i64, [u8; 32])]) -> (String, String) {
+        let list = Value::Array(
+            keys.iter()
+                .map(|(g, k)| {
+                    msgpack::map([
+                        ("KeyGeneration", Value::from(*g)),
+                        ("Key", msgpack::bin(k.to_vec())),
+                    ])
+                })
+                .collect(),
+        );
+        let n = [4u8; 24];
+        let e = crate::crypto::secretbox_seal(key, &n, &msgpack::encode(&list));
+        let rec = msgpack::map([
+            ("v", Value::from(1)),
+            ("e", msgpack::bin(e)),
+            ("n", msgpack::bin(n.to_vec())),
+        ]);
+        let s = crate::crypto::b64_encode(&msgpack::encode(&rec));
+        let h = hex::encode(sha256(s.as_bytes()));
+        (s, h)
+    }
+
+    #[test]
+    fn kbfs_legacy_keys() {
+        let app = [6u8; 32];
+        let (set, hash) = kbfs_keyset(&app, &[(1, [1; 32]), (2, [2; 32])]);
+        let keys = open_kbfs_keyset(&set, &hash, &app, 2).unwrap();
+        assert_eq!(*keys[&1], [1; 32]);
+        assert_eq!(*keys[&2], [2; 32]);
+        // The chain's hash, the chain's last legacy generation, the team key: all checked.
+        assert!(open_kbfs_keyset(&set, &"00".repeat(32), &app, 2).is_err());
+        assert!(open_kbfs_keyset(&set, &hash, &app, 3).is_err());
+        assert!(open_kbfs_keyset(&set, &hash, &[7; 32], 2).is_err());
+
+        // `team.kbfs` link contents, then the server's keyset against them.
+        let mut t = Team::with_test_keys(&"ab".repeat(16), &[(1, app)], &[], &[]);
+        apply_kbfs(
+            &mut t,
+            &serde_json::json!({"tlf": {"id": "0123456789abcdef0123456789abcdef"},
+                "legacy_tlf_upgrade": {"app_type": 2, "team_generation": 1,
+                    "legacy_generation": 2, "encrypted_keyset_hash": hash}}),
+        )
+        .unwrap();
+        assert!(t.kbfs_tlf_ids.contains("0123456789abcdef0123456789abcdef"));
+        let up = |g: u32| {
+            serde_json::json!([{"app_type": 2, "team_generation": g, "legacy_generation": 2,
+                "encrypted_keyset": set}])
+        };
+        let got = t.open_kbfs_keys(&up(1)).unwrap();
+        assert_eq!(*got[&2], [2; 32]);
+        assert!(t.open_kbfs_keys(&up(2)).is_err());
+        assert!(
+            t.open_kbfs_keys(&serde_json::json!(null))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(apply_kbfs(&mut t, &serde_json::json!({"tlf": {"id": "xyz"}})).is_err());
+    }
+
     #[test]
     fn open_keys_with_prevs_and_masks() {
         use crate::crypto::{b64_encode, secretbox_seal};
