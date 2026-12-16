@@ -4,6 +4,10 @@
 //! `password123`, user `you`) instead of the first-run flow.
 //! `RUSTKEYBASE_MOCK_CACHE_FULL=1` starts with a full message cache (as if filled up to its
 //! 1 GiB cap); raising the size in Settings ends it, lowering it evicts.
+//! `RUSTKEYBASE_MOCK_RANDOM_PW=1`: the account has a random password (no password exists).
+//! `RUSTKEYBASE_MOCK_OLD_DEVICE=1`: this device lacks the key-storage secret (signed in by an
+//! older version; `=fetch`: its login could not fetch it); otherwise a random-password
+//! account's device has it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -87,6 +91,10 @@ struct State {
     revoked: HashSet<String>,
     /// The Keybase password was entered (the key-storage secret is in the vault).
     lks: bool,
+    /// The account has a random password (`RUSTKEYBASE_MOCK_RANDOM_PW=1`).
+    random_pw: bool,
+    /// The login could not fetch the key-storage secret (`RUSTKEYBASE_MOCK_OLD_DEVICE=fetch`).
+    lks_fetch_failed: bool,
     /// Devices added from here: (name, type).
     added: Vec<(String, String)>,
 }
@@ -161,6 +169,25 @@ fn now() -> Timestamp {
     crate::view::now_ms()
 }
 
+/// The mock's devices as the core decides on them (paper-key-only mode: the vault holds the
+/// paper key "paper").
+fn mock_logout_safety(st: &State, list: Vec<DeviceRow>) -> LogoutSafety {
+    let list: Vec<kbcore::devices::DeviceEntry> = list
+        .into_iter()
+        .map(|d| kbcore::devices::DeviceEntry {
+            id: d.id,
+            name: d.name,
+            typ: d.typ,
+            active: d.active,
+            added: 0,
+            revoked: None,
+            last_used: None,
+            current: d.current,
+        })
+        .collect();
+    kbcore::devices::logout_safety(&list, st.device.is_none().then_some("paper"))
+}
+
 fn fail<T>(msg: &str) -> Result<T, BackendError> {
     Err(BackendError(msg.into()))
 }
@@ -168,6 +195,9 @@ fn fail<T>(msg: &str) -> Result<T, BackendError> {
 impl MockBackend {
     pub fn new() -> Self {
         let mut st = State { next_id: 1000, cache_on: true, cache_cap: kbcore::msgcache::DEFAULT_CAP, ..Default::default() };
+        st.random_pw = std::env::var_os("RUSTKEYBASE_MOCK_RANDOM_PW").is_some();
+        st.lks = st.random_pw && std::env::var_os("RUSTKEYBASE_MOCK_OLD_DEVICE").is_none();
+        st.lks_fetch_failed = std::env::var("RUSTKEYBASE_MOCK_OLD_DEVICE").as_deref() == Ok("fetch");
         if std::env::var_os("RUSTKEYBASE_MOCK_CACHE_FULL").is_some() {
             st.cache_filler = st.cache_cap / 100 * 92;
             st.cache_full_since = Some(now());
@@ -313,12 +343,15 @@ impl Backend for MockBackend {
     fn create_paper_key(&self) -> BoxFuture<Secret> {
         self.call(|st| {
             if st.device.is_none() {
-                return fail("this app acts as your paper key: provision this computer first (Settings)");
+                return fail("this app acts as your paper key: log out and log in again to sign this computer in as a device");
             }
             if !st.lks {
-                return fail("To make a paper key, rustkeybase needs your Keybase password once (Devices → Add a device asks for it).");
+                return fail(kbcore::client::NEED_SECRET);
             }
-            Ok(kbcore::signup::paper_phrase())
+            let phrase = kbcore::signup::paper_phrase();
+            let words: Vec<&str> = phrase.split(' ').take(2).collect();
+            st.added.push((format!("Paper key ({}...)", words.join(" ")), "backup".into()));
+            Ok(phrase)
         })
     }
 
@@ -348,17 +381,28 @@ impl Backend for MockBackend {
         })
     }
 
-    fn provision(&self, name: String) -> BoxFuture<()> {
-        self.call(move |st| {
-            let name = kbcore::provision::check_device_name(&name).map_err(|e| BackendError(e.to_string()))?;
-            st.device = Some(name);
-            Ok(())
+    fn logout_safety(&self) -> BoxFuture<LogoutSafety> {
+        let st = self.st.clone();
+        let devices = self.devices();
+        Box::pin(async move {
+            let list = devices.await?;
+            Ok(mock_logout_safety(&st.lock().unwrap(), list))
         })
     }
 
-    fn logout(&self) -> BoxFuture<()> {
-        self.call(|st| {
-            *st = State { next_id: 1000, cache_on: true, cache_cap: kbcore::msgcache::DEFAULT_CAP, ..Default::default() };
+    fn logout_checked(&self, paper_written_down: bool) -> BoxFuture<()> {
+        let st = self.st.clone();
+        let devices = self.devices();
+        Box::pin(async move {
+            let list = devices.await?;
+            let mut s = st.lock().unwrap();
+            match mock_logout_safety(&s, list) {
+                LogoutSafety::Safe { .. } => {}
+                LogoutSafety::VaultPaperKey { .. } if paper_written_down => {}
+                LogoutSafety::VaultPaperKey { .. } => return fail("Confirm that you have your paper key written down: it is your only way back in."),
+                LogoutSafety::Blocked => return fail(kbcore::client::LOGOUT_BLOCKED),
+            }
+            *s = State { next_id: 1000, cache_on: true, cache_cap: kbcore::msgcache::DEFAULT_CAP, ..Default::default() };
             Ok(())
         })
     }
@@ -1040,15 +1084,26 @@ impl Backend for MockBackend {
     fn add_device_readiness(&self) -> BoxFuture<AddReadiness> {
         self.call(|st| {
             if st.device.is_none() {
-                return fail("this app acts as your paper key: provision this computer first (Settings)");
+                return fail("this app acts as your paper key: log out and log in again to sign this computer in as a device");
             }
-            Ok(if st.lks { AddReadiness::Ready } else { AddReadiness::NeedPassword })
+            Ok(if st.lks {
+                AddReadiness::Ready
+            } else {
+                AddReadiness::NeedSecret { changed: false, random_password: st.random_pw, fetch_failed: st.lks_fetch_failed }
+            })
         })
+    }
+
+    fn has_random_password(&self) -> BoxFuture<bool> {
+        self.call(|st| Ok(st.random_pw))
     }
 
     /// The mock's Keybase password is `keybase123`.
     fn enter_keybase_password(&self, password: Secret) -> BoxFuture<()> {
         self.call(move |st| {
+            if st.random_pw {
+                return fail(kbcore::client::NO_PASSWORD);
+            }
             if password.as_str() != "keybase123" {
                 return fail(kbcore::passphrase::BAD_PASSWORD);
             }
@@ -1061,7 +1116,7 @@ impl Backend for MockBackend {
         let st = self.st.clone();
         self.call(move |s| {
             if !s.lks {
-                return fail(kbcore::client::NEED_PASSWORD);
+                return fail(kbcore::client::NEED_SECRET);
             }
             let t = kbcore::kex2::SecretType::for_devices(phone);
             let (state, _) = tokio::sync::watch::channel(None);

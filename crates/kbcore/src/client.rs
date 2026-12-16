@@ -18,14 +18,14 @@ mod profile;
 mod scan;
 mod signup;
 pub use add_device::{
-    AddDevice, AddDeviceReadiness, LKS_FETCH_FAILED, LksSource, NEED_PASSWORD, NEED_SECRET, NO_PASSWORD, NewDeviceInfo,
+    AddDevice, AddDeviceReadiness, LKS_FETCH_FAILED, LksSource, NEED_SECRET, NO_PASSWORD, NewDeviceInfo,
 };
 pub use scan::{Scan, ScanPage};
 pub use signup::{Availability, PaperKey};
 pub use attach::SaveMode;
 pub use cached::CacheStatus;
 pub use kex2::{DeviceLogin, OtherDevice};
-pub use profile::IdentifyMode;
+pub use profile::{IdentifyMode, LOGOUT_BLOCKED, LOGOUT_FAILED, LOGOUT_UNCHECKED};
 
 /// A logged-in device: our own provisioned device, or the paper key itself (paper-only mode).
 pub struct LoggedIn {

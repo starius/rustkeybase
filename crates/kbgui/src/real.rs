@@ -287,15 +287,12 @@ impl Backend for RealBackend {
         })
     }
 
-    fn provision(&self, name: String) -> BoxFuture<()> {
-        self.with(|c| async move {
-            c.provision(&name).await?;
-            Ok(())
-        })
+    fn logout_checked(&self, paper_written_down: bool) -> BoxFuture<()> {
+        self.with(move |c| async move { c.logout_checked(paper_written_down).await })
     }
 
-    fn logout(&self) -> BoxFuture<()> {
-        self.with(|c| async move { c.logout().await })
+    fn logout_safety(&self) -> BoxFuture<LogoutSafety> {
+        self.with(|c| async move { c.logout_safety().await })
     }
 
     fn lock(&self) -> BoxFuture<()> {
@@ -659,15 +656,19 @@ impl Backend for RealBackend {
         self.with(|c| async move {
             Ok(match c.add_device_readiness().await? {
                 kc::AddDeviceReadiness::Ready => AddReadiness::Ready,
-                kc::AddDeviceReadiness::NeedPassword => AddReadiness::NeedPassword,
-                kc::AddDeviceReadiness::PasswordChanged => AddReadiness::PasswordChanged,
-                kc::AddDeviceReadiness::NoPassword => AddReadiness::NoPassword(kc::NO_PASSWORD.into()),
+                kc::AddDeviceReadiness::NeedSecret { changed, random_password, fetch_failed } => {
+                    AddReadiness::NeedSecret { changed, random_password, fetch_failed }
+                }
             })
         })
     }
 
     fn enter_keybase_password(&self, password: Secret) -> BoxFuture<()> {
         self.with(move |c| async move { c.enter_keybase_password(&password).await })
+    }
+
+    fn has_random_password(&self) -> BoxFuture<bool> {
+        self.with(|c| async move { c.has_random_password().await })
     }
 
     fn add_device(&self, phone: bool) -> BoxFuture<AddDevice> {

@@ -2011,17 +2011,17 @@ async fn lks_recover(c: &kbcore::client::Client) -> Result<(), String> {
 async fn add_device(c: &kbcore::client::Client, other: kbcore::client::OtherDevice) -> Result<(), String> {
     use kbcore::client::AddDeviceReadiness as R;
     let e = |e: kbcore::Error| e.to_string();
-    match c.add_device_readiness().await.map_err(e)? {
-        R::Ready => {}
-        R::NoPassword => return Err(kbcore::client::NO_PASSWORD.into()),
-        r => {
-            if r == R::PasswordChanged {
-                eprintln!("Your Keybase password changed since rustkeybase last had it.");
-            }
-            let pw = read_input("KB_PASSWORD", "Keybase password (used once, not stored)", true)?;
-            c.enter_keybase_password(&pw).await.map_err(e)?;
-            eprintln!("password checked; the key-storage secret is kept in the vault");
+    if let R::NeedSecret { changed, random_password, fetch_failed } = c.add_device_readiness().await.map_err(e)? {
+        if random_password {
+            let why = if fetch_failed { kbcore::client::LKS_FETCH_FAILED } else { kbcore::client::NO_PASSWORD };
+            return Err(format!("{why} (kbcli lks-recover repairs it)"));
         }
+        if changed {
+            eprintln!("Your Keybase password changed since rustkeybase last had it.");
+        }
+        let pw = read_input("KB_PASSWORD", "Keybase password (used once, not stored)", true)?;
+        c.enter_keybase_password(&pw).await.map_err(e)?;
+        eprintln!("password checked; the key-storage secret is kept in the vault");
     }
     let ad = c.start_add_device(other).await.map_err(e)?;
     let qr = kbcore::qr::QrCode::encode_with(ad.phrase().as_bytes(), kbcore::qr::Ecc::Low, 4, None)

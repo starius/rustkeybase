@@ -61,6 +61,17 @@ pub struct Devices {
     pub add: Option<super::add_device::AddFlow>,
     /// The last device added from here.
     pub added: Option<NewDevice>,
+    /// Whether the account has a random password (no password exists), once known.
+    pub random_pw: Option<bool>,
+    /// Whether this device can add devices, once known (not in paper-key-only mode).
+    pub readiness: Option<AddReadiness>,
+}
+
+impl Devices {
+    /// An active paper key is on the sigchain (`None` until the list is loaded).
+    pub fn has_paper_key(&self) -> Option<bool> {
+        self.list.as_ref().map(|l| l.iter().any(|d| d.active && d.typ == "backup"))
+    }
 }
 
 /// Change the vault password: current, new, confirm. Wiped on drop.
@@ -147,6 +158,8 @@ pub enum PeopleData {
     Profile(String, u64, Res<Profile>),
     Followed(String, Res<Profile>),
     Devices(Res<Vec<DeviceRow>>),
+    RandomPw(Res<bool>),
+    Readiness(Res<AddReadiness>),
     Revoked(String, Res<()>),
     Password(Res<()>),
 }
@@ -202,7 +215,14 @@ impl App {
         self.people.devices.loading = true;
         self.people.devices.error = None;
         let fut = self.backend.devices();
-        self.spawn(fut, |r| Data::People(PeopleData::Devices(r)))
+        let mut tasks = vec![self.spawn(fut, |r| Data::People(PeopleData::Devices(r)))];
+        let fut = self.backend.has_random_password();
+        tasks.push(self.spawn(fut, |r| Data::People(PeopleData::RandomPw(r))));
+        if self.device.as_ref().is_some_and(|d| !d.paper_only) {
+            let fut = self.backend.add_device_readiness();
+            tasks.push(self.spawn(fut, |r| Data::People(PeopleData::Readiness(r))));
+        }
+        Task::batch(tasks)
     }
 
     pub(super) fn on_people(&mut self, m: PeopleMsg) -> Task<Msg> {
@@ -414,6 +434,9 @@ impl App {
                     Err(e) => d.error = Some(e.0),
                 }
             }
+            // Unknown on failure: no notice rather than a wrong one.
+            PeopleData::RandomPw(r) => self.people.devices.random_pw = r.ok(),
+            PeopleData::Readiness(r) => self.people.devices.readiness = r.ok(),
             PeopleData::Revoked(name, r) => {
                 let d = &mut self.people.devices;
                 d.busy = false;

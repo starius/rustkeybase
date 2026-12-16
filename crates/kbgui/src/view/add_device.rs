@@ -24,11 +24,32 @@ impl App {
         let mut col: Column<'a, Msg> = Column::new().spacing(12);
         let mut actions = row![space::horizontal()].spacing(8);
         match &f.stage {
+            AddStage::Checking => {
+                col = col
+                    .push(t(if f.paper { "Create a paper key" } else { "Add a device" }, 20.0, style::BOLD, p.black))
+                    .push(t("Checking that this device can add devices\u{2026}", 13.0, style::REGULAR, p.black_50));
+                actions = actions.push(close("Cancel", true));
+            }
+            AddStage::OldDevice { fetch_failed } => {
+                let why = if *fetch_failed { kbcore::client::LKS_FETCH_FAILED } else { kbcore::client::NO_PASSWORD };
+                col = col
+                    .push(t("This device can't add devices", 20.0, style::BOLD, p.black))
+                    .push(body(why.into()))
+                    .push(body(
+                        "Your account has no password, so a new device needs a secret that only your other devices and paper keys hold, and this device doesn't have it."
+                            .into(),
+                    ));
+                actions = actions.push(close("Close", true));
+            }
             AddStage::Choose | AddStage::Starting { .. } => {
                 let busy = matches!(f.stage, AddStage::Starting { .. });
                 col = col
                     .push(t("Add a device", 20.0, style::BOLD, p.black))
-                    .push(body("Protect your account by having more devices and paper keys.".into()));
+                    .push(body("Protect your account by having more devices and paper keys.".into()))
+                    .push(body(
+                        "A new computer or phone signs in with this device's approval: it gets its own keys and can read and send everything you can."
+                            .into(),
+                    ));
                 let choice = |label: &'a str, phone: bool| -> El<'a> {
                     let on = matches!(f.stage, AddStage::Starting { phone: x } if x == phone);
                     button(
@@ -62,7 +83,7 @@ impl App {
                     .style(style::btn(p, Btn::Secondary)),
                 );
                 col = col.push(t(
-                    "A paper key is a list of words you write down: it can sign in new devices and recover your account if you lose your devices.",
+                    "A paper key is 13 words you write down. It is a full key to your account: it can sign in new devices and get you back in if you lose your devices.",
                     12.0,
                     style::REGULAR,
                     p.black_50,
@@ -77,7 +98,7 @@ impl App {
                             .into(),
                     ))
                     .push(self.secret_phrase(phrase, SecretKind::PaperKey))
-                    .push(body("The first two words are its public name in your devices. Keep it as safe as a wallet: it can sign in new devices and recover your data.".into()))
+                    .push(body("The first two words are its public name in your devices. It is a full key to your account: anyone who has it can add devices and read everything, so this app never stores it. Keep it offline. If you lose a computer, sign in elsewhere with it and revoke that device; a device signed in with it is a normal device.".into()))
                     .push(
                         checkbox(*wrote)
                             .label("Yes, I wrote this down.")
@@ -87,7 +108,7 @@ impl App {
                     );
                 actions = actions.push(self.add_btn("Done", Btn::Primary, wrote.then_some(Msg::Add(AddMsg::Close))));
             }
-            AddStage::Password { input, changed, busy, .. } => {
+            AddStage::Password { input, changed, busy } => {
                 col = col.push(t("Enter your Keybase password", 20.0, style::BOLD, p.black));
                 if *changed {
                     col = col.push(body("Your Keybase password changed since rustkeybase last had it. Enter the new one.".into()));
@@ -113,10 +134,6 @@ impl App {
                     Btn::Primary,
                     submit,
                 ));
-            }
-            AddStage::NoPassword(why) => {
-                col = col.push(t("Your account has no password", 20.0, style::BOLD, p.black)).push(body(why.clone()));
-                actions = actions.push(close("Close", true));
             }
             AddStage::Code { handle, phone, qr, input, busy, entered } => {
                 let other = if *phone { "phone" } else { "computer" };

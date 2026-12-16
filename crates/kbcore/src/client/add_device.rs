@@ -27,7 +27,7 @@ const POST_WAIT: Duration = Duration::from_secs(5 * 60);
 /// by a rustkeybase that did not yet keep the key-storage secret (the app no longer makes such
 /// devices; `kbcli lks-recover` repairs them).
 pub const NO_PASSWORD: &str = "This device was signed in by an older version of rustkeybase and can't add devices or make paper keys. Add the new device from another of your devices, or log out and sign in again.";
-/// The same, when the login could not get the secret (see [`AddDeviceReadiness`]).
+/// The same, when the login could not get the secret (see [`AddDeviceReadiness::NeedSecret`]).
 pub const LKS_FETCH_FAILED: &str = "This device couldn't fetch its key-protection secret at sign-in, so it can't add devices or make paper keys. Add the new device from another of your devices, or log out and sign in again.";
 /// What to do when the key-storage secret is missing or outdated.
 pub const NEED_SECRET: &str = "To add a device or make a paper key, rustkeybase needs your Keybase password once (Devices \u{2192} Add a device asks for it).";
@@ -36,17 +36,14 @@ pub const NEED_SECRET: &str = "To add a device or make a paper key, rustkeybase 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddDeviceReadiness {
     Ready,
-    /// The Keybase password is needed once.
-    NeedPassword,
-    /// The password changed since it was last entered (or since the device that signed this
-    /// one in sent it): it is needed again.
-    PasswordChanged,
-    /// The account has a random password nobody knows: see [`NO_PASSWORD`].
-    NoPassword,
+    /// The account's key-storage secret (LKS client half) is missing, or outdated if
+    /// `changed` (the Keybase password changed since). The Keybase password gives it
+    /// ([`Client::enter_keybase_password`]) unless the account has a random one
+    /// (`random_password`, see [`NO_PASSWORD`]; `kbcli lks-recover` repairs those).
+    /// `fetch_failed`: the login that made this device could not get it (rather than an older
+    /// version never fetching it): see [`LKS_FETCH_FAILED`].
+    NeedSecret { changed: bool, random_password: bool, fetch_failed: bool },
 }
-
-/// Temporary compatibility for callers using the original readiness API.
-pub const NEED_PASSWORD: &str = NEED_SECRET;
 
 /// Where [`Client::recover_key_storage`] found the key-storage secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,16 +240,15 @@ impl Online {
     }
 
     async fn readiness(&self) -> Result<AddDeviceReadiness> {
-        self.not_paper()?;
-        let current = current_generation(&self.api).await?;
-        let ready = stored_lks(&self.store)?.map(|l| current.is_none_or(|c| l.generation >= c));
-        Ok(match ready {
-            Some(true) => AddDeviceReadiness::Ready,
-            _ if crate::passphrase::has_random_password(&self.api).await? => {
-                AddDeviceReadiness::NoPassword
-            }
-            Some(false) => AddDeviceReadiness::PasswordChanged,
-            None => AddDeviceReadiness::NeedPassword,
+        Ok(match self.lks_ready().await? {
+            Ok(()) => AddDeviceReadiness::Ready,
+            Err(changed) => AddDeviceReadiness::NeedSecret {
+                changed,
+                random_password: crate::passphrase::has_random_password(&self.api).await?,
+                fetch_failed: self.store.read(|d| {
+                    d.device.as_ref().is_some_and(|x| x.lks_fetch_failed && x.lks.is_none())
+                }),
+            },
         })
     }
 

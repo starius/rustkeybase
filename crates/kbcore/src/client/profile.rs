@@ -230,6 +230,57 @@ impl Client {
         .await
     }
 
+    /// Whether logging out leaves a way back into the account (see
+    /// [`devices::LogoutSafety`]), from our freshly reloaded, Merkle-anchored sigchain.
+    pub async fn logout_safety(&self) -> Result<devices::LogoutSafety> {
+        let o = self.online().await?;
+        o.guard(timed("logout check", o.logout_safety())).await
+    }
+
+    /// Log out (delete the vault) only if that leaves a way back into the account, checked
+    /// again here, under the revocation lock so no revocation of ours runs in between: another
+    /// device or a paper key; or the vault's own paper key if `paper_written_down` (the user
+    /// confirmed its other copy). If the check fails (offline, a revocation not settled) or
+    /// says no, nothing is deleted.
+    pub async fn logout_checked(&self, paper_written_down: bool) -> Result<()> {
+        let o = self
+            .online()
+            .await
+            .map_err(|e| client_err(format!("{LOGOUT_UNCHECKED} ({e})")))?;
+        // A revocation of ours left unsettled is settled first (outside the lock it may need).
+        o.guard(o.revoke_barrier())
+            .await
+            .map_err(|e| client_err(format!("{LOGOUT_UNCHECKED} ({e})")))?;
+        let _one = o.ident.revoking.lock().await;
+        let safety = o
+            .guard(timed("logout check", o.logout_safety()))
+            .await
+            .map_err(|e| client_err(format!("{LOGOUT_UNCHECKED} ({e})")))?;
+        match safety {
+            devices::LogoutSafety::Safe { .. } => {}
+            devices::LogoutSafety::VaultPaperKey { .. } if paper_written_down => {}
+            devices::LogoutSafety::VaultPaperKey { .. } => {
+                return Err(client_err(
+                    "Confirm that you have your paper key written down: it is your only way back in.",
+                ));
+            }
+            devices::LogoutSafety::Blocked => return Err(client_err(LOGOUT_BLOCKED)),
+        }
+        // Still under the revocation lock. The session is closed from here on: a failure now
+        // is about deleting the vault.
+        self.finish_checked_logout(&o.store).await
+    }
+
+    /// The checked session may have been locked and reopened while its network check ran.
+    /// Bind the final deletion to that exact store under the same lock used for replacement.
+    async fn finish_checked_logout(&self, checked: &Arc<Store>) -> Result<()> {
+        let mut state = self.shared.state.lock().await;
+        if !matches!(&*state, Lock::Unlocked { store, .. } if Arc::ptr_eq(store, checked) && !store.closed()) {
+            return Err(client_err(format!("{LOGOUT_UNCHECKED}: the unlocked session changed")));
+        }
+        self.logout_locked(&mut state).await.map_err(|e| client_err(format!("{LOGOUT_FAILED}: {e}")))
+    }
+
     /// Revoke one of our devices (rotating the per-user key for the others). The device we
     /// are is refused ([`devices::NOT_THIS_DEVICE`]: log out and revoke it from another device),
     /// and so is the last device of the account.
@@ -241,6 +292,13 @@ impl Client {
         o.guard(timed("revoke", o.revoke(device_id))).await
     }
 }
+
+/// Why logging out was refused: nothing else can sign in.
+pub const LOGOUT_BLOCKED: &str = "This is your only device and you have no paper key: signing out would lock you out of your account for good. Create a paper key first.";
+/// Logging out was allowed, but deleting the vault failed (the session is closed already).
+pub const LOGOUT_FAILED: &str = "Logging out failed";
+/// Why logging out was not done when the check could not be made.
+pub const LOGOUT_UNCHECKED: &str = "Couldn't check that you can sign in again, so nothing was deleted";
 
 fn revoke_pending(p: &PendingRevoke) -> Error {
     Error::Device(format!(
@@ -310,6 +368,17 @@ impl Online {
         let g = self.ident.publish.clone().read_owned().await;
         self.revoke_barrier().await?;
         Ok(g)
+    }
+
+    async fn logout_safety(&self) -> Result<devices::LogoutSafety> {
+        self.revoke_barrier().await?;
+        self.reload_me().await?;
+        let list = devices::list(&self.me().user, &self.device_id, &HashMap::new());
+        // The paper key whose phrase this vault holds (paper-key-only mode, unfinished login).
+        let vault_paper = self.store.read(|d| {
+            (!d.paper_phrase.expose().is_empty()).then(|| d.device_id.clone())
+        });
+        Ok(devices::logout_safety(&list, vault_paper.as_deref()))
     }
 
     async fn revoke(&self, device_id: &str) -> Result<()> {
@@ -384,6 +453,30 @@ impl Online {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn checked_logout_cannot_delete_a_reopened_vault() {
+        let dir = std::env::temp_dir().join(format!("kbcore-checked-logout-{}", hex::encode(crate::crypto::random_bytes::<8>())));
+        let path = dir.join("vault.bin");
+        let fast = crate::vault::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 };
+        drop(Vault::create_with(&path, "password1", &VaultState::default(), fast).unwrap());
+        let client = Client::new(path.clone());
+        client.unlock("password1").await.unwrap();
+        let checked = client.current().await.unwrap().0;
+        client.lock().await;
+        client.unlock("password1").await.unwrap();
+        let reopened = client.current().await.unwrap().0;
+        assert!(!Arc::ptr_eq(&checked, &reopened));
+        let error = client.finish_checked_logout(&checked).await.unwrap_err();
+        assert!(error.to_string().contains(LOGOUT_UNCHECKED));
+        assert!(path.exists());
+        assert!(!reopened.closed());
+        // A check bound to the current store can still complete normally.
+        client.finish_checked_logout(&reopened).await.unwrap();
+        assert!(!path.exists());
+        assert!(client.current().await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// The GUI runs these on a multi-threaded runtime.
     #[allow(dead_code, clippy::let_underscore_future)]

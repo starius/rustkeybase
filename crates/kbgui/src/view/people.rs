@@ -11,6 +11,16 @@ use crate::app::*;
 use crate::backend::*;
 use crate::style::{self, Btn, Icon, Pal, icon};
 
+/// What to do if a computer is lost (shown near Sign out).
+pub const LOST_COMPUTER: &str = "If you lose a computer, revoke just that device from another device, or from a new computer you sign in to with your paper key. The paper key was never stored on the lost computer, so it stays valid: keep it offline. Anyone who has it can add devices and read everything, which is why this app never keeps it.";
+
+/// The same where the vault holds the paper key (paper-key-only mode, an unfinished login).
+pub const PAPER_ON_THIS_COMPUTER: &str = "Your paper key is stored on this computer (encrypted in this app's vault). If this computer is lost or stolen, make a new paper key from another device or a new computer, then revoke this paper key and this device. Keep the paper key itself offline.";
+
+/// A vault in paper-key-only mode (made by an older version or kbcli; the app no longer offers
+/// it): how to get a device of its own.
+pub const PAPER_ONLY_NOTE: &str = "This app acts as your paper key: this computer has no device of its own, and the paper key is kept in this app's vault. Log out (Settings) and log in again to sign this computer in as a device; the paper key is then no longer kept.";
+
 /// Selection kind of the paths in Settings (messages use 0 and 1).
 const SEL_SETTINGS: u8 = 10;
 
@@ -383,12 +393,22 @@ impl App {
             (None, Some(l)) => detail.push_str(&format!(" · last used {}", date(l))),
             _ => {}
         }
-        let mut r = row![
-            icon(Icon::IdDevices, 20.0, fg),
-            column![name, t(detail, 12.0, style::REGULAR, p.black_50)]
-                .spacing(2)
-                .width(Fill),
-        ]
+        let mut info = column![name, t(detail, 12.0, style::REGULAR, p.black_50)].spacing(2);
+        // No key-storage secret on an account without a password (its login could not fetch
+        // it, or an older version never did): nothing here can give it (see Add a device).
+        let label = match self.people.devices.readiness {
+            Some(AddReadiness::NeedSecret { random_password: true, fetch_failed: true, .. }) => Some(
+                "This device couldn't fetch its key-protection secret at sign-in, so it can't add devices. Use another device, or log out and sign in again.",
+            ),
+            Some(AddReadiness::NeedSecret { random_password: true, .. }) => Some(
+                "Signed in by an older version: this device can't add devices. Use another device, or log out and sign in again.",
+            ),
+            _ => None,
+        };
+        if d.active && d.current && let Some(label) = label {
+            info = info.push(t(label, 12.0, style::SEMIBOLD, p.orange));
+        }
+        let mut r = row![icon(Icon::IdDevices, 20.0, fg), info.width(Fill)]
         .spacing(12)
         .align_y(Alignment::Center)
         .padding([10, 16]);
@@ -411,6 +431,60 @@ impl App {
             );
         }
         r.into()
+    }
+
+    /// The account-level notice: no password (calm), and no password and no paper key
+    /// (warning: losing these devices loses the account).
+    fn password_notice(&self) -> Option<El<'_>> {
+        let p = self.pal();
+        let dv = &self.people.devices;
+        if dv.random_pw != Some(true) {
+            return None;
+        }
+        let paper = dv.has_paper_key()?;
+        let can_make = self.device.as_ref().is_some_and(|d| !d.paper_only);
+        let body = if paper {
+            column![
+                t("Your account has no password", 14.0, style::SEMIBOLD, p.black),
+                t(
+                    "It was created with a random password nobody knows. New devices sign in only with a paper key or from one of your devices, and a lost device can't be recovered with a password. Keep your paper key safe.",
+                    13.0,
+                    style::REGULAR,
+                    p.black_50,
+                ),
+            ]
+            .spacing(4)
+        } else {
+            let mut c = column![
+                t("No password and no paper key", 14.0, style::BOLD, p.red_dark),
+                t(
+                    "Your account has no password and no paper key, so only your devices can sign in. If you lose them, you lose the account. Create a paper key and write it down.",
+                    13.0,
+                    style::REGULAR,
+                    p.black,
+                ),
+            ]
+            .spacing(6);
+            if can_make {
+                c = c.push(
+                    button(t("Create a paper key", 13.0, style::SEMIBOLD, Color::WHITE))
+                        .padding([6, 12])
+                        .on_press(Msg::Add(AddMsg::OpenPaper))
+                        .style(style::btn(p, Btn::Primary)),
+                );
+            }
+            c
+        };
+        let style = if paper {
+            style::rounded(p.blue_grey, 6.0, Some(p.black_10))
+        } else {
+            style::rounded(p.yellow_alt, 6.0, Some(p.orange))
+        };
+        Some(
+            container(container(body).padding([10, 14]).width(Fill).style(style))
+                .padding([10, 16])
+                .into(),
+        )
     }
 
     pub(super) fn devices_page(&self) -> El<'_> {
@@ -442,6 +516,12 @@ impl App {
             .style(style::btn(p, Btn::Secondary)),
         );
         let mut col = Column::new();
+        if self.device.as_ref().is_some_and(|d| d.paper_only) {
+            col = col.push(container(t(PAPER_ONLY_NOTE, 13.0, style::SEMIBOLD, p.orange)).padding([10, 16]));
+        }
+        if let Some(n) = self.password_notice() {
+            col = col.push(n);
+        }
         if let Some(d) = &dv.added {
             col = col.push(
                 container(t(
@@ -534,7 +614,7 @@ impl App {
         let explain = if d.typ == "backup" {
             "The paper key will stop working: it can no longer sign in or provision devices."
         } else {
-            "The device's keys stop working and your per-user key is rotated, so it cannot read anything new."
+            "The device's keys stop working and your per-user key is rotated, so it cannot read anything new. Messages it already sent stay readable for everyone, marked as sent from a revoked device."
         };
         col = col.push(t(explain, 14.0, style::REGULAR, p.black_50));
         if let Some(e) = &dv.revoke_error {
@@ -582,28 +662,7 @@ impl App {
         .spacing(12);
         match &self.device {
             Some(d) if d.paper_only => {
-                col = col
-                    .push(small("This app acts as your paper key; this computer has no device of its own. Provision it to stop keeping the paper key here.".into()))
-                    .push(
-                        row![
-                            text_input("Device name", &self.provision_name)
-                                .on_input(Msg::ProvisionName)
-                                .on_submit(Msg::Provision)
-                                .padding([8, 10])
-                                .size(14)
-                                .font(style::REGULAR)
-                                .style(style::input(p)),
-                            button(t(if self.provision_busy { "…" } else { "Provision this computer" }, 14.0, style::SEMIBOLD, Color::WHITE))
-                                .padding([8, 16])
-                                .on_press_maybe((!self.provision_busy).then_some(Msg::Provision))
-                                .style(style::btn(p, Btn::Primary)),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    );
-                if let Some(e) = &self.provision_error {
-                    col = col.push(t(e, 13.0, style::SEMIBOLD, p.red_dark));
-                }
+                col = col.push(t(PAPER_ONLY_NOTE, 13.0, style::SEMIBOLD, p.orange));
             }
             Some(d) => {
                 col = col.push(small(format!(
@@ -614,6 +673,106 @@ impl App {
             None => {}
         }
         col
+    }
+
+    /// Sign out, after checking that it leaves a way back into the account (see
+    /// [`LogoutSafety`]): another device or paper key; the vault's own paper key only once the
+    /// user confirms it is written down; else blocked. The backend checks again before deleting.
+    fn settings_sign_out<'a>(&'a self, p: Pal) -> Column<'a, Msg> {
+        let small = |s: &'a str| t(s, 13.0, style::REGULAR, p.black_50);
+        // Paper-key-only mode keeps the paper key in this vault: the usual advice is wrong then.
+        let lost = if self.device.as_ref().is_some_and(|d| d.paper_only || d.pending) { PAPER_ON_THIS_COMPUTER } else { LOST_COMPUTER };
+        let mut c = column![
+            t("Sign out", 17.0, style::BOLD, p.black),
+            small("Signing out deletes this app's vault, including its device keys. The device is not revoked: it stays on your account until you revoke it from another device (Devices)."),
+            small(lost),
+        ]
+        .spacing(12);
+        let busy = self.logout_busy;
+        let btn = |label: &'a str, kind: Btn, fg: Color, on: Option<Msg>| -> El<'a> {
+            button(t(label, 14.0, style::SEMIBOLD, fg)).padding([8, 16]).on_press_maybe(on).style(style::btn(p, kind)).into()
+        };
+        let cancel = btn("Cancel", Btn::Secondary, p.blue_dark, (!busy).then_some(Msg::AskLogout(false)));
+        if !self.confirm_logout {
+            return c.push(btn("Sign out\u{2026}", Btn::Secondary, p.red_dark, Some(Msg::AskLogout(true))));
+        }
+        if let Some(e) = &self.logout_error {
+            c = c.push(t(e.clone(), 13.0, style::SEMIBOLD, p.red_dark));
+        }
+        let allowed = crate::app::logout_allowed(self.logout_check.as_ref(), self.logout_paper_ok);
+        let yes = btn(
+            if busy { "Signing out\u{2026}" } else { "Yes, sign out" },
+            Btn::Danger,
+            Color::WHITE,
+            (allowed && !busy).then_some(Msg::Logout),
+        );
+        let blocked = |col: Column<'a, Msg>| -> Column<'a, Msg> {
+            let mut r = row![].spacing(8);
+            if self.device.as_ref().is_some_and(|d| !d.paper_only) {
+                r = r.push(btn("Create a paper key", Btn::Primary, Color::WHITE, Some(Msg::Add(AddMsg::OpenPaper))));
+            }
+            col.push(r.push(btn("Cancel", Btn::Secondary, p.blue_dark, Some(Msg::AskLogout(false)))))
+        };
+        match &self.logout_check {
+            None => c = c.push(column![small("Checking your devices and paper keys\u{2026}"), cancel].spacing(10)),
+            Some(Err(e)) => {
+                c = c.push(
+                    column![
+                        t(format!("Couldn't check your devices, so signing out is not offered: {}", e.0), 13.0, style::SEMIBOLD, p.red_dark),
+                        row![btn("Try again", Btn::Secondary, p.blue_dark, Some(Msg::AskLogout(true))), cancel].spacing(8),
+                    ]
+                    .spacing(10),
+                )
+            }
+            Some(Ok(LogoutSafety::Safe { other_devices, paper_keys })) => {
+                let way = match (*other_devices, *paper_keys) {
+                    (0, _) => "your paper key".to_string(),
+                    (1, 0) => "your other device".to_string(),
+                    (_, 0) => "your other devices".to_string(),
+                    _ => "your other devices or your paper key".to_string(),
+                };
+                c = c.push(
+                    column![
+                        t(
+                            format!("You can sign in again with {way}. This computer stays on your account as a device until you revoke it from another device."),
+                            13.0,
+                            style::REGULAR,
+                            p.black
+                        ),
+                        row![yes, cancel].spacing(8),
+                    ]
+                    .spacing(10),
+                );
+            }
+            Some(Ok(LogoutSafety::VaultPaperKey { name })) => {
+                c = c.push(
+                    column![
+                        t(
+                            format!("Your paper key starting with \u{201c}{name}\u{201d} is your only way back in, and this app's copy of it is deleted when you sign out. Make sure you have it written down."),
+                            13.0,
+                            style::SEMIBOLD,
+                            p.black
+                        ),
+                        checkbox(self.logout_paper_ok)
+                            .label("I have this paper key written down.")
+                            .on_toggle_maybe((!busy).then_some(Msg::LogoutPaperOk))
+                            .size(16)
+                            .text_size(14),
+                        row![yes, cancel].spacing(8),
+                    ]
+                    .spacing(10),
+                );
+            }
+            Some(Ok(LogoutSafety::Blocked)) => {
+                let col = column![
+                    t("You can't sign out yet", 14.0, style::BOLD, p.red_dark),
+                    t(kbcore::client::LOGOUT_BLOCKED, 13.0, style::REGULAR, p.black),
+                ]
+                .spacing(8);
+                c = c.push(blocked(col));
+            }
+        }
+        c
     }
 
     /// Changing the password of this computer's vault (local encryption, not the account).
@@ -943,34 +1102,7 @@ impl App {
             ]
             .spacing(12),
             Section::Storage => self.settings_storage(p),
-            Section::SignOut => {
-                let mut c = column![
-                    t("Sign out", 17.0, style::BOLD, p.black),
-                    small("Signing out deletes this app's vault, including its device keys. The device is not revoked: it stays on your account until you revoke it (Devices)."),
-                ]
-                .spacing(12);
-                c = c.push(if self.confirm_logout {
-                    row![
-                        button(t("Yes, sign out", 14.0, style::SEMIBOLD, Color::WHITE))
-                            .padding([8, 16])
-                            .on_press(Msg::Logout)
-                            .style(style::btn(p, Btn::Danger)),
-                        button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark))
-                            .padding([8, 16])
-                            .on_press(Msg::AskLogout(false))
-                            .style(style::btn(p, Btn::Secondary)),
-                    ]
-                    .spacing(8)
-                } else {
-                    row![
-                        button(t("Sign out…", 14.0, style::SEMIBOLD, p.red_dark))
-                            .padding([8, 16])
-                            .on_press(Msg::AskLogout(true))
-                            .style(style::btn(p, Btn::Secondary))
-                    ]
-                });
-                c
-            }
+            Section::SignOut => self.settings_sign_out(p),
         };
         row![
             nav,

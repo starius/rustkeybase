@@ -64,10 +64,8 @@ pub struct Form {
     /// Unlock screen only: the backend failed to lock; unlocking stays
     /// disabled and the button retries locking.
     pub lock_failed: bool,
-    /// Login screen only: the name of the device to provision (c), or the
-    /// explicit choice to act as the paper key itself instead.
+    /// Login screen only: the name of the device to provision (c).
     pub c: String,
-    pub paper_only: bool,
     /// Login screen only: log in with another device (kex2) instead of a paper key, and
     /// whether that device is a phone.
     pub device: bool,
@@ -425,11 +423,16 @@ pub struct App {
     pub people: People,
     /// The device we act as (loaded with the session).
     pub device: Option<DeviceInfo>,
-    /// Settings: provisioning this computer from paper-key-only mode.
-    pub provision_name: String,
-    pub provision_busy: bool,
-    pub provision_error: Option<String>,
     pub confirm_logout: bool,
+    /// Settings → Sign out: whether logging out leaves a way back (checked when asked).
+    pub logout_check: Option<Res<LogoutSafety>>,
+    /// The check request in flight (older answers are dropped).
+    pub logout_req: u64,
+    /// "I have this paper key written down" (when the vault holds the only way back).
+    pub logout_paper_ok: bool,
+    /// Signing out (the checked logout is running), and why it was refused.
+    pub logout_busy: bool,
+    pub logout_error: Option<String>,
     /// The notification setting; `None` (nothing is notified) until loaded from the vault.
     pub notify: Option<NotifyLevel>,
     /// The message cache's state (Settings), and a change or clear in progress.
@@ -552,7 +555,7 @@ pub enum Data {
     /// started at.
     Notify(u64, Res<NotifyLevel>, bool),
     Device(Res<DeviceInfo>),
-    Provisioned(Res<()>),
+    LogoutCheck(u64, Res<LogoutSafety>),
     /// The search debounce for request `req` elapsed.
     SearchDue(u64),
     Searched(u64, Res<Vec<UserHit>>),
@@ -588,8 +591,6 @@ pub enum Msg {
     FieldB(String),
     /// Login: the new device's name.
     FieldC(String),
-    /// Login: act as the paper key instead of provisioning a device.
-    TogglePaperOnly,
     /// Login with another device (kex2).
     Link(LinkMsg),
     /// Creating an account.
@@ -671,13 +672,12 @@ pub enum Msg {
     Pick(String),
     Unpick(String),
     StartChat,
-    /// Settings (paper-key-only mode): the name of the device to provision.
-    ProvisionName(String),
-    Provision,
     /// Settings: ask to log out (true) or cancel (false).
     AskLogout(bool),
+    /// "I have this paper key written down".
+    LogoutPaperOk(bool),
     Logout,
-    LoggedOut(Res<()>),
+    LoggedOut(u64, u64, Res<()>),
     SetNotify(NotifyLevel),
     /// Settings: show profile pictures (or not: none are requested).
     SetAvatars(bool),
@@ -754,10 +754,12 @@ impl App {
             about: false,
             people: People::default(),
             device: None,
-            provision_name: kbcore::provision::default_device_name().into(),
-            provision_busy: false,
-            provision_error: None,
             confirm_logout: false,
+            logout_check: None,
+            logout_req: 0,
+            logout_paper_ok: false,
+            logout_busy: false,
+            logout_error: None,
             notify: None,
             cache: None,
             cache_busy: false,
@@ -1203,7 +1205,7 @@ impl App {
             None | Some(NotifyLevel::Off) => return,
             Some(l) => l,
         };
-        if self.session.is_none() || m.sender == self.me || (self.focused && self.selected.as_ref() == Some(conv)) {
+        if self.logout_busy || self.session.is_none() || m.sender == self.me || (self.focused && self.selected.as_ref() == Some(conv)) {
             return;
         }
         let Some(text) = notification_text(m) else { return };
@@ -1267,14 +1269,6 @@ impl App {
             Msg::FieldC(s) => {
                 if let Screen::Login(f) = &mut self.screen {
                     f.c = s;
-                    f.error = None;
-                }
-            }
-            Msg::TogglePaperOnly => {
-                if let Screen::Login(f) = &mut self.screen
-                    && !f.busy
-                {
-                    f.paper_only = !f.paper_only;
                     f.error = None;
                 }
             }
@@ -1612,40 +1606,55 @@ impl App {
             }
             Msg::People(m) => return self.on_people(m),
             Msg::Add(m) => return self.add_update(m),
-            Msg::ProvisionName(s) => {
-                self.provision_name = s;
-                self.provision_error = None;
-            }
-            Msg::Provision if !self.provision_busy => {
-                if let Err(e) = kbcore::provision::check_device_name(&self.provision_name) {
-                    self.provision_error = Some(e.to_string().trim_start_matches("login: ").to_string());
-                    return Task::none();
+            Msg::AskLogout(_) if self.logout_busy => {}
+            Msg::AskLogout(ask) => {
+                self.confirm_logout = ask;
+                self.logout_paper_ok = false;
+                self.logout_error = None;
+                if ask {
+                    return self.check_logout();
                 }
-                self.provision_busy = true;
-                self.provision_error = None;
-                let fut = self.backend.provision(self.provision_name.trim().to_string());
-                return self.spawn(fut, Data::Provisioned);
+                self.logout_check = None;
             }
-            Msg::Provision => {}
-            Msg::AskLogout(ask) => self.confirm_logout = ask,
+            Msg::LogoutPaperOk(on) => self.logout_paper_ok = on,
+            Msg::Logout if self.logout_busy || !logout_allowed(self.logout_check.as_ref(), self.logout_paper_ok) => {}
             Msg::Logout => {
-                self.end_session();
-                self.screen = Screen::Loading;
+                // The backend checks again right before deleting anything, and fails safe.
+                self.logout_busy = true;
+                self.logout_error = None;
+                let (generation, request) = (self.generation, self.logout_req);
                 let fenced = self.notifier.fence();
-                let logout = self.backend.logout();
+                let logout = self.backend.logout_checked(self.logout_paper_ok);
                 return Task::perform(
                     async move {
                         let (_, r) = tokio::join!(fenced, logout);
                         r
                     },
-                    Msg::LoggedOut,
+                    move |result| Msg::LoggedOut(generation, request, result),
                 );
             }
-            Msg::LoggedOut(r) => {
-                self.screen = match r {
-                    Ok(()) => Screen::Setup(Form::default()),
-                    Err(e) => Screen::VaultError(format!("Logging out failed: {e}")),
-                };
+            Msg::LoggedOut(generation, request, _)
+                if generation != self.generation || request != self.logout_req || !self.logout_busy => {}
+            Msg::LoggedOut(_, _, r) => {
+                self.logout_busy = false;
+                match r {
+                    // Notifications queued while the check ran are dropped too.
+                    Ok(()) => {
+                        self.end_session();
+                        drop(self.notifier.fence());
+                        self.screen = Screen::Setup(Form::default());
+                    }
+                    Err(e) if logout_deletion_failed(&e.0) => {
+                        self.end_session();
+                        drop(self.notifier.fence());
+                        self.screen = Screen::VaultError(e.0);
+                    }
+                    // Refused or not checked: nothing was deleted; check again.
+                    Err(e) => {
+                        self.logout_error = Some(e.0.trim_start_matches("login: ").trim_start_matches("client: ").to_string());
+                        return self.check_logout();
+                    }
+                }
                 return operation::focus(FIRST_FIELD);
             }
             Msg::NewChat(open) => {
@@ -2010,15 +2019,9 @@ impl App {
             Data::Event(ev) => return self.on_event(ev),
             Data::Team(d) => return self.team_data(d),
             Data::Device(r) => self.device = r.ok(),
-            Data::Provisioned(r) => {
-                self.provision_busy = false;
-                match r {
-                    Ok(()) => {
-                        // The backend now acts as the new device: reload everything.
-                        let device = self.spawn(self.backend.device(), Data::Device);
-                        return Task::batch([device, self.resync()]);
-                    }
-                    Err(e) => self.provision_error = Some(e.0),
+            Data::LogoutCheck(n, r) => {
+                if self.confirm_logout && n == self.logout_req {
+                    self.logout_check = Some(r);
                 }
             }
             Data::Attach(d) => return self.on_attach_data(d),
@@ -2041,6 +2044,16 @@ impl App {
             Data::AvatarsSaved(n, on, r) => return self.avatars_saved(n, on, r),
         }
         Task::none()
+    }
+
+    /// Ask the backend whether signing out leaves a way back (a new request: older answers
+    /// are dropped).
+    pub(super) fn check_logout(&mut self) -> Task<Msg> {
+        self.logout_req += 1;
+        self.logout_check = None;
+        let n = self.logout_req;
+        let fut = self.backend.logout_safety();
+        self.spawn(fut, move |r| Data::LogoutCheck(n, r))
     }
 
     /// End the session (cancels in-flight work, stale results are dropped by
@@ -2090,9 +2103,11 @@ impl App {
         self.selected = None;
         self.me.clear();
         self.device = None;
-        self.provision_busy = false;
-        self.provision_error = None;
         self.confirm_logout = false;
+        self.logout_check = None;
+        self.logout_paper_ok = false;
+        self.logout_busy = false;
+        self.logout_error = None;
     }
 
     fn set_connection(&mut self, c: Connection) -> Task<Msg> {
@@ -2130,9 +2145,8 @@ impl App {
             }
             Screen::Login(f) if !f.busy && f.device => return self.submit_device_login(),
             Screen::Login(f) if !f.busy => {
-                let device = if f.paper_only {
-                    None
-                } else if let Err(e) = kbcore::provision::check_device_name(&f.c) {
+                // Paper-key-only logins are made by kbcli only (vaults in that mode still open).
+                let device = if let Err(e) = kbcore::provision::check_device_name(&f.c) {
                     f.error = Some(e.to_string().trim_start_matches("login: ").to_string());
                     return Task::none();
                 } else {
@@ -2329,6 +2343,23 @@ impl Notifier {
     }
 }
 
+/// Whether "Yes, sign out" may run on this (latest) check: another device or paper key, or
+/// the vault's own paper key once confirmed written down.
+pub fn logout_allowed(check: Option<&Res<LogoutSafety>>, paper_ok: bool) -> bool {
+    match check {
+        Some(Ok(LogoutSafety::Safe { .. })) => true,
+        Some(Ok(LogoutSafety::VaultPaperKey { .. })) => paper_ok,
+        _ => false,
+    }
+}
+
+/// Only our outer error prefix identifies a failure after the session closed. A remote
+/// error's description may contain these words inside a refused safety check.
+fn logout_deletion_failed(error: &str) -> bool {
+    let error = error.strip_prefix("login: ").unwrap_or(error);
+    error.strip_prefix(kbcore::client::LOGOUT_FAILED).is_some_and(|tail| tail.starts_with(':'))
+}
+
 /// The body of a new message's notification (full preview), if it is notified at all.
 fn notification_text(m: &ChatMessage) -> Option<String> {
     Some(match &m.body {
@@ -2347,6 +2378,50 @@ fn notification_text(m: &ChatMessage) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn logout_failure_classification_does_not_trust_embedded_remote_text() {
+        assert!(logout_deletion_failed("login: Logging out failed: io: permission denied"));
+        assert!(!logout_deletion_failed("login: Couldn't check that you can sign in again, so nothing was deleted (api: Logging out failed: remote text)"));
+        assert!(!logout_deletion_failed("login: Logging out failed for an unrelated reason"));
+    }
+
+    #[test]
+    fn stale_logout_completion_cannot_replace_a_newer_screen_or_attempt() {
+        let mut a = app();
+        a.screen = Screen::Main;
+        a.generation = 4;
+        a.logout_req = 8;
+        a.logout_busy = true;
+        drop(a.update(Msg::LoggedOut(3, 8, Ok(()))));
+        drop(a.update(Msg::LoggedOut(4, 7, Ok(()))));
+        assert!(matches!(a.screen, Screen::Main));
+        assert!(a.logout_busy);
+        // Locking cancels the attempt even before another session is established.
+        a.end_session();
+        a.screen = Screen::Unlock(Form::default());
+        drop(a.update(Msg::LoggedOut(4, 8, Ok(()))));
+        assert!(matches!(a.screen, Screen::Unlock(_)));
+    }
+
+    #[test]
+    fn checked_logout_suppresses_notifications_until_it_is_refused_or_finished() {
+        let mut a = app();
+        let id = ConvId("c".into());
+        let (cancel, cancelled) = oneshot::channel();
+        a.session = Some(Session { generation: 1, _cancel: cancel, cancelled: cancelled.shared() });
+        a.inbox.data = Some(vec![summary(&id)]);
+        a.notify = Some(NotifyLevel::SenderOnly);
+        a.focused = false;
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.notifier = Notifier { tx, generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)) };
+        a.logout_busy = true;
+        a.notify(&id, &text(5, "alice"));
+        assert!(rx.try_recv().is_err());
+        a.logout_busy = false;
+        a.notify(&id, &text(5, "alice"));
+        assert!(matches!(rx.try_recv(), Ok(NotifyJob::Show { .. })));
+    }
 
     #[test]
     fn warned_messages_are_notified_without_their_content() {
