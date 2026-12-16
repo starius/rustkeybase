@@ -618,6 +618,104 @@ fn deletes_are_remembered_through_eviction_and_outside_the_range() {
     remove_dir(&dir).unwrap();
 }
 
+#[test]
+fn false_delete_claims_never_hide_the_authors() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    // Cached: 100..200 (Alice's). Bob claims to delete Alice's 150 (refused: known) and her 5
+    // (not cached: kept as a claim); then Alice deletes her 5.
+    let mut p = page(&conv, 100, 200, false);
+    p.items[100] = msg(200, BOB, Body::Delete { targets: vec![150, 5] });
+    commit(&mut e, &mut g, vec![Change::Ingest(p)]);
+    let k = e.known_deletes(&conv, &BTreeSet::from([5, 150]));
+    assert!(!k.deleted.contains_key(&150), "a refused claim on a known message is not kept");
+    assert!(!k.deleted[&5].removes(ALICE));
+    let push = Ingest {
+        conv: conv.to_vec(),
+        items: vec![msg(201, ALICE, Body::Delete { targets: vec![5] })],
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(push)]);
+    assert!(e.known_deletes(&conv, &BTreeSet::from([5])).deleted[&5].removes(ALICE));
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 99, true))]);
+    let t = texts(&mut e, &conv);
+    assert_eq!(t[&5], "<deleted>");
+    assert!(t[&150].starts_with("message number 150"));
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn too_many_tombstones_raise_a_floor() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    // An admin deletes more targets than are kept: the oldest go, and nothing below them is
+    // stored again.
+    let n = MAX_TOMBSTONES as u64 + 10;
+    let mut p = page(&conv, 21, 30, false);
+    p.items[9] = msg(30, BOB, Body::Delete { targets: (1..=n).collect() });
+    p.admin = BTreeSet::from([30]);
+    commit(&mut e, &mut g, vec![Change::Ingest(p)]);
+    assert_eq!(e.manifest().kept[&hex::encode(conv)].floor, 11);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 20, true))]);
+    let (lo, _, _) = e.range(&conv).unwrap();
+    assert!(lo >= 11, "{lo}");
+    let t = texts(&mut e, &conv);
+    assert!(!t.contains_key(&5));
+    assert!((11..=20).all(|i| t[&i] == "<deleted>"));
+    // Too many claimants on one unknown target: the floor rises above it.
+    let claims: Vec<Item> = (0..=MAX_CLAIMS as u64)
+        .map(|i| {
+            let mut m = msg(300_000 + i, BOB, Body::Delete { targets: vec![250_000] });
+            if let Ok(x) = &mut m.msg {
+                x.sender_uid = format!("{:032x}", i + 1);
+            }
+            m
+        })
+        .collect();
+    commit(&mut e, &mut g, vec![Change::Ingest(Ingest { conv: conv.to_vec(), items: claims, ..Default::default() })]);
+    assert_eq!(e.manifest().kept[&hex::encode(conv)].floor, 250_001);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn whole_conversation_eviction_keeps_purge_marks() {
+    let dir = tmpdir();
+    let probe = {
+        let mut g = 0;
+        let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+        commit(&mut e, &mut g, vec![Change::Ingest(page(&[9; 32], 0, 255, true))]);
+        e.m.convs.values().next().unwrap().chunks[&0].size
+    };
+    remove_dir(&dir).unwrap();
+    let mut g = 0;
+    let mut e = Engine::open_with_cap(&dir, &KEY, UID, g, probe * 3).unwrap();
+    let conv = [1u8; 32];
+    let mut p = page(&conv, 1, 100, true);
+    p.items[99] = msg(100, BOB, Body::DeleteHistory { upto: 50 });
+    p.admin = BTreeSet::from([100]);
+    commit(&mut e, &mut g, vec![Change::Ingest(p), Change::Purge { conv: conv.to_vec(), upto: 30, before_ms: None }]);
+    assert_eq!(texts(&mut e, &conv)[&49], "<deleted>");
+    // Others' history evicts the whole conversation.
+    e.touch(&conv, 0);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&[2; 32], 1, 1000, true))]);
+    assert!(e.range(&conv).is_none(), "evicted");
+    assert_eq!(e.known_deletes(&conv, &BTreeSet::new()).purge_below, 50);
+    // Fetched again (a server replaying what was deleted): stored purged.
+    e.cap = u64::MAX;
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 99, true))]);
+    let t = texts(&mut e, &conv);
+    assert!((1..50).all(|i| t[&i] == "<deleted>") && t[&50].starts_with("message number 50"));
+    assert!(!plain_has(&e, &conv, "message number 7 "));
+    // Leaving forgets it.
+    commit(&mut e, &mut g, vec![Change::Drop(conv.to_vec())]);
+    assert_eq!(e.known_deletes(&conv, &BTreeSet::new()).purge_below, 0);
+    remove_dir(&dir).unwrap();
+}
+
 /// A live check (`docs/MANUAL-TESTING.md`): open the cache of the vault `KB_VAULT`
 /// (`KB_VAULT_PASSWORD`), decrypt every chunk and require that `KB_NEEDLE` is in none of them
 /// and `KB_PRESENT` (if set) is in one.

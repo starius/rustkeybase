@@ -144,12 +144,18 @@ On each store, in id order:
   `render` decides) replaces the target's body with "deleted": its chunk is rewritten without
   the text. An unauthorized one is linked like an edit, so the thread shows the warning. The
   delete record keeps whether its sender was an admin, so it can be applied to a target that
-  arrives later. Every verified delete also leaves a **tombstone** in the manifest (target id,
-  delete id, deleter, admin flag; no content), whatever happens to the chunks: eviction, a
-  damaged chunk or a range started over do not lose it, and a target outside the range gets
-  one too. A copy of the target stored or fetched later is purged if the tombstone's deleter
-  is its author or an admin. Tombstones go with the conversation (left, cleared); at most
-  100,000 are kept per conversation (the oldest targets go first).
+  arrives later. Every verified delete also leaves a **tombstone** in the manifest
+  (target id, deleters, admin flag; no content). A conversation's tombstones and purge mark
+  live in a small record apart from its cached range, so evicting chunks or the whole
+  conversation, a damaged chunk or a range started over do not lose them; they go only when
+  the conversation is left or cleared (or with the whole cache). A target outside the range
+  gets one too. Claims are kept per deleter: a delete by someone who may not remove a cached
+  target is not kept, and for a target not cached every claim is (up to 16), so a false claim
+  never hides the author's. A copy of the target stored or fetched later is purged if any
+  claim is its author's or an admin's. Past 100,000 tombstones the oldest go, and past 16
+  claims a new one is not kept; either way the conversation's **floor** rises above the target:
+  nothing below the floor is stored again (it is only shown as fetched), so a forgotten delete
+  can never be undone on disk.
 - **Refetches:** a message fetched again (a page overlapping the range) keeps what was applied:
   a deleted record stays deleted, an edited one keeps its edit's text (the server's copy is the
   original), and the known superseders are applied again.

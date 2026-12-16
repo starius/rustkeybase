@@ -45,8 +45,12 @@ const MANIFEST: &str = "manifest";
 /// Refuse to inflate more than this (a damaged chunk).
 const MAX_PLAIN: u64 = 64 << 20;
 /// Superseder links kept for messages below a conversation's range.
-/// At most this many delete tombstones per conversation (the oldest targets go first).
+/// At most this many delete tombstones per conversation: past it the oldest go, and nothing
+/// below them is stored again (see [`Kept::floor`]).
 const MAX_TOMBSTONES: usize = 100_000;
+/// At most this many deleters per tombstone (claims by others than the author or an admin
+/// count until the target is known); past it the conversation's floor rises above the target.
+const MAX_CLAIMS: usize = 16;
 const MAX_PENDING: usize = 20_000;
 const MAX_FREQ: u32 = 1_000;
 
@@ -609,12 +613,24 @@ pub struct Manifest {
     pub next_version: u64,
     /// Hex conversation id -> its cached range.
     pub convs: BTreeMap<String, ConvEntry>,
-    /// Hex conversation id -> every verified delete seen in it (target -> who deleted it),
-    /// kept whatever happens to the chunks (eviction, damage, a range started over): a copy of
-    /// the target stored or shown later is purged if the delete was its author's or an
-    /// admin's. Ids and the deleter only, no content. Forgotten with the conversation (left,
-    /// cleared).
-    pub tombstones: BTreeMap<String, BTreeMap<u64, Tombstone>>,
+    /// Hex conversation id -> what is known of its deletions, kept whatever happens to its
+    /// cached range (eviction of chunks or of the whole conversation, damage, a range started
+    /// over). Forgotten with the conversation (left, cleared, logout).
+    pub kept: BTreeMap<String, Kept>,
+}
+
+/// The deletions known in one conversation (ids and deleters only, no content).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Kept {
+    /// Everything below this id is purged (history deletes, retention expunges).
+    pub purge_below: u64,
+    /// Nothing below this id is stored (tombstones dropped at the cap: what they deleted might
+    /// come back); such messages are only shown, as fetched.
+    pub floor: u64,
+    /// Target -> every verified delete of it seen: a copy of the target stored or shown later
+    /// is purged if one of them is its author's or an admin's.
+    pub tombstones: BTreeMap<u64, Tombstone>,
 }
 
 /// One conversation's cached range `[lo, hi]`.
@@ -651,22 +667,20 @@ pub struct Known {
     pub deleted: BTreeMap<u64, Tombstone>,
 }
 
-/// A delete of one message (see [`Manifest::tombstones`]).
+/// The deletes of one message (see [`Kept::tombstones`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Tombstone {
-    /// The delete's id.
-    pub by: u64,
-    /// Its sender.
-    pub sender: String,
-    /// The sender had the admin rights to remove others' messages.
+    /// A delete came from a sender with the admin rights to remove others' messages.
     pub admin: bool,
+    /// The senders of the other deletes (one of them may be the author).
+    pub senders: BTreeSet<String>,
 }
 
 impl Tombstone {
     /// Whether it removes a message sent by `author`.
     pub fn removes(&self, author: &str) -> bool {
-        self.admin || self.sender == author
+        self.admin || self.senders.contains(author)
     }
 }
 
@@ -963,11 +977,12 @@ impl Engine {
     /// [`Self::known_below`] without the superseders (reads no chunk).
     pub fn known_deletes(&self, conv: &[u8], ids: &BTreeSet<u64>) -> Known {
         let key = hex::encode(conv);
+        let kept = self.m.kept.get(&key);
         Known {
-            purge_below: self.m.convs.get(&key).map_or(0, |e| e.purge_below),
+            purge_below: kept.map_or(0, |k| k.purge_below),
             supers: Vec::new(),
-            deleted: match self.m.tombstones.get(&key) {
-                Some(t) => ids.iter().filter_map(|id| t.get(id).map(|x| (*id, x.clone()))).collect(),
+            deleted: match kept {
+                Some(k) => ids.iter().filter_map(|id| k.tombstones.get(id).map(|x| (*id, x.clone()))).collect(),
                 None => BTreeMap::new(),
             },
         }
@@ -975,12 +990,10 @@ impl Engine {
 
     pub fn known_below(&mut self, conv: &[u8], ids: &BTreeSet<u64>) -> Known {
         let key = hex::encode(conv);
-        let deleted = match self.m.tombstones.get(&key) {
-            Some(t) => ids.iter().filter_map(|id| t.get(id).map(|x| (*id, x.clone()))).collect(),
-            None => BTreeMap::new(),
-        };
+        let Known { purge_below, deleted, .. } = self.known_deletes(conv, ids);
         let Some(e) = self.m.convs.get(&key) else {
             return Known {
+                purge_below,
                 deleted,
                 ..Default::default()
             };
@@ -991,7 +1004,6 @@ impl Engine {
             .flatten()
             .copied()
             .collect();
-        let purge_below = e.purge_below;
         Known {
             purge_below,
             supers: self.read_ids(conv, &supers),
@@ -1274,7 +1286,7 @@ impl Work<'_> {
             Change::Drop(conv) => {
                 let key = hex::encode(conv);
                 self.drop_conv(&key);
-                self.changed |= self.m.tombstones.remove(&key).is_some();
+                self.changed |= self.m.kept.remove(&key).is_some();
             }
             Change::Retain(keep) => {
                 let keep: BTreeSet<String> = keep.iter().map(hex::encode).collect();
@@ -1282,16 +1294,16 @@ impl Work<'_> {
                 for k in gone {
                     self.drop_conv(&k);
                 }
-                let before = self.m.tombstones.len();
-                self.m.tombstones.retain(|k, _| keep.contains(k));
-                self.changed |= self.m.tombstones.len() != before;
+                let before = self.m.kept.len();
+                self.m.kept.retain(|k, _| keep.contains(k));
+                self.changed |= self.m.kept.len() != before;
             }
             Change::Clear => {
                 let all: Vec<String> = self.m.convs.keys().cloned().collect();
                 for k in all {
                     self.drop_conv(&k);
                 }
-                self.changed |= !std::mem::take(&mut self.m.tombstones).is_empty();
+                self.changed |= !std::mem::take(&mut self.m.kept).is_empty();
             }
         }
         Ok(())
@@ -1363,7 +1375,7 @@ impl Work<'_> {
     /// Apply to record `id` the deletes and edits among its cached superseders (when it
     /// arrives after them, or is fetched again).
     fn reapply(&mut self, key: &str, id: u64) -> Result<()> {
-        let tomb = self.m.tombstones.get(key).and_then(|t| t.get(&id)).cloned();
+        let tomb = self.m.kept.get(key).and_then(|k| k.tombstones.get(&id)).cloned();
         let Some(r) = self.record(key, id)? else { return Ok(()) };
         if let Some(t) = tomb
             && r.message().is_some_and(|m| t.removes(&m.sender_uid))
@@ -1412,45 +1424,87 @@ impl Work<'_> {
         Ok(())
     }
 
-    /// Remember that `by` (from `sender`) deletes `target`.
-    fn tombstone(&mut self, key: &str, target: u64, by: u64, sender: &str, admin: bool) {
-        let e = self.m.tombstones.entry(key.to_string()).or_default();
-        let t = Tombstone { by, sender: sender.to_string(), admin };
-        match e.get_mut(&target) {
-            // An admin's delete covers every author: keep it over an author's.
-            Some(old) if old.admin || !admin => return,
-            Some(old) => *old = t,
-            None => {
-                e.insert(target, t);
+    /// Remember that a delete from `sender` (`admin`: with the rights to remove others'
+    /// messages) removes `target`. A claim on a cached message that its sender may not make is
+    /// not kept; any claim that may is (one per deleter, so a false claim never hides the
+    /// author's).
+    fn tombstone(&mut self, key: &str, target: u64, sender: &str, admin: bool) -> Result<()> {
+        if !admin
+            && let Some(r) = self.record(key, target)?
+            && let Some(m) = r.message()
+            && m.sender_uid != sender
+        {
+            return Ok(());
+        }
+        let k = self.m.kept.entry(key.to_string()).or_default();
+        let t = k.tombstones.entry(target).or_default();
+        if t.admin || (!admin && t.senders.contains(sender)) {
+            return Ok(());
+        }
+        if admin {
+            t.admin = true;
+            t.senders.clear();
+        } else if t.senders.len() >= MAX_CLAIMS {
+            // Too many claims to keep: never store the target again.
+            k.floor = k.floor.max(target + 1);
+        } else {
+            t.senders.insert(sender.to_string());
+        }
+        while k.tombstones.len() > MAX_TOMBSTONES {
+            if let Some((dropped, _)) = k.tombstones.pop_first() {
+                k.floor = k.floor.max(dropped + 1);
             }
         }
-        while e.len() > MAX_TOMBSTONES {
-            e.pop_first();
-        }
         self.changed = true;
+        Ok(())
+    }
+
+    fn tombstones(&mut self, key: &str, i: &Ingest) -> Result<()> {
+        for (id, sender, op) in ops(&i.items) {
+            if let Op::Delete(targets) = op {
+                for t in targets {
+                    self.tombstone(key, t, &sender, i.admin.contains(&id))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Raise the conversation's purge mark (kept apart from its range: eviction does not
+    /// forget it).
+    fn raise_purge(&mut self, key: &str, upto: u64) -> u64 {
+        let k = self.m.kept.entry(key.to_string()).or_default();
+        if upto > k.purge_below {
+            k.purge_below = upto;
+            self.changed = true;
+        }
+        let below = k.purge_below;
+        if let Some(e) = self.m.convs.get_mut(key)
+            && e.purge_below < below
+        {
+            e.purge_below = below;
+            self.changed = true;
+        }
+        below
     }
 
     fn ingest(&mut self, key: &str, i: &Ingest) -> Result<()> {
         // Every delete is remembered (for a conversation the cache holds or held), wherever
         // its target is.
-        if self.m.convs.contains_key(key) || self.m.tombstones.contains_key(key) || i.covered.is_some() {
-            for (id, sender, op) in ops(&i.items) {
-                if let Op::Delete(targets) = op {
-                    for t in targets {
-                        self.tombstone(key, t, id, &sender, i.admin.contains(&id));
-                    }
-                }
-            }
-        }
+        // Nothing below the floor is stored.
+        let (floor, kept_purge) = self.m.kept.get(key).map_or((0, 0), |k| (k.floor, k.purge_below));
         let mut recs: BTreeMap<u64, Record> = i
             .items
             .iter()
-            .filter(|it| it.id > 0)
+            .filter(|it| it.id > 0 && it.id >= floor)
             .map(|it| (it.id, Record::from_item(it)))
             .collect();
+        let covered = i
+            .covered
+            .and_then(|(a, b, s)| (b >= floor).then_some((a.max(floor), b, s && a >= floor)));
         // Where the cached range goes.
         let old = self.m.convs.get(key).map(|e| (e.lo, e.hi, e.start));
-        match (old, i.covered) {
+        match (old, covered) {
             (None, Some((lo, hi, start))) if lo <= hi => {
                 self.m.convs.insert(
                     key.to_string(),
@@ -1458,6 +1512,7 @@ impl Work<'_> {
                         lo,
                         hi,
                         start,
+                        purge_below: kept_purge,
                         last_access: chat::now_ms(),
                         ..Default::default()
                     },
@@ -1484,6 +1539,7 @@ impl Work<'_> {
                     self.blocks.retain(|(k, _), _| k != key);
                     e.pending.clear();
                     (e.lo, e.hi, e.start, e.purged) = (a, b, s, 0);
+                    e.purge_below = e.purge_below.max(kept_purge);
                     self.m.convs.insert(key.to_string(), e);
                     self.changed = true;
                 }
@@ -1503,6 +1559,9 @@ impl Work<'_> {
             }
         }
         let Some((lo, hi, purge_below)) = self.m.convs.get(key).map(|e| (e.lo, e.hi, e.purge_below)) else {
+            if self.m.kept.contains_key(key) {
+                self.tombstones(key, i)?;
+            }
             return Ok(());
         };
         // Store what is in the range.
@@ -1555,6 +1614,8 @@ impl Work<'_> {
             }
             self.mark(key, *id);
         }
+        // Every delete is remembered (with what was just stored known), wherever its target is.
+        self.tombstones(key, i)?;
         // Known changes of what was just stored (its superseders already cached) apply now.
         for id in &ids {
             self.reapply(key, *id)?;
@@ -1599,9 +1660,9 @@ impl Work<'_> {
                     }
                 }
                 Op::History(upto) => {
-                    let e = self.entry(key).expect("present");
-                    if i.admin.contains(&id) && upto > e.purge_below {
-                        e.purge_below = upto;
+                    let below = self.entry(key).expect("present").purge_below;
+                    if i.admin.contains(&id) && upto > below {
+                        self.raise_purge(key, upto);
                         history = true;
                     }
                 }
@@ -1616,8 +1677,11 @@ impl Work<'_> {
     /// Purge below `upto` (and below the conversation's history-delete mark), and messages
     /// sent before `before_ms`.
     fn purge(&mut self, key: &str, upto: u64, before_ms: Option<i64>) -> Result<()> {
+        if !self.m.convs.contains_key(key) && !self.m.kept.contains_key(key) {
+            return Ok(());
+        }
+        self.raise_purge(key, upto);
         let Some(e) = self.m.convs.get_mut(key) else { return Ok(()) };
-        e.purge_below = e.purge_below.max(upto);
         let (from, to) = (e.purged.max(e.lo), e.purge_below.min(e.hi.saturating_add(1)));
         let mut blocks: BTreeSet<u64> = if from < to {
             e.chunks.range(from / BLOCK..=(to - 1) / BLOCK).map(|(b, _)| *b).collect()
