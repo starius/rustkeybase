@@ -119,14 +119,16 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-const ABOUT: [&str; 7] = [
-    "At login this computer becomes a new device of your account, signed in by your paper key or by another of your devices after the two exchange a one-time secret phrase (its keys never leave the encrypted vault; the paper key and the phrase are not kept). The other device must be a current device of your account in Keybase's signed Merkle tree. Only if you choose so, the app acts as the paper key itself.",
+const ABOUT: [&str; 9] = [
+    "At login this computer becomes a new device of your account, signed in by your paper key or by another of your devices after the two exchange a one-time secret phrase (its keys never leave the encrypted vault; the paper key and the phrase are not kept). The other device must be a current device of your account in Keybase's signed Merkle tree. Only if you choose so, the app acts as the paper key itself. This app can also approve a new device (Devices → Add a device): nothing is signed before you confirm its name. It never revokes the device you are using; do that from another device after logging out.",
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Identity proofs are checked in the background as the official client does (PVL), and followed users whose proofs broke are flagged. Teams are audited in the background against the tree's history and for keys boxed to members' current keys, as the official client does; a failed audit is shown on the team, and keys are rotated when a box audit or the server asks for it. The hidden team chain's length is stated by the server, as in the official client.",
-    "Chat messages are kept in memory only and never written to disk. The vault holds only your account, device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root and settings, encrypted with your password.",
+    "Everything this app writes to disk is encrypted. The vault, encrypted with your password, holds your account, device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root, settings and the key of the message cache.",
+    "Messages of the conversations you open are kept in an encrypted message cache next to the vault (on by default, at most 1 GiB), so they reopen at once and can be searched without downloading them again. Exploding messages are never stored, and deleted, edited or expired text is removed from it. Someone who reads the disk learns no message content, only roughly how much is cached per conversation and when it changed. Settings → This computer shows where the vault and the cache are, and turns the cache off (deleting it at once); then messages are kept in memory only.",
     "Signatures of every message are verified; messages from later-revoked keys are flagged.",
     "Attachments are verified and decrypted like the official client (signed, hash-checked chunks); previews are kept in memory only, and plaintext is written only to the file you choose.",
-    "Exploding messages use ephemeral keys as the official client: this device's key secrets are kept only in the vault and deleted on the official schedule (but may linger in old disk blocks until overwritten). Messages explode on time and their text is wiped from memory; they never appear in notifications. Not available in paper-key-only mode.",
-    "Not supported yet: creating, renaming or deleting subteams, video/audio playback, sending exploding attachments, starting public chats, chats with users who have no per-user key or with social-network identities.",
+    "Exploding messages use ephemeral keys as the official client: this device's key secrets are kept only in the vault and deleted on the official schedule (but may linger in old disk blocks until overwritten). Messages explode on time and their text is wiped from memory; they are never written to the message cache and never appear in notifications. Not available in paper-key-only mode.",
+    "Profile pictures of the people and teams on screen are looked up on Keybase and downloaded from Keybase's image store, so Keybase and Amazon see whose pictures this computer asks for. They are kept in memory only. Settings → This computer → Show profile pictures turns this off: then none are requested.",
+    "Not supported yet: creating accounts or paper keys, team invites, creating, renaming or deleting subteams, sending exploding attachments, starting public chats, chats with users who have no per-user key or with social-network identities, and video/audio playback.",
 ];
 
 /// Reactions arrive as shortcodes; show them as emoji when known.
@@ -606,12 +608,18 @@ impl App {
             return space().into();
         }
         let p = self.pal();
-        let mut col = column![t("About security", 20.0, style::BOLD, p.black)].spacing(10);
+        let mut bullets = column![].spacing(10).padding(iced::Padding { right: 12.0, ..Default::default() });
         for line in ABOUT {
-            col = col.push(
+            bullets = bullets.push(
                 row![t("•", 14.0, style::BOLD, p.blue), t(line, 14.0, style::REGULAR, p.black).width(Fill)].spacing(8),
             );
         }
+        // The text is long: it scrolls within the dialog on small windows.
+        let mut col = column![
+            t("About security", 20.0, style::BOLD, p.black),
+            container(iced::widget::scrollable(bullets)).max_height(480),
+        ]
+        .spacing(10);
         col = col.push(
             row![
                 space::horizontal(),

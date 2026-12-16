@@ -171,7 +171,7 @@ Known gaps, also shown in the app under *About security*:
   parent team (implicit admin). Not supported yet: creating, renaming or deleting subteams, and
   granting admin in a team that has subteams. Conflicted copies of implicit teams are shown with
   the official "(conflicted copy …)" name and can be read.
-- Not supported yet: team invites (email/phone/seitan), video/audio playback of attachments, and approving a new device from rustkeybase (logging in *with* another device works).
+- Not supported yet: creating an account, making paper keys (use the official app), team invites (email/phone/seitan), and video/audio playback of attachments.
 - Legacy and edge cases (S3): V1 messages are verified byte-exactly (Go's canned vectors);
   KBFS-upgraded conversations read their pre-upgrade messages with the team's stored KBFS keys;
   public chats can be read and posted to; messages signed by a user's earlier incarnation are
