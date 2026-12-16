@@ -63,6 +63,15 @@ generation is lower than the vault's, and an old chunk's hash and version are no
 manifest's. A crash between steps 2 and 3 looks the same and also costs the cache, never
 correctness. Files the manifest does not name (a crash before step 2 or 4) are deleted on open.
 
+Commits, opening, clearing and turning the cache off are serialized and each runs to
+completion in its own task (a commit started before a lock still saves its generation; none
+starts after). A commit that fails — a chunk that cannot be written, a vault write that fails
+— deletes the cache and forgets its key (fail closed): a change that could not be saved, such
+as a delete, is never undone by what stays on disk. Turning the cache off saves the setting
+(and drops the key) before deleting the files. Every blocking worker that holds the key or
+decrypted chunks holds a shared fence that locking waits for, so none outlives the unlocked
+state; the preview returns nothing once a lock has started.
+
 Limit: restoring the vault file *and* the cache together to an earlier snapshot restores that
 snapshot (as it restores any vault state); the vault password is still needed to read it.
 
@@ -122,18 +131,30 @@ Pushed messages extend the range when they follow `hi`; a pushed delete always p
 On each store, in id order:
 
 - **Edit, reaction, attachment upload:** the target's record gets the superseder's id (its
-  chunk is rewritten). An edit by the author that is the target's newest superseder also
-  replaces the stored text (as Go's storage does), so words edited away do not stay in the
-  chunk. For a target below `lo` the link is kept in the manifest and attached when the target
-  is stored (it is then stored as the server sends it and rendered with the edit).
+  chunk is rewritten). The newest edit by the target's author (other superseders, such as later
+  reactions, do not matter) also replaces the stored text, and the record remembers which edit
+  it holds, so words edited away never stay in a chunk. Upstream Go keeps the original body and
+  only updates `SupersededBy`; this is stricter. For a target below `lo` the link is kept in the
+  manifest; when the target is stored later, its cached superseders are applied before it is
+  written (the newest authorized edit's text, or the delete).
 - **Delete:** an authorized delete (the target's author, or an admin of a named team, as
   `render` decides) replaces the target's body with "deleted": its chunk is rewritten without
-  the text. An unauthorized one is linked like an edit, so the thread shows the warning.
+  the text. An unauthorized one is linked like an edit, so the thread shows the warning. The
+  delete record keeps whether its sender was an admin, so it can be applied to a target that
+  arrives later.
+- **Refetches:** a message fetched again (a page overlapping the range) keeps what was applied:
+  a deleted record stays deleted, an edited one keeps its edit's text (the server's copy is the
+  original), and the known superseders are applied again.
 - **Delete history** (by an admin): every record below `upto` (but deletes, the TLF-name message
   and history deletes) is purged, and the mark is kept so older pages stored later are purged
   too.
 - **Retention:** the conversation's `expunge.upto` from the inbox purges like a history delete;
-  an *expire after* policy purges cached messages older than its age at every sync.
+  an *expire after* policy purges cached messages older than its age at every sync. Purges
+  cover chunks written in the same change (a first page with its own history delete).
+- **Pages from the server below the range** (scrolling, jumps, search) get what the cache
+  knows before they are stored or rendered: messages below its purge mark are purged, and its
+  cached superseders of them (deletes, edits) are rendered with them, so an old copy sent again
+  cannot undo a change seen before.
 - **Leaving / removal / team removal / reset conversations:** a conversation that is no longer
   in the inbox (or whose membership is not active) is deleted from the cache.
 - **Account:** logging out deletes the cache directory; a revoked device or a reset of our own
@@ -144,10 +165,11 @@ Rewritten chunks contain only live records, so there is no dead space to compact
 ## 4. Reading
 
 - Thread pages (`thread`, `older`, `newer`, `around`) are served from the range when they lie
-  in it, else from the server (and stored). A page from disk is rendered with its superseders,
+  in it (visiting only the chunks that exist), else from the server (and stored). A page from disk is rendered with its superseders,
   the superseders' deletes and the replies' parents, all from their records.
-- **Search** reads the range from disk (pages of 1,024 ids, chunks decrypted in parallel on at
-  most 4 blocking workers, stopping when the search is cancelled), rendered exactly as thread
+- **Search** reads the range from disk (pages of 1,024 ids, chunks decrypted in parallel on the
+  process-wide pool of 4 blocking workers shared with unboxing; each worker keeps its slot
+  until it returns and stops between chunks once the search is dropped), rendered exactly as thread
   pages, then continues on the server below `lo` and stores what it fetches. Decrypted buffers
   are zeroized after use; messages kept for rendering are wiped as before. An inverted index
   was not built: a linear scan of 20,000 cached messages takes ~0.15 s (§7), and an index
