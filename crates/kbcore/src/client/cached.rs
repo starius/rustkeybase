@@ -177,8 +177,22 @@ pub(super) struct Expected {
 const NOT_AVAILABLE: &str = "message not available: an edit of it could not be fetched and verified";
 
 /// Refetched items that claim the id of a stripped edit but are not that edit (another
-/// sender, header, target or kind) are turned into failures: neither stored nor applied.
-fn check_edits(items: &mut [Item], needs: &BTreeMap<u64, Need>) {
+/// sender, header, target or kind) are turned into failures: neither stored nor applied. A copy
+/// without its body counts as that edit deleted only with proof: a delete of it by its sender
+/// among the verified items, or one the cache remembers (`deleted`: tombstones that remove it
+/// for its sender). The server also leaves bodies out without any delete.
+fn check_edits(items: &mut [Item], needs: &BTreeMap<u64, Need>, deleted: &BTreeSet<u64>) {
+    let mut proven = deleted.clone();
+    for n in needs.values() {
+        for x in &n.edits {
+            let by_sender = items.iter().filter_map(|i| i.msg.as_ref().ok()).any(|m| {
+                m.sender_uid == x.sender && matches!(&m.body, Body::Delete { targets } if targets.contains(&x.id))
+            });
+            if by_sender {
+                proven.insert(x.id);
+            }
+        }
+    }
     for (t, n) in needs {
         for x in &n.edits {
             for it in items.iter_mut().filter(|i| i.id == x.id) {
@@ -188,7 +202,7 @@ fn check_edits(items: &mut [Item], needs: &BTreeMap<u64, Need>) {
                         && match &m.body {
                             Body::Edit { target, .. } => target == t,
                             // Deleted since (its header is the same): it no longer applies.
-                            Body::Deleted => true,
+                            Body::Deleted => proven.contains(&x.id),
                             _ => false,
                         }
                 });
@@ -536,7 +550,8 @@ impl Online {
         };
         let mut got = match fetched {
             Ok((mut u, boxed)) => {
-                check_edits(&mut u.items, &fetch.needs);
+                let deleted = self.known_deleted_edits(conv, &fetch.needs).await;
+                check_edits(&mut u.items, &fetch.needs, &deleted);
                 self.cache_items(conv, &u.team, &u.items, &boxed, None).await;
                 std::mem::take(&mut u.items)
             }
@@ -557,6 +572,23 @@ impl Online {
         });
         items.extend(got);
         Ok(())
+    }
+
+    /// The stripped edits in `needs` that a delete the cache remembers removes (by their
+    /// sender, or an admin).
+    async fn known_deleted_edits(&self, conv: &Conversation, needs: &BTreeMap<u64, Need>) -> BTreeSet<u64> {
+        let Some(cache) = self.store.cache().await else { return BTreeSet::new() };
+        let ids: BTreeSet<u64> = needs.values().flat_map(|n| n.edits.iter().map(|x| x.id)).collect();
+        let (c, id) = (cache.clone(), conv.id.clone());
+        let Ok(known) = self.store.fenced(move || c.with(|e| Ok(e.known_deletes(&id, &ids)))).await else {
+            return BTreeSet::new();
+        };
+        needs
+            .values()
+            .flat_map(|n| &n.edits)
+            .filter(|x| known.deleted.get(&x.id).is_some_and(|t| t.removes(&x.sender)))
+            .map(|x| x.id)
+            .collect()
     }
 
     /// The verified users who sent (or were the restricted bots of) `items`, as far as they
@@ -982,7 +1014,7 @@ mod tests {
         let needs = BTreeMap::from([(5, Need { ctime: 7, edits: vec![expect(21), expect(22)] })]);
         let edit = |id: u64| item(id, Body::Edit { target: 5, body: format!("edit {id}") });
         let check = |items: &mut Vec<Item>| {
-            check_edits(items, &needs);
+            check_edits(items, &needs, &BTreeSet::new());
             require_edits(items, &needs);
             items.iter().find(|i| i.id == 5).map(|i| i.msg.is_ok())
         };
@@ -1011,12 +1043,30 @@ mod tests {
             m.sender_uid = "bb".repeat(16);
         }
         assert_eq!(check(&mut vec![text(5, "original"), edit(21), by_bob]), Some(false), "another sender");
-        // Deleted since: its header is the same, and it no longer applies.
-        let mut deleted = edit(22);
-        if let Ok(m) = &mut deleted.msg {
-            m.body = Body::Deleted;
+        // Without its body: deleted since only with proof (the server also leaves bodies out).
+        let bodiless = || {
+            let mut d = edit(22);
+            if let Ok(m) = &mut d.msg {
+                m.body = Body::Deleted;
+            }
+            d
+        };
+        assert_eq!(check(&mut vec![text(5, "original"), edit(21), bodiless()]), Some(false), "no proof");
+        let mut bob_delete = item(30, Body::Delete { targets: vec![22] });
+        if let Ok(m) = &mut bob_delete.msg {
+            m.sender_uid = "bb".repeat(16);
         }
-        assert_eq!(check(&mut vec![text(5, "original"), edit(21), deleted]), Some(true));
+        assert_eq!(
+            check(&mut vec![text(5, "original"), edit(21), bodiless(), bob_delete]),
+            Some(false),
+            "a delete by someone else"
+        );
+        let delete = item(30, Body::Delete { targets: vec![22] });
+        assert_eq!(check(&mut vec![text(5, "original"), edit(21), bodiless(), delete]), Some(true), "its sender's delete");
+        let mut items = vec![text(5, "original"), edit(21), bodiless()];
+        check_edits(&mut items, &needs, &BTreeSet::from([22]));
+        require_edits(&mut items, &needs);
+        assert!(items.iter().find(|i| i.id == 5).unwrap().msg.is_ok(), "a delete the cache remembers");
         // The target itself left out by the server, or the fetch failed: a placeholder, so a
         // quote never fetches the original.
         let mut items = vec![edit(21), edit(22)];

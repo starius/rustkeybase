@@ -174,7 +174,10 @@ On each store, in id order:
   again is shown (or searched, or quoted) only if every one of those edits came back verified
   and is the edit the cache knew: message ids are not signed, so a copy must be an edit of the
   same target by the same sender with the same header hash (kept in the stripped record), or
-  that edit deleted since; another message under its id is neither stored nor applied.
+  that edit deleted since — a copy without its body counts as deleted only with proof (a
+  verified delete of it by its sender among the fetched messages, or a tombstone the cache
+  keeps that removes it), since the server also leaves bodies out without any delete; another
+  message under its id is neither stored nor applied.
   Otherwise — an edit missing or refused, the stub itself left out, the fetch failing — the
   stub is shown as "message not available" (a placeholder, so a quote of it never falls back
   to fetching the original); what its edits edited away is never shown as current. Pages read from the cache give a stripped edit its target's current text in memory
