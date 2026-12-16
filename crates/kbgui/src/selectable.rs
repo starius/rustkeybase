@@ -237,6 +237,8 @@ impl State {
         self.sel = None;
         self.menu = None;
         self.dragging = false;
+        // A click still waiting to count is overtaken too.
+        self.click = PendingClick::None;
         had
     }
 }
@@ -300,6 +302,19 @@ impl<Message> Selectable<'_, Message> {
     /// Whether this widget's selection is the active one (or claimed and not yet overtaken).
     fn owns(&self, state: &State) -> bool {
         self.current == Some(self.key) || state.claim.is_some_and(|c| c == self.current)
+    }
+
+    /// A pending click that counts now: only while this widget holds the app's selection and
+    /// is not behind a modal (else it is dropped).
+    fn click_now(&self, state: &mut State, now: Instant) -> Option<Message>
+    where
+        Message: Clone,
+    {
+        if !self.can_copy(state) {
+            state.click = PendingClick::None;
+            return None;
+        }
+        if state.click.fire(now) { self.on_click.clone() } else { None }
     }
 
     /// Whether Ctrl+C or the menu may copy this widget's selection.
@@ -471,6 +486,15 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                 shell.request_redraw();
             }
         }
+        // Anything else done meanwhile (another button, a key) overtakes a pending click; a
+        // left press is handled below (it cancels one due, or arms a new one).
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(b)) if *b != mouse::Button::Left
+        ) || matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { .. }))
+        {
+            state.click = PendingClick::None;
+        }
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => match inside {
                 Some(p) => {
@@ -541,12 +565,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
             }
             Event::Window(iced::window::Event::RedrawRequested(now)) => {
                 if let PendingClick::Due(due) = state.click {
-                    if state.click.fire(*now) {
-                        if let Some(m) = &self.on_click {
-                            shell.publish(m.clone());
-                        }
-                    } else {
-                        shell.request_redraw_at(due);
+                    match self.click_now(state, *now) {
+                        Some(m) => shell.publish(m),
+                        None if state.click != PendingClick::None => shell.request_redraw_at(due),
+                        None => {}
                     }
                 }
             }
@@ -749,6 +771,39 @@ mod tests {
         c.press(Some(at));
         c.moved(Point::new(11.5, 6.0));
         assert!(c.release(Some(Point::new(11.5, 6.0)), false, t0).is_some());
+    }
+
+    /// A pending click is dropped when another selection takes over (clear), and counts only
+    /// while the widget owns the app's selection and is not behind a modal.
+    #[test]
+    fn pending_click_needs_ownership() {
+        let key = |id| SelKey { kind: 0, id, block: 0 };
+        let look = Look { selection: Color::BLACK, menu_bg: Color::BLACK, menu_hover: Color::BLACK, menu_border: Color::BLACK, menu_text: Color::BLACK };
+        let w = |current, suspended| selectable::<u8>(vec![], look, key(1), current, |_| 0).on_click(7).suspended(suspended);
+        let t0 = Instant::now();
+        let later = t0 + std::time::Duration::from_secs(1);
+        let armed = || {
+            let mut st = State::default();
+            st.click.press(Some(Point::ORIGIN));
+            st.click.release(Some(Point::ORIGIN), false, t0);
+            st
+        };
+        // Owned, not suspended: counts once.
+        let mut st = armed();
+        assert_eq!(w(Some(key(1)), false).click_now(&mut st, later), Some(7));
+        assert_eq!(w(Some(key(1)), false).click_now(&mut st, later), None);
+        // Another widget's selection is active: dropped, and stays dropped.
+        let mut st = armed();
+        assert_eq!(w(Some(key(2)), false).click_now(&mut st, later), None);
+        assert_eq!(w(Some(key(1)), false).click_now(&mut st, later), None);
+        // Behind a modal: dropped.
+        let mut st = armed();
+        assert_eq!(w(Some(key(1)), true).click_now(&mut st, later), None);
+        assert_eq!(st.click, PendingClick::None);
+        // Cleared (another selection started, a press elsewhere): dropped.
+        let mut st = armed();
+        st.clear();
+        assert_eq!(w(Some(key(1)), false).click_now(&mut st, later), None);
     }
 
     /// A later row's selection is gone (not drawn, not copied) as soon as the app makes an
