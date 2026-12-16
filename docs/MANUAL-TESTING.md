@@ -123,8 +123,21 @@ such as `zebracanary42`, then:
 grep -rl zebracanary42 ~ /tmp /var/tmp 2>/dev/null
 ```
 
-The search must find nothing (the vault is encrypted). Also check
-`~/.cache` and `~/.local/share` for anything that rustkeybase created besides the vault.
+The search must find nothing (the vault and the message cache are encrypted). Also check
+`~/.cache` and `~/.local/share` for anything that rustkeybase created besides the vault and
+its message cache (`vault.bin.cache/`: a `manifest` and chunk files with random names, all
+mode 600 in a 700 directory).
+
+Then check the message cache (Settings → *Local storage*, or `kbcli cache-status`):
+
+- Open a long conversation, quit, start again and open it: the newest messages appear at once
+  from the cache, then the view is brought up to date.
+- With the app closed, have B edit and delete messages of theirs (and send an exploding one).
+  Open the conversation again: the edit and the delete are shown, and
+  `KB_VAULT=… KB_VAULT_PASSWORD=… KB_NEEDLE=<word of the deleted or exploding message>
+  cargo test -p kbcore --lib live_cache_plaintext -- --ignored` (it decrypts every chunk) does
+  not find the word.
+- Turn *Keep an encrypted copy of messages on this computer* off: `vault.bin.cache/` is gone.
 
 Finally, log out in Settings: the vault is deleted, but the device is **not** revoked (same
 as the official client). Revoke it from the official client.

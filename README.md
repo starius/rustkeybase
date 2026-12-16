@@ -5,7 +5,7 @@ It speaks the Keybase protocol itself. It verifies sigchains, team chains, and m
 
 - **CPU rendering only:** iced uses the `tiny-skia` software renderer, so there is no GPU and no wgpu. It works in QubesOS AppVMs and over remote displays.
 - **Mandatory password:** on first start you choose a password. All local state lives in one Argon2id + XChaCha20-Poly1305 vault: account, device keys, identity pins and chain tails. No password, no data. While unlocked, the vault is locked against other processes (`<vault>.lock`): a second app or `kbcli` on the same vault refuses to start instead of overwriting it with stale state.
-- **No plaintext chat on disk:** messages are kept only in memory.
+- **No plaintext chat on disk:** by default, conversations you open are kept in an encrypted local message cache (`<vault>.cache/`, see `docs/protocol/cache.md`) so they reopen at once and their history can be searched without downloading and verifying it again. Each chunk is compressed, padded and sealed with XChaCha20-Poly1305 under a random key that lives only inside the vault; the vault also holds the cache's generation, so old cache files restored on their own are refused. Exploding messages are never stored, nor anything of conversations whose retention makes messages explode. Deletes, edits, retention and leaving a conversation are applied to the cache; logging out, a revoked device or an account reset delete it; locking drops its key from memory. Someone who reads the disk learns no message content, but does learn roughly how much is cached per conversation (file count and sizes, rounded up to 4 KiB) and when it changed. The cache is capped at 1 GiB. Settings → *Local storage* turns it off (deleting it at once) or clears it; with it off, messages are kept only in memory.
 - **Private notifications:** desktop notifications leave the encrypted vault, so Settings offers full preview, sender only (the default) or none. Nothing is notified while locked.
 - **Nothing slow blocks the UI:** every network operation is async with a timeout. A conversation that fails to load is marked on its own and doesn't block the others. Identity proofs (twitter, github, …) are checked only in the background, each with its own timeout: opening a conversation or a profile never waits for them.
 
@@ -127,7 +127,7 @@ What is verified:
   official clients do.
 - Messages: signencrypt signature by the sender's device key, valid at the message time (Go's revocation cutoff). Header/body hash checks, conversation binding, prev/replay checks, and author-only edits.
 - Bots: bot members get the bot label; bot commands are read from the bots' advertisement conversations named by the chat server (`getBotInfo`), and each advertisement must be signed by the bot the server named. Messages for a restricted bot (one the team's signed `bot_settings` say should hear them: its commands, mentions or triggers) are encrypted with the teambot key derived from the team key, as Go does; when needed this device publishes the bot's key for the current generation, signed with the team's signing key and boxed for the bot's per-user key. Restricted-bot settings and roles come from the verified team chain.
-- Search in a conversation runs over decrypted, verified messages in memory, paging back through history; nothing is indexed on disk.
+- Search in a conversation runs over decrypted, verified messages in memory, paging back through history: through the encrypted message cache first (decrypted chunks on 4 workers, wiped after matching), then the server for what is not cached. No search index is written to disk.
 - Attachments: each asset is signencrypted in 1 MiB chunks with its own key and one-time signing key (as Go); downloads check the chunk signatures, the terminal chunk and the ciphertext/plaintext hashes, and a failed or cancelled download removes the partial file. Plaintext is written only to the file you choose (previews stay in memory); S3 endpoints are limited to `https://*.amazonaws.com`.
 - Exploding messages (docs/protocol/ephemeral.md), as the official client:
   - This device's ephemeral key (device EK) is signed by its device key; its secret lives only in
@@ -208,7 +208,7 @@ Known gaps, also shown in the app under *About security*:
 ## Follow-ups
 
 - Attachments: resuming interrupted uploads, aborting the multipart upload on cancel, and pasting from the clipboard.
-- An opt-in encrypted message cache.
+- Message cache: keeping attachment thumbnails; a search index (a plain scan of 20,000 cached messages takes ~0.15 s, see `docs/protocol/cache.md` §6).
 
 ## License
 

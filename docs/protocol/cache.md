@@ -122,8 +122,10 @@ Pushed messages extend the range when they follow `hi`; a pushed delete always p
 On each store, in id order:
 
 - **Edit, reaction, attachment upload:** the target's record gets the superseder's id (its
-  chunk is rewritten). For a target below `lo` the link is kept in the manifest and attached
-  when the target is stored.
+  chunk is rewritten). An edit by the author that is the target's newest superseder also
+  replaces the stored text (as Go's storage does), so words edited away do not stay in the
+  chunk. For a target below `lo` the link is kept in the manifest and attached when the target
+  is stored (it is then stored as the server sends it and rendered with the edit).
 - **Delete:** an authorized delete (the target's author, or an admin of a named team, as
   `render` decides) replaces the target's body with "deleted": its chunk is rewritten without
   the text. An unauthorized one is linked like an edit, so the thread shows the warning.
@@ -148,7 +150,10 @@ Rewritten chunks contain only live records, so there is no dead space to compact
   most 4 blocking workers, stopping when the search is cancelled), rendered exactly as thread
   pages, then continues on the server below `lo` and stores what it fetches. Decrypted buffers
   are zeroized after use; messages kept for rendering are wiped as before. An inverted index
-  was not built: a linear scan of 20,000 cached messages takes well under a second (§6).
+  was not built: a linear scan of 20,000 cached messages takes ~0.15 s (§7), and an index
+  would be more plaintext-derived data on disk.
+- The preview shown before the sync leaves out what is not stored (exploding messages' ash
+  lines, messages that failed to verify): the synced page shows them.
 
 ## 5. Size cap and eviction
 
@@ -177,3 +182,22 @@ Someone who can read the files (without the vault password) learns: that the cac
 number of chunks, each chunk's size to 4 KiB, file times (when
 conversations were active or synced) and the manifest's size. Not: conversation ids, names,
 senders, message counts, text or attachment names (all inside the encryption).
+
+## 7. Measurements
+
+`cargo test -p kbcore --release cache_speed -- --ignored --nocapture` (`chat::tests`): a
+conversation of 20,000 verified fixture messages of chat-like text (3–30 words), the server
+simulated as 100 ms per page (as `RUSTKEYBASE_MOCK_LATENCY_MS=100`; the GUI mock does not go
+through kbcore, so it is not used), unboxing on 4 workers:
+
+| | cold (server) | warm (cache) |
+|---|---|---|
+| open: newest 50 messages shown | 106 ms (one page) | 4 ms (opening the cache included) |
+| search of the whole history | 22.2 s (200 pages) | 0.16 s (20 pages of 1,024 ids) |
+
+Filling the cache with the 20,000 messages took 0.8 s; on disk 2.25 MB in 79 chunks (112
+bytes per message, padding included).
+
+Live (test account, 1:1 conversation of ~140 messages, a fresh `kbcli history` process):
+the cached preview took 1–4 ms; the synced first page ~1.3 s both cold and warm, since a fresh
+process spends it loading and verifying the team and users, which the cache does not hold.
