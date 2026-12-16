@@ -511,6 +511,45 @@ mod tests {
     }
 
     #[test]
+    fn cache_checkbox_follows_the_status() {
+        let mut a = app();
+        let _ = a.enter_main(Account { username: "me".into() });
+        let st = |enabled| CacheStatus { enabled, ..Default::default() };
+        // Unknown until the status answers: the checkbox waits for it, and only for it.
+        assert!(!a.cache_controls_enabled());
+        let _ = a.update(Msg::People(PeopleMsg::Section(Section::Storage)));
+        assert!(!a.cache_controls_enabled());
+        let _ = a.on_data(Data::Cache(a.cache_gen, Ok(st(true))));
+        assert!(a.cache_controls_enabled());
+        // Turning it off: disabled while under way, enabled again with the new state.
+        let _ = a.update(Msg::SetCache(false));
+        assert!(!a.cache_controls_enabled());
+        let _ = a.on_data(Data::Cache(a.cache_gen, Ok(st(false))));
+        assert!(a.cache_controls_enabled());
+        assert_eq!(a.cache.as_ref().map(|c| c.enabled), Some(false));
+        // ...and on again.
+        let _ = a.update(Msg::SetCache(true));
+        let _ = a.on_data(Data::Cache(a.cache_gen, Ok(st(true))));
+        assert!(a.cache_controls_enabled());
+        assert_eq!(a.cache.as_ref().map(|c| c.enabled), Some(true));
+        // A failed change keeps the known state usable, with the error.
+        let _ = a.update(Msg::SetCache(false));
+        let _ = a.on_data(Data::Cache(a.cache_gen, Err(BackendError("disk full".into()))));
+        assert!(a.cache_controls_enabled());
+        assert_eq!(a.cache_error.as_deref(), Some("disk full"));
+        // In a new session a failed lookup leaves it off; coming back asks again.
+        a.end_session();
+        let _ = a.enter_main(Account { username: "me".into() });
+        let _ = a.update(Msg::People(PeopleMsg::Section(Section::Storage)));
+        let _ = a.on_data(Data::Cache(a.cache_gen, Err(BackendError("locked".into()))));
+        assert!(!a.cache_controls_enabled() && a.cache_error.is_some());
+        let _ = a.update(Msg::People(PeopleMsg::Section(Section::Storage)));
+        assert!(a.cache_error.is_none());
+        let _ = a.on_data(Data::Cache(a.cache_gen, Ok(st(true))));
+        assert!(a.cache_controls_enabled());
+    }
+
+    #[test]
     fn background_results_merge_into_a_profile_identify() {
         let mut a = app();
         a.people.profile = Some(ProfilePanel {

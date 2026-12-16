@@ -51,6 +51,8 @@ pub struct Selectable<'a, Message> {
     look: Look,
     on_link: Option<Box<dyn Fn(String) -> Message + 'a>>,
     on_copy: Option<Message>,
+    on_click: Option<Message>,
+    wrapping: Wrapping,
     key: SelKey,
     /// The app's active selection.
     current: Option<SelKey>,
@@ -77,6 +79,8 @@ pub fn selectable<'a, Message>(
         look,
         on_link: None,
         on_copy: None,
+        on_click: None,
+        wrapping: Wrapping::default(),
         key,
         current,
         on_select: Box::new(on_select),
@@ -117,6 +121,18 @@ impl<'a, Message> Selectable<'a, Message> {
         self.on_copy = Some(m);
         self
     }
+
+    /// Published on a plain click (no drag, double click or link): e.g. copy the whole text.
+    pub fn on_click(mut self, m: Message) -> Self {
+        self.on_click = Some(m);
+        self
+    }
+
+    /// How lines break (`WordOrGlyph` breaks a long path that has no spaces).
+    pub fn wrapping(mut self, wrapping: Wrapping) -> Self {
+        self.wrapping = wrapping;
+        self
+    }
 }
 
 #[derive(Default)]
@@ -131,6 +147,9 @@ struct State {
     last_click: Option<iced::advanced::mouse::Click>,
     /// The context menu, at this point of the widget.
     menu: Option<Point>,
+    /// The left button went down as a single click, not on a link: a release without a
+    /// selection is then a click.
+    clicking: bool,
     /// This widget claimed the selection while the app's was this: until the app has taken
     /// the claim (or another one), the selection here stands.
     claim: Option<Option<SelKey>>,
@@ -248,10 +267,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
     fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
         let state = tree.state.downcast_mut::<State>();
         let spans = &self.spans;
-        let (size, font) = (self.size, self.font.unwrap_or_else(|| renderer.default_font()));
+        let (size, font, wrapping) = (self.size, self.font.unwrap_or_else(|| renderer.default_font()), self.wrapping);
         layout::sized(limits, self.width, Length::Shrink, |limits| {
             let bounds = limits.max();
-            fn text<C>(content: C, bounds: Size, size: Pixels, font: Font) -> Text<C, Font> {
+            fn text<C>(content: C, bounds: Size, size: Pixels, font: Font, wrapping: Wrapping) -> Text<C, Font> {
                 Text {
                 content,
                 bounds,
@@ -261,20 +280,20 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                 align_x: Alignment::Default,
                 align_y: Vertical::Top,
                 shaping: Shaping::Advanced,
-                wrapping: Wrapping::default(),
+                wrapping,
                 }
             }
             if state.spans != *spans {
-                state.paragraph = Paragraph::with_spans(text(spans.as_slice(), bounds, size, font));
+                state.paragraph = Paragraph::with_spans(text(spans.as_slice(), bounds, size, font, wrapping));
                 state.spans = spans.iter().cloned().map(Span::to_static).collect();
                 // The selection pointed into the old text.
                 state.clear();
             } else {
-                match state.paragraph.compare(text((), bounds, size, font)) {
+                match state.paragraph.compare(text((), bounds, size, font, wrapping)) {
                     iced::advanced::text::Difference::None => {}
                     iced::advanced::text::Difference::Bounds => state.paragraph.resize(bounds),
                     iced::advanced::text::Difference::Shape => {
-                        state.paragraph = Paragraph::with_spans(text(spans.as_slice(), bounds, size, font));
+                        state.paragraph = Paragraph::with_spans(text(spans.as_slice(), bounds, size, font, wrapping));
                     }
                 }
             }
@@ -405,14 +424,17 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                     match click.kind() {
                         iced::advanced::mouse::click::Kind::Single => {
                             state.pressed_link = state.hovered_link;
+                            state.clicking = state.hovered_link.is_none();
                             state.sel = state.hit(p, bounds.size()).map(|c| (c, c));
                             state.dragging = true;
                         }
                         iced::advanced::mouse::click::Kind::Double => {
+                            state.clicking = false;
                             state.sel = state.hit(p, bounds.size()).map(|c| word_at(buffer, c));
                             state.dragging = false;
                         }
                         iced::advanced::mouse::click::Kind::Triple => {
+                            state.clicking = false;
                             state.sel = Some(whole(buffer));
                             state.dragging = false;
                         }
@@ -447,6 +469,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                     if state.range().is_none() {
                         state.sel = None;
                     }
+                }
+                if std::mem::take(&mut state.clicking)
+                    && state.range().is_none()
+                    && inside.is_some()
+                    && let Some(m) = &self.on_click
+                {
+                    shell.publish(m.clone());
                 }
                 if let (Some(i), Some(f)) = (state.pressed_link.take(), &self.on_link)
                     && state.hovered_link == Some(i)
@@ -490,7 +519,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let state = tree.state.downcast_ref::<State>();
-        if state.hovered_link.is_some() {
+        if state.hovered_link.is_some() || (self.on_click.is_some() && !state.dragging && cursor.is_over(layout.bounds())) {
             mouse::Interaction::Pointer
         } else if state.dragging || cursor.is_over(layout.bounds()) {
             mouse::Interaction::Text

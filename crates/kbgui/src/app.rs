@@ -630,6 +630,8 @@ pub enum Msg {
     /// Copy a message's text (as sent) or a link to it.
     CopyText(MsgId),
     CopyLink(MsgId),
+    /// Copy this text as it is (a path shown in Settings).
+    CopyValue(String),
     /// The toast numbered so has been shown long enough.
     ToastDone(u64),
     WindowFocus(bool),
@@ -1025,6 +1027,7 @@ impl App {
 
     /// Load the message cache's state (Settings).
     pub(crate) fn load_cache_status(&mut self) -> Task<Msg> {
+        self.cache_error = None;
         self.cache_gen += 1;
         let g = self.cache_gen;
         self.spawn(self.backend.cache_status(), move |r| Data::Cache(g, r))
@@ -1526,6 +1529,7 @@ impl App {
             }
             Msg::CopyLink(id) => return self.copy_link(id),
             Msg::Copied => return self.show_toast("Copied"),
+            Msg::CopyValue(v) => return Task::batch([iced::clipboard::write(v), self.show_toast("Copied")]),
             Msg::SelectText(k) => self.text_selection = Some(k),
             Msg::InboxScrolled(top, h) => {
                 self.inbox_view = (top, h);
@@ -2040,6 +2044,12 @@ impl App {
             Data::AvatarsSaved(n, on, r) => return self.avatars_saved(n, on, r),
         }
         Task::none()
+    }
+
+    /// Whether the message cache can be turned on or off (or cleared) now: its state is known
+    /// and no change is under way.
+    pub(crate) fn cache_controls_enabled(&self) -> bool {
+        !self.cache_busy && self.cache.is_some()
     }
 
     /// End the session (cancels in-flight work, stale results are dropped by

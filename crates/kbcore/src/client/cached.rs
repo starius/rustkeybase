@@ -647,13 +647,18 @@ impl Client {
             Some(c) => c.with(|e| Ok(e.status())).unwrap_or_default(),
             None => Default::default(),
         };
+        // One statement each: a guard of the vault mutex lives to the end of its statement,
+        // and `cache_dir` takes that mutex again (in one expression this deadlocked, and with it
+        // every later vault write).
+        let vault = store.vault.lock().unwrap().path().to_path_buf();
+        let dir = store.cache_dir();
         Ok(CacheStatus {
             enabled,
             bytes: s.bytes,
             conversations: s.conversations,
             messages: s.messages,
-            vault: store.vault.lock().unwrap().path().to_path_buf(),
-            dir: store.cache_dir(),
+            vault,
+            dir,
         })
     }
 

@@ -11,6 +11,9 @@ use crate::app::*;
 use crate::backend::*;
 use crate::style::{self, Btn, Icon, Pal, icon};
 
+/// Selection kind of the paths in Settings (messages use 0 and 1).
+const SEL_SETTINGS: u8 = 10;
+
 /// `1.5 MB`-style size.
 fn human_bytes(b: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
@@ -632,54 +635,96 @@ impl App {
         if pw.done {
             col = col.push(t("Password changed.", 13.0, style::SEMIBOLD, p.green_dark));
         }
+        let ready = !pw.busy && !pw.current.is_empty() && !pw.new.is_empty();
+        // The label fades with the button (in dark mode a faded blue alone still looks active).
+        let label = if ready { Color::WHITE } else { Color { a: 0.45, ..Color::WHITE } };
         col.push(
-            button(t(
-                if pw.busy {
-                    "Changing…"
-                } else {
-                    "Change password"
-                },
-                14.0,
-                style::SEMIBOLD,
-                Color::WHITE,
-            ))
-            .padding([8, 16])
-            .on_press_maybe(
-                (!pw.busy && !pw.current.is_empty() && !pw.new.is_empty())
-                    .then_some(Msg::People(PeopleMsg::PwSubmit)),
-            )
-            .style(style::btn(p, Btn::Primary)),
+            button(t(if pw.busy { "Changing…" } else { "Change password" }, 14.0, style::SEMIBOLD, label))
+                .padding([8, 16])
+                .on_press_maybe(ready.then_some(Msg::People(PeopleMsg::PwSubmit)))
+                .style(style::btn(p, Btn::Primary)),
         )
+    }
+
+    /// A path as inline code: monospace on a light box, wrapped (never shortened), selectable;
+    /// a click on it or on the copy icon copies all of it.
+    fn path_box(&self, p: Pal, id: u64, path: &std::path::Path) -> El<'_> {
+        use iced::widget::text::Span;
+        let v = path.display().to_string();
+        let key = crate::selectable::SelKey { kind: SEL_SETTINGS, id, block: 0 };
+        let text = crate::selectable::selectable(
+            vec![Span::new(v.clone())],
+            super::selection_look(p),
+            key,
+            self.text_selection,
+            Msg::SelectText,
+        )
+        .suspended(self.has_modal())
+        .font(style::MONO)
+        .size(13)
+        .color(p.black)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .on_click(Msg::CopyValue(v.clone()))
+        .on_copy(Msg::Copied)
+        .width(Fill);
+        let copy = super::tip(
+            p,
+            button(icon(Icon::Clipboard, 14.0, p.black_50))
+                .padding(2)
+                .on_press(Msg::CopyValue(v))
+                .style(style::plain(None))
+                .into(),
+            "Copy".into(),
+        );
+        container(row![text, copy].spacing(8).align_y(Alignment::Center))
+            .padding([6, 8])
+            .width(Fill)
+            .style(style::rounded(p.black_05, 4.0, Some(p.black_10)))
+            .into()
     }
 
     fn settings_storage(&self, p: Pal) -> Column<'_, Msg> {
         let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
-        let idle = !self.cache_busy && self.cache.is_some();
+        let heading = |s: &'static str| t(s, 15.0, style::SEMIBOLD, p.black);
+        let idle = self.cache_controls_enabled();
         let on = self.cache.as_ref().is_some_and(|c| c.enabled);
-        // A path, selectable and copyable (a field that ignores edits).
-        let path = |label: &'static str, v: Option<&std::path::Path>| -> El<'_> {
-            let v = v.map_or_else(|| "…".to_string(), |v| v.display().to_string());
-            column![
-                t(label, 13.0, style::SEMIBOLD, p.black),
-                text_input("", &v)
-                    .on_input(|_| Msg::Ignore)
-                    .padding([6, 8])
-                    .size(13)
-                    .font(style::MONO)
-                    .style(style::input(p)),
-            ]
-            .spacing(4)
-            .into()
+        // While the paths are not known yet: say so, or why not (and offer to ask again).
+        let pending = || -> El<'_> {
+            match &self.cache_error {
+                Some(e) if self.cache.is_none() && !self.cache_busy => row![
+                    t(format!("Couldn't look this up: {e}"), 13.0, style::REGULAR, p.red_dark).width(Fill),
+                    button(t("Try again", 13.0, style::SEMIBOLD, p.blue_dark))
+                        .padding([4, 12])
+                        .on_press(Msg::People(PeopleMsg::Section(Section::Storage)))
+                        .style(style::btn(p, Btn::Secondary)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
+                _ => small("Looking it up\u{2026}".into()).into(),
+            }
         };
+        /// A sentence and what it introduces.
+        fn tight<'a>(a: El<'a>, b: El<'a>) -> El<'a> {
+            column![a, b].spacing(6).into()
+        }
         let mut col = column![
             t("This computer", 17.0, style::BOLD, p.black),
             small("Everything this app keeps on this computer is encrypted: your account and keys in a password-protected vault, and (unless turned off) a copy of your messages.".into()),
-            path("Vault", self.cache.as_ref().map(|c| c.vault.as_path())),
+            hline(p.black_10),
+            heading("Vault"),
+            tight(
+                t("Your vault (account, keys and settings, encrypted with your password) is stored at:", 13.0, style::REGULAR, p.black_50).into(),
+                match &self.cache {
+                    Some(c) => self.path_box(p, 0, &c.vault),
+                    None => pending(),
+                },
+            ),
         ]
         .spacing(12);
         col = col.push(self.settings_vault_password(p)).push(hline(p.black_10));
         col = col
-            .push(t("Profile pictures", 15.0, style::SEMIBOLD, p.black))
+            .push(heading("Profile pictures"))
             .push(
                 checkbox(self.avatars.checked())
                     .label("Show profile pictures")
@@ -689,7 +734,7 @@ impl App {
             )
             .push(small("The pictures of the people and teams on screen are looked up on Keybase's server and downloaded from its image store on Amazon S3, as the official app does; both see which pictures this computer asks for. Pictures are kept in memory only. Off: no picture is requested, and letters are shown instead.".into()))
             .push(hline(p.black_10));
-        col = col.push(t("Message cache", 15.0, style::SEMIBOLD, p.black)).push(
+        col = col.push(heading("Message cache")).push(
             checkbox(on)
                 .label("Keep an encrypted copy of messages on this computer")
                 .on_toggle_maybe(idle.then_some(Msg::SetCache))
@@ -697,31 +742,32 @@ impl App {
                 .text_size(14),
         );
         col = col.push(small("Conversations you have read open at once and search their history without downloading and verifying it again. Messages are compressed and encrypted with a key kept in your password-protected vault; exploding messages are never stored. Someone with access to this computer's disk cannot read them, but can see how much is stored and when it changed. Turning this off deletes the copy.".into()));
-        let size = match &self.cache {
-            None => "…".to_string(),
-            Some(c) if !c.enabled => "Off: no messages are stored on this computer.".into(),
-            Some(c) => format!(
-                "{} used by {} message{} of {} conversation{} (at most 1 GiB; the oldest history of the least used conversations goes first).",
-                human_bytes(c.bytes),
-                c.messages,
-                if c.messages == 1 { "" } else { "s" },
-                c.conversations,
-                if c.conversations == 1 { "" } else { "s" }
-            ),
-        };
-        col = col.push(small(size));
-        if on {
-            col = col.push(path("Cache directory", self.cache.as_ref().map(|c| c.dir.as_path())));
+        match &self.cache {
+            None => {}
+            Some(c) if !c.enabled => col = col.push(small("Off: no messages are stored on this computer.".into())),
+            Some(c) => {
+                col = col.push(small(format!(
+                    "{} used by {} message{} of {} conversation{} (at most 1 GiB; the oldest history of the least used conversations goes first).",
+                    human_bytes(c.bytes),
+                    c.messages,
+                    if c.messages == 1 { "" } else { "s" },
+                    c.conversations,
+                    if c.conversations == 1 { "" } else { "s" }
+                )));
+                col = col.push(tight(
+                    t("Messages are cached, encrypted, in:", 13.0, style::REGULAR, p.black_50).into(),
+                    self.path_box(p, 1, &c.dir),
+                ));
+                col = col.push(
+                    button(t("Clear cache", 14.0, style::SEMIBOLD, p.blue_dark))
+                        .padding([8, 16])
+                        .on_press_maybe(idle.then_some(Msg::ClearCache))
+                        .style(style::btn(p, Btn::Secondary)),
+                );
+            }
         }
-        if on {
-            col = col.push(
-                button(t("Clear cache", 14.0, style::SEMIBOLD, p.blue_dark))
-                    .padding([8, 16])
-                    .on_press_maybe(idle.then_some(Msg::ClearCache))
-                    .style(style::btn(p, Btn::Secondary)),
-            );
-        }
-        if let Some(e) = &self.cache_error {
+        // A failed change (a failed lookup shows by the vault's place above).
+        if let (Some(e), Some(_)) = (&self.cache_error, &self.cache) {
             col = col.push(t(e, 13.0, style::REGULAR, p.red_dark));
         }
         col

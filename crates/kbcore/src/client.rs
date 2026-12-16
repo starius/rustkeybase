@@ -4409,6 +4409,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cache_status_answers_and_leaves_the_vault_usable() {
+        let dir = std::env::temp_dir().join(format!("kbcore-cstatus-{}", std::process::id()));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        drop(Vault::create_with(&path, "password1", &VaultState::default(), fast).unwrap());
+        let c = Client::new(path.clone());
+        c.unlock("password1").await.unwrap();
+        // Each call on a thread of its own: one that deadlocks is left behind (and does not
+        // hold up the runtime's shutdown), and the test fails.
+        fn within<T: Send + 'static>(f: impl Future<Output = Result<T>> + Send + 'static) -> T {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let rt = tokio::runtime::Handle::current();
+            std::thread::spawn(move || tx.send(rt.block_on(f)));
+            rx.recv_timeout(std::time::Duration::from_secs(10)).expect("answers").unwrap()
+        }
+        let status = || {
+            let c = c.clone();
+            async move { c.cache_status().await }
+        };
+        let set = |on| {
+            let c = c.clone();
+            async move { c.set_cache_enabled(on).await }
+        };
+        let s = within(status());
+        assert!(s.enabled);
+        assert_eq!(s.vault, path);
+        assert_eq!(s.dir, msgcache::dir_for(&path));
+        // Turning it off and on again writes the vault, which must not stay held.
+        within(set(false));
+        assert!(!within(status()).enabled);
+        within(set(true));
+        assert!(within(status()).enabled);
+        c.lock().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn closing_the_store_releases_the_vault_lock() {
         let dir = std::env::temp_dir().join(format!("kbcore-vlock-{}", std::process::id()));
