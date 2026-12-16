@@ -557,6 +557,11 @@ pub trait Backend: Send + Sync + 'static {
     fn signup(&self, username: String, device_name: String) -> BoxFuture<Account>;
     /// Make a paper key (signed by this device) and return its phrase, to be shown once.
     fn create_paper_key(&self) -> BoxFuture<Secret>;
+    /// The account was created here and its paper key step is not done yet (kept in the vault,
+    /// so it survives a restart).
+    fn paper_key_prompt(&self) -> BoxFuture<bool>;
+    /// The paper key step is done: written down, or skipped after the warning.
+    fn paper_key_prompt_done(&self) -> BoxFuture<()>;
     /// After unlocking: the account once usable. An interrupted provisioning is settled first;
     /// `Ok(None)` if it never added this computer (log in again). An error keeps it pending.
     fn finish_login(&self) -> BoxFuture<Option<Account>>;

@@ -195,6 +195,9 @@ pub struct StoredDevice {
     pub lks: Option<StoredLks>,
     /// Staged by a sign-up (`docs/protocol/signup.md` §2.2): what finishes the new account.
     pub signup: Option<SignupStaged>,
+    /// Made by a sign-up, and the paper key step was neither confirmed ("I wrote it down") nor
+    /// skipped: the app asks again (even after a restart).
+    pub paper_prompt: bool,
 }
 
 /// How far a sign-up got. Each step is recorded before it is sent.
@@ -261,6 +264,7 @@ impl StoredDevice {
             kex2: None,
             lks: None,
             signup: None,
+            paper_prompt: false,
         }
     }
 

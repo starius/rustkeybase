@@ -162,7 +162,10 @@ above paper key?" is asked until answered yes.
     (`getsalt` is no use: it answers with a made-up salt for unknown names). No such user →
     post `signup` again with the same salt and password hash (a fresh invitation). The user
     exists with another salt → somebody else has the name: discarded (no key of ours was
-    ever sent). Our salt → continue below.
+    ever sent). Our salt → continue below. If that *retried* `signup` is refused (e.g.
+    "username taken"), nothing is discarded: the first request may have created the account
+    after the lookup, so the next attempt looks it up again (only a refusal of the very first
+    `signup` discards the keys).
   - From `Joined` on, with our salt: log in as Go's passphrase login does (`getsalt` for a
     login session, `login` with `pdpka4/5` from the stored stream) for a session, then look at
     the **Merkle-anchored** sigchain: our device there → finish; no links → post our
@@ -186,6 +189,10 @@ above paper key?" is asked until answered yes.
   instructions, and *Continue* stays disabled until *Yes, I wrote this down.* is checked (as
   the official paper-key page). *Skip for now* is allowed (the official GUI and `keybase
   signup --skip-paperkey` both allow no paper key) but asks again with a strong warning.
+  Until the step is confirmed or skipped, the vault records it (`paper_prompt`), so after a
+  restart, or a sign-up finished at the next unlock, the app opens on that step again (a
+  paper key made but not confirmed then stays on the account: revoke it if it was not
+  written down). `kbcli paperkey` also completes it.
   A paper key can later be made from Devices → Add a device → *Create a paper key*.
 - **Paper key safety.** The phrase is shown only after its keys are on our Merkle-anchored
   chain; it is never written to the vault, the log or anywhere else, lives only in

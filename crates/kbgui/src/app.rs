@@ -989,7 +989,11 @@ impl App {
         let notify = self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false));
         let notify = Task::batch([notify, self.spawn(self.backend.avatars_shown(), Data::AvatarsShown)]);
         let device = self.spawn(self.backend.device(), Data::Device);
-        Task::batch([self.load_inbox(), notify, device])
+        // An account created here whose paper key step was left unfinished (restart, crash,
+        // or an interrupted sign-up finished at unlock): show that step again.
+        let me = self.me.clone();
+        let prompt = Task::perform(self.backend.paper_key_prompt(), move |r| Msg::Signup(SignupMsg::Prompt(me.clone(), r)));
+        Task::batch([self.load_inbox(), notify, device, prompt])
     }
 
     fn load_inbox(&mut self) -> Task<Msg> {

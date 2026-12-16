@@ -62,6 +62,8 @@ struct State {
     account: Option<Account>,
     /// `None`: paper-key-only mode.
     device: Option<String>,
+    /// Signed up here and the paper key step is not done.
+    paper_prompt: bool,
     convs: BTreeMap<String, Conv>,
     /// Outbox ids already sent, so retries are idempotent.
     sent: HashMap<OutboxId, ChatMessage>,
@@ -278,10 +280,22 @@ impl Backend for MockBackend {
             }
             st.device = Some(name);
             st.lks = true;
+            st.paper_prompt = true;
             let acct = Account { username };
             st.account = Some(acct.clone());
             seed(st);
             Ok(acct)
+        })
+    }
+
+    fn paper_key_prompt(&self) -> BoxFuture<bool> {
+        self.call(|st| Ok(st.paper_prompt))
+    }
+
+    fn paper_key_prompt_done(&self) -> BoxFuture<()> {
+        self.call(|st| {
+            st.paper_prompt = false;
+            Ok(())
         })
     }
 

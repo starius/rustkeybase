@@ -209,7 +209,7 @@ pub async fn join(
     salt: &[u8; 16],
     stream: &[u8; STREAM_LEN],
 ) -> Result<Joined> {
-    let (salt, pwh) = (hex::encode(salt), hex::encode(passphrase::pwh(stream)));
+    let (salt, pwh) = (hex::encode(salt), zeroize::Zeroizing::new(hex::encode(passphrase::pwh(stream))));
     let pdpka5 = passphrase::pdpka5_kid(stream)?.to_hex();
     let mut args = vec![
         ("salt", salt.as_str()),

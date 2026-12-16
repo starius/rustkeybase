@@ -84,6 +84,29 @@ impl Client {
     /// Make a paper key for the account (as Devices → Add → paper key): it is added by this
     /// device, checked on our Merkle-anchored chain, and only then returned to be shown. It
     /// needs the account's current key-storage secret, as adding a device does.
+    /// Whether this computer's account was created here and its paper key step is not done
+    /// yet (confirmed or explicitly skipped): the app shows that step again.
+    pub async fn paper_key_prompt(&self) -> Result<bool> {
+        let (store, _, _) = self.current().await?;
+        Ok(store.read(|d| d.device.as_ref().is_some_and(|x| !x.pending && x.paper_prompt)))
+    }
+
+    /// The paper key step after a sign-up is done: written down, or skipped after the warning.
+    pub async fn paper_key_prompt_done(&self) -> Result<()> {
+        let (store, _, _) = self.current().await?;
+        store
+            .update(|d| {
+                Ok(match d.device.as_mut() {
+                    Some(x) if x.paper_prompt => {
+                        x.paper_prompt = false;
+                        true
+                    }
+                    _ => false,
+                })
+            })
+            .await
+    }
+
     pub async fn create_paper_key(&self) -> Result<PaperKey> {
         let o = self.online().await?;
         o.guard(timed_for("paper key", PROVISION_TIMEOUT, o.paper_key()))
@@ -153,15 +176,26 @@ async fn start(
         .await?;
     let joined = match join(&store, one, &api, &dev.id, username).await {
         Ok(j) => j,
-        Err(e) => return Err(join_failed(&store, one, &dev.id, e).await),
+        Err(e) => return Err(join_failed(&store, one, &dev.id, e, false).await),
     };
     complete(events, store, one, Some(joined)).await
 }
 
 /// A failed `POST signup`: if it certainly made no account (never sent, or refused by the
 /// server), the vault is emptied again; otherwise the sign-up stays pending.
-async fn join_failed(store: &Arc<Store>, one: &Provisioning, id: &str, e: Error) -> Error {
+///
+/// A refusal of the first `POST signup` means it made nothing. A refusal of a retry does not:
+/// the earlier request may have created the account after we last looked ("username taken"
+/// by ourselves), so the keys are kept and the next attempt looks the account up again (its
+/// salt tells whether it is ours).
+async fn join_failed(store: &Arc<Store>, one: &Provisioning, id: &str, e: Error, retry: bool) -> Error {
     let step = store.read(|d| d.device.as_ref().and_then(|x| x.signup.as_ref()).map(|s| s.step));
+    if retry && step != Some(SignupStep::Staged) && provision::is_rejection(&e) {
+        return client_err(format!(
+            "Keybase refused to create the account again ({}); an earlier attempt may have created it, so this computer keeps its keys and checks again when you retry",
+            su::refusal(e)
+        ));
+    }
     if step == Some(SignupStep::Staged) || provision::is_rejection(&e) {
         if let Err(e2) = unstage(store, one, id, Account0::empty()).await {
             crate::log::failed(module_path!(), "discarding a sign-up", &e2);
@@ -325,7 +359,7 @@ async fn session(
         None if st.step == SignupStep::Joined => {
             let j = match join(store, one, api, id, username).await {
                 Ok(j) => j,
-                Err(e) => return Err(join_failed(store, one, id, e).await),
+                Err(e) => return Err(join_failed(store, one, id, e, true).await),
             };
             Ok(api.with_token(j.token, j.csrf))
         }
@@ -465,6 +499,8 @@ async fn finish(
                 .filter(|x| x.id == id && x.pending)
                 .ok_or_else(|| client_err("the vault's device changed"))?;
             x.pending = false;
+            // A sign-up asks for its paper key until that step is confirmed or skipped.
+            x.paper_prompt = x.signup.is_some();
             x.signup = None;
             x.kex2 = None;
             x.lks = Some(lks);
@@ -618,13 +654,20 @@ mod tests {
         assert!(e.to_string().contains("start again"), "{e}");
         assert!(store.read(kex2::empty));
 
+        // A retry's refusal keeps the keys: the first request may have made the account.
         let d = stage(&store, SignupStep::Joined).await;
-        let e = join_failed(&store, &one, &d.id, api_err(701, 200)).await;
+        let e = join_failed(&store, &one, &d.id, api_err(701, 200), true).await;
+        assert!(e.to_string().contains("keeps its keys"), "{e}");
+        assert_eq!(store.read(|x| x.device.clone()), Some(d.clone()));
+        unstage(&store, &one, &d.id, Account0::empty()).await.unwrap();
+
+        let d = stage(&store, SignupStep::Joined).await;
+        let e = join_failed(&store, &one, &d.id, api_err(701, 200), false).await;
         assert!(e.to_string().contains("already taken"), "{e}");
         assert!(store.read(kex2::empty));
 
         let d = stage(&store, SignupStep::Joined).await;
-        let e = join_failed(&store, &one, &d.id, api_err(-502, 502)).await;
+        let e = join_failed(&store, &one, &d.id, api_err(-502, 502), false).await;
         assert!(e.to_string().contains("keeps its keys"), "{e}");
         assert_eq!(store.read(|x| x.device.clone()), Some(d.clone()));
 

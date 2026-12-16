@@ -142,7 +142,7 @@ impl App {
             SignupStep::PaperIntro => {
                 col = col.push(t("Back up your account", 24.0, style::BOLD, p.black));
                 col = col.push(body(format!(
-                    "Your account {} was created, and this computer is its only device.",
+                    "Your account {} was created on this computer.",
                     pg.account.as_ref().map_or("", |a| a.username.as_str())
                 )));
                 col = col.push(body(

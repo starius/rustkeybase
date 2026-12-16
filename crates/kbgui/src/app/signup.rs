@@ -12,6 +12,8 @@ pub const SIGNUP_USERNAME_ID: &str = "signup-username";
 pub const SIGNUP_DEVICE_ID: &str = "signup-device";
 /// Wait this long after the last keystroke before checking the name with Keybase.
 const CHECK_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Availability checks, numbered across pages: a late answer never matches a newer page.
+static CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignupStep {
@@ -122,6 +124,10 @@ pub enum SignupMsg {
     Wrote(bool),
     /// Into the app (after the paper key, or skipping it).
     Done,
+    /// The vault recorded that the paper key step is done.
+    PromptDone(Res<()>),
+    /// After entering the app as `username`: is the paper key step still to do?
+    Prompt(String, Res<bool>),
 }
 
 fn clean(e: BackendError) -> String {
@@ -180,7 +186,7 @@ impl App {
                 // As the official field: at most 16 characters.
                 p.username = s.chars().take(16).collect();
                 p.error = None;
-                p.check_seq += 1;
+                p.check_seq = CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 p.check = NameCheck::None;
                 let seq = p.check_seq;
                 return Task::perform(async { tokio::time::sleep(CHECK_DEBOUNCE).await }, move |_| Msg::Signup(SignupMsg::CheckNow(seq)));
@@ -364,12 +370,33 @@ impl App {
                     SignupStep::PaperSkip => true,
                     _ => false,
                 };
-                if !ok || p.busy {
+                if !ok || p.busy || p.account.is_none() {
                     return Task::none();
                 }
-                let Some(acct) = p.account.clone() else { return Task::none() };
-                // The phrase is wiped as the page is dropped.
-                return self.enter_main(acct);
+                // Recorded in the vault first, so a restart before this does not skip the step.
+                p.busy = true;
+                p.error = None;
+                return Task::perform(b.paper_key_prompt_done(), |r| Msg::Signup(SignupMsg::PromptDone(r)));
+            }
+            SignupMsg::PromptDone(r) => {
+                let Some(p) = self.signup_page() else { return Task::none() };
+                p.busy = false;
+                match r {
+                    Ok(()) => {
+                        let Some(acct) = p.account.clone() else { return Task::none() };
+                        // The phrase is wiped as the page is dropped.
+                        return self.enter_main(acct);
+                    }
+                    Err(e) => p.error = Some(clean(e)),
+                }
+            }
+            SignupMsg::Prompt(username, r) => {
+                if matches!(r, Ok(true)) && matches!(self.screen, Screen::Main) && self.me == username {
+                    let mut p = SignupPage::new();
+                    p.account = Some(Account { username });
+                    p.step = SignupStep::PaperIntro;
+                    self.screen = Screen::Signup(Box::new(p));
+                }
             }
         }
         Task::none()
@@ -432,7 +459,14 @@ mod tests {
         assert!(matches!(a.screen, Screen::Signup(_)), "not confirmed yet");
         let _ = a.signup_update(SignupMsg::Wrote(true));
         let _ = a.signup_update(SignupMsg::Done);
+        assert!(matches!(&a.screen, Screen::Signup(p) if p.busy), "the vault records it first");
+        let _ = a.signup_update(SignupMsg::PromptDone(Ok(())));
         assert!(matches!(a.screen, Screen::Main));
+        // A stale "still to do" for another account does nothing; for this one it comes back.
+        let _ = a.signup_update(SignupMsg::Prompt("someone".into(), Ok(true)));
+        assert!(matches!(a.screen, Screen::Main));
+        let _ = a.signup_update(SignupMsg::Prompt("newbie".into(), Ok(true)));
+        assert!(matches!(&a.screen, Screen::Signup(p) if p.step == SignupStep::PaperIntro && p.phrase.is_none()));
 
         let mut a = app();
         let mut p = SignupPage::new();
@@ -441,6 +475,7 @@ mod tests {
         a.screen = Screen::Signup(Box::new(p));
         let _ = a.signup_update(SignupMsg::AskSkip(true));
         let _ = a.signup_update(SignupMsg::Done);
+        let _ = a.signup_update(SignupMsg::PromptDone(Ok(())));
         assert!(matches!(a.screen, Screen::Main));
     }
 }

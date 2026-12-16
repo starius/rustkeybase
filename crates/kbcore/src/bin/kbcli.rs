@@ -1116,6 +1116,12 @@ async fn run(args: &[String]) -> Result<(), String> {
         Some("paperkey") => {
             let (c, _) = app_client().await?;
             let r = c.create_paper_key().await.map_err(|e| e.to_string());
+            if r.is_ok() {
+                // The phrase goes to stdout: the GUI's paper key step after a sign-up is done.
+                if let Err(e) = c.paper_key_prompt_done().await {
+                    eprintln!("note: {e}");
+                }
+            }
             c.lock().await;
             let k = r?;
             eprintln!("===============================");

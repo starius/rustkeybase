@@ -268,6 +268,14 @@ impl Backend for RealBackend {
         })
     }
 
+    fn paper_key_prompt(&self) -> BoxFuture<bool> {
+        self.with(|c| async move { c.paper_key_prompt().await })
+    }
+
+    fn paper_key_prompt_done(&self) -> BoxFuture<()> {
+        self.with(|c| async move { c.paper_key_prompt_done().await })
+    }
+
     fn finish_login(&self) -> BoxFuture<Option<Account>> {
         self.with(|c| async move { Ok(c.finish_pending().await?.map(|a| Account { username: a.username })) })
     }
