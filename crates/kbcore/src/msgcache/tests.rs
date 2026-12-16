@@ -492,6 +492,89 @@ fn eviction_keeps_recent_tails_and_frequent_history() {
     remove_dir(&dir).unwrap();
 }
 
+/// Whether any decrypted chunk of `conv` contains `needle`.
+fn plain_has(e: &Engine, conv: &[u8], needle: &str) -> bool {
+    let Some((lo, hi, _)) = e.range(conv) else { return false };
+    e.jobs(conv, lo, hi).iter().any(|j| {
+        let p = j.plaintext().unwrap();
+        p.windows(needle.len()).any(|w| w == needle.as_bytes())
+    })
+}
+
+#[test]
+fn purges_reach_chunks_written_in_the_same_change() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    // A first page with retention, and one whose own history delete covers it.
+    commit(&mut e, &mut g, vec![
+        Change::Ingest(page(&conv, 1, 20, true)),
+        Change::Purge { conv: conv.to_vec(), upto: 5, before_ms: None },
+    ]);
+    let t = texts(&mut e, &conv);
+    assert!((1..5).all(|i| t[&i] == "<deleted>") && t[&5].starts_with("message"));
+    let conv2 = [2u8; 32];
+    let mut first = page(&conv2, 1, 300, true);
+    first.items[299] = msg(300, BOB, Body::DeleteHistory { upto: 290 });
+    first.admin = BTreeSet::from([300]);
+    commit(&mut e, &mut g, vec![Change::Ingest(first)]);
+    let t = texts(&mut e, &conv2);
+    assert!((1..290).all(|i| t[&i] == "<deleted>"), "both blocks purged");
+    assert!(!plain_has(&e, &conv2, "message number 7 "));
+    assert!(!plain_has(&e, &conv2, "message number 289 "));
+    assert!(plain_has(&e, &conv2, "message number 290 "));
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn known_changes_survive_refetches_and_apply_to_late_targets() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    // Cached: 11..30. Below the range: Alice's 5 is edited (then reacted to by Bob), her 6
+    // deleted, and Bob tries to edit her 7.
+    let mut newer = page(&conv, 11, 30, false);
+    newer.items[14] = msg(25, ALICE, Body::Edit { target: 5, body: "late edit".into() });
+    newer.items[15] = msg(26, ALICE, Body::Delete { targets: vec![6] });
+    newer.items[16] = msg(27, BOB, Body::Reaction { target: 5, emoji: ":+1:".into() });
+    newer.items[17] = msg(28, BOB, Body::Edit { target: 7, body: "forged".into() });
+    commit(&mut e, &mut g, vec![Change::Ingest(newer)]);
+    let (below, known) = e.known_below(&conv, &BTreeSet::from([5, 6, 7, 8]));
+    assert_eq!(below, 0);
+    assert_eq!(known.iter().map(|r| r.id).collect::<Vec<_>>(), vec![25, 26, 27, 28]);
+    // The older page arrives with the originals.
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 10, true))]);
+    let t = texts(&mut e, &conv);
+    assert_eq!(t[&5], "late edit");
+    assert_eq!(t[&6], "<deleted>");
+    assert!(t[&7].starts_with("message number 7 "));
+    assert!(!plain_has(&e, &conv, "message number 5 ") && !plain_has(&e, &conv, "message number 6 "));
+    // In the range: an edit then a later reaction, a delete; then the originals come again.
+    let push = Ingest {
+        conv: conv.to_vec(),
+        items: vec![
+            msg(31, ALICE, Body::Edit { target: 12, body: "edited 12".into() }),
+            msg(32, BOB, Body::Reaction { target: 12, emoji: ":fire:".into() }),
+            msg(33, ALICE, Body::Delete { targets: vec![13] }),
+        ],
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(push)]);
+    // An older edit seen later does not replace the newer one.
+    let mut again = page(&conv, 1, 30, true);
+    again.items[11] = text(12, ALICE, "message number 12 original");
+    commit(&mut e, &mut g, vec![Change::Ingest(again)]);
+    let t = texts(&mut e, &conv);
+    assert_eq!((t[&5].as_str(), t[&6].as_str()), ("late edit", "<deleted>"));
+    assert_eq!((t[&12].as_str(), t[&13].as_str()), ("edited 12", "<deleted>"));
+    for w in ["message number 5 ", "message number 6 ", "message number 12 ", "message number 13 "] {
+        assert!(!plain_has(&e, &conv, w), "{w}");
+    }
+    remove_dir(&dir).unwrap();
+}
+
 /// A live check (`docs/MANUAL-TESTING.md`): open the cache of the vault `KB_VAULT`
 /// (`KB_VAULT_PASSWORD`), decrypt every chunk and require that `KB_NEEDLE` is in none of them
 /// and `KB_PRESENT` (if set) is in one.

@@ -50,6 +50,7 @@ impl Drop for CachedPage {
 pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: i64) -> Option<CachedPage> {
     let (lo, hi, _) = e.range(conv)?;
     let mut recs: Vec<Record> = Vec::new();
+    // Only the chunks that exist are visited (a sparse range costs nothing).
     match want {
         Want::Newest | Want::Below(_) => {
             let top = match want {
@@ -60,16 +61,13 @@ pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: 
             if top < lo {
                 return None;
             }
-            let mut b = top / BLOCK;
-            loop {
-                let from = (b * BLOCK).max(lo);
-                let mut got = e.read(conv, from, top.min(b * BLOCK + BLOCK - 1));
+            for b in e.blocks(conv, lo, top).into_iter().rev() {
+                let mut got = e.read(conv, (b * BLOCK).max(lo), top.min(b * BLOCK + BLOCK - 1));
                 got.append(&mut recs);
                 recs = got;
-                if recs.len() >= n || from <= lo {
+                if recs.len() >= n {
                     break;
                 }
-                b -= 1;
             }
             let extra = recs.len().saturating_sub(n);
             recs.drain(..extra);
@@ -79,14 +77,11 @@ pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: 
                 return None;
             }
             let start = after + 1;
-            let mut b = start / BLOCK;
-            loop {
-                let to = (b * BLOCK + BLOCK - 1).min(hi);
-                recs.extend(e.read(conv, start.max(b * BLOCK), to));
-                if recs.len() >= n || to >= hi {
+            for b in e.blocks(conv, start, hi) {
+                recs.extend(e.read(conv, start.max(b * BLOCK), (b * BLOCK + BLOCK - 1).min(hi)));
+                if recs.len() >= n {
                     break;
                 }
-                b += 1;
             }
             recs.truncate(n);
         }

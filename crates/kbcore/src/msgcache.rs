@@ -158,8 +158,13 @@ pub struct Record {
     pub id: u64,
     pub ctime: i64,
     pub kind: Kind,
-    /// Ids of the messages that change this one (edits, reactions, uploads, refused deletes).
+    /// Ids of the messages that change this one (edits, reactions, uploads, deletes).
     pub supers: Vec<u64>,
+    /// The edit whose text the body holds (0: the original text).
+    pub edited_by: u64,
+    /// A delete or history delete whose sender had the admin rights to remove others'
+    /// messages when it was received.
+    pub admin: bool,
 }
 
 #[derive(Debug)]
@@ -193,7 +198,13 @@ impl Record {
             ctime: it.ctime,
             kind,
             supers: Vec::new(),
+            edited_by: 0,
+            admin: false,
         }
+    }
+
+    fn is_deleted(&self) -> bool {
+        self.message().is_some_and(|m| matches!(m.body, Body::Deleted))
     }
 
     /// The item of a stored message (`None` for a stub).
@@ -242,6 +253,23 @@ impl Record {
         }
     }
 
+    /// Apply edit `by` (from `sender`, with `text`) if it is its author's and newer than the
+    /// edit applied. Returns whether the record changed.
+    fn set_edit(&mut self, by: u64, sender: &str, text: &str) -> bool {
+        if by <= self.edited_by {
+            return false;
+        }
+        let Kind::Msg(m) = &mut self.kind else { return false };
+        if m.sender_uid != sender {
+            return false;
+        }
+        let Body::Text { body, .. } = &mut m.body else { return false };
+        body.zeroize();
+        *body = text.to_string();
+        self.edited_by = by;
+        true
+    }
+
     fn add_super(&mut self, id: u64) -> bool {
         if id == self.id || self.supers.contains(&id) {
             return false;
@@ -249,6 +277,17 @@ impl Record {
         self.supers.push(id);
         self.supers.sort_unstable();
         true
+    }
+}
+
+/// Purge a message fetched from the server as a cached one would be (history deletes and
+/// retention below the cache's mark): its body becomes "deleted".
+pub fn purge_item(it: &mut Item) {
+    if let Ok(m) = &mut it.msg
+        && !matches!(m.typ, chat::MT_DELETE | chat::MT_TLFNAME | chat::MT_DELETEHISTORY)
+        && !matches!(m.body, Body::Deleted)
+    {
+        m.wipe_body(Body::Deleted);
     }
 }
 
@@ -435,6 +474,12 @@ fn record_value(r: &Record) -> Value {
         ("c", Value::from(r.ctime)),
         ("s", ids_value(&r.supers)),
     ];
+    if r.edited_by > 0 {
+        fields.push(("ed", Value::from(r.edited_by)));
+    }
+    if r.admin {
+        fields.push(("ad", Value::from(true)));
+    }
     match &r.kind {
         Kind::Exploding { etime } => {
             fields.push(("k", Value::from(1)));
@@ -475,6 +520,7 @@ fn record_value(r: &Record) -> Value {
 fn take_record(v: Value) -> Result<Record> {
     let mut f = Fields::of(v)?;
     let (id, ctime, supers) = (f.u64("i"), f.i64("c"), f.ids("s"));
+    let (edited_by, admin) = (f.u64("ed"), f.bool("ad"));
     let kind = match f.u64("k") {
         1 => Kind::Exploding { etime: f.i64("e") },
         2 => Kind::Failed,
@@ -524,6 +570,8 @@ fn take_record(v: Value) -> Result<Record> {
         ctime,
         kind,
         supers,
+        edited_by,
+        admin,
     })
 }
 
@@ -861,6 +909,31 @@ impl Engine {
             .range(from / BLOCK..=to / BLOCK)
             .map(|(b, c)| self.job(&key, *b, c))
             .collect()
+    }
+
+    /// The numbers of the chunks of `conv` holding ids in `[from, to]`, in order.
+    pub fn blocks(&self, conv: &[u8], from: u64, to: u64) -> Vec<u64> {
+        match self.m.convs.get(&hex::encode(conv)) {
+            Some(e) if from <= to => e.chunks.range(from / BLOCK..=to / BLOCK).map(|(b, _)| *b).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What the cache knows about messages `ids` of `conv` that it does not hold (below its
+    /// range): everything below the first id returned is purged (history deletes, retention),
+    /// and the records are the cached superseders of `ids` (deletes, edits, reactions).
+    pub fn known_below(&mut self, conv: &[u8], ids: &BTreeSet<u64>) -> (u64, Vec<Record>) {
+        let Some(e) = self.m.convs.get(&hex::encode(conv)) else {
+            return (0, Vec::new());
+        };
+        let supers: BTreeSet<u64> = ids
+            .iter()
+            .filter_map(|id| e.pending.get(id))
+            .flatten()
+            .copied()
+            .collect();
+        let below = e.purge_below;
+        (below, self.read_ids(conv, &supers))
     }
 
     fn job(&self, conv: &str, block: u64, c: &ChunkRef) -> BlockJob {
@@ -1216,6 +1289,48 @@ impl Work<'_> {
         Ok(())
     }
 
+    /// Apply to record `id` the deletes and edits among its cached superseders (when it
+    /// arrives after them, or is fetched again).
+    fn reapply(&mut self, key: &str, id: u64) -> Result<()> {
+        let Some(r) = self.record(key, id)? else { return Ok(()) };
+        let Some(m) = r.message() else { return Ok(()) };
+        if matches!(m.body, Body::Deleted) || r.supers.is_empty() {
+            return Ok(());
+        }
+        let (sender, supers, edited_by) = (m.sender_uid.clone(), r.supers.clone(), r.edited_by);
+        let (mut delete, mut edit): (bool, Option<(u64, Zeroizing<String>)>) = (false, None);
+        for s in supers {
+            let Some(sr) = self.record(key, s)? else { continue };
+            let Some(sm) = sr.message() else { continue };
+            match &sm.body {
+                Body::Delete { targets } if targets.contains(&id) && (sr.admin || sm.sender_uid == sender) => {
+                    delete = true;
+                }
+                Body::Edit { target, body }
+                    if *target == id
+                        && sm.sender_uid == sender
+                        && s > edited_by
+                        && edit.as_ref().is_none_or(|(e, _)| s > *e) =>
+                {
+                    edit = Some((s, Zeroizing::new(body.clone())));
+                }
+                _ => {}
+            }
+        }
+        let r = self.record(key, id)?.expect("present");
+        let changed = if delete {
+            r.purge()
+        } else if let Some((by, text)) = edit {
+            r.set_edit(by, &sender, &text)
+        } else {
+            false
+        };
+        if changed {
+            self.mark(key, id);
+        }
+        Ok(())
+    }
+
     fn ingest(&mut self, key: &str, i: &Ingest) -> Result<()> {
         let mut recs: BTreeMap<u64, Record> = i
             .items
@@ -1297,6 +1412,7 @@ impl Work<'_> {
             if *id < purge_below {
                 r.purge();
             }
+            r.admin = i.admin.contains(id);
             let blk = self.block(key, id / BLOCK)?;
             match blk.recs.remove(id) {
                 // A verified message is not replaced by a (maybe transient) failure.
@@ -1306,9 +1422,20 @@ impl Work<'_> {
                     old.supers.dedup();
                     blk.recs.insert(*id, old);
                 }
-                Some(old) => {
+                Some(mut old) => {
                     for s in &old.supers {
                         r.add_super(*s);
+                    }
+                    r.admin |= old.admin;
+                    // What was applied stays applied: a deleted message stays deleted, an edited
+                    // one keeps its newest edit's text (the server's copy is the original).
+                    if old.is_deleted() {
+                        r.purge();
+                    } else if old.edited_by > r.edited_by
+                        && let (Kind::Msg(o), Kind::Msg(n)) = (&mut old.kind, &mut r.kind)
+                    {
+                        std::mem::swap(&mut o.body, &mut n.body);
+                        r.edited_by = old.edited_by;
                     }
                     blk.recs.insert(*id, r);
                 }
@@ -1317,6 +1444,10 @@ impl Work<'_> {
                 }
             }
             self.mark(key, *id);
+        }
+        // Known changes of what was just stored (its superseders already cached) apply now.
+        for id in &ids {
+            self.reapply(key, *id)?;
         }
         // Apply what the new messages change, stored or not, in id order.
         let stored: BTreeSet<u64> = ids.iter().copied().collect();
@@ -1332,14 +1463,8 @@ impl Work<'_> {
                     // edited away do not stay on disk. Only the newest edit by the author.
                     if let Some(new) = edit
                         && let Some(r) = self.record(key, target)?
-                        && r.supers.iter().all(|s| *s <= id)
-                        && let Kind::Msg(m) = &mut r.kind
-                        && m.sender_uid == sender
-                        && let Body::Text { body, .. } = &mut m.body
-                        && *body != *new
+                        && r.set_edit(id, &sender, &new)
                     {
-                        body.zeroize();
-                        *body = new.to_string();
                         self.mark(key, target);
                     }
                 }
@@ -1392,6 +1517,14 @@ impl Work<'_> {
         if let Some(t) = before_ms {
             blocks.extend(e.chunks.iter().filter(|(_, c)| c.live_min_ctime < t).map(|(b, _)| *b));
         }
+        // Blocks loaded or written in this change and not flushed yet (not in the manifest).
+        let (lo_b, hi_b) = (from / BLOCK, to.saturating_sub(1) / BLOCK);
+        blocks.extend(
+            self.blocks
+                .keys()
+                .filter(|(k, b)| k == key && (before_ms.is_some() || (from < to && (lo_b..=hi_b).contains(b))))
+                .map(|(_, b)| *b),
+        );
         let below = e.purge_below;
         if e.purged < below {
             e.purged = below;
