@@ -32,6 +32,29 @@ The GUI can't be fully static: winit, softbuffer and xkbcommon `dlopen` the disp
 - *Bundling* the display libraries next to the binary would remove that requirement, but the result is a directory, not one file, and it ships copies of system libraries that then need their own security updates.
 - A *truly static* binary would need winit to talk to X11 and Wayland in pure Rust and a pure-Rust replacement for `libxkbcommon` (keyboard layouts, dead keys, compose). Those crates are young and little used, which conflicts with the supply-chain policy below, and keyboard handling on non-US layouts would likely regress.
 
+**Runtime dependencies of the portable binary.** Besides glibc ≥ 2.28, it opens these libraries when it starts:
+
+| Library (soname) | Needed for | Debian/Ubuntu package | Fedora/RHEL package |
+|---|---|---|---|
+| `libX11.so.6`, `libX11-xcb.so.1`, `libxcb.so.1` | X11 window | `libx11-6`, `libx11-xcb1`, `libxcb1` | `libX11`, `libX11-xcb`, `libxcb` |
+| `libXcursor.so.1`, `libXi.so.6` | X11 cursor and input | `libxcursor1`, `libxi6` | `libXcursor`, `libXi` |
+| `libxkbcommon.so.0`, `libxkbcommon-x11.so.0` (needs `libxcb-xkb.so.1`) | keyboard layouts | `libxkbcommon0`, `libxkbcommon-x11-0` (pulls in `libxcb-xkb1`) | `libxkbcommon`, `libxkbcommon-x11` |
+| `libwayland-client.so.0` | Wayland window (only under Wayland) | `libwayland-client0` | `libwayland-client` |
+| `libdbus-1.so.3` | the desktop's file dialog (optional: without it the built-in file browser is used) | `libdbus-1-3` | `dbus-libs` |
+
+Text fonts and the TLS roots are built in. Color emoji are optional (`fonts-noto-color-emoji` / `google-noto-color-emoji-fonts`).
+
+On a minimal Debian or Ubuntu system, such as a minimal Qubes template, install them with:
+
+```sh
+sudo apt install --no-install-recommends \
+  libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0
+# optional: Wayland, the desktop file dialog, color emoji
+sudo apt install --no-install-recommends libwayland-client0 libdbus-1-3 fonts-noto-color-emoji
+```
+
+On Fedora: `sudo dnf install libX11 libX11-xcb libxcb libXcursor libXi libxkbcommon libxkbcommon-x11`. In Qubes, install them in the template, not in a disposable or app qube, where they are lost on restart. To see what the binary looks for, run `LD_DEBUG=libs ./rustkeybase 2>&1 | grep 'find library'`. On a system with nix, `nix build .` gives a binary that finds all of these in the nix store instead.
+
 The result runs on x86_64 glibc distributions from 2018 on. It does not run on musl distributions (Alpine), on other architectures, or on NixOS without `nix-ld` (use `nix build .` there). Building it prints `linker stderr: ignoring deprecated linker optimization setting "1"`: rustc passes `-Wl,-O1`, which zig's linker ignores. It is harmless.
 
 Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|provision|provision-device|add-device|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|mark-unread|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `add-device`, `revoke`) run through the app's client and need `KB_VAULT`.

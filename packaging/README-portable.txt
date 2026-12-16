@@ -34,4 +34,12 @@ need libxkbcommon-x11. If the app fails to open its window, install the
 package listed above. The binary does not run on musl distributions (Alpine), on
 non-x86_64 machines, or on NixOS without nix-ld (use `nix build .` there).
 
+On a minimal Debian/Ubuntu system (e.g. a minimal Qubes template; install in the
+template, not in a disposable or app qube):
+  sudo apt install --no-install-recommends \
+    libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0
+  optional: libwayland-client0 libdbus-1-3 fonts-noto-color-emoji
+To see what the binary looks for:
+  LD_DEBUG=libs ./rustkeybase 2>&1 | grep 'find library'
+
 Run ./rustkeybase. Data lives in $XDG_DATA_HOME/rustkeybase (~/.local/share/rustkeybase).
