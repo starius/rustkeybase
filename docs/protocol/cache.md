@@ -171,8 +171,13 @@ On each store, in id order:
   surviving edits apply to it again. One rule decides what is fetched again, for thread pages,
   the parents they quote and search alike: the stubs among the records read (search: failures
   only; exploding messages never match) and the stripped edits of those stubs. A stub fetched
-  again is shown (or searched, or quoted) only if every one of those edits came back verified;
-  otherwise it is "message not available" (what they edited away is never shown as current). Pages read from the cache give a stripped edit its target's current text in memory
+  again is shown (or searched, or quoted) only if every one of those edits came back verified
+  and is the edit the cache knew: message ids are not signed, so a copy must be an edit of the
+  same target by the same sender with the same header hash (kept in the stripped record), or
+  that edit deleted since; another message under its id is neither stored nor applied.
+  Otherwise — an edit missing or refused, the stub itself left out, the fetch failing — the
+  stub is shown as "message not available" (a placeholder, so a quote of it never falls back
+  to fetching the original); what its edits edited away is never shown as current. Pages read from the cache give a stripped edit its target's current text in memory
   when the target is among them (`render` then shows it as edited, as before) and leave it out
   otherwise. If the chunk holding a target is damaged, its stripped edits stay stripped and the
   message is shown as the server sends it.

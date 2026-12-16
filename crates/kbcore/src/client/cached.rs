@@ -130,15 +130,16 @@ pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: 
 /// their text, a copy of the stub from the server would show what they edited away). The one
 /// rule for thread pages, quoted parents and search.
 pub(super) fn refetch_ids<'a>(recs: impl Iterator<Item = &'a Record> + Clone, stub: impl Fn(&Record) -> bool) -> Refetch {
-    let stubs: BTreeSet<u64> = recs.clone().filter(|r| stub(r)).map(|r| r.id).collect();
-    let mut ids: BTreeSet<u64> = stubs.clone();
-    let mut needs: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let stubs: BTreeMap<u64, i64> = recs.clone().filter(|r| stub(r)).map(|r| (r.id, r.ctime)).collect();
+    let mut ids: BTreeSet<u64> = stubs.keys().copied().collect();
+    let mut needs: BTreeMap<u64, Need> = BTreeMap::new();
     for r in recs {
-        if let Some(t) = r.stripped_edit_of()
-            && stubs.contains(&t)
+        if let Some((t, sender, header)) = r.stripped_edit()
+            && let Some(&ctime) = stubs.get(&t)
         {
             ids.insert(r.id);
-            needs.entry(t).or_default().push(r.id);
+            let n = needs.entry(t).or_insert_with(|| Need { ctime, edits: Vec::new() });
+            n.edits.push(Expected { id: r.id, sender, header });
         }
     }
     Refetch {
@@ -152,21 +153,78 @@ pub(super) fn refetch_ids<'a>(recs: impl Iterator<Item = &'a Record> + Clone, st
 pub(super) struct Refetch {
     pub ids: Vec<u64>,
     /// Stub -> its stripped edits: it is shown only if every one of them comes back verified
-    /// (else what they edited away would show).
-    pub needs: BTreeMap<u64, Vec<u64>>,
+    /// and is the edit the cache knew (else what they edited away would show).
+    pub needs: BTreeMap<u64, Need>,
 }
 
-/// After a refetch: a target whose stripped edits did not all come back verified is shown as
-/// not available (search does not match it, a quote does not show it).
-fn require_edits(items: &mut [Item], needs: &BTreeMap<u64, Vec<u64>>) {
+/// A stub's stripped edits (see [`Refetch::needs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Need {
+    /// The stub's time (for its placeholder).
+    pub ctime: i64,
+    pub edits: Vec<Expected>,
+}
+
+/// A stripped edit as the cache knew it: a copy fetched again must have its sender and header
+/// hash (message ids are not signed: the server could put another message under its id).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Expected {
+    pub id: u64,
+    pub sender: String,
+    pub header: [u8; 32],
+}
+
+const NOT_AVAILABLE: &str = "message not available: an edit of it could not be fetched and verified";
+
+/// Refetched items that claim the id of a stripped edit but are not that edit (another
+/// sender, header, target or kind) are turned into failures: neither stored nor applied.
+fn check_edits(items: &mut [Item], needs: &BTreeMap<u64, Need>) {
+    for (t, n) in needs {
+        for x in &n.edits {
+            for it in items.iter_mut().filter(|i| i.id == x.id) {
+                let same = it.msg.as_ref().is_ok_and(|m| {
+                    m.header_hash == x.header
+                        && m.sender_uid == x.sender
+                        && match &m.body {
+                            Body::Edit { target, .. } => target == t,
+                            // Deleted since (its header is the same): it no longer applies.
+                            Body::Deleted => true,
+                            _ => false,
+                        }
+                });
+                if !same && it.msg.is_ok() {
+                    it.wipe();
+                    it.msg = Err("not the message the cache knew under this id".into());
+                }
+            }
+        }
+    }
+}
+
+/// After a refetch: a stub whose stripped edits did not all come back verified (and checked
+/// by [`check_edits`]), or that did not come back itself, is "not available" (search does
+/// not match it, a quote shows it as unavailable instead of fetching the original).
+fn require_edits(items: &mut Vec<Item>, needs: &BTreeMap<u64, Need>) {
     let ok: BTreeSet<u64> = items.iter().filter(|i| i.msg.is_ok()).map(|i| i.id).collect();
     for it in items.iter_mut() {
         if let Some(n) = needs.get(&it.id)
             && it.msg.is_ok()
-            && !n.iter().all(|e| ok.contains(e))
+            && !n.edits.iter().all(|e| ok.contains(&e.id))
         {
             it.wipe();
-            it.msg = Err("message not available: an edit of it could not be fetched and verified".into());
+            it.msg = Err(NOT_AVAILABLE.into());
+        }
+    }
+    let present: BTreeSet<u64> = items.iter().map(|i| i.id).collect();
+    for (t, n) in needs {
+        if !present.contains(t) {
+            items.push(Item {
+                id: *t,
+                ctime: n.ctime,
+                msg: Err(NOT_AVAILABLE.into()),
+                explode: None,
+                sender: None,
+            });
         }
     }
 }
@@ -472,23 +530,32 @@ impl Online {
         if fetch.ids.is_empty() {
             return Ok(());
         }
-        match self.with_superseders(conv, &fetch.ids).await {
-            Ok(boxed) => {
-                let mut u = self.unbox(conv, &boxed).await?;
+        let fetched = match self.with_superseders(conv, &fetch.ids).await {
+            Ok(boxed) => self.unbox(conv, &boxed).await.map(|u| (u, boxed)),
+            Err(e) => Err(e),
+        };
+        let mut got = match fetched {
+            Ok((mut u, boxed)) => {
+                check_edits(&mut u.items, &fetch.needs);
                 self.cache_items(conv, &u.team, &u.items, &boxed, None).await;
-                require_edits(&mut u.items, &fetch.needs);
-                let got: BTreeSet<u64> = u.items.iter().map(|i| i.id).collect();
-                items.retain_mut(|i| {
-                    let keep = !got.contains(&i.id);
-                    if !keep {
-                        i.wipe();
-                    }
-                    keep
-                });
-                items.extend(u.items);
+                std::mem::take(&mut u.items)
             }
-            Err(e) => crate::log::failed(module_path!(), "fetching messages the cache does not hold", &e),
-        }
+            Err(e) => {
+                crate::log::failed(module_path!(), "fetching messages the cache does not hold", &e);
+                Vec::new()
+            }
+        };
+        // Every stub with stripped edits ends up shown with them or as not available.
+        require_edits(&mut got, &fetch.needs);
+        let ids: BTreeSet<u64> = got.iter().map(|i| i.id).collect();
+        items.retain_mut(|i| {
+            let keep = !ids.contains(&i.id);
+            if !keep {
+                i.wipe();
+            }
+            keep
+        });
+        items.extend(got);
         Ok(())
     }
 
@@ -903,26 +970,60 @@ mod tests {
         let (lo, hi, _) = e.range(&conv).unwrap();
         let recs = e.read(&conv, lo, hi);
         let r = refetch_ids(recs.iter(), |r| matches!(r.kind, Kind::Failed));
-        assert_eq!((r.ids, r.needs), (vec![5, 201], BTreeMap::from([(5, vec![201])])));
+        assert_eq!(r.ids, vec![5, 201]);
+        let n = &r.needs[&5];
+        assert_eq!(n.edits, vec![Expected { id: 201, sender: ALICE.into(), header: [201; 32] }]);
         msgcache::remove_dir(&dir).unwrap();
     }
 
     #[test]
     fn a_target_without_its_edits_is_not_shown() {
-        let needs = BTreeMap::from([(5, vec![21, 22])]);
+        let expect = |id: u64| Expected { id, sender: ALICE.into(), header: [id as u8; 32] };
+        let needs = BTreeMap::from([(5, Need { ctime: 7, edits: vec![expect(21), expect(22)] })]);
         let edit = |id: u64| item(id, Body::Edit { target: 5, body: format!("edit {id}") });
-        let shown = |items: &mut Vec<Item>| {
+        let check = |items: &mut Vec<Item>| {
+            check_edits(items, &needs);
             require_edits(items, &needs);
-            items.iter().find(|i| i.id == 5).unwrap().msg.is_ok()
+            items.iter().find(|i| i.id == 5).map(|i| i.msg.is_ok())
         };
-        assert!(shown(&mut vec![text(5, "original"), edit(21), edit(22)]));
-        assert!(!shown(&mut vec![text(5, "original"), edit(21)]), "an edit missing");
+        assert_eq!(check(&mut vec![text(5, "original"), edit(21), edit(22)]), Some(true));
+        assert_eq!(check(&mut vec![text(5, "original"), edit(21)]), Some(false), "an edit missing");
         let mut bad = edit(22);
         bad.msg = Err("bad signature".into());
         let mut items = vec![text(5, "original"), edit(21), bad];
-        assert!(!shown(&mut items), "an edit that does not verify");
-        let five = items.iter().find(|i| i.id == 5).unwrap();
-        assert!(five.msg.as_ref().unwrap_err().contains("not available"));
+        assert_eq!(check(&mut items), Some(false), "an edit that does not verify");
+        assert!(items.iter().find(|i| i.id == 5).unwrap().msg.as_ref().unwrap_err().contains("not available"));
+        // Another verified message under the edit's id (ids are not signed): refused, and not
+        // stored as the edit.
+        let mut other_header = edit(22);
+        if let Ok(m) = &mut other_header.msg {
+            m.header_hash = [99; 32];
+        }
+        let mut items = vec![text(5, "original"), edit(21), other_header];
+        assert_eq!(check(&mut items), Some(false), "another header");
+        assert!(items.iter().find(|i| i.id == 22).unwrap().msg.is_err());
+        let mut other_target = vec![text(5, "original"), edit(21), item(22, Body::Edit { target: 6, body: "x".into() })];
+        assert_eq!(check(&mut other_target), Some(false), "an edit of another message");
+        let mut other_kind = vec![text(5, "original"), edit(21), item(22, Body::Text { body: "x".into(), reply_to: None })];
+        assert_eq!(check(&mut other_kind), Some(false), "not an edit");
+        let mut by_bob = edit(22);
+        if let Ok(m) = &mut by_bob.msg {
+            m.sender_uid = "bb".repeat(16);
+        }
+        assert_eq!(check(&mut vec![text(5, "original"), edit(21), by_bob]), Some(false), "another sender");
+        // Deleted since: its header is the same, and it no longer applies.
+        let mut deleted = edit(22);
+        if let Ok(m) = &mut deleted.msg {
+            m.body = Body::Deleted;
+        }
+        assert_eq!(check(&mut vec![text(5, "original"), edit(21), deleted]), Some(true));
+        // The target itself left out by the server, or the fetch failed: a placeholder, so a
+        // quote never fetches the original.
+        let mut items = vec![edit(21), edit(22)];
+        assert_eq!(check(&mut items), Some(false));
+        let mut none = Vec::new();
+        assert_eq!(check(&mut none), Some(false));
+        assert_eq!((none[0].id, none[0].ctime), (5, 7));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

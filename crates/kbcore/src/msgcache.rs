@@ -337,6 +337,13 @@ impl Record {
         self.edit_of().filter(|_| self.stripped).map(|(t, _)| t)
     }
 
+    /// What a copy of this stripped edit fetched again must be: an edit of the same target by
+    /// the same sender, with the same (signed) header hash. (target, sender, header hash.)
+    pub fn stripped_edit(&self) -> Option<(u64, String, [u8; 32])> {
+        let (t, sender) = self.edit_of().filter(|_| self.stripped)?;
+        Some((t, sender.to_string(), self.message()?.header_hash))
+    }
+
     /// The target and sender of an edit (`None`: not an edit).
     fn edit_of(&self) -> Option<(u64, &str)> {
         match &self.message()?.body {
