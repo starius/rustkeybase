@@ -34,7 +34,9 @@ pub const PROTECTED_BLOCKS: u64 = 4;
 const LOW_WATER_PERCENT: u64 = 90;
 /// Compressed payloads are padded to a multiple of this.
 const PAD: usize = 4096;
-const FORMAT: u8 = 1;
+/// 2: edits keep their text only while it is needed (`stripped`); a cache of format 1 is
+/// refused and deleted when it is opened.
+const FORMAT: u8 = 2;
 const MAGIC: &[u8; 8] = b"RKBCACHE";
 const KIND_MANIFEST: u8 = 1;
 const KIND_CHUNK: u8 = 2;
@@ -171,6 +173,9 @@ pub struct Record {
     /// A delete or history delete whose sender had the admin rights to remove others'
     /// messages when it was received.
     pub admin: bool,
+    /// An edit whose text was removed: its target holds it, a newer edit replaced it, its
+    /// target was deleted, or it never applies (see [`Work::settle`]).
+    pub stripped: bool,
 }
 
 #[derive(Debug)]
@@ -206,6 +211,7 @@ impl Record {
             supers: Vec::new(),
             edited_by: 0,
             admin: false,
+            stripped: false,
         }
     }
 
@@ -253,6 +259,7 @@ impl Record {
                     && !matches!(m.body, Body::Deleted) =>
             {
                 m.wipe_body(Body::Deleted);
+                self.stripped = false;
                 true
             }
             _ => false,
@@ -260,7 +267,8 @@ impl Record {
     }
 
     /// Apply edit `by` (from `sender`, with `text`) if it is its author's and newer than the
-    /// edit applied. Returns whether the record changed.
+    /// edit applied: the text of a text message, the caption of an attachment (as `render`
+    /// applies edits). Returns whether the record changed.
     fn set_edit(&mut self, by: u64, sender: &str, text: &str) -> bool {
         if by <= self.edited_by {
             return false;
@@ -269,11 +277,44 @@ impl Record {
         if m.sender_uid != sender {
             return false;
         }
-        let Body::Text { body, .. } = &mut m.body else { return false };
+        let body = match &mut m.body {
+            Body::Text { body, .. } => body,
+            Body::Attachment(a) => &mut a.object.title,
+            _ => return false,
+        };
         body.zeroize();
         *body = text.to_string();
         self.edited_by = by;
         true
+    }
+
+    /// The text an edit of this message replaces: a text's body, an attachment's caption.
+    fn editable_text(&self) -> Option<&str> {
+        match &self.message()?.body {
+            Body::Text { body, .. } => Some(body),
+            Body::Attachment(a) => Some(&a.object.title),
+            _ => None,
+        }
+    }
+
+    /// Remove the text of an edit. Returns whether the record changed.
+    fn strip(&mut self) -> bool {
+        let Kind::Msg(m) = &mut self.kind else { return false };
+        let Body::Edit { body, .. } = &mut m.body else { return false };
+        if self.stripped {
+            return false;
+        }
+        body.zeroize();
+        self.stripped = true;
+        true
+    }
+
+    /// The target and sender of an edit (`None`: not an edit).
+    fn edit_of(&self) -> Option<(u64, &str)> {
+        match &self.message()?.body {
+            Body::Edit { target, .. } => Some((*target, &self.message()?.sender_uid)),
+            _ => None,
+        }
     }
 
     fn add_super(&mut self, id: u64) -> bool {
@@ -284,6 +325,43 @@ impl Record {
         self.supers.sort_unstable();
         true
     }
+}
+
+/// The items to render cached records with. An edit whose text was stripped shows its target's
+/// current text if the target is among `recs` (its text is this edit's, or a newer edit's that
+/// `render` applies after it); without its target it is left out (rendered with a copy of the
+/// target from the server, it would undo the edit).
+pub fn into_items(recs: impl IntoIterator<Item = Record>) -> Vec<Item> {
+    let recs: Vec<Record> = recs.into_iter().collect();
+    let wanted: BTreeSet<u64> = recs
+        .iter()
+        .filter(|r| r.stripped)
+        .filter_map(|r| r.edit_of().map(|(t, _)| t))
+        .collect();
+    // Target -> its author and current text.
+    let mut current: BTreeMap<u64, (String, Option<Zeroizing<String>>)> = BTreeMap::new();
+    for r in recs.iter().filter(|r| wanted.contains(&r.id)) {
+        if let Some(m) = r.message() {
+            current.insert(r.id, (m.sender_uid.clone(), r.editable_text().map(|t| Zeroizing::new(t.to_string()))));
+        }
+    }
+    recs.into_iter()
+        .filter_map(|mut r| {
+            if r.stripped
+                && let Some((target, sender)) = r.edit_of()
+            {
+                let (author, text) = current.get(&target)?;
+                if author == sender
+                    && let Some(text) = text
+                    && let Kind::Msg(m) = &mut r.kind
+                    && let Body::Edit { body, .. } = &mut m.body
+                {
+                    body.push_str(text);
+                }
+            }
+            r.into_item()
+        })
+        .collect()
 }
 
 /// Purge a message fetched from the server as a cached one would be (history deletes and
@@ -486,6 +564,9 @@ fn record_value(r: &Record) -> Value {
     if r.admin {
         fields.push(("ad", Value::from(true)));
     }
+    if r.stripped {
+        fields.push(("st", Value::from(true)));
+    }
     match &r.kind {
         Kind::Exploding { etime } => {
             fields.push(("k", Value::from(1)));
@@ -526,7 +607,7 @@ fn record_value(r: &Record) -> Value {
 fn take_record(v: Value) -> Result<Record> {
     let mut f = Fields::of(v)?;
     let (id, ctime, supers) = (f.u64("i"), f.i64("c"), f.ids("s"));
-    let (edited_by, admin) = (f.u64("ed"), f.bool("ad"));
+    let (edited_by, admin, stripped) = (f.u64("ed"), f.bool("ad"), f.bool("st"));
     let kind = match f.u64("k") {
         1 => Kind::Exploding { etime: f.i64("e") },
         2 => Kind::Failed,
@@ -578,6 +659,7 @@ fn take_record(v: Value) -> Result<Record> {
         supers,
         edited_by,
         admin,
+        stripped,
     })
 }
 
@@ -1401,6 +1483,7 @@ impl Work<'_> {
                 }
                 Body::Edit { target, body }
                     if *target == id
+                        && !sr.stripped
                         && sm.sender_uid == sender
                         && s > edited_by
                         && edit.as_ref().is_none_or(|(e, _)| s > *e) =>
@@ -1420,6 +1503,98 @@ impl Work<'_> {
         };
         if changed {
             self.mark(key, id);
+        }
+        Ok(())
+    }
+
+    /// Keep the text of the cached edits of message `t` only while it is needed
+    /// (`docs/protocol/cache.md` §3.2): while an edit is the newest one by its sender and the
+    /// target is not cached (below the range, or a stub to fetch again), so it can be applied
+    /// when the target arrives. Once the target is cached, its newest authorized edit is
+    /// applied to it, so no edit of it keeps its text; nor does any edit of a deleted target.
+    /// `batch`: edits of `t` just stored (an edit of a target the range holds no record of is
+    /// linked nowhere).
+    fn settle(&mut self, key: &str, t: u64, batch: &[u64]) -> Result<()> {
+        let Some(lo) = self.m.convs.get(key).map(|e| e.lo) else { return Ok(()) };
+        let kept = self.m.kept.get(key);
+        let purged = kept.is_some_and(|k| t < k.purge_below);
+        let tomb = kept.and_then(|k| k.tombstones.get(&t)).cloned();
+        let mut ids: BTreeSet<u64> = batch.iter().copied().collect();
+        // `None`: the target is not known here (its edits may still apply to it).
+        let mut target: Option<(bool, u64)> = None;
+        if t < lo {
+            ids.extend(self.m.convs.get(key).and_then(|e| e.pending.get(&t)).into_iter().flatten());
+        } else {
+            match self.record(key, t)? {
+                // In the range without a record: the server has no such message.
+                None => target = Some((true, 0)),
+                Some(r) => {
+                    ids.extend(r.supers.iter().copied());
+                    target = r.message().map(|m| (matches!(m.body, Body::Deleted), r.edited_by));
+                }
+            }
+        }
+        // The edit whose text the target holds was deleted since (only its sender can):
+        // that text goes, and the target is fetched (and its edits applied) again when shown.
+        if let Some((false, applied)) = target
+            && applied > 0
+            && self.record(key, applied)?.is_some_and(|r| r.is_deleted())
+        {
+            let r = self.record(key, t)?.expect("present");
+            if let Kind::Msg(m) = &mut r.kind {
+                m.wipe_body(Body::Empty);
+            }
+            (r.kind, r.edited_by) = (Kind::Failed, 0);
+            self.mark(key, t);
+            target = None;
+        }
+        let gone = purged || target.is_some_and(|(deleted, _)| deleted);
+        // Edits of `t` with their senders, newest first; uploads of it.
+        let mut edits: Vec<(u64, String)> = Vec::new();
+        let mut uploads: Vec<u64> = Vec::new();
+        for &id in &ids {
+            let Some(r) = self.record(key, id)? else { continue };
+            match r.message().map(|m| &m.body) {
+                Some(Body::AttachmentUploaded { target: g, .. }) if *g == t => uploads.push(id),
+                _ => {
+                    if let Some((g, sender)) = r.edit_of()
+                        && g == t
+                    {
+                        edits.push((id, sender.to_string()));
+                    }
+                }
+            }
+        }
+        edits.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+        let mut newest_of: BTreeSet<String> = BTreeSet::new();
+        for (id, sender) in edits {
+            let newest = newest_of.insert(sender.clone());
+            let deleted_for = tomb.as_ref().is_some_and(|x| x.admin || x.senders.contains(&sender));
+            let needed = target.is_none() && !gone && newest && !deleted_for;
+            if !needed && let Some(r) = self.record(key, id)? && r.strip() {
+                self.mark(key, id);
+            }
+        }
+        // A deleted attachment's uploads go too; an edited one's uploads lose their caption
+        // (the edited caption is shown over them).
+        let edited = target.is_some_and(|(deleted, applied)| !deleted && applied > 0);
+        for id in uploads {
+            let Some(r) = self.record(key, id)? else { continue };
+            let changed = if gone {
+                r.purge()
+            } else if edited
+                && let Kind::Msg(m) = &mut r.kind
+                && let Body::AttachmentUploaded { attachment, .. } = &mut m.body
+                && !attachment.object.title.is_empty()
+            {
+                attachment.object.title.zeroize();
+                true
+            } else {
+                false
+            };
+            if changed {
+                self.mark(key, id);
+            }
         }
         Ok(())
     }
@@ -1636,6 +1811,14 @@ impl Work<'_> {
         }
         // Apply what the new messages change, stored or not, in id order.
         let stored: BTreeSet<u64> = ids.iter().copied().collect();
+        // Messages whose edits may have to give up their text (see `settle`): what was stored
+        // with superseders, the targets of edits and deletes, and of deleted edits.
+        let mut settle: BTreeSet<u64> = BTreeSet::new();
+        for id in &ids {
+            if self.record(key, *id)?.is_some_and(|r| !r.supers.is_empty()) {
+                settle.insert(*id);
+            }
+        }
         let mut history = false;
         for (id, sender, op) in ops(&i.items) {
             let here = stored.contains(&id);
@@ -1643,6 +1826,9 @@ impl Work<'_> {
                 Op::Link(target, edit) => {
                     if here {
                         self.link(key, target, id)?;
+                    }
+                    if edit.is_some() || here {
+                        settle.insert(target);
                     }
                     // An edit replaces the text it edits (as Go's storage does): the words
                     // edited away do not stay on disk. Only the newest edit by the author.
@@ -1655,6 +1841,10 @@ impl Work<'_> {
                 }
                 Op::Delete(targets) => {
                     for t in targets {
+                        settle.insert(t);
+                        if let Some((g, _)) = self.record(key, t)?.and_then(|r| r.edit_of()) {
+                            settle.insert(g);
+                        }
                         let admin = i.admin.contains(&id);
                         let purged = match self.record(key, t)? {
                             Some(r) => match r.message() {
@@ -1684,6 +1874,18 @@ impl Work<'_> {
         }
         if history {
             self.purge(key, 0, None)?;
+        }
+        // Edits just stored, by target (one whose target has no record is linked nowhere).
+        let mut batch: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for (id, _, op) in ops(&i.items) {
+            if let Op::Link(target, Some(_)) = op
+                && stored.contains(&id)
+            {
+                batch.entry(target).or_default().push(id);
+            }
+        }
+        for t in settle {
+            self.settle(key, t, batch.get(&t).map_or(&[], Vec::as_slice))?;
         }
         Ok(())
     }
@@ -1718,6 +1920,8 @@ impl Work<'_> {
             e.purged = below;
             self.changed = true;
         }
+        // Edits of messages below the mark that are not cached lose their text too.
+        let mut settle: Vec<u64> = e.pending.range(..below).map(|(t, _)| *t).collect();
         for b in blocks {
             let blk = self.block(key, b)?;
             let mut any = false;
@@ -1725,12 +1929,18 @@ impl Work<'_> {
                 let old = before_ms.is_some_and(|t| r.ctime < t);
                 if (r.id < below || old) && r.purge() {
                     any = true;
+                    if !r.supers.is_empty() {
+                        settle.push(r.id);
+                    }
                 }
             }
             if any {
                 blk.dirty = true;
                 self.changed = true;
             }
+        }
+        for t in settle {
+            self.settle(key, t, &[])?;
         }
         Ok(())
     }
@@ -1803,7 +2013,7 @@ impl Work<'_> {
             match best {
                 Some((h, key, block)) => {
                     self.m.l = self.m.l.max(h);
-                    self.evict_block(&key, block);
+                    self.evict_block(&key, block)?;
                 }
                 None => {
                     let lru = self
@@ -1819,25 +2029,29 @@ impl Work<'_> {
                 }
             }
         }
-        Ok(())
+        // Edits that got their text back (their targets were evicted).
+        self.flush()
     }
 
     /// Drop the oldest chunk of a conversation; links from newer messages to its messages are
-    /// kept as pending (they apply again if the messages are fetched later).
-    fn evict_block(&mut self, key: &str, block: u64) {
-        let recs: Vec<(u64, Vec<u64>)> = match self.blocks.remove(&(key.to_string(), block)) {
-            Some(b) => b.recs.values().map(|r| (r.id, r.supers.clone())).collect(),
+    /// kept as pending (they apply again if the messages are fetched later). An evicted message
+    /// that holds the text of a newer cached edit gives it back to that edit's record: the
+    /// edit is needed again to show the message when it is fetched from the server.
+    fn evict_block(&mut self, key: &str, block: u64) -> Result<()> {
+        let recs: Vec<Record> = match self.blocks.remove(&(key.to_string(), block)) {
+            Some(b) => b.recs.into_values().collect(),
             None => match self.m.convs.get(key).and_then(|e| e.chunks.get(&block)) {
-                Some(c) => self
-                    .eng
-                    .job(key, block, c)
-                    .run()
-                    .map(|v| v.iter().map(|r| (r.id, r.supers.clone())).collect())
-                    .unwrap_or_default(),
+                Some(c) => self.eng.job(key, block, c).run().unwrap_or_default(),
                 None => Vec::new(),
             },
         };
-        let Some(e) = self.m.convs.get_mut(key) else { return };
+        let restore: Vec<(u64, u64, Zeroizing<String>)> = recs
+            .iter()
+            .filter(|r| r.edited_by >= (block + 1) * BLOCK)
+            .filter_map(|r| Some((r.id, r.edited_by, Zeroizing::new(r.editable_text()?.to_string()))))
+            .collect();
+        let recs: Vec<(u64, Vec<u64>)> = recs.iter().map(|r| (r.id, r.supers.clone())).collect();
+        let Some(e) = self.m.convs.get_mut(key) else { return Ok(()) };
         if let Some(c) = e.chunks.remove(&block) {
             self.obsolete.push(c.file);
         }
@@ -1856,6 +2070,19 @@ impl Work<'_> {
             self.m.convs.remove(key);
         }
         self.changed = true;
+        for (target, by, text) in restore {
+            if let Some(r) = self.record(key, by).ok().flatten()
+                && r.stripped
+                && r.edit_of().is_some_and(|(g, _)| g == target)
+                && let Kind::Msg(m) = &mut r.kind
+                && let Body::Edit { body, .. } = &mut m.body
+            {
+                body.push_str(&text);
+                r.stripped = false;
+                self.mark(key, by);
+            }
+        }
+        Ok(())
     }
 }
 

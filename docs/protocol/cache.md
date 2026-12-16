@@ -38,6 +38,8 @@ context   = "manifest" || uid                                         (manifest)
 - The AAD binds format version, kind, account uid, conversation id, block number and the
   chunk's version (a per-block counter from the manifest), so a chunk cannot be moved to another
   account, conversation or position, or replayed as an older version of itself.
+- `format` is 2. Files of another format are refused: a cache of an older format (1 kept the
+  text of every edit) is deleted when it is opened, as a manifest of the wrong generation is.
 - The manifest also records each chunk file's SHA-256: a chunk replaced by any other file (an
   older copy included) is rejected before decryption.
 - **Padding:** the compressed payload is padded to a multiple of 4 KiB (manifest: 4 KiB too).
@@ -90,7 +92,9 @@ synced, with a record for every message the server has in it:
 - **Messages:** verified, decrypted, non-exploding messages, as unboxed: header data (sender
   uid, device, names from the verified sigchain, signed time, hashes and prev pointers, outbox
   id, bot uid), the body (text, edit, delete, reaction, headline, join/leave, system,
-  delete-history, attachment metadata) and the ids of the messages that supersede it.
+  delete-history, attachment metadata) and the ids of the messages that supersede it. An
+  edit keeps its text only while it is needed (§3.2); otherwise only its target id, sender and
+  header data remain.
   Attachment metadata includes the asset keys (as Go stores it) so a cached message can be
   downloaded; file contents and previews are never stored.
 - **Stubs** (no content): exploding messages (id, time, explosion time) and messages that
@@ -135,11 +139,30 @@ On each store, in id order:
 
 - **Edit, reaction, attachment upload:** the target's record gets the superseder's id (its
   chunk is rewritten). The newest edit by the target's author (other superseders, such as later
-  reactions, do not matter) also replaces the stored text, and the record remembers which edit
-  it holds, so words edited away never stay in a chunk. Upstream Go keeps the original body and
-  only updates `SupersededBy`; this is stricter. For a target below `lo` the link is kept in the
+  reactions, do not matter) also replaces the stored text (an attachment's caption), and the
+  record remembers which edit it holds. For a target below `lo` the link is kept in the
   manifest; when the target is stored later, its cached superseders are applied before it is
-  written (the newest authorized edit's text, or the delete).
+  written (the newest authorized edit's text, or the delete). Upstream Go keeps the original
+  body and every edit with its text, and only updates `SupersededBy`; this is stricter: words
+  edited away never stay in a chunk.
+- **Edit texts:** an edit's own record keeps its text only while it is needed: while it is the
+  newest edit by its sender of a target that is not cached (below the range, or a stub to fetch
+  again; whose message it is, and so which edit is authorized, is not known yet) and that no
+  known delete removes. Every other edit is **stripped** (text removed, `stripped` set): the
+  target is cached (its newest authorized edit is applied to it, the others never apply), a
+  newer edit by the same sender replaced it, or the target was deleted or purged (Go's delete
+  also deletes the message's edits). This is rechecked after every store, in whatever order
+  targets, edits and deletes arrive, so a server copy of an edit fetched again (which has its
+  text) is stripped again, as is an edit whose target arrives later. When the chunk holding a
+  target is evicted, the newest edit it holds gives the text back to that edit's record (it is
+  needed again to show the target fetched from the server). The uploads of a deleted
+  attachment are purged, and an edited attachment's uploads lose their caption. If the edit a
+  target holds is deleted on its own (by its sender; no client does this, deletes name the
+  message with its edits), the target's text goes and it becomes a stub fetched again when
+  shown. Pages read from the cache give a stripped edit its target's current text in memory
+  when the target is among them (`render` then shows it as edited, as before) and leave it out
+  otherwise. If the chunk holding a target is damaged, its stripped edits stay stripped and the
+  message is shown as the server sends it.
 - **Delete:** an authorized delete (the target's author, or an admin of a named team, as
   `render` decides) replaces the target's body with "deleted": its chunk is rewritten without
   the text. An unauthorized one is linked like an edit, so the thread shows the warning. The

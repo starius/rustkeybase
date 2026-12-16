@@ -799,3 +799,275 @@ fn live_cache_plaintext() {
     assert!(chunks > 0);
     assert!(present.is_none() || found);
 }
+
+/// The texts of every decrypted chunk of `conv` that contain `needle`, counted.
+fn plain_count(e: &Engine, conv: &[u8], needle: &str) -> usize {
+    let Some((lo, hi, _)) = e.range(conv) else { return 0 };
+    e.jobs(conv, lo, hi)
+        .iter()
+        .map(|j| {
+            let p = j.plaintext().unwrap();
+            p.windows(needle.len()).filter(|w| *w == needle.as_bytes()).count()
+        })
+        .sum()
+}
+
+fn push(conv: &[u8], items: Vec<Item>) -> Change {
+    Change::Ingest(Ingest {
+        conv: conv.to_vec(),
+        items,
+        ..Default::default()
+    })
+}
+
+fn edit(id: u64, sender: &str, target: u64, t: &str) -> Item {
+    msg(id, sender, Body::Edit { target, body: t.into() })
+}
+
+/// What message `id` shows, rendered from the cached records as the client reads them.
+fn shown(e: &mut Engine, conv: &[u8], id: u64) -> (String, bool) {
+    let (lo, hi, _) = e.range(conv).unwrap();
+    let items = into_items(e.read(conv, lo, hi));
+    let s = chat::render(&items, None, &std::collections::HashMap::new());
+    let m = s.iter().find(|m| m.id == id).unwrap();
+    (m.text.clone().unwrap_or_default(), m.edited)
+}
+
+fn stripped(e: &mut Engine, conv: &[u8], id: u64) -> bool {
+    e.read(conv, id, id)[0].stripped
+}
+
+#[test]
+fn edited_away_text_leaves_the_cache() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 20, true))]);
+    // Two successive edits of 5 (two commits), Bob's forged edit of it, and two edits of 6 in
+    // one commit.
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(21, ALICE, 5, "first edit alpha")])]);
+    assert_eq!(plain_count(&e, &conv, "first edit alpha"), 1, "held by the target only");
+    assert!(stripped(&mut e, &conv, 21));
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(22, ALICE, 5, "second edit bravo")])]);
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(23, BOB, 5, "forged edit charlie")])]);
+    commit(&mut e, &mut g, vec![push(&conv, vec![
+        edit(24, ALICE, 6, "six first delta"),
+        edit(25, ALICE, 6, "six second echo"),
+    ])]);
+    for gone in ["first edit alpha", "forged edit charlie", "six first delta", "message number 5 ", "message number 6 "] {
+        assert_eq!(plain_count(&e, &conv, gone), 0, "{gone}");
+    }
+    assert_eq!(plain_count(&e, &conv, "second edit bravo"), 1);
+    assert_eq!(plain_count(&e, &conv, "six second echo"), 1);
+    assert!([21, 22, 23, 24, 25].iter().all(|i| stripped(&mut e, &conv, *i)));
+    // Shown as before: the newest edit's text, edited; the forged edit is still flagged.
+    assert_eq!(shown(&mut e, &conv, 5), ("second edit bravo".into(), true));
+    assert_eq!(shown(&mut e, &conv, 6), ("six second echo".into(), true));
+    let items = into_items(e.read(&conv, 1, 25));
+    let s = chat::render(&items, None, &std::collections::HashMap::new());
+    assert!(s.iter().find(|m| m.id == 5).unwrap().warnings.iter().any(|w| w.contains("unauthorized edit")));
+    // Refetched (the server's copies hold the original and every edit's text): stripped again.
+    let mut again = page(&conv, 1, 25, true);
+    again.items[20] = edit(21, ALICE, 5, "first edit alpha");
+    again.items[21] = edit(22, ALICE, 5, "second edit bravo");
+    again.items[22] = edit(23, BOB, 5, "forged edit charlie");
+    again.items[23] = edit(24, ALICE, 6, "six first delta");
+    again.items[24] = edit(25, ALICE, 6, "six second echo");
+    commit(&mut e, &mut g, vec![Change::Ingest(again)]);
+    for gone in ["first edit alpha", "forged edit charlie", "six first delta", "message number 5 ", "message number 6 "] {
+        assert_eq!(plain_count(&e, &conv, gone), 0, "{gone}");
+    }
+    assert_eq!(plain_count(&e, &conv, "second edit bravo"), 1);
+    assert_eq!(shown(&mut e, &conv, 5), ("second edit bravo".into(), true));
+    // An attachment's caption: edited in place.
+    let att = |title: &str| {
+        Body::Attachment(Box::new(crate::attachments::Attachment {
+            object: crate::attachments::Asset {
+                title: title.into(),
+                filename: "photo.jpg".into(),
+                ..Default::default()
+            },
+            previews: vec![],
+            preview: None,
+            uploaded: false,
+        }))
+    };
+    commit(&mut e, &mut g, vec![push(&conv, vec![msg(26, ALICE, att("caption foxtrot"))])]);
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(27, ALICE, 26, "caption golf")])]);
+    assert_eq!(plain_count(&e, &conv, "caption foxtrot"), 0);
+    assert_eq!(plain_count(&e, &conv, "caption golf"), 1);
+    assert!(shown(&mut e, &conv, 26).0.contains("caption golf"));
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn edits_before_their_target_keep_only_what_is_needed() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    // Cached: 11..30, with an edit of 5 (below the range) and Bob's edit of Alice's 7.
+    let mut newer = page(&conv, 11, 30, false);
+    newer.items[14] = edit(25, ALICE, 5, "early edit hotel");
+    newer.items[15] = edit(26, BOB, 7, "bob edit india");
+    commit(&mut e, &mut g, vec![Change::Ingest(newer)]);
+    // Needed to show 5 when it is fetched: kept (whose 7 is, is not known yet).
+    assert_eq!(plain_count(&e, &conv, "early edit hotel"), 1);
+    assert_eq!(plain_count(&e, &conv, "bob edit india"), 1);
+    // A newer edit of 5: the older one's text goes.
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(31, ALICE, 5, "later edit juliet")])]);
+    assert_eq!(plain_count(&e, &conv, "early edit hotel"), 0);
+    assert_eq!(plain_count(&e, &conv, "later edit juliet"), 1);
+    // A server page of 5 is rendered with the cached edits: the newest applies.
+    let known = e.known_below(&conv, &BTreeSet::from([5]));
+    let mut items = into_items(known.supers);
+    assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![31], "stripped edits are left out");
+    items.push(text(5, ALICE, "message number 5 original"));
+    let s = chat::render(&items, None, &std::collections::HashMap::new());
+    assert_eq!(s.iter().find(|m| m.id == 5).unwrap().text.as_deref(), Ok("later edit juliet"));
+    // Refetched with the server's full copies: the older one is stripped again.
+    let mut again = page(&conv, 11, 31, false);
+    again.items[14] = edit(25, ALICE, 5, "early edit hotel");
+    again.items[15] = edit(26, BOB, 7, "bob edit india");
+    again.items[20] = edit(31, ALICE, 5, "later edit juliet");
+    commit(&mut e, &mut g, vec![Change::Ingest(again)]);
+    assert_eq!(plain_count(&e, &conv, "early edit hotel"), 0);
+    assert_eq!(plain_count(&e, &conv, "later edit juliet"), 1);
+    // The targets arrive: 5 takes the newest edit's text, and no edit keeps any.
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 10, true))]);
+    assert_eq!(texts(&mut e, &conv)[&5], "later edit juliet");
+    assert_eq!(plain_count(&e, &conv, "later edit juliet"), 1);
+    assert!(texts(&mut e, &conv)[&7].starts_with("message number 7 "));
+    for gone in ["early edit hotel", "bob edit india", "message number 5 "] {
+        assert_eq!(plain_count(&e, &conv, gone), 0, "{gone}");
+    }
+    assert!([25, 26, 31].iter().all(|i| stripped(&mut e, &conv, *i)));
+    assert_eq!(shown(&mut e, &conv, 5), ("later edit juliet".into(), true));
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn deleting_an_edited_message_leaves_no_text() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 20, true))]);
+    // 5 is edited twice and deleted (the delete names only 5, not its edits).
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(21, ALICE, 5, "kilo edit")])]);
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(22, ALICE, 5, "lima edit")])]);
+    commit(&mut e, &mut g, vec![push(&conv, vec![msg(23, ALICE, Body::Delete { targets: vec![5] })])]);
+    // Edits of a target below the range, then its delete (before the target arrives); and an
+    // edit that arrives after the delete.
+    let conv2 = [2u8; 32];
+    let mut newer = page(&conv2, 11, 30, false);
+    newer.items[14] = edit(25, ALICE, 5, "mike edit");
+    newer.items[15] = msg(26, ALICE, Body::Delete { targets: vec![5] });
+    commit(&mut e, &mut g, vec![Change::Ingest(newer)]);
+    commit(&mut e, &mut g, vec![push(&conv2, vec![edit(31, ALICE, 5, "november edit")])]);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv2, 1, 10, true))]);
+    for c in [&conv, &conv2] {
+        for gone in ["kilo edit", "lima edit", "mike edit", "november edit", "message number 5 "] {
+            assert_eq!(plain_count(&e, c, gone), 0, "{gone}");
+        }
+        assert_eq!(texts(&mut e, c)[&5], "<deleted>");
+    }
+    // A history delete takes the edits of what it purges too.
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(24, ALICE, 8, "oscar edit")])]);
+    let h = Ingest {
+        conv: conv.to_vec(),
+        items: vec![msg(25, BOB, Body::DeleteHistory { upto: 10 })],
+        admin: BTreeSet::from([25]),
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(h)]);
+    assert_eq!(plain_count(&e, &conv, "oscar edit"), 0);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn evicted_targets_give_their_edits_text_back() {
+    let dir = tmpdir();
+    let probe = {
+        let mut g = 0;
+        let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+        commit(&mut e, &mut g, vec![Change::Ingest(page(&[9; 32], 0, 255, true))]);
+        e.m.convs.values().next().unwrap().chunks[&0].size
+    };
+    remove_dir(&dir).unwrap();
+    let mut g = 0;
+    let mut e = Engine::open_with_cap(&dir, &KEY, UID, g, probe * 12).unwrap();
+    let conv = [1u8; 32];
+    // 5 edited twice; the edits are in the newest chunk.
+    let mut first = page(&conv, 1, 1500, true);
+    first.items[1400] = edit(1401, ALICE, 5, "papa edit");
+    first.items[1401] = edit(1402, ALICE, 5, "quebec edit");
+    commit(&mut e, &mut g, vec![Change::Ingest(first)]);
+    assert_eq!(texts(&mut e, &conv)[&5], "quebec edit");
+    assert_eq!(plain_count(&e, &conv, "quebec edit"), 1);
+    assert!(stripped(&mut e, &conv, 1402));
+    // Other history pushes 5's chunk out: its edit is needed again, with its text.
+    let other = [2u8; 32];
+    for _ in 0..20 {
+        e.touch(&other, chat::now_ms());
+    }
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&other, 1, 1799, true))]);
+    let (lo, _, _) = e.range(&conv).unwrap();
+    assert!(lo > 5, "the target's chunk evicted");
+    assert!(!stripped(&mut e, &conv, 1402) && stripped(&mut e, &conv, 1401));
+    assert_eq!(plain_count(&e, &conv, "quebec edit"), 1);
+    assert_eq!(plain_count(&e, &conv, "papa edit"), 0);
+    let mut items = into_items(e.known_below(&conv, &BTreeSet::from([5])).supers);
+    items.push(text(5, ALICE, "message number 5 original"));
+    let s = chat::render(&items, None, &std::collections::HashMap::new());
+    assert_eq!(s.iter().find(|m| m.id == 5).unwrap().text.as_deref(), Ok("quebec edit"));
+    // Fetched again from the server (with room now): applied, and stripped again.
+    e.cap = u64::MAX;
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, lo - 1, true))]);
+    assert_eq!(texts(&mut e, &conv)[&5], "quebec edit");
+    assert!(stripped(&mut e, &conv, 1402));
+    assert_eq!(plain_count(&e, &conv, "quebec edit"), 1);
+    for gone in ["papa edit", "message number 5 "] {
+        assert_eq!(plain_count(&e, &conv, gone), 0, "{gone}");
+    }
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn deleting_the_applied_edit_alone_refetches_the_target() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 20, true))]);
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(21, ALICE, 5, "romeo edit")])]);
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(22, ALICE, 5, "sierra edit")])]);
+    // Its sender deletes the second edit only: its text goes from the target, which is fetched
+    // again (with its edits) when shown.
+    commit(&mut e, &mut g, vec![push(&conv, vec![msg(23, ALICE, Body::Delete { targets: vec![22] })])]);
+    assert_eq!(texts(&mut e, &conv)[&5], "<failed>");
+    assert!(e.read(&conv, 5, 5)[0].needs_fetch(0));
+    for gone in ["romeo edit", "sierra edit"] {
+        assert_eq!(plain_count(&e, &conv, gone), 0, "{gone}");
+    }
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn caches_of_an_older_format_are_deleted() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 20, true))]);
+    drop(e);
+    let path = dir.join(MANIFEST);
+    let mut data = std::fs::read(&path).unwrap();
+    data[8] = 1;
+    std::fs::write(&path, data).unwrap();
+    let e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    assert_eq!(e.range(&conv), None);
+    assert!(files(&dir).is_empty(), "{:?}", files(&dir));
+    remove_dir(&dir).unwrap();
+}

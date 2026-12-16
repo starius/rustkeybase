@@ -114,7 +114,7 @@ pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: 
         extra.extend(got);
     }
     let fetch = recs.iter().filter(|r| r.needs_fetch(now)).map(|r| r.id).collect();
-    let items = recs.into_iter().chain(extra).filter_map(Record::into_item).collect();
+    let items = msgcache::into_items(recs.into_iter().chain(extra));
     Some(CachedPage {
         ids,
         items,
@@ -318,11 +318,8 @@ impl Online {
         };
         apply_known_deletes(&known, items);
         let mut known = known;
-        std::mem::take(&mut known.supers)
-            .into_iter()
-            .filter(|r| !ids.contains(&r.id))
-            .filter_map(Record::into_item)
-            .collect()
+        let supers = std::mem::take(&mut known.supers).into_iter().filter(|r| !ids.contains(&r.id));
+        msgcache::into_items(supers)
     }
 
     /// A conversation changed (pushed): apply its retention, or forget it if it may no longer
@@ -546,7 +543,7 @@ impl Online {
         let raw = recs.len();
         let oldest = recs.iter().map(|r| r.ctime).filter(|&t| t > 0).min();
         // Stubs (exploding messages, failures) never match a search: they are left out.
-        let mut items: Vec<Item> = recs.into_iter().chain(extra).filter_map(Record::into_item).collect();
+        let mut items: Vec<Item> = msgcache::into_items(recs.into_iter().chain(extra));
         let team = self.conv_team(conv, 0).await?;
         let users = self.senders(&items).await;
         refresh_flags(&mut items, &users);
@@ -772,7 +769,7 @@ mod tests {
         assert!(m20.reactions.is_empty());
         let all: Vec<Item> = {
             let (lo, hi, _) = e.range(&conv).unwrap();
-            e.read(&conv, lo, hi).into_iter().filter_map(Record::into_item).collect()
+            msgcache::into_items(e.read(&conv, lo, hi))
         };
         let whole = chat::render(&all, None, &HashMap::new());
         let w20 = whole.iter().find(|m| m.id == 20).unwrap();
