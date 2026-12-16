@@ -794,24 +794,6 @@ impl Http {
     }
 }
 
-/// The user agent of proof fetches, as Go's (`libkb.UserAgent`, plus its reddit suffix).
-fn user_agent(url: &str) -> String {
-    let base = format!(
-        "{}:Keybase CLI (rustkeybase {}):6.6.3",
-        std::env::consts::OS,
-        crate::version()
-    );
-    let host = url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_default();
-    if host == "reddit.com" || host.ends_with(".reddit.com") {
-        format!("{base} (by /u/oconnor663)")
-    } else {
-        base
-    }
-}
-
 impl Net for Http {
     async fn get(&self, url: &str) -> std::result::Result<String, ProofError> {
         let internal = |m: String| ProofError::new(ProofStatus::INTERNAL_ERROR, m);
@@ -820,7 +802,7 @@ impl Net for Http {
         let mut resp = self
             .client
             .get(u)
-            .header(reqwest::header::USER_AGENT, user_agent(url))
+            .header(reqwest::header::USER_AGENT, crate::user_agent())
             .send()
             .await
             .map_err(|e| {

@@ -102,7 +102,7 @@ ip88muP7dUJ5jR/XrBLdYqrnMFym5dyHN7AjBdTwjSkTtFKHjAxb
 |---|---|---|
 | `X-Keybase-Session` | NIST token (section 1.5) or legacy session id | sent when the call needs a session |
 | `X-CSRF-Token` | legacy csrf token | ONLY with legacy cookie-style session, never with NIST |
-| `User-Agent` | `<GOOS>:Keybase CLI (<go version>):6.6.3` (`libkb/constants.go:97`), e.g. `linux:Keybase CLI (go1.22.0):6.6.3` | any sane string probably fine; unclear if server filters |
+| `User-Agent` | Go: `<GOOS>:Keybase CLI (<go version>):6.6.3` (`libkb/constants.go:97`); rustkeybase: `rustkeybase/<version> (<os>)` for API requests and proof fetches | identifies this independent client; live acceptance by the service and proof websites has not been tested for this format |
 | `X-Keybase-Client` | Go: `keybase.io go client v6.6.3 linux`; rustkeybase: `rustkeybase v<version> <os>` (`HeaderVersion()`, `libkb/api.go:150-152`, platform string `libkb/env.go:2059-2071`) | sent on every request |
 | `X-Keybase-Device-ID` | 32-hex device id | only when session type != NONE and device id is known |
 | `X-Keybase-Install-ID` | install id | optional |

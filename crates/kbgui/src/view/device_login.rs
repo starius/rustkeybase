@@ -87,7 +87,7 @@ impl App {
                         .style(style::btn(p, Btn::Primary)),
                 );
         }
-        container(col).center(Fill).padding(24).into()
+        scrollable(container(col).center(Fill).padding(24)).height(Fill).into()
     }
 
     /// The code page: our phrase and QR code, and a field for the other device's phrase.

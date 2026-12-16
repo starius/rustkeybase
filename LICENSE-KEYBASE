@@ -1,6 +1,14 @@
-kb.ttf is Keybase's icon font, generated (svg2ttf/Fontello) from the Keybase-authored
-SVGs in keybase/client shared/images/iconfont; copied from shared/fonts/kb.ttf.
-It is distributed under the Keybase client license:
+Keybase-derived material
+
+This notice covers material from the following upstream projects, including
+protocol implementation material, API trust anchors and copied test fixtures:
+
+- https://github.com/keybase/client
+- https://github.com/keybase/keybase-test-vectors
+
+Both upstream projects carry the same BSD 3-Clause notice below. The application
+icons in crates/kbgui/src/icons.rs are original rustkeybase artwork. No Keybase
+icon font or service logo is embedded in the application.
 
 Copyright (c) 2015, Keybase
 All rights reserved.

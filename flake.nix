@@ -21,8 +21,8 @@
           filter = p: t: !(pkgs.lib.hasInfix "/target" p) && !(pkgs.lib.hasInfix "/docs" p);
         };
         licenses = pkgs.lib.concatStringsSep " " [
-          "LICENSE" "crates/kbgui/assets/fonts/Figtree-OFL.txt"
-          "crates/kbgui/assets/fonts/SourceCodePro-OFL.txt" "crates/kbgui/assets/fonts/kb-LICENSE.txt"
+          "LICENSE" "LICENSE-KEYBASE" "crates/kbgui/assets/fonts/Figtree-OFL.txt"
+          "crates/kbgui/assets/fonts/SourceCodePro-OFL.txt"
         ];
         rustTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
       in rec {

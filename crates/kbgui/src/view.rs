@@ -131,7 +131,7 @@ const ABOUT: [&str; 10] = [
     "Exploding messages use ephemeral keys as the official client: this device's key secrets are kept only in the vault and deleted on the official schedule (but may linger in old disk blocks until overwritten). Messages explode on time and their text is wiped from memory; they are never written to the message cache, and their content never appears in notifications. Not available in paper-key-only mode.",
     "Profile pictures of the people and teams on screen are looked up on Keybase and downloaded from Keybase's image store, so Keybase and Amazon see whose pictures this computer asks for. They are kept in memory only. Settings → This computer → Show profile pictures turns this off: then none are requested.",
     "A paper key or a device-linking phrase goes to the clipboard only when you click Copy (or copy a selection of it). The clipboard is cleared 60 seconds later, and sooner when the phrase leaves the screen, the app locks or you close it, but only if it still holds the phrase (checked against a salted hash, the app keeps no copy). A clipboard manager may keep its own history.",
-    "Not supported yet: creating accounts or paper keys, team invites, creating, renaming or deleting subteams, sending exploding attachments, starting public chats, chats with users who have no per-user key or with social-network identities, and video/audio playback.",
+    "Not supported yet: team invites, creating, renaming or deleting subteams, sending exploding attachments, starting public chats, chats with users who have no per-user key or with social-network identities, and video/audio playback.",
 ];
 
 /// Reactions arrive as shortcodes; show them as emoji when known.
@@ -247,6 +247,17 @@ impl App {
             Screen::Finishing { busy, error } => self.finishing_view(*busy, error.as_deref()),
             Screen::Main => self.main_view(),
         };
+        let body = if matches!(self.screen, Screen::Main) {
+            body
+        } else {
+            column![
+                container(column![
+                    t(crate::APP_NAME, 18.0, style::BOLD, p.black),
+                    t(crate::CLIENT_NOTICE, 12.0, style::REGULAR, p.black_50),
+                ].spacing(4)).padding([12, 24]).width(Fill),
+                body,
+            ].into()
+        };
         let body = container(body).width(Fill).height(Fill).style(style::bg(p.white));
         // Always a stack, so showing a toast does not rebuild the widget tree under it.
         let toast: El<'_> = match self.toast {
@@ -302,7 +313,9 @@ impl App {
         ]
         .padding(8);
         column![
-            container(col).center(Fill).padding(24),
+            // The independent-client notice uses some vertical space above this card.
+            // Keep every field and the submit action reachable on short windows.
+            scrollable(container(col).center(Fill).padding(24)).height(Fill),
             container(footer).style(style::bg(p.blue_grey)),
         ]
         .into()
@@ -335,7 +348,7 @@ impl App {
 
     fn unlock_view<'a>(&'a self, f: &'a Form) -> El<'a> {
         let fields = vec![self.field("Password", &f.a, true, true)];
-        self.card("Unlock Keybase", "Enter your local password.".into(), fields, f, "Unlock")
+        self.card("Unlock rustkeybase", "Enter your local password.".into(), fields, f, "Unlock")
     }
 
     fn login_view<'a>(&'a self, f: &'a Form) -> El<'a> {
@@ -425,17 +438,13 @@ impl App {
             .id(NEW_CHAT_ID)
             .on_input_maybe((!n.starting).then_some(Msg::NewChatQuery))
             .on_submit(Msg::NewChatSubmit)
-            .icon(text_input::Icon {
-                font: iced::Font::with_name("kb"),
-                code_point: char::from_u32(Icon::Search as u32).unwrap_or(' '),
-                size: Some(14.into()),
-                spacing: 6.0,
-                side: text_input::Side::Left,
-            })
             .size(14)
             .font(style::REGULAR)
             .padding([8, 10])
             .style(style::input(p));
+        let search = row![icon(Icon::Search, 14.0, p.black_50), search]
+            .spacing(6)
+            .align_y(Alignment::Center);
         let note = |s: String, c: Color| -> El<'a> { container(t(s, 13.0, style::REGULAR, c)).padding([12, 4]).into() };
         let body: El<'a> = match (&n.error, &n.results) {
             (Some(e), _) => note(e.clone(), p.red_dark),
@@ -669,7 +678,8 @@ impl App {
         }
         // The text is long: it scrolls within the dialog on small windows.
         let mut col = column![
-            t("About security", 20.0, style::BOLD, p.black),
+            t("About rustkeybase", 20.0, style::BOLD, p.black),
+            t(crate::CLIENT_NOTICE, 13.0, style::REGULAR, p.black_50),
             container(iced::widget::scrollable(bullets)).max_height(480),
         ]
         .spacing(10);
@@ -751,21 +761,17 @@ impl App {
 
     fn inbox_view(&self) -> El<'_> {
         let p = self.pal();
-        let filter = container(
+        let filter = row![
+            icon(Icon::Search, 14.0, p.black_50),
             text_input("Search", &self.filter)
                 .on_input(Msg::Filter)
-                .icon(text_input::Icon {
-                    font: iced::Font::with_name("kb"),
-                    code_point: char::from_u32(Icon::Search as u32).unwrap_or(' '),
-                    size: Some(14.into()),
-                    spacing: 6.0,
-                    side: text_input::Side::Left,
-                })
                 .size(14)
                 .font(style::REGULAR)
                 .padding([5, 8])
                 .style(style::filter_input(p)),
-        )
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
         .width(Fill);
         // The official desktop inbox header: filter plus a small primary "New chat" button.
         let new_chat = button(
@@ -2389,5 +2395,86 @@ mod modal_tests {
         a.about = true;
         assert_eq!(page_shape(&a), plain);
         assert!(a.has_modal());
+    }
+
+    /// Adding the client notice must not make credential fields and actions unreachable.
+    /// Exercise actual CPU-renderer layout with a viewport shorter than each form.
+    #[test]
+    fn credential_cards_scroll_below_the_client_notice() {
+        use iced::advanced::layout::{Layout, Limits};
+        use iced::advanced::widget::{Id, Operation, operation};
+        use iced::{Rectangle, Size, Vector};
+
+        // State and layout trees are not parallel: Container adds a layout node while
+        // forwarding its child's state. Widget operations supply the actual bounds.
+        struct Inspect {
+            end: bool,
+            action_label: &'static str,
+            action: Option<Rectangle>,
+            notice: Option<Rectangle>,
+            scrolls: Vec<(Rectangle, Rectangle, Vector)>,
+        }
+        impl Operation for Inspect {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn scrollable(&mut self, _: Option<&Id>, bounds: Rectangle, content: Rectangle, translation: Vector, state: &mut dyn operation::Scrollable) {
+                self.scrolls.push((bounds, content, translation));
+                if self.end {
+                    state.snap_to(operation::scrollable::RelativeOffset { x: None, y: Some(1.) });
+                }
+            }
+
+            fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+                if value == self.action_label {
+                    self.action = Some(bounds);
+                }
+                if value == crate::CLIENT_NOTICE {
+                    self.notice = Some(bounds);
+                }
+            }
+        }
+
+        let (mut app, _) = App::new(crate::backend::Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        let mut device = Form::login();
+        device.device = true;
+        {
+            let mut fonts = iced::advanced::graphics::text::font_system().write().unwrap();
+            for bytes in style::FONTS {
+                fonts.load_font(std::borrow::Cow::Borrowed(bytes));
+            }
+        }
+        let renderer = iced::Renderer::new(style::REGULAR, 14.0.into());
+        let viewport = Size::new(360., 300.);
+        for (name, action_label, screen) in [
+            ("setup", "Continue", Screen::Setup(Form::default())),
+            ("unlock", "Unlock", Screen::Unlock(Form::default())),
+            ("paper login", "Log in", Screen::Login(Form::login())),
+            ("device login", "Continue", Screen::Login(device)),
+        ] {
+            app.screen = screen;
+            let mut element = app.view();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, viewport));
+            assert_eq!(node.size(), viewport);
+            let mut inspect = Inspect { end: true, action_label, action: None, notice: None, scrolls: Vec::new() };
+            element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut inspect);
+            let notice = inspect.notice.expect("the independent-client notice is present");
+            assert!(inspect.scrolls.iter().any(|(visible, content, _)| {
+                visible.height > 0. && visible.y >= notice.y + notice.height
+                    && visible.height < viewport.height && content.height > visible.height
+            }), "{name}: a short credential page must provide scrolling below the notice; sizes: {:?}", inspect.scrolls);
+
+            // Scrolling to the end must actually expose the submit label within the viewport.
+            inspect.end = false;
+            inspect.scrolls.clear();
+            element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut inspect);
+            let action = inspect.action.expect("the submit action is present");
+            assert!(inspect.scrolls.iter().any(|(visible, _, translation)| {
+                action.y - translation.y >= visible.y
+                    && action.y + action.height - translation.y <= visible.y + visible.height
+            }), "{name}: scrolling must expose the submit action");
+        }
     }
 }

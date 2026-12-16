@@ -348,11 +348,7 @@ impl Api {
             .tls_backend_preconfigured(tls_config()?)
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
-            .user_agent(format!(
-                "{}:Keybase CLI (rustkeybase {}):6.6.3",
-                std::env::consts::OS,
-                crate::version()
-            ))
+            .user_agent(crate::user_agent())
             .build()
             .map_err(|e| Error::Http {
                 endpoint: String::new(),

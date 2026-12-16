@@ -43,3 +43,8 @@ pub const CLIENT_NAME: &str = "rustkeybase";
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
+
+/// Identify this independent client consistently to the service and proof websites.
+pub(crate) fn user_agent() -> String {
+    format!("{CLIENT_NAME}/{} ({})", version(), std::env::consts::OS)
+}

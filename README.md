@@ -1,6 +1,6 @@
 # rustkeybase
 
-rustkeybase is a standalone Keybase chat client written in Rust: **one binary, no Go daemon, no GUI↔service split.**
+rustkeybase is an independent, unofficial client for the Keybase service, written in Rust: **one binary, no Go daemon, no GUI↔service split.** It is not affiliated with or endorsed by Keybase.
 It speaks the Keybase protocol itself. It verifies sigchains, team chains, and message signatures and encryption, and its desktop UI is modelled on the official client.
 
 - **CPU rendering only:** iced uses the `tiny-skia` software renderer, so there is no GPU and no wgpu. It works in QubesOS AppVMs and over remote displays.
@@ -230,7 +230,7 @@ Known gaps, also shown in the app under *About security*:
 ## Layout
 
 - `crates/kbcore`: protocol core (crypto, msgpack, api, merkle, user, puk, team, teamops, impteam, channels, rpc, chat, vault, client) and `kbcli`.
-- `crates/kbgui`: the iced GUI (`rustkeybase` binary). `backend.rs` is the UI-facing interface; `real.rs` implements it on top of `kbcore::client::Client`; `markdown.rs` parses chat markdown like the official client. `selectable.rs` draws message text: iced's rich text plus a mouse selection (drag, double-click for a word, triple-click for all), copied with Ctrl+C or the right-click *Copy*; text reaches the clipboard only on one of those. A message's hover bar also has *Copy text* (the markdown as sent) and *Copy link* (`keybase://chat/<team>#<channel>/<id>` or `keybase://chat/<user>,<user>/<id>`, the official client's format); such links in a chat open that conversation (if it is in your inbox) at the message (`app/links.rs`). Embedded fonts: Figtree (SIL OFL, `crates/kbgui/assets/fonts/Figtree-OFL.txt`), Source Code Pro for code (SIL OFL, `SourceCodePro-OFL.txt`) and the Keybase icon font (`kb-LICENSE.txt`); `nix build` installs the license files under `share/licenses/rustkeybase/`.
+- `crates/kbgui`: the iced GUI (`rustkeybase` binary). `backend.rs` is the UI-facing interface; `real.rs` implements it on top of `kbcore::client::Client`; `markdown.rs` parses chat markdown like the official client. `selectable.rs` draws message text: iced's rich text plus a mouse selection (drag, double-click for a word, triple-click for all), copied with Ctrl+C or the right-click *Copy*; text reaches the clipboard only on one of those. A message's hover bar also has *Copy text* (the markdown as sent) and *Copy link* (`keybase://chat/<team>#<channel>/<id>` or `keybase://chat/<user>,<user>/<id>`, the official client's format); such links in a chat open that conversation (if it is in your inbox) at the message (`app/links.rs`). `icons.rs` draws original application icons from simple geometry; linked services use text abbreviations instead of logos. Embedded fonts: Figtree (SIL OFL, `crates/kbgui/assets/fonts/Figtree-OFL.txt`) and Source Code Pro for code (SIL OFL, `SourceCodePro-OFL.txt`); `nix build` installs the license files under `share/licenses/rustkeybase/`.
 - `docs/PLAN.md` holds the plan; `docs/protocol/*.md` are the protocol notes extracted from the upstream Go source.
 
 ## Follow-ups
@@ -240,4 +240,6 @@ Known gaps, also shown in the app under *About security*:
 
 ## License
 
-MIT, see `LICENSE`. Embedded fonts keep their own licenses (listed above).
+Original project code is MIT, see `LICENSE`. Keybase-derived material and test fixtures
+retain the BSD notice in `LICENSE-KEYBASE`. Embedded fonts keep their own licenses
+(listed above). The packaged distributions include these notices.

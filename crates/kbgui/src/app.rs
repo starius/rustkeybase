@@ -1218,7 +1218,7 @@ impl App {
         let (summary, body) = match level {
             NotifyLevel::Full if place == m.sender => (m.sender.clone(), text),
             NotifyLevel::Full => (format!("{} in {place}", m.sender), text),
-            _ if place == m.sender => ("Keybase".to_string(), format!("New message from {}", m.sender)),
+            _ if place == m.sender => (crate::APP_NAME.to_string(), format!("New message from {}", m.sender)),
             _ => (place, format!("New message from {}", m.sender)),
         };
         self.notifier.show(summary, body);
@@ -2296,7 +2296,7 @@ impl Notifier {
                     match job {
                         NotifyJob::Show { generation, summary, body } => {
                             if generation == current.load(SeqCst)
-                                && notify_rust::Notification::new().appname("Keybase").summary(&summary).body(&body).show().is_err()
+                                && notify_rust::Notification::new().appname(crate::APP_NAME).summary(&summary).body(&body).show().is_err()
                             {
                                 // Not the error's text: D-Bus errors can echo what was sent.
                                 kbcore::log_warn!("desktop notification failed");

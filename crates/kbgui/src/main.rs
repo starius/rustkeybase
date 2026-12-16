@@ -1,5 +1,6 @@
 mod app;
 mod backend;
+mod icons;
 mod launch;
 mod markdown;
 mod mock;
@@ -14,6 +15,9 @@ use std::sync::Arc;
 use app::App;
 use backend::Handle;
 
+pub(crate) const APP_NAME: &str = "rustkeybase";
+pub(crate) const CLIENT_NOTICE: &str = "An independent, unofficial client for the Keybase service. Not affiliated with or endorsed by Keybase.";
+
 fn main() -> iced::Result {
     // The in-memory fake is for UI work: RUSTKEYBASE_MOCK=1 (or =locked).
     let backend = if std::env::var_os("RUSTKEYBASE_MOCK").is_some() {
@@ -22,7 +26,7 @@ fn main() -> iced::Result {
         Handle(Arc::new(real::RealBackend::new()))
     };
     let mut a = iced::application(move || App::new(backend.clone()), timed_update, timed_view)
-        .title(|_: &App| "Keybase".to_string())
+        .title(|_: &App| APP_NAME.to_string())
         .subscription(App::subscription)
         .theme(|app: &App| if app.dark { iced::Theme::Dark } else { iced::Theme::Light })
         .default_font(style::REGULAR)

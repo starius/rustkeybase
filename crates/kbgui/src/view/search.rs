@@ -21,17 +21,13 @@ impl App {
             .id(SEARCH_ID)
             .on_input(|v| Msg::Search(SearchMsg::Input(v)))
             .on_submit(Msg::Search(SearchMsg::Submit))
-            .icon(text_input::Icon {
-                font: iced::Font::with_name("kb"),
-                code_point: char::from_u32(Icon::Search as u32).unwrap_or(' '),
-                size: Some(14.into()),
-                spacing: 6.0,
-                side: text_input::Side::Left,
-            })
             .size(14)
             .font(style::REGULAR)
             .padding([5, 8])
             .style(style::input(p));
+        let input = row![icon(Icon::Search, 14.0, p.black_50), input]
+            .spacing(6)
+            .align_y(Alignment::Center);
         let n = s.hits.len();
         let count = match (&s.status, s.selected) {
             (SearchStatus::Idle, _) => String::new(),
