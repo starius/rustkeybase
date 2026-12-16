@@ -26,7 +26,7 @@ mod picker;
 mod search;
 use people::to_profile;
 
-type El<'a> = Element<'a, Msg>;
+pub(crate) type El<'a> = Element<'a, Msg>;
 
 const TAB_WIDTH: f32 = 160.0;
 const INBOX_WIDTH: f32 = 260.0;
@@ -52,7 +52,8 @@ fn vline<'a>(c: Color) -> El<'a> {
 }
 
 /// Colored circle (or rounded square for teams) with the initial.
-fn avatar<'a>(p: Pal, name: &str, size: f32, square: bool) -> El<'a> {
+/// The letter avatar (until, or instead of, a profile picture).
+pub(crate) fn letter_avatar<'a>(p: Pal, name: &str, size: f32, square: bool) -> El<'a> {
     let initial = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().to_string();
     let radius = if square { size / 4.0 } else { size / 2.0 };
     container(t(initial, size * 0.45, style::BOLD, Color::WHITE))
@@ -400,7 +401,7 @@ impl App {
         let chips = row(n.picked.iter().map(|u| -> El<'a> {
             container(
                 row![
-                    avatar(p, u, 20.0, false),
+                    self.avatar(u, 20.0, false),
                     t(u, 13.0, style::SEMIBOLD, p.black),
                     button(icon(Icon::Close, 10.0, p.black_50))
                         .padding([2, 4])
@@ -443,7 +444,7 @@ impl App {
                     if let Some(f) = &h.full_name {
                         who = who.push(t(f, 13.0, style::REGULAR, p.black_50).wrapping(Wrapping::None));
                     }
-                    let mut line = row![avatar(p, &h.username, 32.0, false), container(who).width(Fill).clip(true)]
+                    let mut line = row![self.avatar(&h.username, 32.0, false), container(who).width(Fill).clip(true)]
                         .spacing(10)
                         .align_y(Alignment::Center);
                     if picked {
@@ -652,7 +653,7 @@ impl App {
         };
         let header = to_profile(
             row![
-                avatar(p, &self.me, 32.0, false),
+                self.avatar(&self.me, 32.0, false),
                 t(&self.me, 14.0, style::BOLD, if self.dark { p.black } else { Color::WHITE }),
             ]
             .spacing(10)
@@ -754,7 +755,7 @@ impl App {
                 // The team heading opens the team's channels (the official channel browser).
                 col = col.push(
                     button(
-                        row![avatar(p, team, 24.0, true), t(team, 14.0, style::SEMIBOLD, p.black)]
+                        row![self.avatar(team, 24.0, true), t(team, 14.0, style::SEMIBOLD, p.black)]
                             .spacing(10)
                             .align_y(Alignment::Center)
                             .height(32)
@@ -828,10 +829,10 @@ impl App {
         };
         let snippet = container(snippet).width(Fill).clip(true);
         let ava = if c.is_team {
-            avatar(p, &c.name, 48.0, true)
+            self.avatar(&c.name, 48.0, true)
         } else {
             let first = c.participants.iter().find(|u| **u != self.me).map_or(c.name.as_str(), |s| s.as_str());
-            avatar(p, first, 48.0, false)
+            self.avatar(first, 48.0, false)
         };
         let content = row![ava, column![top, snippet].spacing(2).width(Fill)]
             .spacing(12)
@@ -1236,7 +1237,7 @@ impl App {
         }
         let name = name.push(t(clock(ts), 11.0, style::REGULAR, p.black_35));
         let name = to_profile(name, sender);
-        row![to_profile(avatar(p, sender, 32.0, false), sender), column![name, body].width(Fill)]
+        row![to_profile(self.avatar(sender, 32.0, false), sender), column![name, body].width(Fill)]
             .spacing(8)
             .padding(Padding { left: 16.0, right: 16.0, top: 8.0, bottom: 2.0 })
             .into()
@@ -1340,7 +1341,7 @@ impl App {
         let inner: El<'a> = match &r.parent {
             Some((who, txt)) => {
                 let mut c = column![
-                    row![avatar(p, who, 16.0, false), t(who.clone(), 12.0, style::BOLD, p.black)].spacing(4).align_y(Alignment::Center),
+                    row![self.avatar(who, 16.0, false), t(who.clone(), 12.0, style::BOLD, p.black)].spacing(4).align_y(Alignment::Center),
                     t(truncate(txt, 120), 13.0, style::REGULAR, p.black_50).wrapping(Wrapping::None),
                 ]
                 .spacing(2);
@@ -1769,7 +1770,7 @@ impl App {
         );
         let conv = self.conv(&info.conv);
         let heading: El<'a> = match (&info.team, conv) {
-            (Some(team), _) => row![avatar(p, team, 32.0, true), t(team, 16.0, style::BOLD, p.black)]
+            (Some(team), _) => row![self.avatar(team, 32.0, true), t(team, 16.0, style::BOLD, p.black)]
                 .spacing(10)
                 .align_y(Alignment::Center)
                 .into(),
@@ -1799,7 +1800,7 @@ impl App {
         // the role controls on the right keep their own clicks.
         let member = |name: &'a str, role: El<'a>| -> El<'a> {
             let who = to_profile(
-                row![avatar(p, name, 32.0, false), t(name, 14.0, style::SEMIBOLD, p.black)]
+                row![self.avatar(name, 32.0, false), t(name, 14.0, style::SEMIBOLD, p.black)]
                     .spacing(10)
                     .align_y(Alignment::Center),
                 name,

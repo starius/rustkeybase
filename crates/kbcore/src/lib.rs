@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod attachments;
+pub mod avatars;
 pub mod audit;
 pub mod bots;
 pub mod channels;

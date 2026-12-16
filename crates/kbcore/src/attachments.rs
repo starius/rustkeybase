@@ -1981,6 +1981,41 @@ async fn bounded<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'stat
     .map_err(|e| att_err(format!("image decoder: {e}")))?
 }
 
+/// Pixel memory for decoding a profile picture (a 192x192 one needs 144 KiB).
+const MAX_AVATAR_ALLOC: u64 = 16 * 1024 * 1024;
+/// The largest profile picture side decoded.
+const MAX_AVATAR_SIDE: u32 = 1024;
+
+/// A profile picture decoded for display, on the shared, bounded decoder pool: PNG, JPEG or
+/// WebP only (no GIF), at most [`crate::avatars::MAX_BYTES`] and 1024x1024, scaled down to
+/// [`crate::avatars::SIDE`] square. RGBA pixels.
+pub async fn decode_avatar(data: Vec<u8>) -> Result<(u32, u32, Vec<u8>)> {
+    bounded(move || {
+        if data.len() > crate::avatars::MAX_BYTES {
+            return Err(att_err("avatar too large"));
+        }
+        match image::guess_format(&data) {
+            Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP) => {}
+            _ => return Err(att_err("avatar: unsupported format")),
+        }
+        let mut img = decode(&data, MAX_AVATAR_ALLOC)?;
+        if img.width() > MAX_AVATAR_SIDE
+            || img.height() > MAX_AVATAR_SIDE
+            || img.width() == 0
+            || img.height() == 0
+        {
+            return Err(att_err("avatar: bad dimensions"));
+        }
+        let side = crate::avatars::SIDE;
+        if img.width() > side || img.height() > side {
+            img = img.resize_to_fill(side, side, image::imageops::FilterType::Triangle);
+        }
+        let rgba = img.to_rgba8();
+        Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+    })
+    .await
+}
+
 /// `decode_for_display` on the shared, bounded decoder pool (off the async threads).
 pub async fn decode_preview(data: Zeroizing<Vec<u8>>) -> Result<(u32, u32, Vec<u8>)> {
     bounded(move || decode_for_display(&data)).await

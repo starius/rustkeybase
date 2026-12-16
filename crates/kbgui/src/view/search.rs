@@ -5,7 +5,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Column, button, column, container, row, scrollable, text_input};
 use iced::{Alignment, Fill, Padding};
 
-use super::{El, avatar, clock, day_label, hline, t, thin_scroll, truncate};
+use super::{El, clock, day_label, hline, t, thin_scroll, truncate};
 use crate::app::*;
 use crate::backend::*;
 use crate::style::{self, Btn, Icon, icon};
@@ -185,7 +185,7 @@ impl App {
                 );
             }
             let line = row![
-                avatar(p, &m.sender, 24.0, false),
+                self.avatar(&m.sender, 24.0, false),
                 column![author, container(body).clip(true).max_height(40)].width(Fill),
                 t(when, 11.0, style::REGULAR, p.black_35).wrapping(Wrapping::None),
             ]
@@ -240,7 +240,7 @@ impl App {
                     };
                     let color = if c.listening { p.black_50 } else { p.red };
                     (
-                        avatar(p, &c.bot, 24.0, false),
+                        self.avatar(&c.bot, 24.0, false),
                         format!("!{} {}", c.name, c.usage),
                         t(desc, 12.0, style::REGULAR, color).into(),
                     )

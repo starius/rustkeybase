@@ -609,6 +609,12 @@ pub trait Backend: Send + Sync + 'static {
     fn react(&self, conv: ConvId, id: MsgId, emoji: String) -> BoxFuture<Vec<ChatMessage>>;
     fn typing(&self, conv: ConvId, typing: bool) -> BoxFuture<()>;
     fn notify_level(&self) -> BoxFuture<NotifyLevel>;
+    /// Profile pictures of users (or teams), decoded and small: one entry per name, `None`
+    /// for those without one (or whose picture failed).
+    fn avatars(&self, teams: bool, names: Vec<String>) -> BoxFuture<Vec<(String, Option<Image>)>>;
+    /// Settings → "Show profile pictures" (kept in the vault; on by default).
+    fn avatars_shown(&self) -> BoxFuture<bool>;
+    fn set_avatars_shown(&self, on: bool) -> BoxFuture<()>;
     fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()>;
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()>;
     /// "Mark as unread": message `from` becomes the first unread one.

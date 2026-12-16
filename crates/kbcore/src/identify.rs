@@ -740,7 +740,7 @@ fn public_url(u: &url::Url) -> std::result::Result<(), String> {
 }
 
 /// The system resolver, keeping only public addresses (none left: an error).
-struct PublicOnly;
+pub(crate) struct PublicOnly;
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {

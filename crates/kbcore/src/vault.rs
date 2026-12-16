@@ -124,6 +124,8 @@ pub struct VaultState {
     pub hints: BTreeMap<String, String>,
     /// What desktop notifications may reveal (they leave the vault boundary).
     pub notify: NotifyLevel,
+    /// Settings → "Show profile pictures" turned off: no picture is looked up or fetched.
+    pub hide_avatars: bool,
     /// The newest verified Merkle root: later roots must link back to it (rollback protection).
     pub merkle: Option<crate::merkle::RootPin>,
     /// Ephemeral keys for exploding messages: our device EK secrets and the user/team EKs boxed

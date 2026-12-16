@@ -16,6 +16,7 @@ use crate::teams::{Info, TeamData, TeamDialog, TeamMsg};
 
 mod add_device;
 mod attach;
+mod avatars;
 mod commands;
 mod device_login;
 mod links;
@@ -442,6 +443,8 @@ pub struct App {
     pub toast: Option<(&'static str, u64)>,
     /// A message a chat link asked for, shown once its conversation has loaded.
     pending_jump: Option<(ConvId, MsgId)>,
+    /// Profile pictures (in memory only) and whether they are shown.
+    pub avatars: avatars::Avatars,
     /// Editing or replying, per conversation.
     pub compose: HashMap<ConvId, Compose>,
     /// The composer's text (and reply target) put aside while editing a message; restored
@@ -542,6 +545,10 @@ pub enum Data {
     Add(AddMsg),
     Done,
     ReadMarker(ConvId, ReadMarker, Res<()>),
+    /// Profile pictures of users (or teams) asked for at avatar generation `g`.
+    Avatars(u64, bool, Vec<String>, Res<Vec<(String, Option<Image>)>>),
+    /// The "Show profile pictures" setting, loaded.
+    AvatarsShown(Res<bool>),
     /// A page of the running thread search (of scan generation `scan`), or its end.
     Search(ConvId, u64, Option<Res<SearchPage>>),
 }
@@ -633,6 +640,8 @@ pub enum Msg {
     Logout,
     LoggedOut(Res<()>),
     SetNotify(NotifyLevel),
+    /// Settings: show profile pictures (or not: none are requested).
+    SetAvatars(bool),
     /// Settings: turn the message cache on or off, or clear it.
     SetCache(bool),
     ClearCache,
@@ -718,6 +727,7 @@ impl App {
             hovered: None,
             toast: None,
             pending_jump: None,
+            avatars: Default::default(),
             compose: HashMap::new(),
             stash: HashMap::new(),
             failed_edit: HashMap::new(),
@@ -958,6 +968,7 @@ impl App {
         self.screen = Screen::Main;
         let g = self.notify_gen;
         let notify = self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false));
+        let notify = Task::batch([notify, self.spawn(self.backend.avatars_shown(), Data::AvatarsShown)]);
         let device = self.spawn(self.backend.device(), Data::Device);
         Task::batch([self.load_inbox(), notify, device])
     }
@@ -1256,10 +1267,12 @@ impl App {
             Msg::Data(g, d) => {
                 if self.session.as_ref().is_some_and(|s| s.generation == g) {
                     let task = self.on_data(*d);
+                    // What came in may show new names (inbox, thread, members, a profile).
+                    let pics = self.want_avatars();
                     if self.pending_jump.is_some() {
-                        return Task::batch([task, self.try_pending_jump()]);
+                        return Task::batch([task, pics, self.try_pending_jump()]);
                     }
-                    return task;
+                    return Task::batch([task, pics]);
                 }
             }
             Msg::Resync => return self.resync(),
@@ -1634,6 +1647,7 @@ impl App {
                 let fut = self.backend.new_conversation(n.picked.clone());
                 return self.spawn(fut, Data::Started);
             }
+            Msg::SetAvatars(on) => return self.set_avatars_shown(on),
             Msg::SetNotify(l) => {
                 let old = self.notify.replace(l);
                 if old != Some(l) {
@@ -1989,6 +2003,13 @@ impl App {
             Data::Add(m) => return self.add_update(m),
             Data::Done => {}
             Data::ReadMarker(id, op, r) => return self.read_marker_done(id, op, r),
+            Data::Avatars(g, team, names, r) => self.avatars_loaded(g, team, names, r),
+            Data::AvatarsShown(r) => {
+                // Unknown (an error): stay off, nothing requested.
+                if self.avatars.shown.is_none() {
+                    self.avatars.shown = Some(r.unwrap_or(false));
+                }
+            }
         }
         Task::none()
     }
@@ -1997,6 +2018,8 @@ impl App {
     /// generation) and forget everything in memory.
     fn end_session(&mut self) {
         self.session = None;
+        self.avatars.clear();
+        self.avatars.shown = None;
         self.notify = None;
         // A cache request of this session will not answer (its task is dropped).
         self.cache = None;

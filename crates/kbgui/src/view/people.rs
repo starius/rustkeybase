@@ -6,7 +6,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Fill, Length, Padding};
 
-use super::{El, avatar, hline, local, t, thin_scroll, vline};
+use super::{El, hline, local, t, thin_scroll, vline};
 use crate::app::*;
 use crate::backend::*;
 use crate::style::{self, Btn, Icon, Pal, icon};
@@ -137,7 +137,7 @@ impl App {
         let data = self.people.ids.get(u);
         let is_me = u == self.me;
         let mut header = column![
-            to_profile(avatar(p, u, 96.0, false), u),
+            to_profile(self.avatar(u, 96.0, false), u),
             t(u, 20.0, style::BOLD, p.black),
         ]
         .spacing(6)
@@ -561,7 +561,7 @@ impl App {
         let mut col = column![
             t("Your account", 17.0, style::BOLD, p.black),
             row![
-                to_profile(avatar(p, &self.me, 32.0, false), &self.me),
+                to_profile(self.avatar(&self.me, 32.0, false), &self.me),
                 t(&self.me, 15.0, style::SEMIBOLD, p.black)
             ]
             .spacing(10)
@@ -678,6 +678,17 @@ impl App {
         ]
         .spacing(12);
         col = col.push(self.settings_vault_password(p)).push(hline(p.black_10));
+        col = col
+            .push(t("Profile pictures", 15.0, style::SEMIBOLD, p.black))
+            .push(
+                checkbox(self.avatars.shown.unwrap_or(false))
+                    .label("Show profile pictures")
+                    .on_toggle_maybe(self.avatars.shown.is_some().then_some(Msg::SetAvatars))
+                    .size(16)
+                    .text_size(14),
+            )
+            .push(small("The pictures of the people and teams on screen are looked up on Keybase's server and downloaded from its image store on Amazon S3, as the official app does; both see which pictures this computer asks for. Pictures are kept in memory only. Off: no picture is requested, and letters are shown instead.".into()))
+            .push(hline(p.black_10));
         col = col.push(t("Message cache", 15.0, style::SEMIBOLD, p.black)).push(
             checkbox(on)
                 .label("Keep an encrypted copy of messages on this computer")

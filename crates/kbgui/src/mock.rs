@@ -56,6 +56,9 @@ struct MockTeam {
 #[derive(Default)]
 struct State {
     password: Option<String>,
+    /// Settings → "Show profile pictures" turned off, and how many picture requests were made.
+    hide_avatars: bool,
+    avatar_requests: u64,
     account: Option<Account>,
     /// `None`: paper-key-only mode.
     device: Option<String>,
@@ -640,6 +643,28 @@ impl Backend for MockBackend {
 
     fn notify_level(&self) -> BoxFuture<NotifyLevel> {
         self.call(|st| Ok(st.notify))
+    }
+
+    fn avatars(&self, teams: bool, names: Vec<String>) -> BoxFuture<Vec<(String, Option<Image>)>> {
+        self.call(move |st| {
+            st.avatar_requests += 1;
+            kbcore::log_debug!("mock: avatar request {} ({} names)", st.avatar_requests, names.len());
+            Ok(names.into_iter().map(|n| {
+                let img = mock_avatar(teams, &n);
+                (n, img)
+            }).collect())
+        })
+    }
+
+    fn avatars_shown(&self) -> BoxFuture<bool> {
+        self.call(|st| Ok(!st.hide_avatars))
+    }
+
+    fn set_avatars_shown(&self, on: bool) -> BoxFuture<()> {
+        self.call(move |st| {
+            st.hide_avatars = !on;
+            Ok(())
+        })
     }
 
     fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()> {
@@ -1275,6 +1300,34 @@ fn seed(st: &mut State) {
 /// A conversation of `n` messages over many months for performance work: mixed lengths,
 /// markdown, attachments (some with previews), reactions, edits and replies. Every 400th
 /// message mentions "needle" (for search).
+/// Generated pictures for a few users and a team (the rest keep their letters): concentric
+/// rings for alice, diagonal stripes for bob, a checkerboard for the team keybasefriends.
+fn mock_avatar(team: bool, name: &str) -> Option<Image> {
+    const S: u32 = 96;
+    let pattern: fn(u32, u32) -> bool = match (team, name) {
+        (false, "alice") => |x, y| {
+            let (dx, dy) = (x as i32 - 48, y as i32 - 48);
+            (((dx * dx + dy * dy) as f32).sqrt() as u32 / 8).is_multiple_of(2)
+        },
+        (false, "bob") => |x, y| ((x + y) / 12).is_multiple_of(2),
+        (true, "keybasefriends") => |x, y| (x / 24 + y / 24).is_multiple_of(2),
+        _ => return None,
+    };
+    let (a, b): ([u8; 3], [u8; 3]) = match (team, name) {
+        (false, "alice") => ([0xe9, 0x1e, 0x63], [0xff, 0xc1, 0x07]),
+        (false, "bob") => ([0x21, 0x96, 0xf3], [0xff, 0xff, 0xff]),
+        _ => ([0x4c, 0xaf, 0x50], [0x1b, 0x5e, 0x20]),
+    };
+    let mut rgba = Vec::with_capacity((S * S * 4) as usize);
+    for y in 0..S {
+        for x in 0..S {
+            let c = if pattern(x, y) { a } else { b };
+            rgba.extend_from_slice(&[c[0], c[1], c[2], 0xff]);
+        }
+    }
+    Some(Image { width: S, height: S, rgba })
+}
+
 fn seed_big(st: &mut State, n: u64) {
     let me = st.me();
     let t = now();

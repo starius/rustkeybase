@@ -3820,6 +3820,50 @@ impl Client {
             .await
     }
 
+    /// Whether profile pictures are shown (Settings; requires an unlocked vault).
+    pub async fn avatars_shown(&self) -> Result<bool> {
+        let (store, _, _) = self.current().await?;
+        Ok(store.read(|d| !d.hide_avatars))
+    }
+
+    pub async fn set_avatars_shown(&self, on: bool) -> Result<()> {
+        let (store, _, _) = self.current().await?;
+        store
+            .update(|d| {
+                let changed = d.hide_avatars == on;
+                d.hide_avatars = !on;
+                Ok(changed)
+            })
+            .await
+    }
+
+    /// The profile pictures of `names` (users, or teams if `teams`), decoded: one entry per
+    /// name, `None` for those without a picture or whose picture failed (logged by kind only).
+    /// Nothing is fetched while pictures are turned off.
+    pub async fn avatars(&self, teams: bool, names: Vec<String>) -> Result<Vec<(String, Option<(u32, u32, Vec<u8>)>)>> {
+        use futures_util::StreamExt;
+        if !self.avatars_shown().await? {
+            return Ok(names.into_iter().map(|n| (n, None)).collect());
+        }
+        let o = self.online().await?;
+        let mut urls = Vec::with_capacity(names.len());
+        for chunk in names.chunks(crate::avatars::MAX_BATCH) {
+            urls.extend(o.guard(timed("avatar lookup", crate::avatars::lookup(&o.api, teams, chunk))).await?);
+        }
+        let pics: Vec<_> = futures_util::stream::iter(urls)
+            .map(|u| async move {
+                let u = u?;
+                crate::avatars::load(&u)
+                    .await
+                    .inspect_err(|e| crate::log_info!("avatar fetch failed: {}", e.kind()))
+                    .ok()
+            })
+            .buffered(4)
+            .collect()
+            .await;
+        Ok(names.into_iter().zip(pics).collect())
+    }
+
     /// Search Keybase users by name (server results; unverified display data).
     pub async fn search_users(&self, query: &str) -> Result<Vec<user::SearchHit>> {
         let o = self.online().await?;

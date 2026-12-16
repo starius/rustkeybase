@@ -412,6 +412,24 @@ impl Backend for RealBackend {
         })
     }
 
+    fn avatars(&self, teams: bool, names: Vec<String>) -> BoxFuture<Vec<(String, Option<Image>)>> {
+        self.with(move |c| async move {
+            Ok(c.avatars(teams, names)
+                .await?
+                .into_iter()
+                .map(|(n, i)| (n, i.map(|(width, height, rgba)| Image { width, height, rgba })))
+                .collect())
+        })
+    }
+
+    fn avatars_shown(&self) -> BoxFuture<bool> {
+        self.with(|c| async move { c.avatars_shown().await })
+    }
+
+    fn set_avatars_shown(&self, on: bool) -> BoxFuture<()> {
+        self.with(move |c| async move { c.set_avatars_shown(on).await })
+    }
+
     fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()> {
         let l = match level {
             NotifyLevel::Full => kv::NotifyLevel::Full,
