@@ -183,7 +183,8 @@ pub struct Record {
     pub kind: Kind,
     /// Ids of the messages that change this one (edits, reactions, uploads, deletes).
     pub supers: Vec<u64>,
-    /// The edit whose text the body holds (0: the original text).
+    /// The edit whose text the body holds, or whose identity a failure stub must still
+    /// recover before showing a fetched original (0: no applied edit).
     pub edited_by: u64,
     /// A delete or history delete whose sender had the admin rights to remove others'
     /// messages when it was received.
@@ -224,7 +225,7 @@ impl Record {
             ctime: it.ctime,
             kind,
             supers: Vec::new(),
-            edited_by: 0,
+            edited_by: it.cached_edit.unwrap_or(0),
             admin: false,
             stripped: false,
         }
@@ -239,12 +240,15 @@ impl Record {
         let Kind::Msg(m) = std::mem::replace(&mut self.kind, Kind::Failed) else {
             return None;
         };
+        let cached_edit = (self.edited_by > 0 && matches!(m.body, Body::Text { .. } | Body::Attachment(_)))
+            .then_some(self.edited_by);
         Some(Item {
             id: self.id,
             ctime: self.ctime,
             msg: Ok(*m),
             explode: None,
             sender: None,
+            cached_edit,
         })
     }
 
@@ -337,7 +341,9 @@ impl Record {
             return self.strip();
         }
         m.wipe_body(Body::Empty);
-        (self.kind, self.edited_by, self.stripped) = (Kind::Failed, 0, false);
+        // Keep the applied-edit dependency even after its derived plaintext is gone.
+        // Otherwise a subsequent fetch could present the original without its known edit.
+        (self.kind, self.stripped) = (Kind::Failed, false);
         true
     }
 
@@ -897,6 +903,9 @@ pub enum Change {
         upto: u64,
         before_ms: Option<i64>,
     },
+    /// Make these stored messages stubs fetched again when shown (their content goes): ones
+    /// that no longer verify with what is known of their senders now, and what they changed.
+    Unstore { conv: Vec<u8>, ids: BTreeSet<u64> },
     /// Forget a conversation.
     Drop(Vec<u8>),
     /// Forget every conversation not in the set.
@@ -1517,6 +1526,16 @@ impl Work<'_> {
                     self.drop_conv(&key);
                 }
             }
+            Change::Unstore { conv, ids } => {
+                let key = hex::encode(&conv);
+                for id in ids {
+                    if let Err(e) = self.invalidate(&key, id) {
+                        crate::log::failed(module_path!(), "updating the message cache", &e);
+                        self.drop_conv(&key);
+                        break;
+                    }
+                }
+            }
             Change::Drop(conv) => {
                 let key = hex::encode(conv);
                 self.drop_conv(&key);
@@ -1576,6 +1595,27 @@ impl Work<'_> {
             return Ok(None);
         }
         Ok(self.block(key, id / BLOCK)?.recs.get_mut(&id))
+    }
+
+    /// Discard a rejected message, and an unloaded target's derived plaintext only when
+    /// cache provenance proves that this exact edit by its author supplied that text.
+    fn invalidate(&mut self, key: &str, id: u64) -> Result<()> {
+        let edit = self.record(key, id)?.and_then(|r| r.edit_of())
+            .map(|(target, sender)| (target, sender.to_string()));
+        if let Some((target, sender)) = edit {
+            let derived = self.record(key, target)?.is_some_and(|r| {
+                r.edited_by == id && r.message().is_some_and(|m| {
+                    m.sender_uid == sender && matches!(m.body, Body::Text { .. } | Body::Attachment(_))
+                })
+            });
+            if derived && self.record(key, target)?.is_some_and(Record::unstore) {
+                self.mark(key, target);
+            }
+        }
+        if self.record(key, id)?.is_some_and(Record::unstore) {
+            self.mark(key, id);
+        }
+        Ok(())
     }
 
     fn mark(&mut self, key: &str, id: u64) {
@@ -1727,7 +1767,14 @@ impl Work<'_> {
             && applied > 0
             && self.record(key, applied)?.is_some_and(|r| r.is_deleted())
         {
-            self.record(key, t)?.expect("present").unstore();
+            let deleted = self.edit_deleted(key, applied)?;
+            let r = self.record(key, t)?.expect("present");
+            r.unstore();
+            if deleted {
+                // This edit is really gone: the remaining older edits, if any, now define
+                // what must accompany a fetched original. Mere body absence never does.
+                r.edited_by = 0;
+            }
             self.mark(key, t);
             target = None;
         }
@@ -1784,6 +1831,20 @@ impl Work<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Proof that an applied edit was deleted, independent of whether the server currently
+    /// serves its body. Privacy tombstones and history-delete marks survive invalidation.
+    fn edit_deleted(&mut self, key: &str, id: u64) -> Result<bool> {
+        if self.m.kept.get(key).is_some_and(|k| {
+            id < k.purge_below || k.tombstones.get(&id).is_some_and(|t| t.admin)
+        }) {
+            return Ok(true);
+        }
+        let sender = self.record(key, id)?.and_then(|r| r.message()).map(|m| m.sender_uid.clone());
+        Ok(sender.is_some_and(|sender| self.m.kept.get(key).is_some_and(|k| {
+            k.tombstones.get(&id).is_some_and(|t| t.removes(&sender))
+        })))
     }
 
     /// Remember that a delete from `sender` (`admin`: with the rights to remove others'
@@ -1945,6 +2006,8 @@ impl Work<'_> {
         };
         // Store what is in the range.
         let ids: Vec<u64> = recs.keys().copied().filter(|id| (lo..=hi).contains(id)).collect();
+        // Failure stubs retain the applied edit whose derived plaintext was removed.
+        let mut required_edits = BTreeMap::new();
         for id in &ids {
             let mut r = recs.remove(id).expect("listed");
             if let Some(p) = self.entry(key).and_then(|e| e.pending.remove(id)) {
@@ -1976,10 +2039,16 @@ impl Work<'_> {
                     blk.recs.insert(*id, old);
                 }
                 Some(mut old) => {
+                    if matches!(old.kind, Kind::Failed) && old.edited_by > 0 {
+                        required_edits.insert(*id, old.edited_by);
+                    }
                     for s in &old.supers {
                         r.add_super(*s);
                     }
                     r.admin |= old.admin;
+                    if matches!(r.kind, Kind::Failed) {
+                        r.edited_by = r.edited_by.max(old.edited_by);
+                    }
                     // What was applied stays applied: a deleted message stays deleted, an edited
                     // one keeps its newest edit's text (the server's copy is the original).
                     if old.is_deleted() {
@@ -2006,12 +2075,20 @@ impl Work<'_> {
         }
         // Every delete is remembered (with what was just stored known), wherever its target is.
         self.tombstones(key, i)?;
+        let stored: BTreeSet<u64> = ids.iter().copied().collect();
+        // Make new verified edit links visible before reapplying cached ones. Otherwise a
+        // stripped older edit can make the original a stub before a newer valid edit in
+        // this very batch gets its chance to replace it.
+        for (id, _, op) in ops(&i.items) {
+            if stored.contains(&id) && let Op::Link(target, _) = op {
+                self.link(key, target, id)?;
+            }
+        }
         // Known changes of what was just stored (its superseders already cached) apply now.
         for id in &ids {
             self.reapply(key, *id)?;
         }
         // Apply what the new messages change, stored or not, in id order.
-        let stored: BTreeSet<u64> = ids.iter().copied().collect();
         // Messages whose edits may have to give up their text (see `settle`): what was stored
         // with superseders, the targets of edits and deletes, and of deleted edits.
         let mut settle: BTreeSet<u64> = BTreeSet::new();
@@ -2095,6 +2172,17 @@ impl Work<'_> {
         }
         for t in settle {
             self.settle(key, t, batch.get(&t).map_or(&[], Vec::as_slice))?;
+        }
+        for (id, required) in required_edits {
+            // Deleting that edit with proof permits the same fallback as a normal refetch.
+            // A server simply omitting its body is not such proof.
+            let deleted = self.edit_deleted(key, required)?;
+            let Some(r) = self.record(key, id)? else { continue };
+            if !deleted && !r.is_deleted() && r.edited_by < required {
+                r.unstore();
+                r.edited_by = required;
+                self.mark(key, id);
+            }
         }
         Ok(())
     }

@@ -50,6 +50,7 @@ fn msg(id: u64, sender: &str, body: Body) -> Item {
         }),
         explode: None,
         sender: None,
+            cached_edit: None,
     }
 }
 
@@ -1437,4 +1438,108 @@ fn the_cap_can_change_and_a_full_cache_says_so() {
 fn caps_the_user_may_set() {
     assert!(valid_cap(MIN_CAP) && valid_cap(DEFAULT_CAP) && valid_cap(MAX_CAP));
     assert!(!valid_cap(MIN_CAP - 1) && !valid_cap(MAX_CAP + 1) && !valid_cap(0));
+}
+
+#[test]
+fn invalidated_cache_bodies_keep_edit_identity_across_restart_and_refetch() {
+    let dir = tmpdir();
+    let mut generation = 0;
+    let conv = [1; 32];
+    let mut e = Engine::open(&dir, &KEY, UID, generation).unwrap();
+    let mut initial = page(&conv, 1, 6, true);
+    initial.items[5] = msg(6, ALICE, Body::Edit { target: 5, body: "edited-away-canary".into() });
+    commit(&mut e, &mut generation, vec![Change::Ingest(initial)]);
+    commit(&mut e, &mut generation, vec![Change::Unstore { conv: conv.to_vec(), ids: BTreeSet::from([5, 6]) }]);
+    drop(e);
+    let mut e = Engine::open(&dir, &KEY, UID, generation).unwrap();
+    let recs = e.read(&conv, 5, 6);
+    let target = recs.iter().find(|r| r.id == 5).unwrap();
+    assert!(matches!(target.kind, Kind::Failed));
+    assert_eq!(target.edited_by, 6);
+    let edit = recs.iter().find(|r| r.id == 6).unwrap();
+    assert_eq!(edit.stripped_edit(), Some((5, ALICE.to_string(), [6; 32])));
+    assert!(matches!(&edit.message().unwrap().body, Body::Edit { body, .. } if body.is_empty()));
+    drop(recs);
+    commit(&mut e, &mut generation, vec![Change::Ingest(Ingest {
+        conv: conv.to_vec(), items: vec![text(5, ALICE, "the original must not return")], ..Default::default()
+    })]);
+    let rec = e.read(&conv, 5, 5).remove(0);
+    assert!(matches!(rec.kind, Kind::Failed));
+    assert_eq!(rec.edited_by, 6, "the original cannot erase the required edit");
+    drop(rec);
+    // A newer verified author edit can recover the message without revealing its original.
+    commit(&mut e, &mut generation, vec![Change::Ingest(Ingest {
+        conv: conv.to_vec(),
+        items: vec![text(5, ALICE, "original"), msg(7, ALICE, Body::Edit { target: 5, body: "new valid text".into() })],
+        ..Default::default()
+    })]);
+    let rec = e.read(&conv, 5, 5).remove(0);
+    assert_eq!(rec.edited_by, 7);
+    assert!(matches!(&rec.message().unwrap().body, Body::Text { body, .. } if body == "new valid text"));
+    drop(e);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn invalidating_an_edit_purges_only_its_actual_authored_disk_derivative() {
+    let dir = tmpdir();
+    let mut generation = 0;
+    let conv = [1; 32];
+    let mut e = Engine::open(&dir, &KEY, UID, generation).unwrap();
+    let mut initial = page(&conv, 1, 10, true);
+    initial.items[5] = msg(6, ALICE, Body::Edit { target: 5, body: "applied six".into() });
+    initial.items[6] = msg(7, ALICE, Body::Edit { target: 5, body: "newer seven".into() });
+    initial.items[8] = msg(9, BOB, Body::Edit { target: 8, body: "wrong author".into() });
+    // Synthetic contradictory provenance exercises the author guard independently of the
+    // exact-ID guard; an edit's claim cannot vouch for a different author's body.
+    initial.items[7].cached_edit = Some(9);
+    commit(&mut e, &mut generation, vec![Change::Ingest(initial)]);
+    commit(&mut e, &mut generation, vec![Change::Unstore { conv: conv.to_vec(), ids: BTreeSet::from([6, 9]) }]);
+    let newer = e.read(&conv, 5, 5).remove(0);
+    assert_eq!(newer.edited_by, 7, "rejecting an older edit cannot remove a newer body");
+    assert!(matches!(&newer.message().unwrap().body, Body::Text { body, .. } if body == "newer seven"));
+    assert!(e.read(&conv, 8, 8)[0].message().is_some(), "a forged author claim cannot remove another author's target");
+    // The target need not be present in a loaded thread: edit-only invalidation reaches its
+    // exact persisted derivative and remembers the prerequisite over another cache open.
+    commit(&mut e, &mut generation, vec![Change::Unstore { conv: conv.to_vec(), ids: BTreeSet::from([7]) }]);
+    drop(e);
+    let mut e = Engine::open(&dir, &KEY, UID, generation).unwrap();
+    let derived = e.read(&conv, 5, 5).remove(0);
+    assert!(matches!(derived.kind, Kind::Failed));
+    assert_eq!(derived.edited_by, 7);
+    drop(e);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn invalidating_changes_never_loses_legitimate_deletes_or_history_tombstones() {
+    let dir = tmpdir();
+    let mut generation = 0;
+    let conv = [1; 32];
+    let mut e = Engine::open(&dir, &KEY, UID, generation).unwrap();
+    let initial = page(&conv, 1, 10, true);
+    commit(&mut e, &mut generation, vec![Change::Ingest(initial)]);
+    let changes = Ingest {
+        conv: conv.to_vec(),
+        items: vec![
+            msg(11, ALICE, Body::Delete { targets: vec![5] }),
+            msg(12, ALICE, Body::DeleteHistory { upto: 4 }),
+        ],
+        admin: BTreeSet::from([12]),
+        ..Default::default()
+    };
+    commit(&mut e, &mut generation, vec![Change::Ingest(changes)]);
+    commit(&mut e, &mut generation, vec![Change::Unstore { conv: conv.to_vec(), ids: BTreeSet::from([3, 5, 11, 12]) }]);
+    drop(e);
+    let mut e = Engine::open(&dir, &KEY, UID, generation).unwrap();
+    commit(&mut e, &mut generation, vec![Change::Ingest(Ingest {
+        conv: conv.to_vec(), items: vec![text(3, ALICE, "old history"), text(5, ALICE, "deleted text")], ..Default::default()
+    })]);
+    for r in e.read_ids(&conv, &BTreeSet::from([3, 5])) {
+        assert!(r.is_deleted(), "revocation invalidation must never undo a privacy deletion");
+    }
+    let known = e.known_deletes(&conv, &BTreeSet::from([3, 5]));
+    assert!(known.purge_below > 3 && known.deleted.contains_key(&5));
+    drop(e);
+    remove_dir(&dir).unwrap();
 }

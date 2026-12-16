@@ -94,6 +94,9 @@ impl Online {
         let pin = self.store.read(|d| d.user_pins.get(&u.uid).cloned());
         crate::impteam::check_eldest_pin(&u, pin.as_deref())?;
         self.store.update(|d| pin_user(d, &u)).await?;
+        if !self.user_loaded(&u, true) {
+            return Err(client_err("user changed while it was loading; try again"));
+        }
         if let Some(snapshot) = self.proof_cache().take_dirty() {
             // Losing a cache write only costs a recheck later.
             let _ = self
