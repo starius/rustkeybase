@@ -355,6 +355,8 @@ fn deletes_edits_exploding_and_retention() {
     assert_eq!(t[&4], "<deleted>");
     assert_eq!(t[&5], "<deleted>");
     assert_eq!(t[&26], "<exploding>");
+    // The edit replaced the text (the original words do not stay in the chunk).
+    assert_eq!(t[&1], "edited");
     let supers = |e: &mut Engine, id: u64| e.read(&conv, id, id)[0].supers.clone();
     assert_eq!(supers(&mut e, 1), vec![21]);
     assert_eq!(supers(&mut e, 2), vec![22]);
@@ -488,4 +490,33 @@ fn eviction_keeps_recent_tails_and_frequent_history() {
     assert!(e.status().bytes <= probe * 6);
     assert!(e.range(&[4; 32]).is_some(), "the newest conversation stays");
     remove_dir(&dir).unwrap();
+}
+
+/// A live check (`docs/MANUAL-TESTING.md`): open the cache of the vault `KB_VAULT`
+/// (`KB_VAULT_PASSWORD`), decrypt every chunk and require that `KB_NEEDLE` is in none of them
+/// and `KB_PRESENT` (if set) is in one.
+#[test]
+#[ignore]
+fn live_cache_plaintext() {
+    let path = PathBuf::from(std::env::var("KB_VAULT").unwrap());
+    let pw = std::env::var("KB_VAULT_PASSWORD").unwrap();
+    let needle = std::env::var("KB_NEEDLE").unwrap();
+    let present = std::env::var("KB_PRESENT").ok();
+    let (_v, st) = crate::vault::Vault::open(&path, &pw).unwrap();
+    let key: [u8; 32] = hex::decode(st.cache.key.expose()).unwrap().try_into().unwrap();
+    let e = Engine::open(&dir_for(&path), &key, &st.uid, st.cache.generation).unwrap();
+    let (mut chunks, mut found) = (0, false);
+    for (conv, c) in &e.manifest().convs {
+        let conv = hex::decode(conv).unwrap();
+        for job in e.jobs(&conv, c.lo, c.hi) {
+            let plain = job.plaintext().unwrap();
+            chunks += 1;
+            let has = |w: &str| plain.windows(w.len()).any(|x| x == w.as_bytes());
+            assert!(!has(&needle), "the needle is in a chunk");
+            found |= present.as_deref().is_some_and(has);
+        }
+    }
+    println!("{chunks} chunks decrypted; needle absent; present word found: {found}");
+    assert!(chunks > 0);
+    assert!(present.is_none() || found);
 }

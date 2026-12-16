@@ -3065,7 +3065,8 @@ struct Shared {
 }
 
 /// The GUI-facing client: a password vault holding one device (ours, or a paper key), a self-reconnecting
-/// chat connection and an event stream. Cheap to clone. Messages never touch the disk.
+/// chat connection and an event stream. Cheap to clone. Messages reach the disk only sealed in the
+/// encrypted message cache ([`crate::msgcache`]), which the user can turn off.
 #[derive(Clone)]
 pub struct Client {
     path: PathBuf,

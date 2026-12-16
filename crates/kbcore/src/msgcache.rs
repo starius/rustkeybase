@@ -676,6 +676,13 @@ impl BlockJob {
         let (_, plain) = open_sealed(&self.key, &data, KIND_CHUNK, &self.context)?;
         decode_records(&plain)
     }
+
+    /// The chunk's decrypted, decompressed bytes (tests that look for plaintext).
+    #[cfg(test)]
+    pub(crate) fn plaintext(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let data = std::fs::read(&self.path)?;
+        Ok(open_sealed(&self.key, &data, KIND_CHUNK, &self.context)?.1)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1051,8 +1058,8 @@ impl Engine {
 
 /// What a verified message changes.
 enum Op {
-    /// An edit, reaction or upload of this message.
-    Link(u64),
+    /// An edit (with its new text), reaction or upload of this message.
+    Link(u64, Option<Zeroizing<String>>),
     Delete(Vec<u64>),
     /// Delete history below this id.
     History(u64),
@@ -1066,13 +1073,17 @@ fn ops(items: &[Item]) -> Vec<(u64, String, Op)> {
         .filter_map(|it| {
             let m = it.msg.as_ref().ok()?;
             let op = match &m.body {
-                Body::Edit { target, .. }
-                | Body::Reaction { target, .. }
-                | Body::AttachmentUploaded { target, .. } => {
+                Body::Edit { target, body } => {
                     if it.explode.is_some() {
                         return None;
                     }
-                    Op::Link(*target)
+                    Op::Link(*target, Some(Zeroizing::new(body.clone())))
+                }
+                Body::Reaction { target, .. } | Body::AttachmentUploaded { target, .. } => {
+                    if it.explode.is_some() {
+                        return None;
+                    }
+                    Op::Link(*target, None)
                 }
                 Body::Delete { targets } => Op::Delete(targets.clone()),
                 Body::DeleteHistory { upto } => Op::History(*upto),
@@ -1313,9 +1324,23 @@ impl Work<'_> {
         for (id, sender, op) in ops(&i.items) {
             let here = stored.contains(&id);
             match op {
-                Op::Link(target) => {
+                Op::Link(target, edit) => {
                     if here {
                         self.link(key, target, id)?;
+                    }
+                    // An edit replaces the text it edits (as Go's storage does): the words
+                    // edited away do not stay on disk. Only the newest edit by the author.
+                    if let Some(new) = edit
+                        && let Some(r) = self.record(key, target)?
+                        && r.supers.iter().all(|s| *s <= id)
+                        && let Kind::Msg(m) = &mut r.kind
+                        && m.sender_uid == sender
+                        && let Body::Text { body, .. } = &mut m.body
+                        && *body != *new
+                    {
+                        body.zeroize();
+                        *body = new.to_string();
+                        self.mark(key, target);
                     }
                 }
                 Op::Delete(targets) => {

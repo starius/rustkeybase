@@ -4791,6 +4791,142 @@ mod tests {
         }
     }
 
+    /// The message cache against the server for a 20,000-message conversation (verified
+    /// fixture messages; the server is simulated as 100 ms per page of 100, the latency
+    /// `RUSTKEYBASE_MOCK_LATENCY_MS=100` gives the GUI mock):
+    /// `cargo test -p kbcore --release cache_speed -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn cache_speed() {
+        use crate::msgcache::{Change, Engine, Ingest};
+        const N: u64 = 20_000;
+        const LATENCY: std::time::Duration = std::time::Duration::from_millis(100);
+        let f = fixture();
+        // Chat-like text: 3-30 words from a vocabulary, a "needle" in one message of 2,000.
+        let words = [
+            "the", "a", "meeting", "tomorrow", "lunch", "deploy", "branch", "review", "ok", "thanks",
+            "build", "fails", "on", "my", "machine", "can", "you", "check", "logs", "server",
+            "coffee", "later", "weekend", "plans", "release", "notes", "bug", "fixed", "ticket",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let boxed: Vec<Value> = (1..=N)
+            .map(|id| {
+                let mut t = Vec::new();
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                for i in 0..(3 + seed % 28) {
+                    t.push(words[((seed >> (i % 50)) as usize + i as usize * 7) % words.len()]);
+                }
+                if id % 2000 == 0 {
+                    t.push("needle");
+                }
+                boxed(&f, id, text(&t.join(" ")), MT_TEXT)
+            })
+            .collect();
+        let team = std::sync::Arc::new(Team::default());
+        let page = |hi: u64, n: u64| -> Vec<Value> {
+            let lo = hi.saturating_sub(n);
+            boxed[lo as usize..hi as usize].to_vec()
+        };
+        let unbox_page = |b: Vec<Value>| {
+            let (conv, team, users) = (f.conv.clone(), team.clone(), f.users.clone());
+            async move { unbox_parallel(&conv, &team, users, EkKeys::none(), &b, 4).await.unwrap().0 }
+        };
+        let users = f.users.clone();
+        let search = |items: &[Item]| {
+            render(items, None, &users)
+                .iter()
+                .filter(|m| m.text.as_ref().is_ok_and(|t| t.contains("needle")))
+                .count()
+        };
+
+        // Cold: the newest page of 50 from the server, then the whole history for a search.
+        let t = std::time::Instant::now();
+        tokio::time::sleep(LATENCY).await;
+        let first = unbox_page(page(N, 50)).await;
+        std::hint::black_box(render(&first, None, &users));
+        let cold_open = t.elapsed();
+        let t = std::time::Instant::now();
+        let (mut hits, mut all) = (0, Vec::new());
+        let mut hi = N;
+        while hi > 0 {
+            tokio::time::sleep(LATENCY).await;
+            let items = unbox_page(page(hi, 100)).await;
+            hits += search(&items);
+            all.extend(items);
+            hi = hi.saturating_sub(100);
+        }
+        let cold_search = t.elapsed();
+        assert_eq!(hits, (N / 2000) as usize);
+
+        // Filling the cache with what was fetched.
+        let dir = std::env::temp_dir()
+            .join(format!("kbcore-bench-{}", hex::encode(crate::crypto::random_bytes::<8>())))
+            .join("v.cache");
+        let key = [9u8; 32];
+        let mut e = Engine::open(&dir, &key, "aa", 0).unwrap();
+        all.sort_by_key(|i| i.id);
+        let t = std::time::Instant::now();
+        for c in all.chunks(1000) {
+            let ing = Ingest {
+                conv: f.conv.id.clone(),
+                items: c.to_vec(),
+                covered: Some((c[0].id, c[c.len() - 1].id, c[0].id == 1)),
+                ..Default::default()
+            };
+            let p = e.prepare(vec![Change::Ingest(ing)]).unwrap().unwrap();
+            e.finish(p).unwrap();
+        }
+        let fill = t.elapsed();
+        let st = e.status();
+        let g = e.generation();
+        drop(e);
+
+        // Warm, as after a restart: open the cache, read the newest page; search everything.
+        let t = std::time::Instant::now();
+        let mut e = Engine::open(&dir, &key, "aa", g).unwrap();
+        let (lo, hi, _) = e.range(&f.conv.id).unwrap();
+        let mut recs = e.read(&f.conv.id, hi - 49, hi);
+        let items: Vec<Item> = recs.drain(..).filter_map(crate::msgcache::Record::into_item).collect();
+        std::hint::black_box(render(&items, None, &users));
+        let warm_open = t.elapsed();
+        let t = std::time::Instant::now();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let (mut hits, mut top) = (0, hi + 1);
+        while top > lo {
+            let from = top.saturating_sub(1024).max(lo);
+            let runs = e.jobs(&f.conv.id, from, top - 1).into_iter().map(|job| {
+                let sem = sem.clone();
+                async move {
+                    let _p = sem.acquire_owned().await.unwrap();
+                    tokio::task::spawn_blocking(move || job.run()).await.unwrap().unwrap()
+                }
+            });
+            let mut items: Vec<Item> = futures_util::future::join_all(runs)
+                .await
+                .into_iter()
+                .flatten()
+                .filter(|r| (from..top).contains(&r.id))
+                .filter_map(crate::msgcache::Record::into_item)
+                .collect();
+            hits += search(&items);
+            items.iter_mut().for_each(Item::wipe);
+            top = from;
+        }
+        let warm_search = t.elapsed();
+        assert_eq!(hits, (N / 2000) as usize);
+        crate::msgcache::remove_dir(&dir).unwrap();
+        println!(
+            "{N} messages: open cold {cold_open:?}, warm {warm_open:?}; full-history search cold \
+             {cold_search:?}, warm {warm_search:?}; filling the cache {fill:?}; on disk {} bytes \
+             in {} chunks ({} bytes/message)",
+            st.bytes,
+            st.chunks,
+            st.bytes / N
+        );
+    }
+
     #[test]
     fn thread_index_checks_across_pages() {
         let f = fixture();
