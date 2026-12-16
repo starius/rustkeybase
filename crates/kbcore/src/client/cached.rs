@@ -11,8 +11,6 @@ use crate::team::Role;
 const SYNC_PAGES: usize = 50;
 /// Ids per search page read from the cache.
 pub(super) const SCAN_SPAN: u64 = 1024;
-/// Blocking workers opening chunks for one search page.
-const READ_WORKERS: usize = 4;
 
 /// Which records a page holds.
 #[derive(Clone, Copy, Debug)]
@@ -244,13 +242,10 @@ impl Online {
         None
     }
 
-    /// Commit cache changes; a failure is logged (the cache is only an optimization).
+    /// Commit cache changes (a failure is logged and deletes the cache: it is only an
+    /// optimization).
     pub(super) async fn cache_commit(&self, changes: Vec<Change>) {
-        if let Err(e) = self.store.cache_commit(changes).await
-            && !self.is_closed()
-        {
-            crate::log::failed(module_path!(), "updating the message cache", &e);
-        }
+        let _ = self.store.cache_commit(changes).await;
     }
 
     fn ingest(conv: &Conversation, team: &Team, items: &[Item], boxed: &[Value], covered: Option<(u64, u64, bool)>) -> Ingest {
@@ -278,6 +273,26 @@ impl Online {
         let mut changes = vec![Change::Ingest(Self::ingest(conv, team, items, boxed, covered))];
         changes.extend(retention_change(conv));
         self.cache_commit(changes).await;
+    }
+
+    /// Messages fetched from the server get what the cache knows about them: those below its
+    /// history-delete or retention mark are purged, and the cached superseders of the others
+    /// (deletes, edits of messages older than the cached range) are returned to render them
+    /// with, so a server that sends an old copy again cannot undo a change seen before.
+    pub(super) async fn cache_known(&self, conv: &Conversation, items: &mut [Item]) -> Vec<Item> {
+        let Some(cache) = self.store.cache().await else { return Vec::new() };
+        let ids: BTreeSet<u64> = items.iter().map(|i| i.id).collect();
+        let (c, id, want) = (cache.clone(), conv.id.clone(), ids.clone());
+        let Ok((below, recs)) = self.store.fenced(move || c.with(|e| Ok(e.known_below(&id, &want)))).await else {
+            return Vec::new();
+        };
+        for it in items.iter_mut().filter(|i| i.id < below) {
+            msgcache::purge_item(it);
+        }
+        recs.into_iter()
+            .filter(|r| !ids.contains(&r.id))
+            .filter_map(Record::into_item)
+            .collect()
     }
 
     /// A conversation changed (pushed): apply its retention, or forget it if it may no longer
@@ -353,7 +368,10 @@ impl Online {
         n: usize,
     ) -> Result<Option<(Unboxed, CachedPage)>> {
         let (c, id) = (cache.clone(), conv.id.clone());
-        let page = blocking(move || c.with(|e| Ok(read_page(e, &id, want, n, chat::now_ms())))).await;
+        let page = self
+            .store
+            .fenced(move || c.with(|e| Ok(read_page(e, &id, want, n, chat::now_ms()))))
+            .await;
         let Ok(Some(mut page)) = page else {
             return Ok(None);
         };
@@ -414,8 +432,9 @@ impl Online {
     }
 
     /// A search page from the cache: up to [`SCAN_SPAN`] ids below `before`, the chunks opened
-    /// on up to [`READ_WORKERS`] blocking workers (stopped with the search), rendered as thread
-    /// pages are. `None` if the cache does not hold them.
+    /// on the process's blocking pool (each worker keeps its slot until it returns, and stops
+    /// between chunks once the search is dropped), rendered as thread pages are. `None` if the
+    /// cache does not hold them.
     pub(super) async fn cached_scan_page(
         &self,
         conv: &Conversation,
@@ -430,13 +449,26 @@ impl Online {
         }
         let from = before.saturating_sub(SCAN_SPAN).max(lo);
         let jobs = cache.with(|e| Ok(e.jobs(&conv.id, from, before - 1))).unwrap_or_default();
-        let sem = Arc::new(tokio::sync::Semaphore::new(READ_WORKERS));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = chat::CancelOnDrop(cancelled.clone());
+        let pool = chat::unbox_pool();
         let runs = jobs.into_iter().map(|job| {
-            let sem = sem.clone();
+            let (pool, cancelled, store) = (pool.clone(), cancelled.clone(), self.store.clone());
             async move {
-                let _permit = sem.acquire_owned().await.map_err(client_err)?;
+                // The slot and the fence go with the worker: held until it returns, even if
+                // this future is dropped first.
+                let permit = pool.acquire_owned().await.map_err(client_err)?;
+                let fence = store.fence().await?;
                 let block = job.block;
-                let r = tokio::task::spawn_blocking(move || job.run()).await.map_err(client_err)?;
+                let r = tokio::task::spawn_blocking(move || {
+                    let (_permit, _fence) = (permit, fence);
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(Vec::new());
+                    }
+                    job.run()
+                })
+                .await
+                .map_err(client_err)?;
                 Ok::<_, Error>((block, r))
             }
         });
@@ -462,7 +494,9 @@ impl Online {
         let mut next = related_ids(&recs, &have);
         let c = cache.clone();
         let id = conv.id.clone();
-        let extra = blocking(move || {
+        let extra = self
+            .store
+            .fenced(move || {
             c.with(|e| {
                 let mut extra = Vec::new();
                 for _ in 0..2 {
@@ -527,10 +561,15 @@ impl Client {
         let Some(cache) = store.cache().await else {
             return Ok(None);
         };
-        let page = blocking(move || {
+        // The rest runs inside the fence (taken after opening, which `close` may be waiting
+        // to finish): a lock waits for it, and what it decrypted is not returned once the lock
+        // has started.
+        let _fence = store.fence().await?;
+        let page = tokio::task::spawn_blocking(move || {
             cache.with(|e| Ok(read_page(e, &id, Want::Newest, THREAD_PAGE as usize, chat::now_ms())))
         })
         .await
+        .map_err(client_err)?
         .unwrap_or(None);
         let Some(page) = page else { return Ok(None) };
         let shown = chat::render(&page.items, None, &HashMap::new());
@@ -552,6 +591,9 @@ impl Client {
                 m
             })
             .collect();
+        if store.closed() {
+            return Err(locked());
+        }
         Ok(Some((msgs, page.older)))
     }
 
@@ -574,22 +616,13 @@ impl Client {
     /// Turn the cache on or off. Off deletes its files and key at once.
     pub async fn set_cache_enabled(&self, on: bool) -> Result<()> {
         let (store, _, _) = self.current().await?;
-        if !on {
-            store.remove_cache(true).await?;
-        }
-        store
-            .update(|d| {
-                let change = d.cache.off == on;
-                d.cache.off = !on;
-                Ok(change)
-            })
-            .await
+        store.set_cache(on).await
     }
 
     /// Delete everything cached (and the key: a new one is made).
     pub async fn clear_cache(&self) -> Result<()> {
         let (store, _, _) = self.current().await?;
-        store.remove_cache(true).await
+        store.remove_cache().await
     }
 }
 

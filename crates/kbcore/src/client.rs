@@ -497,9 +497,13 @@ struct Store {
     /// per vault. Vault writes made under it keep it (see [`Store::update_holding`]).
     provisioning: Arc<tokio::sync::Mutex<()>>,
     /// The encrypted message cache, opened on first use (`docs/protocol/cache.md`).
-    cache: tokio::sync::Mutex<Option<Arc<msgcache::Cache>>>,
-    /// Serializes cache commits (each saves a new generation in the vault).
-    cache_commit: Arc<tokio::sync::Mutex<()>>,
+    cache: Mutex<Option<Arc<msgcache::Cache>>>,
+    /// Serializes every cache operation that opens, commits, clears or turns off the cache
+    /// (each runs in its own task to completion, whatever happens to its caller).
+    cache_op: Arc<tokio::sync::Mutex<()>>,
+    /// Held (shared) by every blocking worker that has the cache key or its plaintext;
+    /// `close` takes it exclusively, so none outlives the unlocked state.
+    cache_fence: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Store {
@@ -525,7 +529,8 @@ impl Store {
             merkle: OnceLock::new(),
             provisioning: Default::default(),
             cache: Default::default(),
-            cache_commit: Default::default(),
+            cache_op: Default::default(),
+            cache_fence: Default::default(),
         })
     }
 
@@ -541,6 +546,15 @@ impl Store {
         self.update_holding((), f).await
     }
 
+    /// [`Store::update`] that also runs while the state is closing, for a cache operation that
+    /// started before (`close` waits for it, then for the writer).
+    async fn update_closing(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut VaultState) -> Result<bool>,
+    ) -> Result<()> {
+        self.write((), f, true).await
+    }
+
     /// [`Store::update`], keeping `hold` (e.g. the [`Provisioning`] lock) alive until the write
     /// is done, even if the caller is cancelled.
     async fn update_holding<H: Send + 'static>(
@@ -548,8 +562,17 @@ impl Store {
         hold: H,
         f: impl FnOnce(&mut VaultState) -> Result<bool>,
     ) -> Result<()> {
+        self.write(hold, f, false).await
+    }
+
+    async fn write<H: Send + 'static>(
+        self: &Arc<Self>,
+        hold: H,
+        f: impl FnOnce(&mut VaultState) -> Result<bool>,
+        closing: bool,
+    ) -> Result<()> {
         let w = self.writer.clone().lock_owned().await;
-        if self.closed() {
+        if self.closed() && !closing {
             return Err(locked());
         }
         let mut next = self.read(Clone::clone);
@@ -597,13 +620,14 @@ impl Store {
     /// none can follow. Gives up the vault's process lock.
     async fn close(&self) {
         self.cancel.send_replace(true);
-        // A cache commit under way ends first (one past its vault write completes; others
-        // stop), then the cache's key and manifest go (before the writer: opening the cache may
-        // be waiting for a vault write, which fails once closed).
-        let _c = self.cache_commit.lock().await;
-        if let Some(c) = self.cache.lock().await.take() {
+        // A cache operation under way ends first (one that started completes, including its
+        // vault write; none can start), then the cache's key and manifest go, then every worker
+        // holding the key or plaintext is waited for, then the writer.
+        let _op = self.cache_op.lock().await;
+        if let Some(c) = self.cache.lock().unwrap().take() {
             c.close();
         }
+        let _fence = self.cache_fence.write().await;
         let _w = self.writer.lock().await;
         self.vault.lock().unwrap().release();
     }
@@ -612,15 +636,71 @@ impl Store {
         msgcache::dir_for(self.vault.lock().unwrap().path())
     }
 
+    /// Run `f` on a blocking worker that may hold the cache key or plaintext: refused once the
+    /// state is closing, and `close` waits for it.
+    async fn fenced<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let fence = self.cache_fence.clone().read_owned().await;
+        if self.closed() {
+            return Err(locked());
+        }
+        tokio::task::spawn_blocking(move || {
+            let _fence = fence;
+            f()
+        })
+        .await
+        .map_err(client_err)?
+    }
+
+    /// A share of the fence for work that spans several steps (see [`Store::fenced`]).
+    async fn fence(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let fence = self.cache_fence.clone().read_owned().await;
+        if self.closed() {
+            return Err(locked());
+        }
+        Ok(fence)
+    }
+
+    /// Run a cache operation in its own task, after the ones before it, to completion even if
+    /// the caller goes away. Refused once the state is closed.
+    async fn cache_op<T, F>(self: &Arc<Self>, f: impl FnOnce(Arc<Store>) -> F + Send + 'static) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let (s, lock) = (self.clone(), self.cache_op.clone());
+        tokio::spawn(async move {
+            let _op = lock.lock_owned().await;
+            if s.closed() {
+                return Err(locked());
+            }
+            f(s).await
+        })
+        .await
+        .map_err(client_err)?
+    }
+
+    fn open_cache(&self) -> Option<Arc<msgcache::Cache>> {
+        self.cache.lock().unwrap().as_ref().filter(|c| c.is_open()).cloned()
+    }
+
     /// The open message cache, if it is on and an account is logged in (opened on first use,
     /// with a new key if there is none). `None` also when it cannot be opened (logged).
     async fn cache(self: &Arc<Self>) -> Option<Arc<msgcache::Cache>> {
-        let mut slot = self.cache.lock().await;
-        if let Some(c) = slot.as_ref() {
-            return c.is_open().then(|| c.clone());
+        if let Some(c) = self.open_cache() {
+            return Some(c);
         }
         if self.closed() {
             return None;
+        }
+        self.cache_op(|s| async move { Ok(s.open_cache_op().await) }).await.ok().flatten()
+    }
+
+    async fn open_cache_op(self: &Arc<Self>) -> Option<Arc<msgcache::Cache>> {
+        if let Some(c) = self.open_cache() {
+            return Some(c);
         }
         let (off, uid, generation) = self.read(|d| (d.cache.off, d.uid.clone(), d.cache.generation));
         let dir = self.cache_dir();
@@ -655,74 +735,116 @@ impl Store {
                 k
             }
         };
-        match blocking(move || msgcache::Engine::open(&dir, &key, &uid, generation)).await {
+        match self.fenced(move || msgcache::Engine::open(&dir, &key, &uid, generation)).await {
             Ok(e) => {
                 let c = Arc::new(msgcache::Cache::new(e));
-                *slot = Some(c.clone());
+                *self.cache.lock().unwrap() = Some(c.clone());
                 Some(c)
             }
             Err(e) => {
-                crate::log::failed(module_path!(), "opening the message cache", &e);
+                if !self.closed() {
+                    crate::log::failed(module_path!(), "opening the message cache", &e);
+                }
                 None
             }
         }
     }
 
     /// Commit changes to the message cache: chunks first, then the new generation in the vault,
-    /// then the manifest. Runs to completion even if the caller is cancelled (an interrupted
-    /// commit would cost the whole cache). Does nothing if the cache is off.
+    /// then the manifest. Runs to completion even if the caller is cancelled or the state is
+    /// locked meanwhile. If it fails, the cache is deleted (fail closed: a change that could not
+    /// be saved, such as a delete, must not be undone by what is on disk). Does nothing if the
+    /// cache is off.
     async fn cache_commit(self: &Arc<Self>, changes: Vec<msgcache::Change>) -> Result<()> {
-        let Some(c) = self.cache().await else {
+        if self.cache().await.is_none() {
             return Ok(());
-        };
-        let s = self.clone();
-        let lock = self.cache_commit.clone();
-        tokio::spawn(async move {
-            let _g = lock.lock_owned().await;
+        }
+        self.cache_op(move |s| async move {
+            let Some(c) = s.open_cache() else { return Ok(()) };
             let c2 = c.clone();
-            let Some(p) = blocking(move || c2.with(|e| e.prepare(changes))).await? else {
-                return Ok(());
-            };
-            let generation = p.generation();
-            let saved = s
-                .update(move |d| {
-                    d.cache.generation = generation;
-                    Ok(true)
+            let r: Result<()> = async {
+                let Some(p) = s.fenced(move || c2.with(|e| e.prepare(changes))).await? else {
+                    return Ok(());
+                };
+                let generation = p.generation();
+                let saved = s
+                    .update_closing(move |d| {
+                        d.cache.generation = generation;
+                        Ok(true)
+                    })
+                    .await;
+                s.fenced(move || {
+                    c.with(|e| match saved {
+                        Ok(()) => e.finish(p),
+                        Err(err) => {
+                            e.abort(p);
+                            Err(err)
+                        }
+                    })
                 })
-                .await;
-            blocking(move || {
-                c.with(|e| match saved {
-                    Ok(()) => e.finish(p),
-                    Err(err) => {
-                        e.abort(p);
-                        Err(err)
-                    }
-                })
-            })
-            .await
+                .await
+            }
+            .await;
+            if let Err(e) = &r {
+                crate::log::failed(module_path!(), "updating the message cache", e);
+                if let Err(e) = s.wipe_cache(true).await {
+                    crate::log::failed(module_path!(), "deleting the message cache", &e);
+                }
+            }
+            r
         })
         .await
-        .map_err(client_err)?
     }
 
-    /// Close the cache and delete its files (and, with `forget_key`, its key: a new one is made
-    /// when it is used again).
-    async fn remove_cache(self: &Arc<Self>, forget_key: bool) -> Result<()> {
-        let _g = self.cache_commit.lock().await;
-        if let Some(c) = self.cache.lock().await.take() {
+    /// Close the cache and delete its files; with `forget_key`, also its key (first: if the
+    /// files cannot be deleted, they can no longer be read). Run inside a cache operation.
+    async fn wipe_cache(self: &Arc<Self>, forget_key: bool) -> Result<()> {
+        if let Some(c) = self.cache.lock().unwrap().take() {
             c.close();
+        }
+        let mut r = Ok(());
+        if forget_key {
+            r = self
+                .update_closing(|d| {
+                    let had = !d.cache.key.expose().is_empty();
+                    d.cache.key = SecretString::default();
+                    Ok(had)
+                })
+                .await;
         }
         let dir = self.cache_dir();
         blocking(move || msgcache::remove_dir(&dir)).await?;
-        if forget_key {
-            self.update(|d| {
-                let had = !d.cache.key.expose().is_empty();
-                d.cache.key = SecretString::default();
-                Ok(had)
+        r
+    }
+
+    /// Delete the cache (files and key: a new one is made when it is used again).
+    async fn remove_cache(self: &Arc<Self>) -> Result<()> {
+        self.cache_op(|s| async move { s.wipe_cache(true).await }).await
+    }
+
+    /// Turn the cache on or off; off deletes it (the setting is saved first, so nothing is
+    /// cached again even if the deletion fails; opening retries it).
+    async fn set_cache(self: &Arc<Self>, on: bool) -> Result<()> {
+        self.cache_op(move |s| async move {
+            if let Some(c) = s.cache.lock().unwrap().take() {
+                c.close();
+            }
+            s.update_closing(move |d| {
+                let change = d.cache.off == on || (!on && !d.cache.key.expose().is_empty());
+                d.cache.off = !on;
+                if !on {
+                    d.cache.key = SecretString::default();
+                }
+                Ok(change)
             })
             .await?;
-        }
-        Ok(())
+            if !on {
+                let dir = s.cache_dir();
+                blocking(move || msgcache::remove_dir(&dir)).await?;
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -1096,7 +1218,7 @@ impl Online {
         self.store.update(|d| pin_user(d, &user)).await?;
         if !provision::device_is_active(&user, &self.device_id, &self.keys) {
             // Nothing of the account stays readable here.
-            if let Err(e) = self.store.remove_cache(true).await {
+            if let Err(e) = self.store.remove_cache().await {
                 crate::log::failed(module_path!(), "deleting the message cache", &e);
             }
             return Err(client_err(
@@ -1397,10 +1519,13 @@ impl Online {
         if let Some(n) = next {
             self.prefetch_before(&rpc, conv_id, n);
         }
-        let page = self.unbox(&conv, &boxed).await?;
+        let mut page = self.unbox(&conv, &boxed).await?;
+        let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
+        let known = self.cache_known(&conv, &mut page.items).await;
         let covered = cached::covered_below(&boxed, before, more);
         self.cache_items(&conv, &page.team, &page.items, &boxed, covered).await;
-        let shown = self.show_page(&conv, page, &boxed).await?;
+        page.items.extend(known);
+        let shown = self.show_ids(&conv, page, &boxed, ids).await?;
         Ok((shown, next))
     }
 
@@ -1482,12 +1607,15 @@ impl Online {
             .lock()
             .unwrap()
             .insert(conv_id.to_vec(), Loaded::default());
-        let page = self.unbox(&conv, &boxed).await?;
+        let mut page = self.unbox(&conv, &boxed).await?;
+        let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
+        let known = self.cache_known(&conv, &mut page.items).await;
         if let Some((lo, _, start)) = cached::covered_below(&boxed, top.saturating_add(1), more) {
             self.cache_items(&conv, &page.team, &page.items, &boxed, Some((lo, top, start)))
                 .await;
         }
-        let shown = self.show_page(&conv, page, &boxed).await?;
+        page.items.extend(known);
+        let shown = self.show_ids(&conv, page, &boxed, ids).await?;
         Ok((shown, older, newer))
     }
 
@@ -3389,7 +3517,7 @@ impl Client {
                 // Our device revoked, or our account reset: the cache of it goes.
                 let revoked = matches!(&e, Error::Login(m) if m.contains("has been revoked"));
                 if (revoked || matches!(e, Error::PinMismatch(_)))
-                    && let Err(e) = store.remove_cache(true).await
+                    && let Err(e) = store.remove_cache().await
                 {
                     crate::log::failed(module_path!(), "deleting the message cache", &e);
                 }
@@ -3879,6 +4007,113 @@ mod tests {
         assert_eq!(d.merkle, Some(later.clone()));
         // A session starts from the stored root.
         assert_eq!(Merkle::new(Some(later.clone())).pin(), later);
+    }
+
+    fn cache_store(tag: &str) -> (Arc<Store>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kbcore-cstore-{tag}-{}", hex::encode(crate::crypto::random_bytes::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let st = VaultState {
+            uid: "aa".repeat(15) + "19",
+            ..Default::default()
+        };
+        let vault = Vault::create_with(&path, "password1", &st, fast).unwrap();
+        (Store::new(vault, st), dir)
+    }
+
+    fn one_page(conv: &[u8]) -> msgcache::Change {
+        let items = (1..=3)
+            .map(|id| chat::Item {
+                id,
+                ctime: 1,
+                msg: Err("x".into()),
+                explode: None,
+                sender: None,
+            })
+            .collect();
+        msgcache::Change::Ingest(msgcache::Ingest {
+            conv: conv.to_vec(),
+            items,
+            covered: Some((1, 3, true)),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cache_off_wins_over_racing_opens() {
+        for round in 0..20 {
+            let (store, dir) = cache_store("race");
+            store.cache_commit(vec![one_page(&[1; 32])]).await.unwrap();
+            assert!(store.cache_dir().join("manifest").exists());
+            let opens: Vec<_> = (0..8)
+                .map(|_| {
+                    let s = store.clone();
+                    tokio::spawn(async move { s.cache().await.is_some() })
+                })
+                .collect();
+            if round % 2 == 0 {
+                tokio::task::yield_now().await;
+            }
+            store.set_cache(false).await.unwrap();
+            for o in opens {
+                o.await.unwrap();
+            }
+            assert!(store.open_cache().is_none(), "no engine stays open");
+            assert!(store.cache().await.is_none());
+            assert!(!store.cache_dir().exists(), "files gone");
+            assert!(store.read(|d| d.cache.off && d.cache.key.expose().is_empty()));
+            store.close().await;
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_commit_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (store, dir) = cache_store("fail");
+        store.cache_commit(vec![one_page(&[1; 32])]).await.unwrap();
+        let cdir = store.cache_dir();
+        // New chunks cannot be written (nor the old ones deleted): the key goes, so what is on
+        // disk can never be read again.
+        std::fs::set_permissions(&cdir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(store.cache_commit(vec![one_page(&[2; 32])]).await.is_err());
+        assert!(store.open_cache().is_none());
+        assert!(store.read(|d| d.cache.key.expose().is_empty()));
+        std::fs::set_permissions(&cdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Used again: a fresh cache under a new key, without the old conversation.
+        let c = store.cache().await.unwrap();
+        assert!(c.with(|e| Ok(e.range(&[1; 32]))).unwrap().is_none());
+        store.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn close_waits_for_key_holding_workers() {
+        let (store, dir) = cache_store("fence");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = done.clone();
+        let s = store.clone();
+        let worker = tokio::spawn(async move {
+            s.fenced(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                d.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The caller gives up; the worker still runs, and the lock waits for it.
+        worker.abort();
+        store.close().await;
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(store.fenced(|| Ok(())).await.is_err(), "no worker after close");
+        assert!(store.cache().await.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

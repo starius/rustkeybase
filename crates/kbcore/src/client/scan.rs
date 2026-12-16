@@ -118,7 +118,15 @@ impl Online {
                 tokio::spawn(async move { chat::get_thread_before(&rpc, &c, PAGE, n).await });
             scan.ahead = Some((n, AbortOnDrop(task)));
         }
-        let page = self.unbox(&conv, &boxed).await?;
+        let mut page = self.unbox(&conv, &boxed).await?;
+        // What the cache knows (history deletes, retention, changes of messages below its
+        // range) applies to what the server sent, before it is stored or rendered.
+        let known = self.cache_known(&conv, &mut page.items).await;
+        for it in known {
+            if let Some(mut old) = scan.supers.insert(it.id, it) {
+                old.wipe();
+            }
+        }
         let covered = match scan.cursor {
             Some(c) => cached::covered_below(&boxed, c, more),
             None => {

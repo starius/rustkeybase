@@ -1188,7 +1188,7 @@ fn sealed_hash(d: &Value, nonce_len: usize) -> Result<[u8; 32]> {
 /// caller went away while its workers still run) share them.
 pub const UNBOX_POOL: usize = 4;
 
-fn unbox_pool() -> std::sync::Arc<tokio::sync::Semaphore> {
+pub(crate) fn unbox_pool() -> std::sync::Arc<tokio::sync::Semaphore> {
     static POOL: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(UNBOX_POOL))).clone()
 }
@@ -1203,7 +1203,7 @@ impl Drop for Unboxed {
 }
 
 /// Sets the flag when dropped: the caller of [`unbox_parallel`] went away.
-struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct CancelOnDrop(pub(crate) std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
