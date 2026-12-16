@@ -548,3 +548,19 @@ Deferrable items and security consequences of skipping:
 12. Clock source: NIST `Generated` and `OutboxInfo.composeTime` use local time; `serverHeader.ctime/n` are server time; ephemeral `etime` uses server-relative arithmetic (`extras.go:961`).
 13. `chat-1.core.keybaseapi.com` is signed by KBFSProdCA (live); Go trusts both, so do we. Staging uses `KBFSDevCA` (not copied here; `libkb/ca.go:138+`).
 14. Ephemeral keys (teamEK/userEK/deviceEK) and `pm` pairwise MAC format were described only at the primitive level; implementing them needs the ephemeral key spec (`go/ephemeral`).
+
+
+## 8. Client request bounds
+
+The standalone client verifies at most eight inbox summaries at once. Each chat RPC
+connection admits at most sixteen application calls, with a separate single slot for
+keepalive pings. The call deadline includes waiting for admission. Cancelled queued calls
+are skipped; sent calls retain their slot until a response, connection closure or the
+original deadline. A socket write that takes longer than thirty seconds closes the
+connection, waking queued callers so reconnect can proceed.
+
+At most two full attachment sends run at once across this process. Admission happens
+before conversation and team lookups; retention is refreshed after waiting, and the slot
+stays held through final posting. Standalone file uploads share the same admission gate.
+Preprocessing workers retain the slot even if their async caller is cancelled. Each asset
+still has at most four multipart requests in flight, including for a file's preview.

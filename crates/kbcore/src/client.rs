@@ -3748,12 +3748,18 @@ impl Client {
                 Ok(counts) => *o.unread.lock().unwrap() = counts,
                 Err(e) => crate::log::failed(module_path!(), "badge counts", &e),
             }
-            let mut tasks = tokio::task::JoinSet::new();
-            for c in convs {
-                let o = o.clone();
-                tasks.spawn(async move { o.summary(&c).await });
-            }
-            let mut out = tasks.join_all().await;
+            // Pull only a small window of summaries at once: large inboxes must not start
+            // network verification work for every conversation simultaneously. Dropping
+            // this stream cancels all of its outstanding summaries with the session.
+            use futures_util::StreamExt;
+            let mut out: Vec<_> = futures_util::stream::iter(convs)
+                .map(|c| {
+                    let o = o.clone();
+                    async move { o.summary(&c).await }
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
             out.sort_by_key(|s| std::cmp::Reverse(s.last_ts));
             Ok(out)
         })

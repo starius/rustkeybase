@@ -82,20 +82,23 @@ impl Online {
         title: &str,
         progress: att::Progress<'_>,
     ) -> Result<ChatMessage> {
-        // Fresh, so an ephemeral retention policy set meanwhile is seen before the upload.
+        // Admission covers conversation/team lookups too. Refresh after waiting, so a
+        // retention policy tightened while queued is seen before any file is uploaded.
+        let upload = att::upload_slot().await?;
         let conv = self.refresh_conversation(conv_id).await?;
         if conv.forced_lifetime().is_some() {
             return Err(Error::Ephemeral(super::FORCED_ATTACHMENT.into()));
         }
         // Fails early for conversations we cannot post to.
         self.conv_team(&conv, 0).await?;
-        let body = att::upload_file(
+        let body = att::upload_file_in_slot(
             &self.rpc().await?,
             &conv.id,
             outbox_id,
             path,
             title,
             progress,
+            &upload,
         )
         .await?;
         let draft = chat::Draft::attachment(body);

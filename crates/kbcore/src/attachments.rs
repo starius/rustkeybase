@@ -20,6 +20,7 @@ use crate::rpc::{CALL_TIMEOUT, Rpc};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
@@ -36,6 +37,24 @@ const BLOCK: usize = 5 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
 /// Parts in flight at once (Go uses up to 10; each holds a 5 MiB block in memory).
 const PARALLEL_PARTS: usize = 4;
+/// Full file uploads at once, across conversations and clients in this process. The
+/// client acquires a slot before refreshing the conversation and holds it through posting.
+const MAX_FILE_UPLOADS: usize = 2;
+static FILE_UPLOADS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_FILE_UPLOADS);
+
+/// Share an admitted upload with blocking preprocessing, which can outlive its async caller.
+#[derive(Clone)]
+pub(crate) struct UploadSlot {
+    _permit: Arc<tokio::sync::SemaphorePermit<'static>>,
+}
+
+pub(crate) async fn upload_slot() -> Result<UploadSlot> {
+    Ok(UploadSlot {
+        _permit: Arc::new(FILE_UPLOADS.acquire().await.map_err(att_err)?),
+    })
+}
+
 /// Preview thumbnails fit in this box (`previewImageWidth`/`Height`).
 const PREVIEW_SIZE: u32 = 640;
 /// Multi-frame GIFs below this size are their own preview (`previewGIF`).
@@ -1223,6 +1242,21 @@ pub async fn upload_file(
     title: &str,
     progress: Progress<'_>,
 ) -> Result<Value> {
+    let upload = upload_slot().await?;
+    upload_file_in_slot(rpc, conv_id, outbox_id, path, title, progress, &upload).await
+}
+
+/// Use the slot the client acquired before its conversation/permission checks. Keeping
+/// the same slot through posting bounds the full operation without acquiring it twice.
+pub(crate) async fn upload_file_in_slot(
+    rpc: &Rpc,
+    conv_id: &[u8],
+    outbox_id: &[u8],
+    path: &Path,
+    title: &str,
+    progress: Progress<'_>,
+    upload: &UploadSlot,
+) -> Result<Value> {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     let filename = path
         .file_name()
@@ -1235,9 +1269,15 @@ pub async fn upload_file(
     }
     let pre = {
         let path = path.to_path_buf();
-        tokio::task::spawn_blocking(move || preprocess(&path))
-            .await
-            .map_err(att_err)??
+        let upload = upload.clone();
+        // A cancelled async caller cannot stop this worker. Keep its copy of the slot
+        // until it returns; the caller holds its own copy through the rest of the send.
+        tokio::task::spawn_blocking(move || {
+            let _upload = upload;
+            preprocess(&path)
+        })
+        .await
+        .map_err(att_err)??
     };
     let params = get_s3_params(rpc, conv_id).await?;
     let main_total = sealed_size(meta.len());
@@ -2057,6 +2097,38 @@ pub async fn decode_local_preview(path: PathBuf) -> Result<(u32, u32, Vec<u8>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn full_file_uploads_wait_before_io_and_cancel_without_losing_capacity() {
+        let held = FILE_UPLOADS.acquire_many(MAX_FILE_UPLOADS as u32).await.unwrap();
+        let (rpc, _server) = Rpc::test_connection();
+        let progress = |_, _| {};
+        // Even invalid input cannot start file/network work before a whole-upload slot.
+        let waiting = upload_file(&rpc, &[], &[], Path::new(""), "", &progress);
+        assert!(tokio::time::timeout(Duration::from_millis(20), waiting).await.is_err());
+        assert_eq!(FILE_UPLOADS.available_permits(), 0);
+        drop(held);
+        // Cancellation removed the queued waiter; an error after admission returns its slot.
+        let error = upload_file(&rpc, &[], &[], Path::new(""), "", &progress).await;
+        assert!(error.is_err());
+        assert_eq!(FILE_UPLOADS.available_permits(), MAX_FILE_UPLOADS);
+
+        // The client's admitted path shares its slot rather than trying to acquire a
+        // second one, and returning from it leaves the slot with the caller for posting.
+        let admitted = upload_slot().await.unwrap();
+        let other = FILE_UPLOADS.acquire().await.unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_millis(20),
+            upload_file_in_slot(&rpc, &[], &[], Path::new(""), "", &progress, &admitted),
+        )
+        .await
+        .expect("an admitted upload must not acquire another slot");
+        assert!(error.is_err());
+        assert_eq!(FILE_UPLOADS.available_permits(), 0);
+        drop(other);
+        drop(admitted);
+        assert_eq!(FILE_UPLOADS.available_permits(), MAX_FILE_UPLOADS);
+    }
 
     #[test]
     fn avatars_crop_before_scaling() {
