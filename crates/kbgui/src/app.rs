@@ -22,6 +22,7 @@ mod commands;
 mod device_login;
 mod signup;
 mod links;
+mod secret_clip;
 mod people;
 mod picker;
 mod read;
@@ -36,6 +37,7 @@ pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, SignupPage, SignupStep};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use read::ReadMarker;
+pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips, note_clipboard_write};
 pub use cache::{CAP_PRESETS, CacheMsg, SETTINGS_ID};
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
 
@@ -454,6 +456,8 @@ pub struct App {
     /// A brief notice at the bottom of the window ("Copied"), and its number: only the latest
     /// one's timer clears it.
     pub toast: Option<(&'static str, u64)>,
+    /// A secret phrase copied from the page showing it, to be cleared from the clipboard.
+    pub secret_clip: SecretClips,
     /// The one active text selection (see `selectable`): only that widget keeps and copies its
     /// selection.
     pub text_selection: Option<crate::selectable::SelKey>,
@@ -644,6 +648,10 @@ pub enum Msg {
     CopyLink(MsgId),
     /// Copy this text as it is (a path shown in Settings).
     CopyValue(String),
+    /// Copying a secret phrase shown (cleared from the clipboard later).
+    SecretClip(SecretClipMsg),
+    /// The window's close button: clear a copied secret phrase, then quit.
+    CloseRequested,
     /// The toast numbered so has been shown long enough.
     ToastDone(u64),
     WindowFocus(bool),
@@ -762,6 +770,7 @@ impl App {
             notifier: Notifier::new(),
             hovered: None,
             toast: None,
+            secret_clip: SecretClips::default(),
             text_selection: None,
             inbox_view: (0.0, 0.0),
             pending_jump: None,
@@ -832,7 +841,7 @@ impl App {
             iced::Event::Window(iced::window::Event::FileDropped(p)) => Some(Msg::Attach(AttachMsg::Dropped(p))),
             _ => None,
         });
-        let mut subs = vec![tab];
+        let mut subs = vec![tab, iced::window::close_requests().map(|_| Msg::CloseRequested)];
         if let Some(s) = &self.session {
             subs.push(Subscription::run_with((self.backend.clone(), s.generation), |(b, g): &(Handle, u64)| {
                 let g = *g;
@@ -1224,7 +1233,9 @@ impl App {
         }
         // Previews of newly shown image attachments.
         let previews = self.fetch_previews();
-        Task::batch([task, previews])
+        // A secret phrase copied from a page that is gone (closed, locked) leaves the clipboard.
+        let clip = self.secret_clip_check();
+        Task::batch([task, previews, clip])
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
@@ -1544,7 +1555,12 @@ impl App {
             }
             Msg::CopyLink(id) => return self.copy_link(id),
             Msg::Copied => return self.show_toast("Copied"),
-            Msg::CopyValue(v) => return Task::batch([iced::clipboard::write(v), self.show_toast("Copied")]),
+            Msg::CopyValue(v) => {
+                secret_clip::note_clipboard_write();
+                return Task::batch([iced::clipboard::write(v), self.show_toast("Copied")]);
+            }
+            Msg::SecretClip(m) => return self.secret_clip_update(m),
+            Msg::CloseRequested => return self.close_requested(),
             Msg::SelectText(k) => self.text_selection = Some(k),
             Msg::InboxScrolled(top, h) => {
                 self.inbox_view = (top, h);

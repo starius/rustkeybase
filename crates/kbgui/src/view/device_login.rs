@@ -4,6 +4,7 @@
 use iced::widget::{button, column, container, image, row, scrollable, space, text_input};
 use iced::{Alignment, Color, Fill};
 
+use super::secret::SecretKind;
 use super::{El, t};
 use crate::app::*;
 use crate::style::{self, Btn, Icon, icon};
@@ -108,10 +109,7 @@ impl App {
                 p.black_50,
             )
             .align_x(Alignment::Center),
-            container(t(phrase, 16.0, style::MONO, p.black).align_x(Alignment::Center))
-                .padding([12, 16])
-                .width(Fill)
-                .style(style::rounded(p.blue_grey, 8.0, Some(p.black_10))),
+            self.secret_phrase(phrase, SecretKind::LinkPhrase),
         ]
         .spacing(14)
         .align_x(Alignment::Center)

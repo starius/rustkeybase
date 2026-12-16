@@ -43,6 +43,9 @@ pub struct Look {
     pub menu_text: Color,
 }
 
+/// Makes the message of a copy from the text copied.
+type CopyText<'a, Message> = Box<dyn Fn(&str) -> Message + 'a>;
+
 pub struct Selectable<'a, Message> {
     spans: Vec<Span<'a, String, Font>>,
     size: Pixels,
@@ -52,6 +55,8 @@ pub struct Selectable<'a, Message> {
     look: Look,
     on_link: Option<Box<dyn Fn(String) -> Message + 'a>>,
     on_copy: Option<Message>,
+    /// Published for every copy (Ctrl+C or the menu), made from the very text copied.
+    on_copy_text: Option<CopyText<'a, Message>>,
     on_click: Option<Message>,
     wrapping: Wrapping,
     key: SelKey,
@@ -80,6 +85,7 @@ pub fn selectable<'a, Message>(
         look,
         on_link: None,
         on_copy: None,
+        on_copy_text: None,
         on_click: None,
         wrapping: Wrapping::default(),
         key,
@@ -120,6 +126,13 @@ impl<'a, Message> Selectable<'a, Message> {
 
     pub fn on_copy(mut self, m: Message) -> Self {
         self.on_copy = Some(m);
+        self
+    }
+
+    /// The message for every copy (Ctrl+C or the menu), made from the very text copied (e.g. to
+    /// watch what a secret's copy put on the clipboard), instead of `on_copy`.
+    pub fn on_copy_text(mut self, f: impl Fn(&str) -> Message + 'a) -> Self {
+        self.on_copy_text = Some(Box::new(f));
         self
     }
 
@@ -590,8 +603,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
             }
             _ if is_copy(event) => {
                 if let Some(t) = state.selected_text().filter(|_| self.can_copy(state)) {
+                    let m = self.on_copy_text.as_ref().map(|f| f(&t));
+                    crate::app::note_clipboard_write();
                     clipboard.write(clipboard::Kind::Standard, t);
                     shell.capture_event();
+                    if let Some(m) = m {
+                        shell.publish(m);
+                    }
                 }
             }
             _ => {}
@@ -630,7 +648,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
         }
         let at = state.menu?;
         let position = layout.position() + Vector::new(at.x, at.y) + translation;
-        Some(overlay::Element::new(Box::new(Menu { state, position, look: self.look, on_copy: self.on_copy.clone() })))
+        let on_copy_text = self.on_copy_text.as_deref();
+        Some(overlay::Element::new(Box::new(Menu { state, position, look: self.look, on_copy: self.on_copy.clone(), on_copy_text })))
     }
 }
 
@@ -640,6 +659,7 @@ struct Menu<'b, Message> {
     position: Point,
     look: Look,
     on_copy: Option<Message>,
+    on_copy_text: Option<&'b dyn Fn(&str) -> Message>,
 }
 
 const MENU: Size = Size::new(96.0, 30.0);
@@ -698,9 +718,14 @@ where
             Event::Mouse(mouse::Event::ButtonPressed(_)) => {
                 if cursor.is_over(layout.bounds()) {
                     if let Some(t) = self.state.selected_text() {
+                        let m = match self.on_copy_text {
+                            Some(f) => Some(f(&t)),
+                            None => self.on_copy.clone(),
+                        };
+                        crate::app::note_clipboard_write();
                         clipboard.write(clipboard::Kind::Standard, t);
-                        if let Some(m) = &self.on_copy {
-                            shell.publish(m.clone());
+                        if let Some(m) = m {
+                            shell.publish(m);
                         }
                     }
                     shell.capture_event();

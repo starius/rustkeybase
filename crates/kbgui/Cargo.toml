@@ -16,6 +16,8 @@ jiff = { version = "0.2.43", default-features = false, features = ["std", "tz-sy
 tokio = { version = "1.54", default-features = false, features = ["time", "sync", "macros", "rt"] }
 getrandom = "0.4"
 zeroize = "1.9"
+sha2 = "0.10"
+subtle = "2.6"
 emojis = "0.9.1"
 notify-rust = { version = "~4.18.2", default-features = false, features = ["z-with-tokio"] }
 dirs = "6"
