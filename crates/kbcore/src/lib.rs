@@ -35,6 +35,9 @@ pub mod teamops;
 pub mod user;
 pub mod vault;
 
+#[cfg(test)]
+mod test_http;
+
 pub use error::{Error, Result};
 
 /// Our client name: the `X-Keybase-Client` header and the `client.name` of links we sign.

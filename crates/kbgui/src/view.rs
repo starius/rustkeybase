@@ -121,8 +121,9 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-const ABOUT: [&str; 10] = [
-    "At login this computer becomes a new device of your account, signed in by your paper key or by another of your devices after the two exchange a one-time secret phrase (its keys never leave the encrypted vault; the phrase is never kept, and the paper key is kept, encrypted in the vault, only until this device is provisioned, or for good in paper-key-only mode). The other device must be a current device of your account in Keybase's signed Merkle tree. Only if you choose so, the app acts as the paper key itself. This app can also approve a new device (Devices → Add a device): nothing is signed before you confirm its name. It never revokes the device you are using; do that from another device after logging out.",
+const ABOUT: [&str; 11] = [
+    "At login this computer becomes a new device of your account, signed in by your paper key or by another of your devices after the two exchange a one-time secret phrase (its keys never leave the encrypted vault; the phrase is never kept, and the paper key only until this device is on your sigchain). A device signed in with a paper key is a normal device. The other device must be a current device of your account in Keybase's signed Merkle tree. This app can also approve a new device (Devices → Add a device): nothing is signed before you confirm its name. It never revokes the device you are using; do that from another device after logging out.",
+    "Accounts created here (and on phones) have a random password that nobody knows: no password exists, so new devices sign in, and a lost account is recovered, only with a paper key or another of your devices. A paper key is a full key to your account (anyone who has it can add devices and read everything), so this app never keeps it; keep it offline. If you lose a computer, revoke just that device from another device or from a new one signed in with your paper key: the paper key was never on the lost computer, so it stays valid. Revoking a device stops its keys; messages it sent before stay readable, marked as sent from a revoked device.",
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Identity proofs are checked in the background as the official client does (PVL), and followed users whose proofs broke are flagged. Teams are audited in the background against the tree's history and for keys boxed to members' current keys, as the official client does; a failed audit is shown on the team, and keys are rotated when a box audit or the server asks for it. The hidden team chain's length is stated by the server, as in the official client.",
     "The vault and the message cache are encrypted; the only plaintext the app writes is an attachment you save, to the file you choose. The vault, encrypted with your password, holds your account, device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root, settings and the key of the message cache.",
     "Messages of the conversations you open are kept in an encrypted message cache next to the vault (on by default, at most 1 GiB), so they reopen at once and can be searched without downloading them again. Exploding messages are never stored. Deleted and edited-away text is removed from it, and text past the conversation's retention is removed at the next sync. Someone who reads the disk learns no message content, only roughly how much is cached per conversation and when it changed. Settings → This computer shows where the vault and the cache are, and turns the cache off (deleting it at once); then messages are kept in memory only.",
@@ -356,13 +357,6 @@ impl App {
             return self.device_login_view(f);
         }
         let p = self.pal();
-        let link = |label: &'static str| -> El<'a> {
-            button(t(label, 13.0, style::SEMIBOLD, p.blue_dark))
-                .padding(0)
-                .on_press_maybe((!f.busy).then_some(Msg::TogglePaperOnly))
-                .style(style::plain(None))
-                .into()
-        };
         let mut fields = vec![
             self.field("Username", &f.a, false, true),
             row![
@@ -375,29 +369,23 @@ impl App {
             .align_y(Alignment::Center)
             .into(),
         ];
-        let subtitle = if f.paper_only {
-            fields.push(link("Provision this computer as a device instead"));
-            "This app will act as your paper key itself: nothing is added to your account, the paper key is kept in this app's encrypted vault, and revoking it stops this app."
-        } else {
-            fields.push(
-                column![
-                    text_input("Device name", &f.c)
-                        .on_input(Msg::FieldC)
-                        .on_submit(Msg::Submit)
-                        .padding([10, 12])
-                        .size(15)
-                        .font(style::REGULAR)
-                        .style(style::input(p)),
-                    t("Your device name will be public and can not be changed in the future.", 12.0, style::REGULAR, p.black_50),
-                ]
-                .spacing(4)
-                .into(),
-            );
-            fields.push(link("Use the paper key without provisioning a device"));
-            fields.push(self.use_device_link(f));
-            fields.push(self.create_account_link(f));
-            "Your paper key signs in this computer as a new device of your account. The paper key itself is not kept."
-        };
+        fields.push(
+            column![
+                text_input("Device name", &f.c)
+                    .on_input(Msg::FieldC)
+                    .on_submit(Msg::Submit)
+                    .padding([10, 12])
+                    .size(15)
+                    .font(style::REGULAR)
+                    .style(style::input(p)),
+                t("Your device name will be public and can not be changed in the future.", 12.0, style::REGULAR, p.black_50),
+            ]
+            .spacing(4)
+            .into(),
+        );
+        fields.push(self.use_device_link(f));
+        fields.push(self.create_account_link(f));
+        let subtitle = "Your paper key signs in this computer as a new device of your account: a normal device with its own keys. The paper key is a full key to your account, so it is not kept here; keep it offline. Lost a computer? Sign in here with your paper key, then revoke that device in Devices.";
         self.card("Log in", subtitle.into(), fields, f, "Log in")
     }
 

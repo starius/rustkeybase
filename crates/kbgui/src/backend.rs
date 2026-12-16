@@ -500,16 +500,18 @@ impl fmt::Debug for DeviceLogin {
     }
 }
 
+pub use kbcore::devices::LogoutSafety;
+
 /// Whether this device can approve a new device ("Add a device").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddReadiness {
     Ready,
-    /// The Keybase password is needed once (only a key-storage secret derived from it is kept).
-    NeedPassword,
-    /// The Keybase password changed since: it is needed again.
-    PasswordChanged,
-    /// The account has no password: why, and what to do instead.
-    NoPassword(String),
+    /// The account's key-storage secret is missing (outdated if `changed`: the Keybase
+    /// password changed since). The Keybase password gives it, unless the account has a
+    /// random one (`random_password`): then this device was signed in by an older version and
+    /// cannot add devices.
+    /// `fetch_failed`: the login could not get it (else an older version never fetched it).
+    NeedSecret { changed: bool, random_password: bool, fetch_failed: bool },
 }
 
 /// The device being added, as it introduced itself.
@@ -573,10 +575,12 @@ pub trait Backend: Send + Sync + 'static {
     fn finish_login(&self) -> BoxFuture<Option<Account>>;
     /// The device this app acts as.
     fn device(&self) -> BoxFuture<DeviceInfo>;
-    /// Paper-key-only login: provision this computer as a new device named `name`.
-    fn provision(&self, name: String) -> BoxFuture<()>;
-    /// Delete the vault (the device stays on the account, as with the official client).
-    fn logout(&self) -> BoxFuture<()>;
+    /// Whether logging out leaves a way back into the account (another device or a paper key).
+    fn logout_safety(&self) -> BoxFuture<LogoutSafety>;
+    /// Delete the vault (the device stays on the account, as with the official client), after
+    /// checking that again, and only if it is safe (`paper_written_down`: the user
+    /// confirmed the vault's own paper key is written down). Nothing is deleted otherwise.
+    fn logout_checked(&self, paper_written_down: bool) -> BoxFuture<()>;
     /// Drop all secrets from memory and stop pushing events; `unlock` is needed
     /// again. The GUI waits for this before allowing a new unlock.
     fn lock(&self) -> BoxFuture<()>;
@@ -695,6 +699,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Check the Keybase password with the server and keep only the key-storage secret it
     /// yields.
     fn enter_keybase_password(&self, password: Secret) -> BoxFuture<()>;
+    /// Whether the account has a random password nobody knows (no password to sign in or
+    /// recover with).
+    fn has_random_password(&self) -> BoxFuture<bool>;
     /// Start adding a new computer (or phone, `phone`).
     fn add_device(&self, phone: bool) -> BoxFuture<AddDevice>;
     /// Re-encrypt the vault under `new` after checking `current`.

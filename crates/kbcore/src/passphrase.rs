@@ -80,6 +80,35 @@ pub async fn has_random_password(api: &Api) -> Result<bool> {
         .ok_or_else(|| err("the server did not say whether the password is set"))
 }
 
+/// Go's `fetchLKS` (`engine/common.go`): the LKS client half the server keeps sealed to the
+/// encryption key `enc` (`GET passphrase/recover?kid=`), and its passphrase generation. The
+/// server has one for every device and paper key whose `device/update` posted it (Go's
+/// `PostDeviceLKS`), re-sealed at every password change (`passphrase/replace`). Paper-key
+/// provisioning reads it with the paper key's encryption key; any device with its own.
+pub async fn recover_lks(api: &Api, enc: &crate::crypto::DhKey) -> Result<Lks> {
+    let kid = enc.kid().to_hex();
+    let r = api
+        .get_json("passphrase/recover", &[("kid", kid.as_str())], Auth::Required, &[SC_OK])
+        .await?;
+    let ctext = r["ctext"]
+        .as_str()
+        .ok_or_else(|| err("the server sent no key-storage secret"))?;
+    let generation = r["passphrase_generation"]
+        .as_i64()
+        .filter(|g| *g >= 1)
+        .ok_or_else(|| err("the server sent no passphrase generation"))?;
+    let opened = crate::crypto::NaclEncryptionInfo::from_armored(ctext.trim())?
+        .open(enc)
+        .map_err(|_| err("cannot open the key-storage secret"))?;
+    let client_half = secret32(&opened)
+        .filter(|h| h.iter().any(|b| *b != 0))
+        .ok_or_else(|| err("the server sent a bad key-storage secret"))?;
+    Ok(Lks {
+        client_half,
+        generation,
+    })
+}
+
 /// Check `password` for `username` (uid `uid`) with the server, as Go's passphrase login does,
 /// and return its LKS client half and the current passphrase generation. A wrong password fails
 /// with [`BAD_PASSWORD`].
@@ -193,6 +222,50 @@ pub fn lks_client_half(stream: &[u8; STREAM_LEN]) -> Zeroizing<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_requests_the_own_key_and_opens_only_its_current_secret() {
+        use crate::crypto::{DhKey, NaclEncryptionInfo};
+        use serde_json::json;
+        let recipient = DhKey::from_secret(&[7; 32]);
+        let ctext = NaclEncryptionInfo::seal(&[19; 32], &DhKey::generate(), &recipient.kid()).unwrap().to_armored();
+        let (api, server) = crate::test_http::serve(vec![json!({
+            "status": {"code": 0}, "ctext": ctext, "passphrase_generation": 4,
+        })]).await;
+        let lks = recover_lks(&api, &recipient).await.unwrap();
+        assert_eq!(*lks.client_half, [19; 32]);
+        assert_eq!(lks.generation, 4);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, format!("/_/api/1.0/passphrase/recover.json?kid={}", recipient.kid().to_hex()));
+        assert_eq!(requests[0].headers["x-keybase-session"], "mock-token");
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_malformed_wrong_recipient_and_empty_key_material() {
+        use crate::crypto::{DhKey, NaclEncryptionInfo};
+        use serde_json::json;
+        let recipient = DhKey::from_secret(&[7; 32]);
+        let other = DhKey::from_secret(&[8; 32]);
+        let seal = |data: &[u8], key: &DhKey| NaclEncryptionInfo::seal(data, &DhKey::generate(), &key.kid()).unwrap().to_armored();
+        let valid = seal(&[19; 32], &recipient);
+        for reply in [
+            json!({"status":{"code":0}, "ctext":valid, "passphrase_generation":0}),
+            json!({"status":{"code":0}, "ctext":valid, "passphrase_generation":-1}),
+            json!({"status":{"code":0}, "ctext":valid, "passphrase_generation":"4"}),
+            json!({"status":{"code":0}, "passphrase_generation":4}),
+            json!({"status":{"code":0}, "ctext":"invalid armor", "passphrase_generation":4}),
+            json!({"status":{"code":0}, "ctext":seal(&[19; 32], &other), "passphrase_generation":4}),
+            json!({"status":{"code":0}, "ctext":seal(&[19; 31], &recipient), "passphrase_generation":4}),
+            json!({"status":{"code":0}, "ctext":seal(&[0; 32], &recipient), "passphrase_generation":4}),
+            json!({"status":{"code":202}, "ctext":valid, "passphrase_generation":4}),
+        ] {
+            let (api, server) = crate::test_http::serve(vec![reply]).await;
+            assert!(recover_lks(&api, &recipient).await.is_err());
+            assert_eq!(server.await.unwrap().len(), 1);
+        }
+    }
 
     /// The passphrase stream of `StretchPassphrase` (Go: `NewSecureTriplesec(pw, salt)` then
     /// `DeriveKey(extraLen)`), checked against Python's hashlib.scrypt with the same inputs.

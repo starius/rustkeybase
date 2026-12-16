@@ -1,9 +1,11 @@
 //! Devices → "Add a device" (this device approves a new one, kex2), after the official
 //! `devices/add-device` and the code page on an existing device: computer or phone, then our
 //! secret phrase (and QR code) for the new device or a field for the one it shows, then "Add
-//! <name>?" before anything is signed. The Keybase password is asked once if the vault has no
-//! current key-storage secret (only that secret is kept). "Create a paper key" makes one and
-//! shows its phrase once (`devices/paper-key.tsx`): "Yes, I wrote this down." closes it.
+//! <name>?" before anything is signed. Whether this device can add one is checked first: if
+//! the vault has no current key-storage secret, the Keybase password is asked once (only that
+//! secret is kept), or, for accounts without a password, the dialog only explains that this
+//! device (signed in by an older version) cannot add devices. "Create a paper key" makes one
+//! and shows its phrase once (`devices/paper-key.tsx`): "Yes, I wrote this down." closes it.
 
 use iced::widget::image;
 
@@ -16,15 +18,20 @@ pub const ADD_PASSWORD_ID: &str = "add-device-password";
 
 #[derive(Debug)]
 pub enum AddStage {
+    /// Checking whether this device can add devices (before anything is offered).
+    Checking,
     /// Computer or phone?
     Choose,
     /// Checking whether we can approve one, or starting.
     Starting { phone: bool },
     /// The Keybase password is needed (again, if `changed`). Wiped whenever the stage is
     /// replaced or dropped.
-    Password { phone: bool, input: Zeroizing<String>, changed: bool, busy: bool },
-    /// The account has no password: why, and what to do instead.
-    NoPassword(String),
+    Password { input: Zeroizing<String>, changed: bool, busy: bool },
+    /// This device lacks the key-storage secret and the account has no password: it was
+    /// signed in by an older version and cannot add devices (only the explanation is shown).
+    /// `fetch_failed`: its login could not get the secret (rather than an older version never
+    /// fetching it).
+    OldDevice { fetch_failed: bool },
     /// Our phrase is shown; waiting for the new device. `input` (the new device's phrase) is
     /// wiped whenever the stage is replaced or dropped.
     Code { handle: AddDevice, phone: bool, qr: Option<image::Handle>, input: Zeroizing<String>, busy: bool, entered: bool },
@@ -41,7 +48,8 @@ pub struct AddFlow {
     pub attempt: u64,
     pub stage: AddStage,
     pub error: Option<String>,
-    /// "Create a paper key" was chosen (rather than a computer or phone).
+    /// "Create a paper key" was chosen (rather than a computer or phone), or the dialog was
+    /// opened for it (it is made right after the check).
     pub paper: bool,
 }
 
@@ -58,13 +66,15 @@ impl Drop for AddFlow {
 #[derive(Debug, Clone)]
 pub enum AddMsg {
     Open,
+    /// Open the dialog to create a paper key.
+    OpenPaper,
     Close,
     /// Computer (false) or phone (true).
     Choose(bool),
-    Readiness(u64, bool, Res<AddReadiness>),
+    Readiness(u64, Res<AddReadiness>),
     PwInput(String),
     PwSubmit,
-    PwDone(u64, bool, Res<()>),
+    PwDone(u64, Res<()>),
     Started(u64, Res<AddDevice>),
     Input(String),
     Submit,
@@ -106,13 +116,27 @@ impl App {
         self.spawn(fut, move |r| Data::Add(AddMsg::Started(n, r)))
     }
 
+    /// This device can add devices: offer the choice, or make the paper key it was opened for.
+    fn add_ready(&mut self, n: u64) -> Task<Msg> {
+        let Some(f) = self.add_flow(n) else { return Task::none() };
+        if f.paper {
+            f.stage = AddStage::Starting { phone: false };
+            return self.add_start(n, false);
+        }
+        f.stage = AddStage::Choose;
+        Task::none()
+    }
+
     pub(super) fn add_update(&mut self, m: AddMsg) -> Task<Msg> {
         match m {
-            AddMsg::Open => {
+            AddMsg::Open | AddMsg::OpenPaper => {
                 if self.people.devices.add.is_none() {
                     let attempt = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    self.people.devices.add = Some(AddFlow { attempt, stage: AddStage::Choose, error: None, paper: false });
+                    let paper = matches!(m, AddMsg::OpenPaper);
+                    self.people.devices.add = Some(AddFlow { attempt, stage: AddStage::Checking, error: None, paper });
                     self.people.devices.added = None;
+                    let fut = self.backend.add_device_readiness();
+                    return self.spawn(fut, move |r| Data::Add(AddMsg::Readiness(attempt, r)));
                 }
             }
             AddMsg::Close => {
@@ -142,20 +166,27 @@ impl App {
                 f.error = None;
                 f.paper = false;
                 let n = f.attempt;
-                let fut = self.backend.add_device_readiness();
-                return self.spawn(fut, move |r| Data::Add(AddMsg::Readiness(n, phone, r)));
+                return self.add_start(n, phone);
             }
-            AddMsg::Readiness(n, phone, r) => {
+            AddMsg::Readiness(n, r) => {
+                if let Ok(r) = &r {
+                    self.people.devices.readiness = Some(r.clone());
+                }
                 let Some(f) = self.add_flow(n) else { return Task::none() };
+                if !matches!(f.stage, AddStage::Checking) {
+                    return Task::none();
+                }
                 match r {
-                    Ok(AddReadiness::Ready) => return self.add_start(n, phone),
-                    Ok(AddReadiness::NeedPassword) | Ok(AddReadiness::PasswordChanged) => {
-                        let changed = matches!(r, Ok(AddReadiness::PasswordChanged));
-                        f.stage = AddStage::Password { phone, input: Zeroizing::default(), changed, busy: false };
+                    Ok(AddReadiness::Ready) => return self.add_ready(n),
+                    Ok(AddReadiness::NeedSecret { random_password: true, fetch_failed, .. }) => {
+                        f.stage = AddStage::OldDevice { fetch_failed }
+                    }
+                    Ok(AddReadiness::NeedSecret { changed, random_password: false, .. }) => {
+                        f.stage = AddStage::Password { input: Zeroizing::default(), changed, busy: false };
                         return operation::focus(ADD_PASSWORD_ID);
                     }
-                    Ok(AddReadiness::NoPassword(why)) => f.stage = AddStage::NoPassword(why),
                     Err(e) => {
+                        // Offered anyway: starting checks again and says why it fails.
                         f.stage = AddStage::Choose;
                         f.error = Some(clean(e));
                     }
@@ -172,24 +203,23 @@ impl App {
             AddMsg::PwSubmit => {
                 let Some(f) = self.people.devices.add.as_mut() else { return Task::none() };
                 let n = f.attempt;
-                if let AddStage::Password { phone, input, busy, .. } = &mut f.stage
+                if let AddStage::Password { input, busy, .. } = &mut f.stage
                     && !*busy
                     && !input.is_empty()
                 {
                     *busy = true;
                     f.error = None;
-                    let phone = *phone;
                     let fut = self.backend.enter_keybase_password(input.clone());
-                    return self.spawn(fut, move |r| Data::Add(AddMsg::PwDone(n, phone, r)));
+                    return self.spawn(fut, move |r| Data::Add(AddMsg::PwDone(n, r)));
                 }
             }
-            AddMsg::PwDone(n, phone, r) => {
+            AddMsg::PwDone(n, r) => {
                 let Some(f) = self.add_flow(n) else { return Task::none() };
                 match r {
                     Ok(()) => {
-                        // Wiped by the stage's drop.
-                        f.stage = AddStage::Starting { phone };
-                        return self.add_start(n, phone);
+                        // The password is wiped by the stage's drop.
+                        self.people.devices.readiness = Some(AddReadiness::Ready);
+                        return self.add_ready(n);
                     }
                     Err(e) => {
                         if let AddStage::Password { busy, input, .. } = &mut f.stage {
@@ -301,8 +331,7 @@ impl App {
                 f.error = None;
                 f.paper = true;
                 let n = f.attempt;
-                let fut = self.backend.add_device_readiness();
-                return self.spawn(fut, move |r| Data::Add(AddMsg::Readiness(n, false, r)));
+                return self.add_start(n, false);
             }
             AddMsg::PaperMade(n, r) => {
                 let Some(f) = self.add_flow(n) else { return Task::none() };
@@ -313,8 +342,13 @@ impl App {
                         f.error = Some(clean(e));
                     }
                 }
-                // The new paper key is in the device list either way (or it will show up).
-                return self.update(Msg::People(PeopleMsg::ReloadDevices));
+                // The new paper key is in the device list either way (or it will show up), and
+                // a pending sign-out is checked again.
+                let mut tasks = vec![self.update(Msg::People(PeopleMsg::ReloadDevices))];
+                if self.confirm_logout {
+                    tasks.push(self.check_logout());
+                }
+                return Task::batch(tasks);
             }
             AddMsg::Wrote(on) => {
                 if let Some(AddFlow { stage: AddStage::PaperShown { wrote, .. }, .. }) = &mut self.people.devices.add {
@@ -387,21 +421,25 @@ mod tests {
     fn password_then_code_then_confirm() {
         let mut a = app();
         let _ = a.add_update(AddMsg::Open);
-        let _ = a.add_update(AddMsg::Choose(true));
-        assert!(matches!(stage(&a), AddStage::Starting { phone: true }));
+        assert!(matches!(stage(&a), AddStage::Checking));
         let n = attempt(&a);
-        let _ = a.add_update(AddMsg::Readiness(n, true, Ok(AddReadiness::PasswordChanged)));
+        // Checked before anything is offered: the password first.
+        let need = AddReadiness::NeedSecret { changed: true, random_password: false, fetch_failed: false };
+        let _ = a.add_update(AddMsg::Readiness(n, Ok(need)));
         assert!(matches!(stage(&a), AddStage::Password { changed: true, .. }));
         let _ = a.add_update(AddMsg::PwInput("secret".into()));
         let _ = a.add_update(AddMsg::PwSubmit);
         assert!(matches!(stage(&a), AddStage::Password { busy: true, .. }));
         // A wrong password: asked again, field wiped.
-        let _ = a.add_update(AddMsg::PwDone(n, true, Err(BackendError("device: Invalid password. Server rejected login attempt.".into()))));
+        let _ = a.add_update(AddMsg::PwDone(n, Err(BackendError("device: Invalid password. Server rejected login attempt.".into()))));
         assert!(matches!(stage(&a), AddStage::Password { busy: false, input, .. } if input.is_empty()));
         assert_eq!(a.people.devices.add.as_ref().unwrap().error.as_deref(), Some("Invalid password. Server rejected login attempt."));
         let _ = a.add_update(AddMsg::PwInput("secret".into()));
         let _ = a.add_update(AddMsg::PwSubmit);
-        let _ = a.add_update(AddMsg::PwDone(n, true, Ok(())));
+        let _ = a.add_update(AddMsg::PwDone(n, Ok(())));
+        assert!(matches!(stage(&a), AddStage::Choose));
+        assert_eq!(a.people.devices.readiness, Some(AddReadiness::Ready));
+        let _ = a.add_update(AddMsg::Choose(true));
         assert!(matches!(stage(&a), AddStage::Starting { phone: true }));
         let fake = Arc::new(Fake { cancelled: false.into() });
         let _ = a.add_update(AddMsg::Started(n, Ok(AddDevice(fake.clone()))));
@@ -425,19 +463,26 @@ mod tests {
     }
 
     #[test]
-    fn no_password_and_stale_results() {
+    fn old_device_and_stale_results() {
         let mut a = app();
         let _ = a.add_update(AddMsg::Open);
-        let _ = a.add_update(AddMsg::Choose(false));
         let n = attempt(&a);
-        let _ = a.add_update(AddMsg::Readiness(n, false, Ok(AddReadiness::NoPassword("no password".into()))));
-        assert!(matches!(stage(&a), AddStage::NoPassword(w) if w == "no password"));
+        // No password and no key-storage secret: only the explanation, no choice.
+        let need = AddReadiness::NeedSecret { changed: false, random_password: true, fetch_failed: true };
+        let _ = a.add_update(AddMsg::Readiness(n, Ok(need)));
+        assert!(matches!(stage(&a), AddStage::OldDevice { fetch_failed: true }));
+        let _ = a.add_update(AddMsg::Choose(false));
+        assert!(matches!(stage(&a), AddStage::OldDevice { .. }));
         let _ = a.add_update(AddMsg::Close);
         // A new dialog ignores the old one's results, and closing it cancels the exchange.
         let _ = a.add_update(AddMsg::Open);
-        let _ = a.add_update(AddMsg::Choose(false));
         let m = attempt(&a);
         assert_ne!(n, m);
+        let _ = a.add_update(AddMsg::Readiness(n, Ok(AddReadiness::Ready)));
+        assert!(matches!(stage(&a), AddStage::Checking));
+        let _ = a.add_update(AddMsg::Readiness(m, Ok(AddReadiness::Ready)));
+        assert!(matches!(stage(&a), AddStage::Choose));
+        let _ = a.add_update(AddMsg::Choose(false));
         let stale = Arc::new(Fake { cancelled: false.into() });
         let _ = a.add_update(AddMsg::Started(n, Ok(AddDevice(stale.clone()))));
         assert!(stale.cancelled.load(SeqCst));
@@ -452,5 +497,62 @@ mod tests {
         assert!(fake.cancelled.load(SeqCst));
         let _ = a.add_update(AddMsg::Close);
         assert!(a.people.devices.add.is_none());
+    }
+
+    #[test]
+    fn opened_for_a_paper_key() {
+        let mut a = app();
+        let _ = a.add_update(AddMsg::OpenPaper);
+        let n = attempt(&a);
+        let _ = a.add_update(AddMsg::Readiness(n, Ok(AddReadiness::Ready)));
+        assert!(matches!(stage(&a), AddStage::Starting { phone: false }));
+        assert!(a.people.devices.add.as_ref().unwrap().paper);
+        let _ = a.add_update(AddMsg::PaperMade(n, Ok(Secret::new("visit clever x".to_string()))));
+        assert!(matches!(stage(&a), AddStage::PaperShown { wrote: false, .. }));
+    }
+
+    #[test]
+    fn sign_out_needs_a_fresh_safe_check() {
+        let mut a = app();
+        let _ = a.update(Msg::AskLogout(true));
+        let first = a.logout_req;
+        // Not checked yet: nothing happens.
+        let _ = a.update(Msg::Logout);
+        assert!(!a.logout_busy);
+        // A newer check started: the older answer is dropped.
+        let _ = a.update(Msg::AskLogout(true));
+        let safe = LogoutSafety::Safe { other_devices: 1, paper_keys: 0 };
+        let _ = a.on_data(Data::LogoutCheck(first, Ok(safe.clone())));
+        assert!(a.logout_check.is_none());
+        let _ = a.on_data(Data::LogoutCheck(a.logout_req, Ok(LogoutSafety::Blocked)));
+        let _ = a.update(Msg::Logout);
+        assert!(!a.logout_busy, "blocked: no sign-out");
+        // The vault's own paper key: only once confirmed written down.
+        let n = { let _ = a.check_logout(); a.logout_req };
+        let vp = LogoutSafety::VaultPaperKey { name: "visit clever".into() };
+        let _ = a.on_data(Data::LogoutCheck(n, Ok(vp)));
+        let _ = a.update(Msg::Logout);
+        assert!(!a.logout_busy);
+        let _ = a.update(Msg::LogoutPaperOk(true));
+        let _ = a.update(Msg::Logout);
+        assert!(a.logout_busy);
+        // The backend's recheck refused: nothing deleted, stays signed in, checked again.
+        let _ = a.update(Msg::LoggedOut(a.generation, a.logout_req, Err(BackendError("client: Couldn't check that you can sign in again, so nothing was deleted (offline)".into()))));
+        assert!(!a.logout_busy);
+        assert!(a.logout_check.is_none() && a.logout_req > n);
+        assert!(a.logout_error.as_deref().is_some_and(|e| e.starts_with("Couldn't check")));
+        assert!(!matches!(a.screen, Screen::Setup(_)));
+    }
+
+    #[test]
+    fn logout_allowed_only_when_safe() {
+        let safe = Ok(LogoutSafety::Safe { other_devices: 0, paper_keys: 1 });
+        assert!(crate::app::logout_allowed(Some(&safe), false));
+        let vp = Ok(LogoutSafety::VaultPaperKey { name: "a b".into() });
+        assert!(!crate::app::logout_allowed(Some(&vp), false));
+        assert!(crate::app::logout_allowed(Some(&vp), true));
+        assert!(!crate::app::logout_allowed(Some(&Ok(LogoutSafety::Blocked)), true));
+        assert!(!crate::app::logout_allowed(Some(&Err(BackendError("offline".into()))), true));
+        assert!(!crate::app::logout_allowed(None, true));
     }
 }

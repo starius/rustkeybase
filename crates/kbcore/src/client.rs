@@ -17,13 +17,15 @@ mod kex2;
 mod profile;
 mod scan;
 mod signup;
-pub use add_device::{AddDevice, AddDeviceReadiness, NEED_PASSWORD, NO_PASSWORD, NewDeviceInfo};
+pub use add_device::{
+    AddDevice, AddDeviceReadiness, LKS_FETCH_FAILED, LksSource, NEED_SECRET, NO_PASSWORD, NewDeviceInfo,
+};
 pub use scan::{Scan, ScanPage};
 pub use signup::{Availability, PaperKey};
 pub use attach::SaveMode;
 pub use cached::CacheStatus;
 pub use kex2::{DeviceLogin, OtherDevice};
-pub use profile::IdentifyMode;
+pub use profile::{IdentifyMode, LOGOUT_BLOCKED, LOGOUT_FAILED, LOGOUT_UNCHECKED};
 
 /// A logged-in device: our own provisioned device, or the paper key itself (paper-only mode).
 pub struct LoggedIn {
@@ -65,6 +67,14 @@ pub async fn login_paper_key_with(
     let api = Api::new()?;
     let user = user::load_user(&api, &merkle, UserRef::Name(username), None).await?;
 
+    let device = paper_device(&user, &paper)?;
+    let (device_id, device_name) = (device.id.clone(), device.name.clone());
+    session_as(api, user, device_id, device_name, paper, merkle).await
+}
+
+/// The active paper key (`backup` device) of `user` whose keys are `paper`: its signing key a
+/// live sibkey and its encryption key a live subkey of that device.
+pub(crate) fn paper_device<'a>(user: &'a User, paper: &PaperKeys) -> Result<&'a user::Device> {
     let sig_kid = paper.sig.kid();
     let enc_kid = paper.dh.kid();
     let device = user
@@ -84,8 +94,7 @@ pub async fn login_paper_key_with(
             "paper key encryption key is not a live subkey of the paper device".into(),
         ));
     }
-    let (device_id, device_name) = (device.id.clone(), device.name.clone());
-    session_as(api, user, device_id, device_name, paper, merkle).await
+    Ok(device)
 }
 
 /// Operate as our own provisioned device `device_id` of user `uid`: its signing key must be a live
@@ -3002,11 +3011,23 @@ async fn start_provision(
     check_account(&store, &paper.user)?;
     store.update(|d| pin_user(d, &paper.user)).await?;
     let name = provision::check_new_device_name(&paper.api, &paper.user, name).await?;
+    // Go's paper provisioning reads the account's key-storage secret (LKS client half) with the
+    // paper key (`fetchLKS`): kept to add devices later; this device's own copy is posted once
+    // it is on the chain (`pushLKS`). A paper key without one still signs this computer in.
+    let lks = match crate::passphrase::recover_lks(&paper.api, &paper.keys.dh).await {
+        Ok(l) => Some(add_device::to_stored(&l)),
+        Err(e) => {
+            crate::log::failed(module_path!(), "reading the key-storage secret", &e);
+            None
+        }
+    };
     let dev = provision::NewDevice::generate(&name);
-    let (stored, phrase) = (
+    let (mut stored, phrase) = (
         StoredDevice::new(&dev.id, &dev.name, &dev.keys),
         SecretString::new(phrase.trim().to_string()),
     );
+    stored.lks_fetch_failed = lks.is_none();
+    stored.lks = lks;
     let (username, uid) = (paper.user.username.clone(), paper.user.uid.clone());
     let mut before = None;
     store
@@ -3055,6 +3076,7 @@ async fn start_provision(
             match finish_provisioning(&paper.user, &dev, store.merkle(), RECONCILE_POLLS).await {
                 Ok(li) => {
                     provisioned(&store, one, &li).await?;
+                    add_device::post_stored_lks(&store, &li).await;
                     return open_session(events, store, li).await;
                 }
                 Err(_) if provision::is_rejection(&e) => {
@@ -3072,6 +3094,7 @@ async fn start_provision(
     }
     let li = finish_provisioning(&paper.user, &dev, store.merkle(), PROVISION_POLLS).await?;
     provisioned(&store, one, &li).await?;
+    add_device::post_stored_lks(&store, &li).await;
     open_session(events, store, li).await
 }
 
@@ -3227,6 +3250,7 @@ async fn resume_pending(
     };
     check_account(&store, &li.user)?;
     provisioned(&store, one, &li).await?;
+    add_device::post_stored_lks(&store, &li).await;
     open_session(events, store, li).await
 }
 

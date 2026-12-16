@@ -99,6 +99,46 @@ pub fn device_kids(me: &User, device_id: &str) -> Vec<Kid> {
 }
 
 /// What rustkeybase says about revoking the device it runs as.
+/// Whether logging out (deleting the vault) leaves a way back into the account. Go refuses to
+/// log out of a random-password account at all (`libkb/logout.go` `CanLogout`: "You signed up
+/// without a password and need to set a password first"). A password is no way back here
+/// either: on an account that has keys it cannot sign in a new device (that takes another
+/// device or a paper key; otherwise only an account reset, which loses the history). So only
+/// another device or a paper key counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogoutSafety {
+    /// Another active computer or phone, or an active paper key the vault does not hold, can
+    /// still sign in.
+    Safe { other_devices: usize, paper_keys: usize },
+    /// The only way back is the paper key whose phrase is in this vault (paper-key-only mode,
+    /// or an unfinished login): its other copy must be written down. `name`: its public name
+    /// (the phrase's first two words).
+    VaultPaperKey { name: String },
+    /// No way back: logging out would lose the account.
+    Blocked,
+}
+
+/// Decide [`LogoutSafety`] from our sigchain's devices (`list`) and the id of the paper key
+/// whose phrase the vault holds, if any (it does not count: deleting the vault deletes it).
+pub fn logout_safety(list: &[DeviceEntry], vault_paper: Option<&str>) -> LogoutSafety {
+    let other_devices = list
+        .iter()
+        .filter(|d| d.active && !d.current && matches!(d.typ.as_str(), "desktop" | "mobile"))
+        .count();
+    let in_vault = |d: &DeviceEntry| vault_paper == Some(d.id.as_str());
+    let paper_keys = list
+        .iter()
+        .filter(|d| d.active && d.typ == "backup" && !in_vault(d))
+        .count();
+    if other_devices + paper_keys > 0 {
+        return LogoutSafety::Safe { other_devices, paper_keys };
+    }
+    match list.iter().find(|d| d.active && d.typ == "backup" && in_vault(d)) {
+        Some(d) => LogoutSafety::VaultPaperKey { name: d.name.clone() },
+        None => LogoutSafety::Blocked,
+    }
+}
+
 pub const NOT_THIS_DEVICE: &str = "this is the device you are using: rustkeybase does not revoke it (that would lock you out). To retire this computer, log out here and revoke it from another device.";
 
 /// Why a device may not be revoked (Go's `RevokeLastDeviceError`; unlike Go, the current device
@@ -662,5 +702,44 @@ mod tests {
             }
         }
         assert_eq!(prev, id);
+    }
+
+    #[test]
+    fn logout_is_blocked_only_without_a_way_back() {
+        let e = |id: &str, typ: &str, active: bool, current: bool| DeviceEntry {
+            id: id.into(),
+            name: format!("{id} name"),
+            typ: typ.into(),
+            active,
+            added: 0,
+            revoked: None,
+            last_used: None,
+            current,
+        };
+        let me = e("me", "desktop", true, true);
+        // A password is no way back: only devices and paper keys count.
+        assert_eq!(logout_safety(std::slice::from_ref(&me), None), LogoutSafety::Blocked);
+        // Revoked devices and paper keys do not count.
+        let gone = [me.clone(), e("old", "desktop", false, false), e("p", "backup", false, false)];
+        assert_eq!(logout_safety(&gone, None), LogoutSafety::Blocked);
+        let phone = [me.clone(), e("ph", "mobile", true, false)];
+        assert_eq!(logout_safety(&phone, None), LogoutSafety::Safe { other_devices: 1, paper_keys: 0 });
+        let paper = [me.clone(), e("p", "backup", true, false)];
+        assert_eq!(logout_safety(&paper, None), LogoutSafety::Safe { other_devices: 0, paper_keys: 1 });
+        // A paper key whose phrase is in the vault being deleted does not count...
+        assert_eq!(
+            logout_safety(&paper, Some("p")),
+            LogoutSafety::VaultPaperKey { name: "p name".into() }
+        );
+        // ... (paper-key-only mode: it is the current "device")...
+        assert_eq!(
+            logout_safety(&[e("p", "backup", true, true)], Some("p")),
+            LogoutSafety::VaultPaperKey { name: "p name".into() }
+        );
+        // ... but another paper key or device does.
+        let two = [e("p", "backup", true, true), e("q", "backup", true, false)];
+        assert_eq!(logout_safety(&two, Some("p")), LogoutSafety::Safe { other_devices: 0, paper_keys: 1 });
+        let revoked_vault_paper = [me.clone(), e("p", "backup", false, false)];
+        assert_eq!(logout_safety(&revoked_vault_paper, Some("p")), LogoutSafety::Blocked);
     }
 }

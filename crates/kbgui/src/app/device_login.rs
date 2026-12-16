@@ -94,7 +94,6 @@ impl App {
                     && !f.busy
                 {
                     f.device = !f.device;
-                    f.paper_only = false;
                     f.error = None;
                 }
             }

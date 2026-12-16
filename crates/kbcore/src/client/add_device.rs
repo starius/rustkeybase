@@ -5,8 +5,9 @@
 //! send it our per-user key and the LKS part of the passphrase stream, and wait until our
 //! Merkle-anchored sigchain shows it.
 //!
-//! The LKS material comes from the device that signed this one in (kex2), or from the Keybase
-//! password, entered once ([`Client::enter_keybase_password`]). Never logged.
+//! The LKS material comes from the paper key or device that signed this one in (or sign-up),
+//! from the Keybase password entered once ([`Client::enter_keybase_password`]), or, for
+//! devices from before rustkeybase kept it, from [`Client::recover_key_storage`]. Never logged.
 
 use super::*;
 use crate::kex2::provisioner::{self as prov, Candidate};
@@ -22,22 +23,37 @@ const HELLO_WAIT: Duration = Duration::from_secs(2 * 60);
 /// How long it may take to post itself after our counter signature.
 const POST_WAIT: Duration = Duration::from_secs(5 * 60);
 
-/// Why rustkeybase cannot approve a device without the password, for accounts that have none.
-pub const NO_PASSWORD: &str = "Your account has no Keybase password (it was created with a random one), so rustkeybase cannot get the key-storage secret a new device needs from you. Add the new device from another device of yours (the official app: Devices → Add a device), or set a password in the official app first (Settings → Password); to give rustkeybase this secret without a password, sign it in from another device (Log in → Use another device).";
-/// What to do when the material is missing or outdated.
-pub const NEED_PASSWORD: &str = "To add a device, rustkeybase needs your Keybase password once (Devices → Add a device asks for it).";
+/// Why this device cannot add devices, for accounts with a random password: it was signed in
+/// by a rustkeybase that did not yet keep the key-storage secret (the app no longer makes such
+/// devices; `kbcli lks-recover` repairs them).
+pub const NO_PASSWORD: &str = "This device was signed in by an older version of rustkeybase and can't add devices or make paper keys. Add the new device from another of your devices, or log out and sign in again.";
+/// The same, when the login could not get the secret (see [`AddDeviceReadiness::NeedSecret`]).
+pub const LKS_FETCH_FAILED: &str = "This device couldn't fetch its key-protection secret at sign-in, so it can't add devices or make paper keys. Add the new device from another of your devices, or log out and sign in again.";
+/// What to do when the key-storage secret is missing or outdated.
+pub const NEED_SECRET: &str = "To add a device or make a paper key, rustkeybase needs your Keybase password once (Devices \u{2192} Add a device asks for it).";
 
-/// Whether this device can approve new devices.
+/// Whether this device can approve new devices (and make paper keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddDeviceReadiness {
     Ready,
-    /// The Keybase password is needed once.
-    NeedPassword,
-    /// The password changed since it was last entered (or since the device that signed this
-    /// one in sent it): it is needed again.
-    PasswordChanged,
-    /// The account has a random password nobody knows: see [`NO_PASSWORD`].
-    NoPassword,
+    /// The account's key-storage secret (LKS client half) is missing, or outdated if
+    /// `changed` (the Keybase password changed since). The Keybase password gives it
+    /// ([`Client::enter_keybase_password`]) unless the account has a random one
+    /// (`random_password`, see [`NO_PASSWORD`]; `kbcli lks-recover` repairs those).
+    /// `fetch_failed`: the login that made this device could not get it (rather than an older
+    /// version never fetching it): see [`LKS_FETCH_FAILED`].
+    NeedSecret { changed: bool, random_password: bool, fetch_failed: bool },
+}
+
+/// Where [`Client::recover_key_storage`] found the key-storage secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LksSource {
+    /// The vault already had the current one.
+    Vault,
+    /// Keybase's copy for this device's own encryption key.
+    OwnKey,
+    /// Keybase's copy for the paper key.
+    PaperKey,
 }
 
 /// The new device, as it introduced itself.
@@ -132,6 +148,35 @@ fn stored_lks(store: &Store) -> Result<Option<Lks>> {
     }))
 }
 
+/// How the vault keeps `lks`.
+pub(super) fn to_stored(lks: &Lks) -> StoredLks {
+    StoredLks {
+        client_half: SecretString::new(hex::encode(lks.client_half.as_ref())),
+        generation: lks.generation,
+    }
+}
+
+/// Go's `DeviceKeygen.pushLKS` for our own device: a fresh LKS server half (Go's local key
+/// storage uses it; ours does not, so it is not kept) and the client half sealed to our
+/// encryption key, so `passphrase/recover` with our key finds it later.
+async fn post_own_lks(api: &Api, device_id: &str, dh: &crate::crypto::DhKey, lks: &Lks) -> Result<()> {
+    let half = Zeroizing::new(crate::crypto::random_bytes::<32>());
+    crate::signup::post_device_lks(api, device_id, "desktop", &half, lks.generation, &lks.client_half, &dh.kid()).await
+}
+
+/// After provisioning (`li` is the new device, on our chain): post its key storage if the
+/// vault got the secret (from the paper key, or the device that signed it in). Best effort: a
+/// failure is logged; the secret in the vault still works, and adding a device repairs it.
+pub(super) async fn post_stored_lks(store: &Store, li: &LoggedIn) {
+    let lks = match stored_lks(store) {
+        Ok(Some(l)) => l,
+        _ => return,
+    };
+    if let Err(e) = post_own_lks(&li.api, &li.device_id, &li.keys.dh, &lks).await {
+        crate::log::failed(module_path!(), "posting this device's key storage", &e);
+    }
+}
+
 /// The account's current passphrase generation: the newest any of its devices has its local
 /// key storage at (`key/fetch_private`, as Go's `SyncAndCheckIfOutdated` reads its own). `None`
 /// if no device reports one.
@@ -151,24 +196,90 @@ impl Online {
     fn not_paper(&self) -> Result<()> {
         if self.paper_only {
             return Err(client_err(
-                "this app acts as your paper key: provision this computer first (Settings)",
+                "this app acts as your paper key: log out and log in again to sign this computer in as a device",
             ));
         }
         Ok(())
     }
 
-    async fn readiness(&self) -> Result<AddDeviceReadiness> {
+    /// Whether the vault holds the account's current key-storage secret. `Err(changed)`:
+    /// missing, or outdated if `changed` (the Keybase password changed since).
+    async fn lks_ready(&self) -> Result<std::result::Result<(), bool>> {
         self.not_paper()?;
         let current = current_generation(&self.api).await?;
-        let ready = stored_lks(&self.store)?.map(|l| current.is_none_or(|c| l.generation >= c));
-        Ok(match ready {
-            Some(true) => AddDeviceReadiness::Ready,
-            _ if crate::passphrase::has_random_password(&self.api).await? => {
-                AddDeviceReadiness::NoPassword
+        match stored_lks(&self.store)?.map(|l| l.generation) {
+            Some(g) if current.is_none_or(|c| g >= c) => Ok(Ok(())),
+            stored => Ok(Err(stored.is_some())),
+        }
+    }
+
+    /// Recovery for devices provisioned before rustkeybase kept the secret (`kbcli
+    /// lks-recover`; the app never makes such devices): first Keybase's copy for this
+    /// device's own encryption key (Go's `fetchLKS`; there if the device ever posted its
+    /// `device/update`, re-sealed at each password change), then one of our paper keys.
+    async fn recover(&self, paper: Option<&str>) -> Result<LksSource> {
+        if self.lks_ready().await?.is_ok() {
+            return Ok(LksSource::Vault);
+        }
+        let current = current_generation(&self.api).await?;
+        match crate::passphrase::recover_lks(&self.api, &self.keys.dh).await {
+            Ok(l) if current.is_none_or(|c| l.generation >= c) => {
+                self.keep_lks(&l).await?;
+                return Ok(LksSource::OwnKey);
             }
-            Some(false) => AddDeviceReadiness::PasswordChanged,
-            None => AddDeviceReadiness::NeedPassword,
+            Ok(_) => crate::log_debug!("own key-storage secret: outdated"),
+            Err(e) => crate::log_debug!("own key-storage secret: {}", e.kind()),
+        }
+        let Some(phrase) = paper else {
+            return Err(client_err(
+                "Keybase has no key-storage secret for this device; give a paper key",
+            ));
+        };
+        self.enter_paper(phrase).await?;
+        Ok(LksSource::PaperKey)
+    }
+
+    async fn readiness(&self) -> Result<AddDeviceReadiness> {
+        Ok(match self.lks_ready().await? {
+            Ok(()) => AddDeviceReadiness::Ready,
+            Err(changed) => AddDeviceReadiness::NeedSecret {
+                changed,
+                random_password: crate::passphrase::has_random_password(&self.api).await?,
+                fetch_failed: self.store.read(|d| {
+                    d.device.as_ref().is_some_and(|x| x.lks_fetch_failed && x.lks.is_none())
+                }),
+            },
         })
+    }
+
+    /// Keep `lks` as this device's key-storage secret (current: checked by the caller).
+    async fn keep_lks(&self, lks: &Lks) -> Result<()> {
+        let stored = to_stored(lks);
+        let id = self.device_id.clone();
+        self.store
+            .update(move |d| match d.device.as_mut() {
+                Some(x) if x.id == id && !x.pending => {
+                    x.lks = Some(stored);
+                    x.lks_fetch_failed = false;
+                    Ok(true)
+                }
+                _ => Err(client_err("this vault's device changed")),
+            })
+            .await
+    }
+
+    /// After the secret came from a password or a paper key: if the server has no current copy
+    /// for this device's own key, post one (Go's `pushLKS`, which every Go device made when it
+    /// was provisioned), so it is found again with this device's key alone.
+    async fn repair_own_lks(&self, lks: &Lks) {
+        match crate::passphrase::recover_lks(&self.api, &self.keys.dh).await {
+            Ok(l) if l.generation >= lks.generation => {}
+            _ => {
+                if let Err(e) = post_own_lks(&self.api, &self.device_id, &self.keys.dh, lks).await {
+                    crate::log::failed(module_path!(), "posting this device's key storage", &e);
+                }
+            }
+        }
     }
 
     async fn enter_password(&self, password: &str) -> Result<()> {
@@ -179,20 +290,35 @@ impl Online {
         let me = self.me();
         let lks =
             crate::passphrase::lks_from_password(&me.user.username, &me.user.uid, password).await?;
-        let stored = StoredLks {
-            client_half: SecretString::new(hex::encode(lks.client_half.as_ref())),
-            generation: lks.generation,
-        };
-        let id = self.device_id.clone();
-        self.store
-            .update(move |d| match d.device.as_mut() {
-                Some(x) if x.id == id && !x.pending => {
-                    x.lks = Some(stored);
-                    Ok(true)
-                }
-                _ => Err(client_err("this vault's device changed")),
-            })
+        self.keep_lks(&lks).await?;
+        self.repair_own_lks(&lks).await;
+        Ok(())
+    }
+
+    /// The key-storage secret from one of our paper keys (Go's `fetchLKS` with the paper key's
+    /// encryption key, as paper-key provisioning reads it). The phrase and the paper keys are
+    /// wiped when this returns; nothing of them is kept.
+    async fn enter_paper(&self, phrase: &str) -> Result<()> {
+        self.not_paper()?;
+        let paper = super::paper_keys(phrase).await?;
+        self.reload_me().await?;
+        super::paper_device(&self.me().user, &paper)?;
+        let lks = crate::passphrase::recover_lks(&self.api, &paper.dh)
             .await
+            .map_err(|e| {
+                crate::log::failed(module_path!(), "reading the key-storage secret", &e);
+                client_err("Keybase has no key-storage secret for this paper key. Try another paper key, or add the new device from another device of yours.")
+            })?;
+        drop(paper);
+        let current = current_generation(&self.api).await?;
+        if current.is_some_and(|c| lks.generation < c) {
+            return Err(client_err(
+                "Keybase's copy of the key-storage secret for this paper key is outdated. Try another paper key, or add the new device from another device of yours.",
+            ));
+        }
+        self.keep_lks(&lks).await?;
+        self.repair_own_lks(&lks).await;
+        Ok(())
     }
 
     /// Our checked self and LKS material, ready to approve a device.
@@ -200,10 +326,10 @@ impl Online {
         self.not_paper()?;
         self.revoke_barrier().await?;
         self.reload_me().await?;
-        if self.readiness().await? != AddDeviceReadiness::Ready {
-            return Err(client_err(NEED_PASSWORD));
+        if self.lks_ready().await?.is_err() {
+            return Err(client_err(NEED_SECRET));
         }
-        stored_lks(&self.store)?.ok_or_else(|| client_err(NEED_PASSWORD))
+        stored_lks(&self.store)?.ok_or_else(|| client_err(NEED_SECRET))
     }
 
     /// Connect, say hello with our skeleton link and our session, and check the answer.
@@ -320,7 +446,8 @@ impl Client {
     }
 
     /// Whether this device can approve new devices now (it needs the account's current
-    /// key-storage secret: from the device that signed it in, or from the Keybase password).
+    /// key-storage secret: from the paper key or device that signed it in, or the Keybase
+    /// password entered once).
     pub async fn add_device_readiness(&self) -> Result<AddDeviceReadiness> {
         let o = self.online().await?;
         o.guard(timed("add device", o.readiness())).await
@@ -333,6 +460,22 @@ impl Client {
     pub async fn enter_keybase_password(&self, password: &str) -> Result<()> {
         let o = self.online().await?;
         o.guard(timed("password", o.enter_password(password))).await
+    }
+
+    /// Recover the key-storage secret of a device that lacks it (see [`LksSource`]): with
+    /// this device's own key, else with the paper key `paper` (used once, not kept).
+    pub async fn recover_key_storage(&self, paper: Option<&str>) -> Result<LksSource> {
+        let o = self.online().await?;
+        o.guard(timed("key storage", o.recover(paper))).await
+    }
+
+    /// Whether the account has a random password nobody knows (`user/has_random_pw`, as Go's
+    /// `LoadPassphraseStateFromRemote`): then it signs in on new devices only with a paper key
+    /// or from another device, and cannot be recovered with a password.
+    pub async fn has_random_password(&self) -> Result<bool> {
+        let o = self.online().await?;
+        o.guard(timed("password state", crate::passphrase::has_random_password(&o.api)))
+            .await
     }
 
     /// Start adding a new computer or phone: check this device may approve one (an active
@@ -425,12 +568,52 @@ impl Client {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn own_device_record_seals_the_client_half_to_the_intended_key() {
+        use crate::crypto::{DhKey, NaclEncryptionInfo};
+        use serde_json::json;
+        let dh = DhKey::from_secret(&[7; 32]);
+        let lks = Lks { client_half: Zeroizing::new([19; 32]), generation: 4 };
+        let (api, server) = crate::test_http::serve(vec![json!({"status":{"code":0}})]).await;
+        post_own_lks(&api, "test-device", &dh, &lks).await.unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/_/api/1.0/device/update.json");
+        assert_eq!(request.headers["x-keybase-session"], "mock-token");
+        let fields: HashMap<_, _> = url::form_urlencoded::parse(request.body.as_bytes()).into_owned().collect();
+        assert_eq!(fields["device_id"], "test-device");
+        assert_eq!(fields["type"], "desktop");
+        assert_eq!(fields["ppgen"], "4");
+        assert_eq!(fields["kid"], dh.kid().to_hex());
+        assert_eq!(fields["platform"], "linux");
+        let server_half = hex::decode(&fields["lks_server_half"]).unwrap();
+        assert_eq!(server_half.len(), 32);
+        assert!(server_half.iter().any(|b| *b != 0));
+        let boxed = NaclEncryptionInfo::from_armored(&fields["lks_client_half"]).unwrap();
+        assert_eq!(&*boxed.open(&dh).unwrap(), lks.client_half.as_ref());
+        assert!(boxed.open(&DhKey::from_secret(&[8; 32])).is_err());
+    }
+
+    #[tokio::test]
+    async fn own_device_record_refusals_propagate_without_an_automatic_retry() {
+        use serde_json::json;
+        let dh = crate::crypto::DhKey::from_secret(&[7; 32]);
+        let lks = Lks { client_half: Zeroizing::new([19; 32]), generation: 4 };
+        let (api, server) = crate::test_http::serve(vec![json!({"status":{"code":202}})]).await;
+        assert!(matches!(post_own_lks(&api, "test-device", &dh, &lks).await, Err(Error::Api { status, .. }) if status.code == 202));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
     /// The GUI runs these on a multi-threaded runtime.
     #[allow(dead_code, clippy::let_underscore_future)]
     fn futures_are_send(c: &Client, ad: &AddDevice) {
         fn send<T: Send>(_: T) {}
         send(c.add_device_readiness());
         send(c.enter_keybase_password("x"));
+        send(c.recover_key_storage(Some("x")));
+        send(c.has_random_password());
         send(c.start_add_device(OtherDevice::Computer));
         send(c.add_device_hello(ad));
         send(c.add_device_finish(ad, true));

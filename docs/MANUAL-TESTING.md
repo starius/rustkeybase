@@ -181,8 +181,8 @@ works, and it can revoke rustkeybase's device at any time.
 1. Make a **new** paper key just for this login (`keybase paperkey` in the official client).
    After the login you can revoke that paper key again: the paper key isn't needed by the new
    device, and its phrase is not stored.
-2. Log in with a recognisable device name, for example `rustkeybase-qubes`. Do **not** pick
-   "Use the paper key without provisioning a device" (that mode stores the phrase in the vault).
+2. Log in with a recognisable device name, for example `rustkeybase-qubes`. (The app no longer
+   offers acting as the paper key itself, which stored the phrase in the vault.)
 3. Choose a strong vault password. It is the only protection for your device keys on disk.
 4. First, just read: the inbox, a few conversations, teams. Compare with the official client:
    the same messages, and no unexpected warnings. A red warning (verification failed, or

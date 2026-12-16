@@ -528,13 +528,7 @@ impl Online {
     /// it on our Merkle-anchored chain.
     async fn paper_key(&self) -> Result<PaperKey> {
         let _keys = self.publish_fence().await?;
-        let lks = self.approver().await.map_err(|e| {
-            if e.to_string().contains(NEED_PASSWORD) {
-                client_err("To make a paper key, rustkeybase needs your Keybase password once (Devices → Add a device asks for it).")
-            } else {
-                e
-            }
-        })?;
+        let lks = self.approver().await?;
         let me = self.me();
         let user = me.user.clone();
         let paper = blocking(move || su::NewPaperKey::generate(&user)).await?;

@@ -51,7 +51,7 @@ impl App {
                 .into(),
             self.link_button("Use a paper key instead", (!f.busy).then_some(Msg::Link(LinkMsg::Toggle))),
         ];
-        let subtitle = "For security reasons, you need to authorize this computer with another device of your account. You'll see a secret phrase here; type it on the other device, or type the one it shows.";
+        let subtitle = "For security reasons, you need to authorize this computer with another device of your account. You'll see a secret phrase here; type it on the other device, or type the one it shows. No password is needed: this computer becomes a normal device of your account.";
         self.card("Log in", subtitle.into(), fields, f, "Continue")
     }
 

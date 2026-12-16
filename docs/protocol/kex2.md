@@ -153,12 +153,19 @@ and `X-CSRF-Token`. Go does *not* call `MerkleCheckPostedUserSig` here.
   and derive the public keys of the sigchain's latest generation (as any PUK box). A user with
   per-user keys must send one.
 - The pps (passphrase stream) does not protect our keys: those live in the vault, as with
-  paper-key provisioning, and like F2 we post no LKS server half and no device EK (`deviceEkKID`
-  is empty; our ephemeral-key machinery makes the device EK after login). We do open it and keep
-  only its LKS part (`stream[96..128]`, the LKS client half, which is all an LKS-only stream from
-  Go's secret store holds) and its generation, in the vault with the device keys, for adding
-  devices later (§6). A pps that does not open or is malformed (not 128 bytes, generation < 1,
-  all-zero LKS part) is not kept; the login goes on. It is never logged.
+  paper-key provisioning, and we post no device EK (`deviceEkKID` is empty; our ephemeral-key
+  machinery makes the device EK after login). We open it and keep only its LKS part
+  (`stream[96..128]`, the LKS client half, which is all an LKS-only stream from Go's secret
+  store holds) and its generation, in the vault with the device keys, for adding devices later
+  (§6). A pps that does not open or is malformed (not 128 bytes, generation < 1, all-zero LKS
+  part) is not kept; the login goes on. It is never logged.
+- Go posts `device/update` (`PostDeviceLKS`: `device_id`, `type`, a fresh random
+  `lks_server_half`, `ppgen`, `lks_client_half` = the client half sealed to the new encryption
+  key from a throwaway key, `kid`, `platform`) with X's session **before** `key/multi`. We post
+  the same once our device is on our Merkle-anchored chain, with our own session (as sign-up
+  does): best effort, a failure is logged. The server half is not kept (it only matters to Go's
+  local key storage). With it, `passphrase/recover?kid=<our encryption KID>` returns the client
+  half to this device later, and Go's password change (`passphrase/replace`) re-seals it for us.
 - The login is bound to the unlocked vault and lifecycle epoch it was started in, and runs only
   on a vault without an account; this is checked again after the provisioning lock is taken and
   in the staging write itself.
@@ -214,9 +221,10 @@ provisionee answering "protocol not found: keybase.1.Kex2Provisionee2" gets the 
 
 ### 6.2 rustkeybase
 
-Entry: Devices → *Add a device* → *Add a computer* / *Add a phone or tablet* (paper keys are
-not made here), and `kbcli add-device [computer|phone]`. Only a device of our own (not
-paper-only mode) can add one.
+Entry: Devices → *Add a device* → *Add a computer* / *Add a phone or tablet* (or *Create a
+paper key*), and `kbcli add-device [computer|phone]`. Only a device of our own (not
+paper-only mode) can add one. The app checks the key-storage secret below **before** it offers
+the choice.
 
 **Key-storage secret (LKS).** Go's provisionee needs `ppsEncrypted` (it derives its local key
 storage from it and posts an LKS server half). Like Go's provisioner reading its secret store
@@ -224,6 +232,14 @@ storage from it and posts an LKS server half). Like Go's provisioner reading its
 `passphrase_login.go:324`), we send an **LKS-only** stream: 128 bytes, zero except
 `stream[96..128]` = the LKS client half, with its generation. We keep that half and its
 generation in the vault (`StoredDevice.lks`, zeroized in memory, never logged), from:
+- the paper key that signed this one in: Go's paper provisioning (`loginProvision.paper`,
+  `PaperProvisionEngine`) calls `fetchLKS` (`engine/common.go`): `GET passphrase/recover?kid=<the
+  paper key's encryption KID>` (session required) → `ctext` (the client half sealed to that key,
+  as the paper key's own `device/update` posted it, `PaperKeyGen`) and `passphrase_generation`;
+  opened with the paper key's encryption key. Go fails the login without it; we log it and go
+  on (the device then cannot add devices). Then the new device posts its own `device/update`
+  as Go's `DeviceKeygen.pushLKS` does (after `key/multi`; fields as in §5.1);
+- sign-up (`signup.md`);
 - the device that signed this one in by kex2 (§5.1), or
 - the Keybase password, entered once (*Enter your Keybase password*), as Go's passphrase
   login (`PassphraseLoginNoPrompt`): `GET getsalt {email_or_username, pdpka_login}` → `salt`
@@ -239,10 +255,19 @@ generation in the vault (`StoredDevice.lks`, zeroized in memory, never logged), 
   that generation are stored; the password, the rest of the stream and the session the login
   made are dropped.
 
-  Accounts with a random password (`GET user/has_random_pw` → `random_pw: true`; made on a
-  phone or with a paper key, password never set) cannot do this: we say so and point to adding
-  the device from another device, setting a password in the official app, or signing
-  rustkeybase in by kex2.
+  Accounts with a random password (`GET user/has_random_pw` → `random_pw: true`, as Go's
+  `LoadPassphraseStateFromRemote`; made by sign-up here, on a phone or by the official desktop
+  app) have no password to enter. Since every login path above gives the secret, a device of
+  such an account lacks it only if an older rustkeybase signed it in by paper key (it did not
+  fetch it then), or if the login could not get it: `passphrase/recover` with the paper key
+  failed, or the provisioner's LKS-only `pps` did not open. The login goes on without it (the
+  device works otherwise) and the vault records `lks_fetch_failed`, cleared once the secret is
+  kept. The app says which case it is (the device's row in Devices, Add a device) and points to adding the device from
+  another device, or logging out and signing in again; `kbcli lks-recover` repairs it: first
+  `passphrase/recover` with the device's own encryption KID (the server has it if the device
+  ever posted `device/update`), else with a paper key's (phrase used once, wiped). Either then
+  posts this device's own `device/update` if the server had no current copy for it, so it is
+  found with its own key from then on. The password path does the same.
 
 The stored generation is current if no device of the account has its LKS at a newer one: the
 newest `passphrase_generation` of `key/fetch_private`'s devices (Go:

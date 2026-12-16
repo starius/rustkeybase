@@ -333,6 +333,23 @@ pub(crate) fn tls_config_with(pems: &[&str]) -> Result<rustls::ClientConfig> {
 }
 
 impl Api {
+    /// An isolated loopback transport for protocol tests; production constructors stay HTTPS-only.
+    #[cfg(test)]
+    pub(crate) fn for_test(base: String) -> Api {
+        Api {
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .tls_backend_preconfigured(tls_config().unwrap())
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .unwrap(),
+            base,
+            gate: Arc::new(RequestGate::new()),
+            session: None,
+            token: Some(Arc::new((Zeroizing::new("mock-token".into()), Zeroizing::new("mock-csrf".into())))),
+        }
+    }
+
     pub fn new() -> Result<Api> {
         Self::with_server(SERVER_URI)
     }

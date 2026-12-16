@@ -9,13 +9,15 @@ use super::{El, t};
 use crate::app::*;
 use crate::style::{self, Btn, Icon, icon};
 
-/// What the official CLI says about a paper key (`DisplayPrimaryPaperKey`).
-const PAPER_POINTS: [&str; 5] = [
+/// What the official CLI says about a paper key (`DisplayPrimaryPaperKey`), and (last) where it
+/// is kept.
+const PAPER_POINTS: [&str; 6] = [
     "You must write it down.",
     "The first two words are a public label (the paper key's name in your devices).",
     "It can be used to recover data.",
     "It can provision new keys and devices, so keep it as safe as a wallet.",
     "Just like any other device, it can be revoked and replaced if you lose it.",
+    "It is never stored on this computer: if you lose the computer, sign in elsewhere with the paper key and revoke the lost device.",
 ];
 
 impl App {
@@ -147,7 +149,7 @@ impl App {
                     pg.account.as_ref().map_or("", |a| a.username.as_str())
                 )));
                 col = col.push(body(
-                    "Make a paper key now: 13 words you write down and keep somewhere safe. It is the only way back into your account if you lose this computer or this app's password: it can sign in new devices and recover your data. Nobody, not even Keybase, can do that for you."
+                    "Make a paper key now: 13 words you write down and keep somewhere safe. Your account has a random password that nobody knows, so there is no password to fall back on: a paper key or another of your devices is the only way back in if you lose this computer or this app's password. Nobody, not even Keybase, can do that for you."
                         .into(),
                 ));
             }
