@@ -299,7 +299,14 @@ impl Backend for RealBackend {
     fn cache_status(&self) -> BoxFuture<CacheStatus> {
         self.with(|c| async move {
             let s = c.cache_status().await?;
-            Ok(CacheStatus { enabled: s.enabled, bytes: s.bytes, conversations: s.conversations, messages: s.messages })
+            Ok(CacheStatus {
+                enabled: s.enabled,
+                bytes: s.bytes,
+                conversations: s.conversations,
+                messages: s.messages,
+                vault: s.vault,
+                dir: s.dir,
+            })
         })
     }
 

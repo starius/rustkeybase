@@ -507,6 +507,8 @@ impl Backend for MockBackend {
                 bytes: messages * 160,
                 conversations: st.cached.len(),
                 messages,
+                vault: "/home/you/.local/share/rustkeybase/vault".into(),
+                dir: "/home/you/.local/share/rustkeybase/vault.cache".into(),
             })
         })
     }

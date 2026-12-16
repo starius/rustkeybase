@@ -498,7 +498,7 @@ mod tests {
         assert!(a.cache_busy);
         let _ = a.on_data(Data::Cache(a.cache_gen, Ok(st(false))));
         let _ = a.on_data(Data::Cache(load, Ok(st(true))));
-        assert_eq!(a.cache.map(|c| c.enabled), Some(false));
+        assert_eq!(a.cache.as_ref().map(|c| c.enabled), Some(false));
         assert!(!a.cache_busy);
         // A change in flight when the session ends does not leave the controls busy.
         let _ = a.update(Msg::ClearCache);

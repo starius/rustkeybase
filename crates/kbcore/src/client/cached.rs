@@ -588,6 +588,9 @@ pub struct CacheStatus {
     pub bytes: u64,
     pub conversations: usize,
     pub messages: u64,
+    /// The vault file and the cache's directory (shown in Settings; never logged).
+    pub vault: std::path::PathBuf,
+    pub dir: std::path::PathBuf,
 }
 
 impl Client {
@@ -649,6 +652,8 @@ impl Client {
             bytes: s.bytes,
             conversations: s.conversations,
             messages: s.messages,
+            vault: store.vault.lock().unwrap().path().to_path_buf(),
+            dir: store.cache_dir(),
         })
     }
 

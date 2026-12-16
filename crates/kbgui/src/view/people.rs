@@ -601,6 +601,12 @@ impl App {
             }
             None => {}
         }
+        col
+    }
+
+    /// Changing the password of this computer's vault (local encryption, not the account).
+    fn settings_vault_password<'a>(&'a self, p: Pal) -> Column<'a, Msg> {
+        let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
         let pw = &self.people.password;
         let field = |ph: &'static str, v: &str, f: fn(String) -> PeopleMsg| -> El<'a> {
             text_input(ph, v)
@@ -613,8 +619,8 @@ impl App {
                 .style(style::input(p))
                 .into()
         };
-        col = col
-            .push(hline(p.black_10))
+        let mut col = Column::new()
+            .spacing(12)
             .push(t("Vault password", 15.0, style::SEMIBOLD, p.black))
             .push(small("The password that unlocks this app's encrypted vault on this computer (your Keybase account has no password here).".into()))
             .push(field("Current password", &pw.current, PeopleMsg::PwCurrent))
@@ -649,17 +655,37 @@ impl App {
     fn settings_storage(&self, p: Pal) -> Column<'_, Msg> {
         let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
         let idle = !self.cache_busy && self.cache.is_some();
-        let on = self.cache.is_some_and(|c| c.enabled);
+        let on = self.cache.as_ref().is_some_and(|c| c.enabled);
+        // A path, selectable and copyable (a field that ignores edits).
+        let path = |label: &'static str, v: Option<&std::path::Path>| -> El<'_> {
+            let v = v.map_or_else(|| "…".to_string(), |v| v.display().to_string());
+            column![
+                t(label, 13.0, style::SEMIBOLD, p.black),
+                text_input("", &v)
+                    .on_input(|_| Msg::Ignore)
+                    .padding([6, 8])
+                    .size(13)
+                    .font(style::MONO)
+                    .style(style::input(p)),
+            ]
+            .spacing(4)
+            .into()
+        };
         let mut col = column![
-            t("Local storage", 17.0, style::BOLD, p.black),
+            t("This computer", 17.0, style::BOLD, p.black),
+            small("Everything this app keeps on this computer is encrypted: your account and keys in a password-protected vault, and (unless turned off) a copy of your messages.".into()),
+            path("Vault", self.cache.as_ref().map(|c| c.vault.as_path())),
+        ]
+        .spacing(12);
+        col = col.push(self.settings_vault_password(p)).push(hline(p.black_10));
+        col = col.push(t("Message cache", 15.0, style::SEMIBOLD, p.black)).push(
             checkbox(on)
                 .label("Keep an encrypted copy of messages on this computer")
                 .on_toggle_maybe(idle.then_some(Msg::SetCache))
                 .size(16)
                 .text_size(14),
-            small("Conversations you have read open at once and search their history without downloading and verifying it again. Messages are compressed and encrypted with a key kept in your password-protected vault; exploding messages are never stored. Someone with access to this computer's disk cannot read them, but can see how much is stored and when it changed. Turning this off deletes the copy.".into()),
-        ]
-        .spacing(12);
+        );
+        col = col.push(small("Conversations you have read open at once and search their history without downloading and verifying it again. Messages are compressed and encrypted with a key kept in your password-protected vault; exploding messages are never stored. Someone with access to this computer's disk cannot read them, but can see how much is stored and when it changed. Turning this off deletes the copy.".into()));
         let size = match &self.cache {
             None => "…".to_string(),
             Some(c) if !c.enabled => "Off: no messages are stored on this computer.".into(),
@@ -673,6 +699,9 @@ impl App {
             ),
         };
         col = col.push(small(size));
+        if on {
+            col = col.push(path("Cache directory", self.cache.as_ref().map(|c| c.dir.as_path())));
+        }
         if on {
             col = col.push(
                 button(t("Clear cache", 14.0, style::SEMIBOLD, p.blue_dark))
@@ -729,7 +758,7 @@ impl App {
                 item("Your account", Section::Account),
                 item("Notifications", Section::Notifications),
                 item("Display", Section::Display),
-                item("Local storage", Section::Storage),
+                item("This computer", Section::Storage),
                 space::vertical(),
                 item("Sign out", Section::SignOut),
             ]

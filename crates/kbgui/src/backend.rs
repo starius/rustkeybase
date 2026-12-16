@@ -213,13 +213,16 @@ pub struct ChatMessage {
 pub use kbcore::search::Query;
 
 /// The local encrypted message cache.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CacheStatus {
     pub enabled: bool,
     /// Bytes on disk.
     pub bytes: u64,
     pub conversations: usize,
     pub messages: u64,
+    /// The vault file and the message cache's directory.
+    pub vault: std::path::PathBuf,
+    pub dir: std::path::PathBuf,
 }
 
 /// One page of a history search.

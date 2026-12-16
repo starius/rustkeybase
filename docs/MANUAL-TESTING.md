@@ -128,7 +128,7 @@ The search must find nothing (the vault and the message cache are encrypted). Al
 its message cache (`vault.bin.cache/`: a `manifest` and chunk files with random names, all
 mode 600 in a 700 directory).
 
-Then check the message cache (Settings → *Local storage*, or `kbcli cache-status`):
+Then check the message cache (Settings → *This computer*, or `kbcli cache-status`):
 
 - Open a long conversation, quit, start again and open it: the newest messages appear at once
   from the cache, then the view is brought up to date.

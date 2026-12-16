@@ -2,7 +2,7 @@
 
 rustkeybase keeps an encrypted copy of verified chat history on disk, so a conversation with
 thousands of messages reopens from disk, and search reads deep history locally, instead of
-downloading and verifying everything again. It is on by default; Settings → *Local storage*
+downloading and verifying everything again. It is on by default; Settings → *This computer*
 turns it off (the files are deleted at once) or clears it. `kbcli cache-status`, `kbcli
 cache-clear`. Code: `crates/kbcore/src/msgcache.rs` (storage), `crates/kbcore/src/client/cached.rs`
 (how the client reads and fills it).
