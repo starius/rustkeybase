@@ -85,6 +85,9 @@
 //!                                          retention policy in effect)
 //!   kbcli search <conv> <query>            search a conversation's history (verified pages;
 //!                                          from:@user to:@user before:/after:YYYY-MM-DD text)
+//!   kbcli search-all <query>               search every conversation (the message cache
+//!                                          first, then the server), hits grouped per
+//!                                          conversation, with the time of each phase
 //!   kbcli history <conv> [pages]           open a conversation as the app does (newest page,
 //!                                          then older pages; served from and stored in the
 //!                                          message cache) and print what it took
@@ -885,6 +888,7 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
                 }
             );
         }
+        "search-all" => Box::pin(search_all(&c, &me, args)).await?,
         "bot-commands" => {
             let s = app_conv(&c, &arg(1, "bot-commands <conv>")?).await?;
             let b = c.bot_commands(&s.id).await.map_err(e)?;
@@ -1052,12 +1056,92 @@ async fn identify_cli(
     Ok((id, mine))
 }
 
+/// `kbcli search-all <query>` (boxed: its future is large).
+async fn search_all(c: &kbcore::client::Client, me: &str, args: &[String]) -> Result<(), String> {
+    let e = |e: kbcore::Error| e.to_string();
+    use kbcore::search::all::{self, Event, Phase};
+    let q = kbcore::search::Query::parse(&args[1..].join(" "), me);
+    if q.is_empty() {
+        return Err("usage: kbcli search-all <query>".into());
+    }
+    // Names for the output (the search itself needs none).
+    let names: std::collections::HashMap<String, String> = c
+        .inbox()
+        .await
+        .map_err(e)?
+        .into_iter()
+        .map(|s| {
+            let n = match &s.channel {
+                Some(ch) => format!("{}#{ch}", s.name),
+                None => s.name.clone(),
+            };
+            (s.id, n)
+        })
+        .collect();
+    let limit = std::env::var("KB_SEARCH_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(all::TOTAL);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let t0 = std::time::Instant::now();
+    let search = async {
+        all::run(c, &q, None, limit, &tx).await;
+        drop(tx);
+    };
+    let print = async {
+        let mut groups: std::collections::BTreeMap<String, Vec<kbcore::client::ChatMessage>> = Default::default();
+        let (mut scanned, mut convs, mut failed, mut phase_at) = (0usize, 0usize, 0usize, t0);
+        let mut end = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Event::Plan(p) => convs = p.convs.len(),
+                Event::Phase(Phase::Cached) => phase_at = std::time::Instant::now(),
+                Event::Phase(Phase::Online) => {
+                    eprintln!(
+                        "  cached phase: {} ms, {scanned} messages, {} hits",
+                        phase_at.elapsed().as_millis(),
+                        groups.values().map(Vec::len).sum::<usize>()
+                    );
+                    phase_at = std::time::Instant::now();
+                }
+                Event::Conv { state, hits, scanned: n, .. } => {
+                    scanned += n;
+                    groups.entry(state.conv).or_default().extend(hits);
+                }
+                Event::Failed { state, error } => {
+                    failed += 1;
+                    eprintln!("  {}: failed: {error}", names.get(&state.conv).map_or("?", |s| s.as_str()));
+                }
+                Event::End { paused } => end = Some(paused),
+                Event::Error(err) => eprintln!("search failed: {err}"),
+            }
+        }
+        eprintln!("  last phase: {} ms", phase_at.elapsed().as_millis());
+        let mut order: Vec<(&String, &Vec<kbcore::client::ChatMessage>)> =
+            groups.iter().filter(|(_, v)| !v.is_empty()).collect();
+        order.sort_by_key(|(_, v)| std::cmp::Reverse(v.first().map(|m| m.ts)));
+        for (conv, hits) in &order {
+            println!("{}", names.get(*conv).map_or("?", |s| s.as_str()));
+            for m in hits.iter() {
+                let text = kbcore::search::searchable_text(&m.body).unwrap_or_default();
+                println!("  #{:<4} {} {}: {}", m.id, fmt_time(m.ts), m.sender, all::snippet(&text, &q.text, 80));
+            }
+        }
+        println!(
+            "{} hits in {} conversations; {convs} conversations, {scanned} messages searched, {failed} failed, {} ms{}",
+            order.iter().map(|(_, v)| v.len()).sum::<usize>(),
+            order.len(),
+            t0.elapsed().as_millis(),
+            if end == Some(true) { " (paused at the hit limit)" } else { "" }
+        );
+    };
+    tokio::join!(search, print);
+    Ok(())
+}
+
 async fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some(
             cmd @ ("team-info" | "team-audit" | "team-rotate" | "team-create" | "team-add" | "team-rm" | "team-role"
             | "team-leave" | "team-desc" | "team-dismiss" | "team-retry" | "channels" | "channel-create" | "channel-join"
-            | "channel-leave" | "headline" | "mute" | "hide" | "convs" | "search" | "history"
+            | "channel-leave" | "headline" | "mute" | "hide" | "convs" | "search" | "search-all" | "history"
             | "cache-status" | "cache-size" | "cache-clear" | "cache-on" | "cache-off"
             | "bot-commands" | "say"),
         ) => run_app(cmd, args).await,

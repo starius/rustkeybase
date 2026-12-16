@@ -53,7 +53,8 @@ RUSTKEYBASE_MOCK=1 ./result/bin/rustkeybase
 
 You get the full UI against an in-memory fake account. Check the look and feel: inbox,
 threads, composer and markdown (`*bold*`, `_italic_`, `` `code` ``, code blocks, quotes),
-emoji, reactions, editing, replies, the exploding timer, search (Ctrl+F), the team panel,
+emoji, reactions, editing, replies, the exploding timer, search (Ctrl+F) and the search
+across all conversations (type in the inbox's *Search* box, then Enter), the team panel,
 Devices, Settings, light/dark theme, and Lock. `RUSTKEYBASE_MOCK_CACHE_FULL=1` starts with a
 full message cache: the bar at the bottom, Settings → *This computer* → *Cache size*.
 
@@ -101,6 +102,17 @@ B in the official client as the other side:
   each change. Open a well-known user's profile (for example `chris`): proofs must match
   `keybase id chris`.
 - **Search:** Ctrl+F in a long conversation, with `from:`, `before:` and `after:`.
+- **Search across all conversations:** type a word you sent to B and in a team channel into the
+  inbox's *Search* box. Conversation names still filter as you type; Enter (or *Search
+  messages for “…”*) lists the messages below them, grouped per conversation, newest first,
+  with the progress ("Searching cached messages…", then "Searching history online… n of N
+  conversations, back to …"). *Stop* stops at once and *Continue* goes on; clicking a hit
+  opens its conversation at the message; *More in this conversation…* (after 50 hits) opens
+  that conversation's own search; Esc or clearing the box returns to the inbox. Edit or delete
+  a hit (here or from B's client): it changes or goes. With the app's debug log
+  (`RUSTKEYBASE_LOG=debug`), a second search of the same word logs "cached phase done" with
+  every conversation searched and no online phase. `kbcli search-all <query>` does the same
+  from the command line and prints the time of each phase.
 - **Devices:** provision a second throwaway device for A (for example with the official client in
   another VM), revoke it from rustkeybase, and check that messaging still works both ways
   afterwards. The current device shows "This device" and has no Revoke button (`kbcli revoke`

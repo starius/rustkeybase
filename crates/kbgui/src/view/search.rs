@@ -2,10 +2,11 @@
 //! composer's command suggestions (official chat/conversation/input-area/suggestors/commands).
 
 use iced::widget::text::Wrapping;
-use iced::widget::{Column, button, column, container, row, scrollable, text_input};
+use iced::widget::text::Span;
+use iced::widget::{Column, button, column, container, rich_text, row, scrollable, span, text_input};
 use iced::{Alignment, Fill, Padding};
 
-use super::{El, clock, day_label, hline, t, thin_scroll, truncate};
+use super::{El, clock, day_label, display_name, hline, inbox_time, t, thin_scroll, truncate};
 use crate::app::*;
 use crate::backend::*;
 use crate::style::{self, Btn, Icon, icon};
@@ -208,6 +209,140 @@ impl App {
             .into()
     }
 
+    /// The inbox search's "Messages": a button to search them (Enter does too), then the
+    /// search's progress and its hits grouped per conversation.
+    pub(super) fn all_section(&self) -> El<'_> {
+        let p = self.pal();
+        let text = self.filter.trim();
+        let head = container(
+            row![t("Messages", 12.0, style::SEMIBOLD, p.black_50), container(hline(p.black_10)).width(Fill)]
+                .spacing(8)
+                .align_y(Alignment::Center),
+        )
+        .padding([12, 12]);
+        let mut col = column![head];
+        let Some(a) = self.all.as_ref().filter(|a| a.text == text) else {
+            let b = button(
+                row![
+                    icon(Icon::Search, 13.0, p.blue_dark),
+                    t(format!("Search messages for “{}”", truncate(text, 40)), 13.0, style::SEMIBOLD, p.blue_dark).width(Fill),
+                    t("Enter", 11.0, style::REGULAR, p.black_35),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Fill)
+            .on_press(Msg::All(AllMsg::Start))
+            .style(style::plain(Some(p.blue_grey_dark)));
+            return col.push(b).into();
+        };
+        let (done, all) = a.progress();
+        let hits = a.hits();
+        let back_to = a.oldest.map(|ts| format!(", back to {}", day_label(ts))).unwrap_or_default();
+        let status = match &a.status {
+            AllStatus::Running(AllPhase::Cached) if all == 0 => "Searching…".to_string(),
+            AllStatus::Running(AllPhase::Cached) => format!("Searching cached messages… {done} of {all} conversations"),
+            AllStatus::Running(AllPhase::Online) => format!("Searching history online… {done} of {all} conversations{back_to}"),
+            AllStatus::Done if a.plan.convs.iter().any(|c| c.failed) => {
+                let failed = a.plan.convs.iter().filter(|c| c.failed).count();
+                format!("Searched {} of {all} conversations, {} messages; {failed} failed.", all - failed, a.scanned)
+            }
+            AllStatus::Done => format!("Searched {all} conversations, {} messages.", a.scanned),
+            AllStatus::Limit => format!("Showing the first {hits} results. Continue to search further."),
+            AllStatus::Stopped => format!("Stopped after {} messages{back_to}.", a.scanned),
+            AllStatus::Failed(e) => format!("Couldn't search: {e}"),
+        };
+        let color = if matches!(a.status, AllStatus::Failed(_)) { p.red_dark } else { p.black_50 };
+        let mut line = row![t(status, 12.0, style::REGULAR, color).width(Fill)].spacing(6).align_y(Alignment::Center);
+        if a.running() {
+            line = line.push(self.small_btn("Stop", Btn::Secondary, Some(Msg::All(AllMsg::Stop))));
+        } else if a.can_continue() {
+            // Done, with conversations that failed: they are tried again.
+            let label = if a.status == AllStatus::Done { "Retry" } else { "Continue" };
+            line = line.push(self.small_btn(label, Btn::Primary, Some(Msg::All(AllMsg::Continue))));
+        }
+        col = col.push(container(line).padding([0, 12]));
+        if hits == 0 && !a.running() && !matches!(a.status, AllStatus::Failed(_)) {
+            col = col.push(container(t("No messages found.", 13.0, style::REGULAR, p.black_50)).padding([8, 12]));
+        }
+        let needle = a.query.text.as_str();
+        for g in &a.groups {
+            let name = self.conv(&g.conv).map_or_else(|| "(conversation not in the inbox)".to_string(), display_name);
+            let (team, pic) = match self.conv(&g.conv) {
+                Some(c) => self.row_avatar(c),
+                None => (false, ""),
+            };
+            let count = match g.hits.len() {
+                0 => String::new(),
+                1 => "1 result".into(),
+                n if a.capped(&g.conv) => format!("{n}+ results"),
+                n => format!("{n} results"),
+            };
+            col = col.push(
+                container(
+                    row![
+                        self.avatar(pic, 24.0, team),
+                        container(t(name, 13.0, style::BOLD, p.black).wrapping(Wrapping::None)).width(Fill).clip(true),
+                        t(count, 11.0, style::REGULAR, p.black_35),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding { top: 10.0, bottom: 2.0, left: 12.0, right: 12.0 }),
+            );
+            if let Some(e) = &g.failed {
+                col = col.push(
+                    container(t(format!("Couldn't search this conversation: {}", truncate(e, 80)), 12.0, style::REGULAR, p.red_dark))
+                        .padding([2, 44]),
+                );
+            }
+            for h in &g.hits {
+                col = col.push(self.all_hit(&g.conv, h, needle));
+            }
+            if a.capped(&g.conv) {
+                col = col.push(
+                    button(t("More in this conversation…", 12.0, style::SEMIBOLD, p.blue_dark))
+                        .padding(Padding { top: 2.0, bottom: 4.0, left: 44.0, right: 12.0 })
+                        .on_press(Msg::All(AllMsg::More(g.conv.clone())))
+                        .style(style::plain(None)),
+                );
+            }
+        }
+        col.push(space_v(12.0)).into()
+    }
+
+    /// One hit: sender and time, then its excerpt with the matches highlighted.
+    fn all_hit<'a>(&'a self, conv: &ConvId, h: &'a AllHit, needle: &str) -> El<'a> {
+        let p = self.pal();
+        let mut spans: Vec<Span<'a, String>> = Vec::new();
+        let mut at = 0;
+        let s = h.snippet.as_str();
+        for (a, b) in kbcore::search::find_ranges(s, needle) {
+            if a > at {
+                spans.push(span(s[at..a].to_string()).color(p.black_50));
+            }
+            // Bold rather than a background: iced misplaces span backgrounds on wrapped lines.
+            spans.push(span(s[a..b].to_string()).color(p.black).font(style::BOLD));
+            at = b;
+        }
+        if at < s.len() {
+            spans.push(span(s[at..].to_string()).color(p.black_50));
+        }
+        let mut who = row![t(&h.sender, 12.0, style::SEMIBOLD, p.black)].spacing(4).align_y(Alignment::Center);
+        if let Some(w) = &h.warning {
+            who = who.push(super::tip(p, icon(Icon::Exclamation, 11.0, p.brown_75), w.clone()));
+        }
+        let top = row![who.width(Fill), t(inbox_time(h.ts), 11.0, style::REGULAR, p.black_35)].align_y(Alignment::Center);
+        let body = column![top, container(rich_text(spans).size(13).font(style::REGULAR)).max_height(36).clip(true)].spacing(1);
+        button(body)
+            .padding(Padding { top: 4.0, bottom: 4.0, left: 44.0, right: 12.0 })
+            .width(Fill)
+            .on_press(Msg::All(AllMsg::Open(conv.clone(), h.id)))
+            .style(style::plain(Some(p.blue_grey_dark)))
+            .into()
+    }
+
     /// The list above the composer while typing `/…` or `!…`.
     pub(super) fn suggestions_view<'a>(&'a self, conv: &ConvId, list: Vec<Suggestion>) -> El<'a> {
         let p = self.pal();
@@ -289,4 +424,8 @@ impl App {
         .style(style::rounded(p.white, 4.0, Some(p.black_10)))
         .into()
     }
+}
+
+fn space_v<'a>(h: f32) -> El<'a> {
+    iced::widget::space().height(h).into()
 }

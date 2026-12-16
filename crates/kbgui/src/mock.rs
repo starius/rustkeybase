@@ -691,6 +691,10 @@ impl Backend for MockBackend {
         }))
     }
 
+    fn search_all(&self, query: Query, plan: Option<AllPlan>, limit: usize) -> AllStream {
+        all_stream(MockAll(self.st.clone()), query, plan, limit)
+    }
+
     fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>> {
         // Lets the failed-edit path be exercised by hand.
         if text.starts_with("/fail") {
@@ -1672,5 +1676,119 @@ impl AddDeviceOps for MockAddDevice {
 
     fn cancel(&self) {
         self.state.send_replace(Some(false));
+    }
+}
+
+/// The newest messages of a conversation the mock's cache holds (the rest comes "from the
+/// server", with the simulated latency).
+const MOCK_CACHED: usize = 2000;
+/// Messages per cached page, as the client reads 1,024 ids at a time.
+const CACHED_PAGE: usize = 1024;
+
+/// The mock as the source of the search across all conversations: a cached conversation's
+/// newest [`MOCK_CACHED`] messages without latency, then pages of [`PAGE`] with it.
+struct MockAll(Arc<Mutex<State>>);
+
+struct MockScan {
+    conv: String,
+    started: bool,
+    /// Next page below this id.
+    cursor: Option<MsgId>,
+    done: bool,
+}
+
+impl MockAll {
+    /// A page of `conv` below `before` (`None`: the newest), at most `n` messages, from the
+    /// cached part only if `cached`.
+    fn page(&self, s: &mut MockScan, q: &Query, n: usize, cached: bool) -> Option<kbcore::search::all::Page<ChatMessage>> {
+        let st = self.0.lock().unwrap();
+        let c = st.convs.get(&s.conv)?;
+        let end = s.cursor.map_or(c.msgs.len(), |b| c.msgs.partition_point(|m| m.id < b));
+        let lo = if st.cache_on && st.cached.contains(&s.conv) { c.msgs.len().saturating_sub(MOCK_CACHED) } else { c.msgs.len() };
+        let floor = if cached { lo } else { 0 };
+        if end <= floor {
+            return None;
+        }
+        let start = end.saturating_sub(n).max(floor);
+        let page = &c.msgs[start..end];
+        let next = (start > 0).then(|| c.msgs[start].id);
+        s.cursor = next;
+        s.done = next.is_none();
+        Some(kbcore::search::all::Page {
+            hits: page.iter().filter(|m| search_matches(q, m)).cloned().collect(),
+            scanned: page.len(),
+            oldest: page.first().map(|m| m.ts),
+            next,
+        })
+    }
+}
+
+impl kbcore::search::all::Source for MockAll {
+    type Msg = ChatMessage;
+    type Scan = MockScan;
+
+    async fn targets(&self) -> kbcore::Result<Vec<kbcore::search::all::Target>> {
+        tokio::time::sleep(latency()).await;
+        let st = self.0.lock().unwrap();
+        let now = now();
+        Ok(st
+            .convs
+            .values()
+            .map(|c| c.summary())
+            .filter(|c| !c.left)
+            .map(|c| kbcore::search::all::Target {
+                conv: c.id.0.clone(),
+                priority: kbcore::search::all::priority(now, c.last_ts, c.max_id, c.read_upto),
+            })
+            .collect())
+    }
+
+    /// The mock's messages are stored as rendered: nothing to carry.
+    fn carry(&self, _: &MockScan) -> Vec<kbcore::search::all::Carried> {
+        Vec::new()
+    }
+
+    fn open(&self, conv: &str, cursor: AllCursor, _: &[kbcore::search::all::Carried]) -> kbcore::Result<MockScan> {
+        Ok(match cursor {
+            AllCursor::Start => MockScan { conv: conv.into(), started: false, cursor: None, done: false },
+            AllCursor::Below(c) => MockScan { conv: conv.into(), started: true, cursor: Some(c), done: false },
+            AllCursor::Done => MockScan { conv: conv.into(), started: true, cursor: None, done: true },
+        })
+    }
+
+    async fn cached(&self, s: &mut MockScan, q: &Query) -> kbcore::Result<kbcore::search::all::Step<ChatMessage>> {
+        use kbcore::search::all::Step;
+        if s.done {
+            return Ok(Step::Server);
+        }
+        // Decrypting a chunk takes a moment.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        s.started = true;
+        Ok(match self.page(s, q, CACHED_PAGE, true) {
+            Some(p) => Step::Page(p),
+            None => Step::Server,
+        })
+    }
+
+    async fn online(&self, s: &mut MockScan, q: &Query) -> kbcore::Result<Option<kbcore::search::all::Page<ChatMessage>>> {
+        if s.done {
+            return Ok(None);
+        }
+        if !s.started {
+            s.started = true;
+        } else if let Some(p) = self.page(s, q, CACHED_PAGE, true) {
+            return Ok(Some(p));
+        }
+        tokio::time::sleep(latency()).await;
+        if s.conv == BROKEN_CONV {
+            return Err(kbcore::Error::Decode("simulated failure".into()));
+        }
+        let p = self.page(s, q, PAGE, false);
+        // What was fetched joins the cache (it holds the newest part).
+        let mut st = self.0.lock().unwrap();
+        if st.cache_on {
+            st.cached.insert(s.conv.clone());
+        }
+        Ok(p)
     }
 }

@@ -312,9 +312,30 @@ impl Record {
         }
     }
 
-    /// Make a stored message a stub fetched again when shown (its content goes).
+    /// Its encoding (as stored in a chunk, before compression and padding).
+    fn encoded(&self) -> Zeroizing<Vec<u8>> {
+        encode_records(std::iter::once(self))
+    }
+
+    /// In a store that may not grow the cache (`Ingest::sanitize_only`): a stored message that
+    /// became larger than `before` (its earlier encoding; empty: none) is kept as a stub,
+    /// fetched again when shown (its links and marks stay). `strict`: any change does (sizes
+    /// on disk are compressed: what is shorter may still take more room).
+    fn fit(&mut self, before: &[u8], strict: bool) {
+        let now = self.encoded();
+        if if strict { *now != *before } else { now.len() > before.len() } {
+            self.unstore();
+        }
+    }
+
+    /// Make a stored message a stub fetched again when shown (its content goes). An edit is
+    /// stripped instead: its target, sender and header hash stay, so its target is not taken
+    /// for unedited when fetched again.
     fn unstore(&mut self) -> bool {
         let Kind::Msg(m) = &mut self.kind else { return false };
+        if matches!(m.body, Body::Edit { .. }) {
+            return self.strip();
+        }
         m.wipe_body(Body::Empty);
         (self.kind, self.edited_by, self.stripped) = (Kind::Failed, 0, false);
         true
@@ -411,6 +432,15 @@ pub fn purge_item(it: &mut Item) {
 }
 
 /// Zeroize every string and byte string of a value tree.
+/// Wipe the texts of changes not applied.
+fn wipe_changes(changes: &mut [Change]) {
+    for c in changes {
+        if let Change::Ingest(i) = c {
+            i.items.iter_mut().for_each(Item::wipe);
+        }
+    }
+}
+
 fn wipe_value(v: &mut Value) {
     match std::mem::replace(v, Value::Nil) {
         Value::String(s) => s.into_bytes().zeroize(),
@@ -838,7 +868,7 @@ pub struct Status {
 // Changes
 
 /// Messages fetched or pushed for one conversation, to store.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Ingest {
     pub conv: Vec<u8>,
     /// Unboxed items (verified or not; exploding ones and failures become stubs).
@@ -851,8 +881,13 @@ pub struct Ingest {
     /// Deletes and history deletes among `items` whose sender has the admin rights `render`
     /// requires to remove others' messages.
     pub admin: BTreeSet<u64>,
+    /// Only what changes the cache's existing contents: edits, deletes, tombstones and history
+    /// deletes apply, and records inside the cached range are refreshed, but the range does
+    /// not grow and no conversation is added (a store without eviction that did not fit).
+    pub sanitize_only: bool,
 }
 
+#[derive(Clone)]
 pub enum Change {
     Ingest(Ingest),
     /// Retention: purge below `upto` (the conversation's expunge) and, with `before_ms`,
@@ -1212,6 +1247,54 @@ impl Engine {
     /// then saves [`Prepared::generation`] in the vault and calls [`Self::finish`] (or
     /// [`Self::abort`] if it could not).
     pub fn prepare(&mut self, changes: Vec<Change>) -> Result<Option<Prepared>> {
+        self.prepare_with(changes, true)
+    }
+
+    /// [`Self::prepare`]; without `evict`, a change that would grow the cache past its cap is
+    /// not made at all (`None`: nothing is stored, nothing evicted, the full state untouched).
+    /// For what the search across all conversations fetches: it fills free space only.
+    pub fn prepare_with(&mut self, changes: Vec<Change>, evict: bool) -> Result<Option<Prepared>> {
+        if evict {
+            return Ok(self.prepare_inner(changes, true, false, false)?.flatten());
+        }
+        // Without eviction, what does not fit is dropped, but never what removes or replaces
+        // cached plaintext (edits, deletes, tombstones, purges): kept aside to apply alone.
+        let mut sanitizing: Vec<Change> = changes
+            .iter()
+            .map(|c| match c {
+                Change::Ingest(i) => Change::Ingest(Ingest { sanitize_only: true, ..i.clone() }),
+                c => c.clone(),
+            })
+            .collect();
+        let r = self.prepare_inner(changes, false, true, false);
+        if !matches!(r, Ok(None)) {
+            wipe_changes(&mut sanitizing);
+            return Ok(r?.flatten());
+        }
+        crate::log_debug!("message cache: a search page did not fit; only its changes to cached messages are stored");
+        // A message made no longer (in its encoding) may still take more room compressed: if
+        // the cache grew past its cap, every message changed is a stub instead (always made).
+        let mut strict = sanitizing.clone();
+        let r = self.prepare_inner(sanitizing, false, true, false);
+        if !matches!(r, Ok(None)) {
+            wipe_changes(&mut strict);
+            return Ok(r?.flatten());
+        }
+        crate::log_debug!("message cache: changes to cached messages did not fit; they are stored as stubs");
+        Ok(self.prepare_inner(strict, false, false, true)?.flatten())
+    }
+
+    /// [`Engine::prepare_with`]; with `fit`, a change that would leave the cache above its cap
+    /// and larger than before is refused (`Ok(None)`, its files removed). `strict`: see
+    /// [`Work::strict`].
+    fn prepare_inner(
+        &mut self,
+        changes: Vec<Change>,
+        evict: bool,
+        fit: bool,
+        strict: bool,
+    ) -> Result<Option<Option<Prepared>>> {
+        let before = self.total_bytes(&self.m);
         let mut w = Work {
             eng: self,
             m: self.m.clone(),
@@ -1220,13 +1303,16 @@ impl Engine {
             obsolete: Vec::new(),
             changed: false,
             evicted: false,
+            strict,
         };
         let r = (|| {
             for c in changes {
                 w.apply(c)?;
             }
             w.flush()?;
-            w.evict()?;
+            if evict {
+                w.evict()?;
+            }
             w.full_state();
             Ok(())
         })();
@@ -1241,8 +1327,13 @@ impl Engine {
             self.remove_files(&written);
             return Err(e);
         }
-        if !changed && written.is_empty() && obsolete.is_empty() && self.garbage.is_empty() {
+        let after = self.total_bytes(&m);
+        if fit && after > self.cap && after > before {
+            self.remove_files(&written);
             return Ok(None);
+        }
+        if !changed && written.is_empty() && obsolete.is_empty() && self.garbage.is_empty() {
+            return Ok(Some(None));
         }
         if !written.is_empty()
             && let Err(e) = sync_dir(&self.dir)
@@ -1251,7 +1342,7 @@ impl Engine {
             return Err(e);
         }
         m.generation = self.m.generation + 1;
-        Ok(Some(Prepared { m, written, obsolete }))
+        Ok(Some(Some(Prepared { m, written, obsolete })))
     }
 
     /// Commit a prepared change once its generation is saved in the vault: write the manifest
@@ -1400,6 +1491,8 @@ struct Work<'a> {
     changed: bool,
     /// This change evicted history to stay under the cap.
     evicted: bool,
+    /// Sanitizing stores (`Ingest::sanitize_only`) stub every message they change.
+    strict: bool,
 }
 
 impl Work<'_> {
@@ -1758,6 +1851,7 @@ impl Work<'_> {
     }
 
     fn ingest(&mut self, key: &str, i: &Ingest) -> Result<()> {
+        let strict = self.strict;
         // Every delete is remembered (for a conversation the cache holds or held), wherever
         // its target is.
         // Nothing below the floor is stored.
@@ -1770,6 +1864,7 @@ impl Work<'_> {
             .collect();
         let covered = i
             .covered
+            .filter(|_| !i.sanitize_only)
             .and_then(|(a, b, s)| (b >= floor).then_some((a.max(floor), b, s && a >= floor)));
         // Where the cached range goes.
         let old = self.m.convs.get(key).map(|e| (e.lo, e.hi, e.start));
@@ -1814,6 +1909,7 @@ impl Work<'_> {
                 }
             }
             (Some(_), Some(_)) => {}
+            (Some(_), None) if i.sanitize_only => {}
             (Some((_, hi, _)), None) => {
                 let mut top = hi;
                 for id in recs.keys() {
@@ -1865,13 +1961,18 @@ impl Work<'_> {
                 r.purge();
             }
             r.admin = i.admin.contains(id);
+            let sanitize = i.sanitize_only;
             let blk = self.block(key, id / BLOCK)?;
+            let room = blk.recs.get(id).map_or_else(|| Zeroizing::new(Vec::new()), Record::encoded);
             match blk.recs.remove(id) {
                 // A verified message is not replaced by a (maybe transient) failure.
                 Some(mut old) if matches!(old.kind, Kind::Msg(_)) && !matches!(r.kind, Kind::Msg(_)) => {
                     old.supers.append(&mut r.supers);
                     old.supers.sort_unstable();
                     old.supers.dedup();
+                    if sanitize {
+                        old.fit(&room, strict);
+                    }
                     blk.recs.insert(*id, old);
                 }
                 Some(mut old) => {
@@ -1889,9 +1990,15 @@ impl Work<'_> {
                         std::mem::swap(&mut o.body, &mut n.body);
                         r.edited_by = old.edited_by;
                     }
+                    if sanitize {
+                        r.fit(&room, strict);
+                    }
                     blk.recs.insert(*id, r);
                 }
                 None => {
+                    if sanitize {
+                        r.fit(&room, strict);
+                    }
                     blk.recs.insert(*id, r);
                 }
             }
@@ -1928,9 +2035,16 @@ impl Work<'_> {
                     // edited away do not stay on disk. Only the newest edit by the author.
                     if let Some(new) = edit
                         && let Some(r) = self.record(key, target)?
-                        && r.set_edit(id, &sender, &new)
                     {
-                        self.mark(key, target);
+                        let room = r.encoded();
+                        if r.set_edit(id, &sender, &new) {
+                            // The edited-away words go either way; a longer text that may
+                            // not grow the cache leaves a stub.
+                            if i.sanitize_only {
+                                r.fit(&room, strict);
+                            }
+                            self.mark(key, target);
+                        }
                     }
                 }
                 Op::Delete(targets) => {

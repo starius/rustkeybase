@@ -765,6 +765,7 @@ impl App {
             icon(Icon::Search, 14.0, p.black_50),
             text_input("Search", &self.filter)
                 .on_input(Msg::Filter)
+                .on_submit(Msg::All(AllMsg::Start))
                 .size(14)
                 .font(style::REGULAR)
                 .padding([5, 8])
@@ -873,8 +874,14 @@ impl App {
                 }
             }
         }
+        let searching = !self.filter.trim().is_empty();
         if small.is_empty() && teams.is_empty() {
-            col = col.push(container(t("No conversations.", 13.0, style::REGULAR, p.black_50)).padding(16));
+            let none = if searching { "No conversation names match." } else { "No conversations." };
+            col = col.push(container(t(none, 13.0, style::REGULAR, p.black_50)).padding(16));
+        }
+        // Below the names: the messages of every conversation (Enter, or the button).
+        if searching {
+            col = col.push(self.all_section());
         }
         thin_scroll(scrollable(col).height(Fill), p)
             .on_scroll(|vp| Msg::InboxScrolled(vp.absolute_offset().y, vp.bounds().height))

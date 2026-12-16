@@ -27,6 +27,7 @@ mod people;
 mod picker;
 mod read;
 mod search;
+mod search_all;
 mod window;
 pub use window::{Row, TAIL_ID};
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, Files, Preview};
@@ -36,6 +37,7 @@ pub use add_device::{ADD_PASSWORD_ID, ADD_PHRASE_ID, AddFlow, AddMsg, AddStage, 
 pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, SignupPage, SignupStep};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
+pub use search_all::{AllHit, AllMsg, AllSearch, AllStatus};
 pub use read::ReadMarker;
 pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips, note_clipboard_write};
 pub use cache::{CAP_PRESETS, CacheMsg, SETTINGS_ID};
@@ -513,6 +515,10 @@ pub struct App {
     pub files: Files,
     /// The search bar of the open conversation (Ctrl+F).
     pub search: Option<Search>,
+    /// The search across all conversations (the inbox search box's "Messages").
+    pub all: Option<AllSearch>,
+    /// The inbox search box was used last (Esc clears it).
+    filter_active: bool,
     /// Bot commands per conversation (for `!` suggestions and bot aliases).
     pub bot_cmds: HashMap<ConvId, BotCommands>,
     /// Conversations whose bot commands were requested this session.
@@ -578,6 +584,8 @@ pub enum Data {
     AvatarsSaved(u64, bool, Res<()>),
     /// A page of the running thread search (of scan generation `scan`), or its end.
     Search(ConvId, u64, Option<Res<SearchPage>>),
+    /// An event of the search across all conversations `id`, or its end.
+    All(u64, Option<AllEvent>),
 }
 
 #[derive(Debug, Clone)]
@@ -700,6 +708,8 @@ pub enum Msg {
     Team(TeamMsg),
     /// Search in the open conversation.
     Search(SearchMsg),
+    /// Search across all conversations.
+    All(AllMsg),
     /// The composer's command suggestions.
     Suggest(SuggestMsg),
     People(PeopleMsg),
@@ -717,13 +727,13 @@ impl Msg {
             Msg::Select(_) => "select",
             Msg::Tick => "tick",
             Msg::Hover(_) | Msg::Unhover(_) => "hover",
-            Msg::Search(_) => "search",
+            Msg::Search(_) | Msg::All(_) => "search",
             Msg::Data(_, d) => match **d {
                 Data::Thread(..) => "data thread",
                 Data::Older(..) => "data older",
                 Data::Newer(..) => "data newer",
                 Data::Around(..) => "data around",
-                Data::Search(..) => "data search",
+                Data::Search(..) | Data::All(..) => "data search",
                 Data::Event(_) => "data event",
                 Data::Attach(_) => "data attach",
                 _ => "data",
@@ -796,6 +806,8 @@ impl App {
             focused: true,
             files: Files::default(),
             search: None,
+            all: None,
+            filter_active: false,
             bot_cmds: HashMap::new(),
             bot_cmds_req: Default::default(),
             suggest_sel: 0,
@@ -931,10 +943,12 @@ impl App {
             self.deleted.insert((conv.clone(), m.id));
         }
         self.search_follow(conv, m);
+        self.all_follow(conv, m);
     }
 
     fn purge_exploded(&mut self, conv: &ConvId, id: MsgId) {
         self.search_gone(conv, id);
+        self.all_gone(conv, id);
         // Every copy the thread keeps aside (the shown one is replaced by the caller).
         if let Some(t) = self.threads.get_mut(conv) {
             for m in t.other_copies().filter(|m| m.id == id && !matches!(m.body, Body::Exploded { .. })) {
@@ -1235,7 +1249,10 @@ impl App {
         let previews = self.fetch_previews();
         // A secret phrase copied from a page that is gone (closed, locked) leaves the clipboard.
         let clip = self.secret_clip_check();
-        Task::batch([task, previews, clip])
+        // Restart a global search whose bounded change map overflowed. Its old pages must
+        // not restore text that a later edit or delete removed.
+        let rescan = self.all_rescan();
+        Task::batch([task, previews, clip, rescan])
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
@@ -1325,7 +1342,10 @@ impl App {
                 }
             }
             Msg::Resync => return self.resync(),
-            Msg::Filter(s) => self.filter = s,
+            Msg::Filter(s) => {
+                self.filter = s;
+                self.all_filter_changed();
+            }
             Msg::Select(id) => {
                 if self.selected.as_ref() == Some(&id) {
                     return Task::none();
@@ -1388,6 +1408,7 @@ impl App {
             }
             Msg::JumpRecent(id) => return self.go_recent(id),
             Msg::Edit(action) => {
+                self.filter_active = false;
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 let is_edit = action.is_edit();
                 let Some(c) = self.drafts.get_mut(&id) else { return Task::none() };
@@ -1491,6 +1512,11 @@ impl App {
                     || self.people.profile.take_if(|p| !p.busy).is_some()
                 {
                     return Task::none();
+                }
+                // Esc in (or after) the inbox search: back to the inbox, unless composing.
+                let composing = self.selected.as_ref().is_some_and(|id| self.compose.contains_key(id));
+                if self.filter_active && !composing && (!self.filter.is_empty() || self.all.is_some()) {
+                    return self.all_update(AllMsg::Close);
                 }
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 if !self.suggestions(&id).is_empty() {
@@ -1768,7 +1794,11 @@ impl App {
             Msg::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
             Msg::Attach(m) => return self.on_attach(m),
             Msg::Team(m) => return self.team_update(m),
-            Msg::Search(m) => return self.search_update(m),
+            Msg::Search(m) => {
+                self.filter_active = false;
+                return self.search_update(m);
+            }
+            Msg::All(m) => return self.all_update(m),
             Msg::Suggest(m) => return self.on_suggest(m),
             Msg::Ignore => {}
         }
@@ -1778,6 +1808,7 @@ impl App {
     fn on_data(&mut self, d: Data) -> Task<Msg> {
         match d {
             Data::Search(conv, scan, page) => return self.search_page(conv, scan, page),
+            Data::All(id, ev) => self.all_event(id, ev),
             Data::SearchDue(req) => {
                 let Some(n) = &self.new_chat else { return Task::none() };
                 if n.search_req != req {
@@ -2083,6 +2114,8 @@ impl App {
         self.clear_files();
         self.drafts.clear();
         self.search = None;
+        self.all = None;
+        self.filter_active = false;
         self.bot_cmds.clear();
         self.bot_cmds_req.clear();
         self.suggest_sel = 0;

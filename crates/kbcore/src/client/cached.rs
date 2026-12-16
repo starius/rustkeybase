@@ -379,6 +379,12 @@ impl Online {
         let _ = self.store.cache_commit(changes).await;
     }
 
+    /// [`Self::cache_commit`]; without `evict` only into free space under the cap (the
+    /// search across all conversations: it never evicts history, see `cache.md` §5).
+    pub(super) async fn cache_commit_with(&self, changes: Vec<Change>, evict: bool) {
+        let _ = self.store.cache_commit_with(changes, evict).await;
+    }
+
     fn ingest(conv: &Conversation, team: &Team, items: &[Item], boxed: &[Value], covered: Option<(u64, u64, bool)>) -> Ingest {
         Ingest {
             conv: conv.id.clone(),
@@ -386,6 +392,7 @@ impl Online {
             covered,
             server_supers: server_supers(boxed),
             admin: admin_ids(items, team),
+            sanitize_only: false,
         }
     }
 
@@ -398,12 +405,26 @@ impl Online {
         boxed: &[Value],
         covered: Option<(u64, u64, bool)>,
     ) {
+        self.cache_items_with(conv, team, items, boxed, covered, true).await
+    }
+
+    /// [`Self::cache_items`]; without `evict` only into free space (see
+    /// [`Self::cache_commit_with`]).
+    pub(super) async fn cache_items_with(
+        &self,
+        conv: &Conversation,
+        team: &Team,
+        items: &[Item],
+        boxed: &[Value],
+        covered: Option<(u64, u64, bool)>,
+        evict: bool,
+    ) {
         if self.cache_for(conv).await.is_none() {
             return;
         }
         let mut changes = vec![Change::Ingest(Self::ingest(conv, team, items, boxed, covered))];
         changes.extend(retention_change(conv));
-        self.cache_commit(changes).await;
+        self.cache_commit_with(changes, evict).await;
     }
 
     /// Purge what the cache knows was deleted (below its history-delete or retention mark,
@@ -458,6 +479,11 @@ impl Online {
     /// cached top and verify only what is new. Returns whether the cache now reaches the newest
     /// message (the page can be read from it).
     pub(super) async fn sync_tail(&self, conv: &Conversation, cache: &Arc<msgcache::Cache>) -> Result<bool> {
+        self.sync_tail_with(conv, cache, true).await
+    }
+
+    /// [`Self::sync_tail`]; without `evict` the new messages are stored only into free space.
+    pub(super) async fn sync_tail_with(&self, conv: &Conversation, cache: &Arc<msgcache::Cache>, evict: bool) -> Result<bool> {
         let range = cache.with(|e| Ok(e.range(&conv.id))).ok().flatten();
         let hi = range.map(|r| r.1);
         let rpc = self.rpc().await?;
@@ -497,7 +523,7 @@ impl Online {
             changes.push(Change::Ingest(Self::ingest(conv, &u.team, &u.items, &fresh, covered)));
         }
         changes.extend(retention_change(conv));
-        self.cache_commit(changes).await;
+        self.cache_commit_with(changes, evict).await;
         let now = cache.with(|e| Ok(e.range(&conv.id))).ok().flatten();
         Ok(now.is_some_and(|(_, h, _)| h >= top))
     }
@@ -522,7 +548,7 @@ impl Online {
         };
         let team = self.conv_team(conv, 0).await?;
         let fetch = std::mem::take(&mut page.fetch);
-        self.refetch(conv, &mut page.items, &fetch).await?;
+        self.refetch(conv, &mut page.items, &fetch, true).await?;
         page.fetch = fetch;
         let users = self.senders(&page.items).await;
         refresh_flags(&mut page.items, &users);
@@ -540,7 +566,7 @@ impl Online {
     /// them, and store them (a failure that verifies now replaces its stub; a stripped edit's
     /// server copy is applied and stripped again). A failed fetch is logged; `items` then shows
     /// what the cache holds.
-    async fn refetch(&self, conv: &Conversation, items: &mut Vec<Item>, fetch: &Refetch) -> Result<()> {
+    async fn refetch(&self, conv: &Conversation, items: &mut Vec<Item>, fetch: &Refetch, evict: bool) -> Result<()> {
         if fetch.ids.is_empty() {
             return Ok(());
         }
@@ -552,7 +578,7 @@ impl Online {
             Ok((mut u, boxed)) => {
                 let deleted = self.known_deleted_edits(conv, &fetch.needs).await;
                 check_edits(&mut u.items, &fetch.needs, &deleted);
-                self.cache_items(conv, &u.team, &u.items, &boxed, None).await;
+                self.cache_items_with(conv, &u.team, &u.items, &boxed, None, evict).await;
                 std::mem::take(&mut u.items)
             }
             Err(e) => {
@@ -630,6 +656,8 @@ impl Online {
         conv: &Conversation,
         cache: &Arc<msgcache::Cache>,
         before: u64,
+        evict: bool,
+        supers: &BTreeMap<u64, Item>,
     ) -> Result<Option<(ScanPage, Vec<Item>, u64)>> {
         let Some((lo, hi, start)) = cache.with(|e| Ok(e.range(&conv.id))).ok().flatten() else {
             return Ok(None);
@@ -710,7 +738,9 @@ impl Online {
         // fetched again, as for thread pages.
         let fetch = refetch_ids(recs.iter().chain(&extra), |r| matches!(r.kind, Kind::Failed));
         let mut items: Vec<Item> = msgcache::into_items(recs.into_iter().chain(extra));
-        self.refetch(conv, &mut items, &fetch).await?;
+        self.refetch(conv, &mut items, &fetch, evict).await?;
+        // The scan's own superseders apply too (those fetched again for it may not be cached).
+        scan::add_supers(&mut items, supers);
         let team = self.conv_team(conv, 0).await?;
         let users = self.senders(&items).await;
         refresh_flags(&mut items, &users);
