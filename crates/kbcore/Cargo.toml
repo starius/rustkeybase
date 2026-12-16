@@ -18,6 +18,7 @@ ed25519-dalek = { version = "2", features = ["zeroize"] }
 getrandom = "0.4"
 hex = "0.4"
 hmac = "0.12"
+jiff = { version = "0.2.43", default-features = false, features = ["std"] }
 rpassword = "7"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

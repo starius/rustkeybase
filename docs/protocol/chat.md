@@ -564,3 +564,16 @@ before conversation and team lookups; retention is refreshed after waiting, and 
 stays held through final posting. Standalone file uploads share the same admission gate.
 Preprocessing workers retain the slot even if their async caller is cancelled. Each asset
 still has at most four multipart requests in flight, including for a file's preview.
+
+The HTTPS API admits at most eight requests across all handles and sessions in this
+process. HTTP 429 and 503, and Keybase throttling statuses 210 and 602, establish a shared
+cooldown before any further requests are admitted. `Retry-After` supports delay seconds
+and all three HTTP-date forms; a missing or invalid value uses sixty seconds. Waiting for
+admission or cooldown is cancellable and fails after thirty seconds without sending.
+
+A text or attachment post refreshes stale local state and retries once only for statuses
+2519 (retention policy changed), 2634 (team generation changed), 2900 (ephemeral key
+generation changed) and 2905 (missing pairwise MAC recipients). It reuses the outbox id;
+attachments also reuse the uploaded body. Authentication, permission and throttling
+refusals propagate without that automatic retry. A failed HTTP status always remains an
+error even if the response contains an application success code.

@@ -8,8 +8,10 @@ use crate::error::{ApiStatus, Error, Result, decode_err};
 use crate::msgpack::{self, Value, bin};
 use base64::Engine;
 use serde::de::DeserializeOwned;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 pub const SERVER_URI: &str = "https://api-1.core.keybaseapi.com";
@@ -22,6 +24,110 @@ fn client_header() -> String {
 }
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound aggregate API work, including handles made for background tasks and new sessions.
+const MAX_REQUESTS: usize = 8;
+const THROTTLE_FALLBACK: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Default)]
+enum Cooldown {
+    #[default]
+    None,
+    Until(Instant),
+    /// A valid Retry-After delay too large for the monotonic clock. Do not retry early.
+    Indefinite,
+}
+
+struct RequestGate {
+    slots: Semaphore,
+    cooldown: Mutex<Cooldown>,
+}
+
+impl RequestGate {
+    fn new() -> Self {
+        Self {
+            slots: Semaphore::new(MAX_REQUESTS),
+            cooldown: Mutex::new(Cooldown::None),
+        }
+    }
+
+    async fn acquire(&self) -> SemaphorePermit<'_> {
+        let permit = self.slots.acquire().await.expect("API gate is never closed");
+        loop {
+            let cooldown = *self.cooldown.lock().unwrap();
+            match cooldown {
+                Cooldown::None => return permit,
+                Cooldown::Until(at) if at <= Instant::now() => return permit,
+                Cooldown::Until(at) => tokio::time::sleep_until(at).await,
+                Cooldown::Indefinite => std::future::pending::<()>().await,
+            }
+            // A later refusal may have extended the cooldown while this call slept.
+        }
+    }
+
+    fn defer_for(&self, delay: Duration) {
+        let until = Instant::now().checked_add(delay);
+        let mut current = self.cooldown.lock().unwrap();
+        *current = match (*current, until) {
+            (Cooldown::Indefinite, _) | (_, None) => Cooldown::Indefinite,
+            (Cooldown::Until(old), Some(new)) => Cooldown::Until(old.max(new)),
+            (Cooldown::None, Some(new)) => Cooldown::Until(new),
+        };
+    }
+}
+
+fn shared_gate() -> Arc<RequestGate> {
+    static GATE: OnceLock<Arc<RequestGate>> = OnceLock::new();
+    GATE.get_or_init(|| Arc::new(RequestGate::new())).clone()
+}
+
+/// RFC 9110 Retry-After: delay seconds or any of the three HTTP-date forms. Invalid or
+/// missing values get a conservative default; enormous valid integers never overflow into
+/// a short delay. RFC 850's two-digit year uses HTTP's rolling 50-year interpretation.
+fn retry_after(value: Option<&str>, now: SystemTime) -> Duration {
+    let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return THROTTLE_FALLBACK;
+    };
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return Duration::from_secs(value.parse().unwrap_or(u64::MAX));
+    }
+    for (format, short_year) in [
+        ("%a, %d %b %Y %H:%M:%S GMT", false),
+        ("%A, %d-%b-%y %H:%M:%S GMT", true),
+        ("%a %b %e %H:%M:%S %Y", false),
+    ] {
+        let Ok(mut date) = jiff::fmt::strtime::BrokenDownTime::parse(format, value) else {
+            continue;
+        };
+        if short_year {
+            let Ok(timestamp) = jiff::Timestamp::try_from(now) else { continue };
+            let now = timestamp.to_zoned(jiff::tz::TimeZone::UTC).datetime();
+            let Ok(limit) = now.checked_add(jiff::Span::new().years(50)) else { continue };
+            let Some(parsed) = date.year() else { continue };
+            let mut year = limit.year().div_euclid(100) * 100 + parsed.rem_euclid(100);
+            if year > limit.year() {
+                year -= 100;
+            }
+            if date.set_year(Some(year)).is_err() {
+                continue;
+            }
+            // Compare the full timestamp against the rolling limit, not just its year.
+            // The weekday belongs to the final interpreted century, so validate it only
+            // after choosing that century.
+            let weekday = date.weekday();
+            date.set_weekday(None);
+            let Ok(candidate) = date.to_datetime() else { continue };
+            if candidate > limit && date.set_year(Some(year - 100)).is_err() {
+                continue;
+            }
+            date.set_weekday(weekday);
+        }
+        let Ok(date) = date.to_datetime() else { continue };
+        let Ok(timestamp) = jiff::tz::Offset::UTC.to_timestamp(date) else { continue };
+        let time: SystemTime = timestamp.into();
+        return time.duration_since(now).unwrap_or_default();
+    }
+    THROTTLE_FALLBACK
+}
 
 /// `libkb/ca.go` APICA: the only trust root for the API servers.
 pub const API_CA_PEM: &str = "-----BEGIN CERTIFICATE-----
@@ -192,6 +298,7 @@ fn make_nist(
 pub struct Api {
     http: reqwest::Client,
     base: String,
+    gate: Arc<RequestGate>,
     session: Option<Arc<Session>>,
     /// A legacy session token and CSRF token handed to us by another device (kex2's `hello2`),
     /// used when there is no NIST session.
@@ -254,6 +361,7 @@ impl Api {
         Ok(Api {
             http,
             base: format!("{}{}", server.trim_end_matches('/'), API_PATH),
+            gate: shared_gate(),
             session: None,
             token: None,
         })
@@ -375,53 +483,293 @@ impl Api {
                 return Err(Error::Login(format!("{endpoint} needs a session")));
             }
         }
+        // Waiting is cancellable and bounded separately from the request itself. New API
+        // handles and sessions share this gate, so they cannot escape a server cooldown.
+        let _slot = tokio::time::timeout(REQUEST_TIMEOUT, self.gate.acquire())
+            .await
+            .map_err(|_| Error::Api {
+                endpoint: endpoint.into(),
+                status: ApiStatus {
+                    code: -1,
+                    name: "CLIENT_TIMEOUT".into(),
+                    desc: "Timed out waiting for an API request slot or rate-limit cooldown; retry later".into(),
+                    http: 0,
+                },
+            })?;
         let resp = req.send().await.map_err(http_err)?;
         let http_status = resp.status();
+        let retry = retry_after(
+            resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+            SystemTime::now(),
+        );
+        if matches!(
+            http_status,
+            reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ) {
+            // Apply this before reading or decoding the body, even if it is malformed.
+            self.gate.defer_for(retry);
+        }
         let nist_failed = resp
             .headers()
             .get("X-Keybase-Auth-NIST")
             .is_some_and(|v| v == "failed");
         let body = resp.bytes().await.map_err(http_err)?;
-        let v: serde_json::Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(_) if !http_status.is_success() => {
-                return Err(Error::Api {
-                    endpoint: endpoint.into(),
-                    status: ApiStatus {
-                        code: -(http_status.as_u16() as i64),
-                        name: "HTTP".into(),
-                        desc: http_status.to_string(),
-                        http: http_status.as_u16(),
-                    },
-                });
-            }
-            Err(e) => return Err(decode_err(format!("{endpoint}: bad JSON: {e}"))),
+        let result = decode_response(endpoint, http_status, &body, allowed);
+        let status_code = match &result {
+            Err(Error::Api { status, .. }) => Some(status.code),
+            Ok(v) => v["status"]["code"].as_i64(),
+            _ => None,
         };
-        let mut status: ApiStatus = v
-            .get("status")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?
-            .ok_or_else(|| decode_err(format!("{endpoint}: reply has no status")))?;
-        status.http = http_status.as_u16();
-        if (nist_failed || status.code == SC_BAD_SESSION)
+        if matches!(status_code, Some(210 | 602)) {
+            // Keybase can also report application-level throttling over HTTP 200.
+            self.gate.defer_for(retry);
+        }
+        if (nist_failed || status_code == Some(SC_BAD_SESSION))
             && let Some(s) = &self.session
         {
             s.reset_nist();
         }
-        if !allowed.contains(&status.code) {
-            return Err(Error::Api {
-                endpoint: endpoint.into(),
-                status,
-            });
-        }
-        Ok(v)
+        result
     }
+}
+
+/// A successful application status never overrides a failed HTTP envelope. Preserve a
+/// meaningful application refusal where available, including its original HTTP status.
+fn decode_response(
+    endpoint: &str,
+    http_status: reqwest::StatusCode,
+    body: &[u8],
+    allowed: &[i64],
+) -> Result<serde_json::Value> {
+    let parsed = serde_json::from_slice::<serde_json::Value>(body);
+    if !http_status.is_success() {
+        let mut status = parsed
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| serde_json::from_value::<ApiStatus>(v.clone()).ok())
+            .filter(|s| s.code > 0)
+            .unwrap_or_else(|| ApiStatus {
+                code: -(http_status.as_u16() as i64),
+                name: "HTTP".into(),
+                desc: http_status.to_string(),
+                http: http_status.as_u16(),
+            });
+        status.http = http_status.as_u16();
+        return Err(Error::Api {
+            endpoint: endpoint.into(),
+            status,
+        });
+    }
+    let v = parsed.map_err(|e| decode_err(format!("{endpoint}: bad JSON: {e}")))?;
+    let mut status: ApiStatus = v
+        .get("status")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .ok_or_else(|| decode_err(format!("{endpoint}: reply has no status")))?;
+    status.http = http_status.as_u16();
+    if !allowed.contains(&status.code) {
+        return Err(Error::Api {
+            endpoint: endpoint.into(),
+            status,
+        });
+    }
+    Ok(v)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_http_envelopes_never_become_success_or_refreshable() {
+        for http in [401, 403, 429, 500, 503] {
+            for body in [
+                br#"{"status":{"code":0}}"#.as_slice(),
+                br#"{"status":{"code":2634}}"#.as_slice(),
+                br#"{"status":{"code":"invalid"}}"#.as_slice(),
+                b"not JSON".as_slice(),
+            ] {
+                let result = decode_response("test", reqwest::StatusCode::from_u16(http).unwrap(), body, &[0, 2634]);
+                let Err(Error::Api { status, .. }) = result else { panic!("failed HTTP was accepted") };
+                assert_eq!(status.http, http);
+                assert_ne!(status.code, 0);
+                assert!(!status.chat_state_can_refresh());
+            }
+        }
+        assert!(decode_response("test", reqwest::StatusCode::OK, br#"{"status":{"code":0}}"#, &[0]).is_ok());
+        assert!(matches!(decode_response("test", reqwest::StatusCode::OK, b"{}", &[0]), Err(Error::Decode(_))));
+        assert!(matches!(decode_response("test", reqwest::StatusCode::OK, br#"{"status":{"code":602}}"#, &[0]), Err(Error::Api { status, .. }) if status.code == 602));
+    }
+
+    #[test]
+    fn retry_after_handles_seconds_http_dates_and_invalid_values() {
+        let now: SystemTime = "1994-11-06T08:48:37Z".parse::<jiff::Timestamp>().unwrap().into();
+        for value in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            assert_eq!(retry_after(Some(value), now), Duration::from_secs(60), "{value}");
+        }
+        // Distinct from the fallback: these must really parse, including the obsolete forms.
+        for value in [
+            "Sun, 06 Nov 1994 08:50:37 GMT",
+            "Sunday, 06-Nov-94 08:50:37 GMT",
+            "Sun Nov  6 08:50:37 1994",
+        ] {
+            assert_eq!(retry_after(Some(value), now), Duration::from_secs(120), "{value}");
+        }
+        assert_eq!(retry_after(Some("Sun, 06 Nov 1994 08:00:00 GMT"), now), Duration::ZERO);
+        assert_eq!(retry_after(Some(" 120 "), now), Duration::from_secs(120));
+        assert_eq!(retry_after(Some("0"), now), Duration::ZERO);
+        assert_eq!(retry_after(Some("9999999999999999999999999999999999"), now), Duration::from_secs(u64::MAX));
+        for value in [None, Some(""), Some("-1"), Some("garbage"), Some("Sun, 31 Feb 1994 08:49:37 GMT")] {
+            assert_eq!(retry_after(value, now), THROTTLE_FALLBACK);
+        }
+        // HTTP's rolling window differs from strptime's fixed 1969..2068 window.
+        let now: SystemTime = "2070-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap().into();
+        let expected: SystemTime = "2070-01-02T00:00:00Z".parse::<jiff::Timestamp>().unwrap().into();
+        assert_eq!(retry_after(Some("Thursday, 02-Jan-70 00:00:00 GMT"), now), expected.duration_since(now).unwrap());
+
+        // A date exactly 50 calendar years ahead is permitted. Even one second beyond
+        // that boundary denotes the previous century, whose weekday must be checked.
+        let now: SystemTime = "1994-11-06T08:48:37Z".parse::<jiff::Timestamp>().unwrap().into();
+        let boundary = "2044-11-06T08:48:37Z".parse::<jiff::Timestamp>().unwrap();
+        let value = boundary.strftime("%A, %d-%b-%y %H:%M:%S GMT").to_string();
+        let expected: SystemTime = boundary.into();
+        assert_eq!(retry_after(Some(&value), now), expected.duration_since(now).unwrap());
+        let past = "1944-11-06T08:48:38Z".parse::<jiff::Timestamp>().unwrap();
+        let value = past.strftime("%A, %d-%b-%y %H:%M:%S GMT").to_string();
+        assert_eq!(retry_after(Some(&value), now), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn refused_requests_apply_shared_cooldown_before_followup_network_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Exercise the real send path over loopback, with a private gate so throttling
+        // cannot affect other tests or the process-wide production gate.
+        for (http, body) in [
+            (429, "malformed JSON"),
+            (503, r#"{"status":{"code":0}}"#),
+            (200, r#"{"status":{"code":602}}"#),
+            (200, r#"{"status":{"code":210}}"#),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/", listener.local_addr().unwrap());
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let count = accepted.clone();
+            let server = tokio::spawn(async move {
+                for (status, body) in [(http, body), (200, r#"{"status":{"code":0}}"#)] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let mut buf = [0; 512];
+                        let n = socket.read(&mut buf).await.unwrap();
+                        assert_ne!(n, 0);
+                        request.extend_from_slice(&buf[..n]);
+                        assert!(request.len() < 8192);
+                    }
+                    let response = format!(
+                        "HTTP/1.1 {status} mock\r\nContent-Length: {}\r\nRetry-After: 20\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+            });
+            let api = Api {
+                http: reqwest::Client::builder()
+                    .no_proxy()
+                    .tls_backend_preconfigured(tls_config().unwrap())
+                    .timeout(REQUEST_TIMEOUT)
+                    .build()
+                    .unwrap(),
+                base,
+                gate: Arc::new(RequestGate::new()),
+                session: None,
+                token: None,
+            };
+            let error = api.get_json("test", &[], Auth::None, &[SC_OK]).await.unwrap_err();
+            assert!(matches!(error, Error::Api { status, .. } if status.http == http));
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "refusal was retried");
+
+            tokio::time::pause();
+            let until = match *api.gate.cooldown.lock().unwrap() {
+                Cooldown::Until(until) => until,
+                _ => panic!("refusal did not establish a cooldown"),
+            };
+            // A separately authenticated handle must honor the same refusal.
+            let other = api.with_token(Zeroizing::new("token".into()), Zeroizing::new("csrf".into()));
+            let waiting = tokio::spawn(async move {
+                other.get_json("test", &[], Auth::Required, &[SC_OK]).await
+            });
+            tokio::task::yield_now().await;
+            let remaining = until.saturating_duration_since(Instant::now());
+            tokio::time::advance(remaining.checked_sub(Duration::from_millis(1)).unwrap()).await;
+            tokio::task::yield_now().await;
+            assert!(!waiting.is_finished());
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "request escaped cooldown");
+            tokio::time::advance(Duration::from_millis(1)).await;
+            // Resume before the second real socket exchange: paused time can otherwise
+            // auto-advance the request timeout while the OS services the loopback socket.
+            tokio::time::resume();
+            tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap();
+            server.await.unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gate_bounds_work_and_returns_slots_on_cancellation() {
+        let gate = RequestGate::new();
+        let mut held = Vec::new();
+        for _ in 0..MAX_REQUESTS {
+            held.push(gate.acquire().await);
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(1), gate.acquire()).await.is_err());
+        drop(held.pop());
+        let last = gate.acquire().await;
+        assert_eq!(gate.slots.available_permits(), 0);
+        drop(last);
+        drop(held);
+        assert_eq!(gate.slots.available_permits(), MAX_REQUESTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooldown_is_shared_extended_and_cancellable() {
+        let gate = Arc::new(RequestGate::new());
+        gate.defer_for(Duration::from_secs(60));
+        let other = gate.clone();
+        let pending = tokio::spawn(async move { drop(other.acquire().await); });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        gate.defer_for(Duration::from_secs(120));
+        // A shorter subsequent refusal cannot shorten the existing cooldown.
+        gate.defer_for(Duration::from_secs(1));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished());
+        tokio::time::advance(Duration::from_secs(90)).await;
+        pending.await.unwrap();
+        assert_eq!(gate.slots.available_permits(), MAX_REQUESTS);
+        gate.defer_for(Duration::from_secs(u64::MAX));
+        assert!(tokio::time::timeout(Duration::from_secs(30), gate.acquire()).await.is_err());
+        assert_eq!(gate.slots.available_permits(), MAX_REQUESTS);
+    }
+
+    #[test]
+    fn independent_api_handles_and_sessions_share_the_gate() {
+        let api = Api::new().unwrap();
+        let other = Api::new().unwrap();
+        let token = api.with_token(Zeroizing::new("token".into()), Zeroizing::new("csrf".into()));
+        assert!(Arc::ptr_eq(&api.gate, &other.gate));
+        assert!(Arc::ptr_eq(&api.gate, &token.gate));
+    }
 
     #[test]
     fn nist_layout_and_signature() {

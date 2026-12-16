@@ -2175,8 +2175,8 @@ impl Online {
         crate::impteam::open_or_create(&s, self, names).await
     }
 
-    /// Send; on a server rejection (e.g. a stale key generation after a membership change)
-    /// reload the team and retry once. The same outbox id makes the retry safe.
+    /// Send; refresh and retry once only when the server reports stale chat keys or
+    /// retention state. Other refusals are returned to the caller. Reuse the outbox id.
     async fn send(
         &self,
         conv_id: &[u8],
@@ -2189,7 +2189,7 @@ impl Online {
             .send_once(conv_id, outbox_id, text, reply_to, lifetime)
             .await
         {
-            Err(Error::Api { .. }) => {
+            Err(Error::Api { status, .. }) if status.chat_state_can_refresh() => {
                 let conv = self.refresh_conversation(conv_id).await?;
                 let id = hex::encode(&conv.tlfid);
                 // (The policy may have just made it exploding.)

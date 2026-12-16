@@ -127,6 +127,22 @@ impl ApiStatus {
     pub fn is_rejection(&self) -> bool {
         (200..300).contains(&self.http) && self.code > 0
     }
+
+    /// A chat send refused because its locally cached key or retention state is stale.
+    /// Reloading that state may permit one retry with the same outbox id. Other refusals,
+    /// including permissions, throttling and authentication failures, must be returned.
+    pub fn chat_state_can_refresh(&self) -> bool {
+        // RPC statuses have no HTTP envelope. Never turn an HTTP refusal into a retry just
+        // because its body happens to carry one of these application status codes.
+        (self.http == 0 || (200..300).contains(&self.http))
+            && matches!(
+                self.code,
+                2519 // SCChatEphemeralRetentionPolicyViolatedError
+                | 2634 // SCTeamBadGeneration
+                | 2900 // SCEphemeralKeyBadGeneration
+                | 2905 // SCEphemeralPairwiseMACsMissingUIDs
+            )
+    }
 }
 
 impl fmt::Display for ApiStatus {
@@ -174,5 +190,21 @@ mod log_tests {
         assert_eq!(e.kind(), "api user/lookup: code 205 (http 200)");
         let e = Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "/home/x/secret.txt"));
         assert_eq!(e.kind(), "io: NotFound");
+    }
+
+    #[test]
+    fn chat_refresh_is_limited_to_recoverable_state_refusals() {
+        // Names and descriptions are untrusted and do not influence retry decisions.
+        for http in [0, 200, 201] {
+            for code in [2519, 2634, 2900, 2905] {
+                assert!(ApiStatus { code, http, ..Default::default() }.chat_state_can_refresh());
+            }
+            for code in [0, 202, 210, 602, 2501, 2504, 2517, 2625, 2902, 2904, 3802] {
+                assert!(!ApiStatus { code, http, ..Default::default() }.chat_state_can_refresh());
+            }
+        }
+        for http in [400, 401, 403, 429, 500, 503] {
+            assert!(!ApiStatus { code: 2634, http, ..Default::default() }.chat_state_can_refresh());
+        }
     }
 }

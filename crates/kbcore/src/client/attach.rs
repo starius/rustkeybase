@@ -102,9 +102,10 @@ impl Online {
         )
         .await?;
         let draft = chat::Draft::attachment(body);
-        // As for texts: on a server rejection reload the team and retry once (same outbox id).
+        // As for texts: refresh only stale chat state, never throttling or permission
+        // refusals. The uploaded body and outbox id are reused; the file is not uploaded again.
         match self.post_shown(conv_id, outbox_id, draft.clone()).await {
-            Err(Error::Api { .. }) => {
+            Err(Error::Api { status, .. }) if status.chat_state_can_refresh() => {
                 let conv = self.refresh_conversation(conv_id).await?;
                 self.invalidate_team(&hex::encode(&conv.tlfid));
                 self.post_shown(conv_id, outbox_id, draft).await
