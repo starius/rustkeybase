@@ -26,4 +26,12 @@ Runtime requirements
   Debian/Ubuntu: fonts-noto-color-emoji). RUSTKEYBASE_EXTRA_FONTS=<dir>[:<dir>...]
   loads every .ttf/.otf in those directories instead.
 
+Not fully static
+----------------
+`ldd rustkeybase` lists only glibc, but the display libraries above are opened at run
+time and must be installed. Every X11 or Wayland desktop has them; minimal installs may
+need libxkbcommon-x11. If the app fails to open its window, install the
+package listed above. The binary does not run on musl distributions (Alpine), on
+non-x86_64 machines, or on NixOS without nix-ld (use `nix build .` there).
+
 Run ./rustkeybase. Data lives in $XDG_DATA_HOME/rustkeybase (~/.local/share/rustkeybase).

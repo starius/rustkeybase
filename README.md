@@ -26,6 +26,13 @@ nix build .#portable-tarball   # → ./result/rustkeybase-0.1.0-x86_64-linux.tar
 
 The GUI can't be fully static: winit, softbuffer and xkbcommon `dlopen` the display libraries (`libX11`, `libX11-xcb`, `libxcb`, `libXcursor`, `libXi`, `libxkbcommon(-x11)`, `libwayland-client`), and `dlopen` is unavailable in a static musl binary and can't load the host's glibc-linked libraries from one. So the portable build targets an old glibc instead. Notifications, the portal check and *Show in folder* speak D-Bus in Rust (zbus); only rfd's portal file dialog `dlopen`s `libdbus-1.so.3`, and without it the app uses its built-in file browser.
 
+*Trade-off.* `ldd` lists only glibc, but that isn't the whole story: the display libraries above are opened at run time and must be installed on the host. Every X11 or Wayland desktop already has them; minimal installs may lack `libxkbcommon-x11` (see `README-portable.txt` for the package names). We chose this deliberately over the alternatives:
+
+- *Bundling* the display libraries next to the binary would remove that requirement, but the result is a directory, not one file, and it ships copies of system libraries that then need their own security updates.
+- A *truly static* binary would need winit to talk to X11 and Wayland in pure Rust and a pure-Rust replacement for `libxkbcommon` (keyboard layouts, dead keys, compose). Those crates are young and little used, which conflicts with the supply-chain policy below, and keyboard handling on non-US layouts would likely regress.
+
+The result runs on x86_64 glibc distributions from 2018 on. It does not run on musl distributions (Alpine), on other architectures, or on NixOS without `nix-ld` (use `nix build .` there). Building it prints `linker stderr: ignoring deprecated linker optimization setting "1"`: rustc passes `-Wl,-O1`, which zig's linker ignores. It is harmless.
+
 Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|provision|provision-device|add-device|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|mark-unread|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `add-device`, `revoke`) run through the app's client and need `KB_VAULT`.
 
 `RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data. `RUSTKEYBASE_THEME=dark` starts the dark theme.
