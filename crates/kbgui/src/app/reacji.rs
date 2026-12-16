@@ -18,6 +18,8 @@ const MAX_RECENT: usize = 2 * COLS;
 
 #[derive(Debug)]
 pub struct Reacji {
+    /// Changes on every open, including reopening the same message.
+    epoch: u64,
     /// The grid's scroll offset.
     pub scroll: f32,
     /// The emoji under the mouse (shown with its name).
@@ -33,12 +35,22 @@ pub struct Reacji {
 impl Default for Reacji {
     fn default() -> Self {
         let recent = DEFAULT_RECENT.iter().filter_map(|n| emoji::by_name(n)).collect();
-        Reacji { scroll: 0.0, hover: None, tone: 0, recent, results: Vec::new() }
+        Reacji { epoch: 0, scroll: 0.0, hover: None, tone: 0, recent, results: Vec::new() }
     }
+}
+
+/// The conversation, message and opening that produced a picker event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReacjiContext {
+    pub conv: ConvId,
+    pub target: MsgId,
+    epoch: u64,
 }
 
 #[derive(Debug, Clone)]
 pub enum ReacjiMsg {
+    Close,
+    Query(String),
     /// The grid scrolled to this offset.
     Scrolled(f32),
     /// A category tab: scroll to its header.
@@ -46,9 +58,9 @@ pub enum ReacjiMsg {
     Hover(Idx),
     Tone(u8),
     /// React to the message with this emoji.
-    Pick(MsgId, Idx),
+    Pick(Idx),
     /// Enter in the search box: the first result.
-    Submit(MsgId),
+    Submit,
 }
 
 /// A row of the grid.
@@ -109,8 +121,29 @@ impl Reacji {
 }
 
 impl App {
-    pub(super) fn on_reacji(&mut self, m: ReacjiMsg) -> Task<Msg> {
+    pub(super) fn open_reacji(&mut self, conv: ConvId, target: MsgId) -> Task<Msg> {
+        // A message button can have been queued before a conversation switch.
+        if self.selected.as_ref() != Some(&conv) {
+            return Task::none();
+        }
+        self.reacji.epoch += 1;
+        self.picker = Some(ReacjiContext { conv, target, epoch: self.reacji.epoch });
+        self.picker_query.clear();
+        Task::batch([operation::focus(PICKER_ID), self.reacji.reset("")])
+    }
+
+    pub(super) fn on_reacji(&mut self, context: ReacjiContext, m: ReacjiMsg) -> Task<Msg> {
+        // Guard before all state changes and backend calls: old input, close and tone events
+        // must not affect a newer picker either.
+        if self.picker.as_ref() != Some(&context) || self.selected.as_ref() != Some(&context.conv) {
+            return Task::none();
+        }
         match m {
+            ReacjiMsg::Close => self.picker = None,
+            ReacjiMsg::Query(q) => {
+                self.picker_query = q;
+                return self.reacji.reset(&self.picker_query);
+            }
             ReacjiMsg::Scrolled(y) => self.reacji.scroll = y,
             ReacjiMsg::Jump(section) => {
                 let y = self.reacji.sections().get(section).copied().unwrap_or(0) as f32 * ROW_H;
@@ -119,26 +152,120 @@ impl App {
             }
             ReacjiMsg::Hover(i) => self.reacji.hover = Some(i),
             ReacjiMsg::Tone(t) => self.reacji.tone = t.min(5),
-            ReacjiMsg::Pick(target, i) => return self.pick_reacji(target, i),
-            ReacjiMsg::Submit(target) => {
+            ReacjiMsg::Pick(i) => return self.pick_reacji(context, i),
+            ReacjiMsg::Submit => {
                 if let Some(&i) = self.reacji.results.first() {
-                    return self.pick_reacji(target, i);
+                    return self.pick_reacji(context, i);
                 }
             }
         }
         Task::none()
     }
 
-    fn pick_reacji(&mut self, target: MsgId, i: Idx) -> Task<Msg> {
+    fn pick_reacji(&mut self, context: ReacjiContext, i: Idx) -> Task<Msg> {
         let Some(e) = EMOJI.get(i as usize) else { return Task::none() };
         self.reacji.used(i);
-        self.update(Msg::React(target, e.code(self.reacji.tone)))
+        self.update(Msg::React(context.conv, context.target, e.code(self.reacji.tone)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock::MockBackend;
+
+    fn app() -> (App, std::sync::Arc<MockBackend>, ConvId) {
+        let backend = std::sync::Arc::new(MockBackend::new());
+        let (mut a, _) = App::new(Handle(backend.clone()));
+        let conv = ConvId("first".into());
+        a.selected = Some(conv.clone());
+        (a, backend, conv)
+    }
+
+    fn open(a: &mut App, conv: &ConvId, target: MsgId) -> ReacjiContext {
+        let _ = a.update_inner(Msg::OpenPicker(conv.clone(), target));
+        a.picker.clone().unwrap()
+    }
+
+    #[test]
+    fn closed_picker_cannot_send_a_queued_choice_or_submit() {
+        let (mut a, backend, conv) = app();
+        let context = open(&mut a, &conv, 7);
+        let _ = a.on_reacji(context.clone(), ReacjiMsg::Query("eyes".into()));
+        let _ = a.on_reacji(context.clone(), ReacjiMsg::Close);
+        let recent = a.reacji.recent.clone();
+        for event in [ReacjiMsg::Pick(emoji::by_name("eyes").unwrap()), ReacjiMsg::Submit] {
+            assert_eq!(a.on_reacji(context.clone(), event).units(), 0);
+        }
+        assert!(a.picker.is_none());
+        assert_eq!(a.reacji.recent, recent);
+        assert!(backend.reaction_requests().is_empty());
+    }
+
+    #[test]
+    fn switching_conversations_rejects_old_picker_and_pill_events() {
+        let (mut a, backend, first) = app();
+        let old = open(&mut a, &first, 7);
+        let second = ConvId("second".into());
+        let _ = a.update_inner(Msg::Select(second.clone()));
+        // Message IDs are only unique within a conversation.
+        let current = open(&mut a, &second, 7);
+        let recent = a.reacji.recent.clone();
+        assert_eq!(a.on_reacji(old.clone(), ReacjiMsg::Pick(emoji::by_name("eyes").unwrap())).units(), 0);
+        assert_eq!(a.on_reacji(old, ReacjiMsg::Submit).units(), 0);
+        // A queued button that originally opened the picker and an existing reaction pill
+        // must not be reinterpreted as actions in the newly selected conversation either.
+        assert_eq!(a.update_inner(Msg::OpenPicker(first.clone(), 7)).units(), 0);
+        assert_eq!(a.update_inner(Msg::React(first, 7, ":eyes:".into())).units(), 0);
+        assert_eq!(a.picker.as_ref(), Some(&current));
+        assert_eq!(a.reacji.recent, recent);
+        assert!(backend.reaction_requests().is_empty());
+        // The selected conversation is checked independently of the stored picker.
+        a.selected = Some(ConvId("third".into()));
+        assert_eq!(a.on_reacji(current, ReacjiMsg::Pick(emoji::by_name("eyes").unwrap())).units(), 0);
+        assert!(backend.reaction_requests().is_empty());
+    }
+
+    #[test]
+    fn reopening_same_message_rejects_old_events_but_new_choices_work() {
+        let (mut a, backend, conv) = app();
+        let old = open(&mut a, &conv, 7);
+        let current = open(&mut a, &conv, 7);
+        assert_ne!(old, current);
+        let recent = a.reacji.recent.clone();
+        let eyes = emoji::by_name("eyes").unwrap();
+        for event in [
+            ReacjiMsg::Query("wrong query".into()),
+            ReacjiMsg::Tone(5),
+            ReacjiMsg::Scrolled(1000.0),
+            ReacjiMsg::Jump(4),
+            ReacjiMsg::Hover(eyes),
+            ReacjiMsg::Close,
+            ReacjiMsg::Pick(eyes),
+            ReacjiMsg::Submit,
+        ] {
+            assert_eq!(a.on_reacji(old.clone(), event).units(), 0);
+        }
+        assert_eq!(a.picker.as_ref(), Some(&current));
+        assert!(a.picker_query.is_empty());
+        assert_eq!((a.reacji.tone, a.reacji.scroll, a.reacji.hover), (0, 0.0, None));
+        assert_eq!(a.reacji.recent, recent);
+        assert!(backend.reaction_requests().is_empty());
+
+        let _ = a.on_reacji(current.clone(), ReacjiMsg::Query("eyes".into()));
+        let _ = a.on_reacji(current, ReacjiMsg::Submit);
+        assert!(a.picker.is_none());
+        assert_eq!(a.reacji.recent[0], eyes);
+        assert_eq!(backend.reaction_requests(), [(conv.clone(), 7, ":eyes:".into())]);
+
+        let current = open(&mut a, &conv, 9);
+        let _ = a.on_reacji(current.clone(), ReacjiMsg::Tone(3));
+        let wave = emoji::by_name("wave").unwrap();
+        let _ = a.on_reacji(current, ReacjiMsg::Pick(wave));
+        assert!(a.picker.is_none());
+        assert_eq!(a.reacji.recent[0], wave);
+        assert_eq!(backend.reaction_requests()[1], (conv, 9, ":wave::skin-tone-4:".into()));
+    }
 
     #[test]
     fn rows_and_sections() {

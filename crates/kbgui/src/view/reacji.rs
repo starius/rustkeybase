@@ -7,7 +7,6 @@ use iced::{Alignment, Fill};
 
 use super::{El, t, thin_scroll, tip};
 use crate::app::*;
-use crate::backend::MsgId;
 use crate::emoji::{Cat, EMOJI};
 use crate::style::{self, Icon, icon};
 
@@ -18,8 +17,8 @@ const GLYPH: f32 = 26.0;
 /// The scrollbar's room at the right of the grid.
 const BAR_W: f32 = 10.0;
 
-fn wrap(m: ReacjiMsg) -> Msg {
-    Msg::Reacji(m)
+fn wrap(context: &ReacjiContext, m: ReacjiMsg) -> Msg {
+    Msg::Reacji(context.clone(), m)
 }
 
 /// The tabs: "Frequently used", then [`Cat::PICKER`]'s.
@@ -37,15 +36,16 @@ const TABS: [Icon; 10] = [
 ];
 
 impl App {
-    pub(super) fn reacji_picker<'a>(&'a self, target: MsgId) -> El<'a> {
+    pub(super) fn reacji_picker<'a>(&'a self, context: ReacjiContext) -> El<'a> {
         let p = self.pal();
         let r = &self.reacji;
         let searching = !self.picker_query.trim().is_empty();
         let width = REACJI_COLS as f32 * REACJI_ROW_H + BAR_W;
+        let query_context = context.clone();
         let search = text_input("Search emoji", &self.picker_query)
             .id(PICKER_ID)
-            .on_input(Msg::PickerQuery)
-            .on_submit(wrap(ReacjiMsg::Submit(target)))
+            .on_input(move |q| wrap(&query_context, ReacjiMsg::Query(q)))
+            .on_submit(wrap(&context, ReacjiMsg::Submit))
             .size(14)
             .font(style::REGULAR)
             .padding([6, 8])
@@ -58,7 +58,7 @@ impl App {
             let color = if on { p.blue } else if searching { p.black_20 } else { p.black_50 };
             let b = button(container(icon(*ic, 16.0, color)).center(30))
                 .padding(0)
-                .on_press_maybe((!searching).then_some(wrap(ReacjiMsg::Jump(i))))
+                .on_press_maybe((!searching).then_some(wrap(&context, ReacjiMsg::Jump(i))))
                 .style(style::choice(on.then_some(p.blue_lighter2), p.blue_grey));
             tip(p, b.into(), title.into())
         }))
@@ -75,37 +75,38 @@ impl App {
                     .padding([0, 6])
                     .align_y(Alignment::End)
                     .into(),
-                GridRow::Emoji(ids) => self.reacji_row(target, ids),
+                GridRow::Emoji(ids) => self.reacji_row(&context, ids),
             });
         }
         grid = grid.push(space().height((rows.len() - last) as f32 * REACJI_ROW_H));
+        let scroll_context = context.clone();
         let body: El<'a> = if searching && rows.is_empty() {
             container(t("No emoji found.", 13.0, style::REGULAR, p.black_50)).center_x(Fill).padding(24).height(GRID_H).into()
         } else {
             thin_scroll(scrollable(grid).id(REACJI_GRID_ID).height(GRID_H), p)
-                .on_scroll(|vp| wrap(ReacjiMsg::Scrolled(vp.absolute_offset().y)))
+                .on_scroll(move |vp| wrap(&scroll_context, ReacjiMsg::Scrolled(vp.absolute_offset().y)))
                 .into()
         };
 
-        column![search, tabs, body, self.reacji_footer()].spacing(8).width(width).into()
+        column![search, tabs, body, self.reacji_footer(&context)].spacing(8).width(width).into()
     }
 
-    fn reacji_row<'a>(&self, target: MsgId, ids: &[crate::emoji::Idx]) -> El<'a> {
+    fn reacji_row<'a>(&self, context: &ReacjiContext, ids: &[crate::emoji::Idx]) -> El<'a> {
         let p = self.pal();
         let tone = self.reacji.tone;
         row(ids.iter().map(|&i| -> El<'a> {
             let b = button(container(t(EMOJI[i as usize].glyph(tone), GLYPH, style::EMOJI, p.black)).center(REACJI_ROW_H))
                 .padding(0)
-                .on_press(wrap(ReacjiMsg::Pick(target, i)))
+                .on_press(wrap(context, ReacjiMsg::Pick(i)))
                 .style(style::plain(Some(p.blue_grey)));
-            mouse_area(b).on_enter(wrap(ReacjiMsg::Hover(i))).into()
+            mouse_area(b).on_enter(wrap(context, ReacjiMsg::Hover(i))).into()
         }))
         .height(REACJI_ROW_H)
         .into()
     }
 
     /// The hovered emoji (or the first result) with its name and shortcode, and the skin tones.
-    fn reacji_footer<'a>(&self) -> El<'a> {
+    fn reacji_footer<'a>(&self, context: &ReacjiContext) -> El<'a> {
         let p = self.pal();
         let r = &self.reacji;
         let shown = r.hover.or_else(|| r.results.first().copied()).and_then(|i| EMOJI.get(i as usize));
@@ -128,7 +129,7 @@ impl App {
             let hand = EMOJI[crate::emoji::by_name("hand").unwrap_or(0) as usize].glyph(tone);
             let b = button(container(t(hand, 16.0, style::EMOJI, p.black)).center(22))
                 .padding(0)
-                .on_press(wrap(ReacjiMsg::Tone(tone)))
+                .on_press(wrap(context, ReacjiMsg::Tone(tone)))
                 .style(style::choice(on.then_some(p.blue_lighter2), p.blue_grey));
             tip(p, b.into(), TONE_NAMES[tone as usize].into())
         }))

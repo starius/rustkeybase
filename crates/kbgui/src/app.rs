@@ -38,7 +38,7 @@ pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, SignupPage, SignupStep};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use read::ReadMarker;
-pub use reacji::{COLS as REACJI_COLS, GridRow, REACJI_GRID_ID, ROW_H as REACJI_ROW_H, Reacji, ReacjiMsg};
+pub use reacji::{COLS as REACJI_COLS, GridRow, REACJI_GRID_ID, ROW_H as REACJI_ROW_H, Reacji, ReacjiContext, ReacjiMsg};
 pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips, note_clipboard_write};
 pub use cache::{CAP_PRESETS, CacheMsg, SETTINGS_ID};
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
@@ -487,7 +487,7 @@ pub struct App {
     /// delete does not bring them back.
     deleted: std::collections::HashSet<(ConvId, MsgId)>,
     /// Emoji picker for a message, and its search text.
-    pub picker: Option<(ConvId, MsgId)>,
+    pub picker: Option<ReacjiContext>,
     pub picker_query: String,
     /// The emoji picker's grid, skin tone and recently used emoji.
     pub reacji: Reacji,
@@ -636,12 +636,10 @@ pub enum Msg {
     AskDelete(MsgId),
     ConfirmDelete,
     CancelDelete,
-    OpenPicker(MsgId),
-    ClosePicker,
-    PickerQuery(String),
+    OpenPicker(ConvId, MsgId),
     /// The emoji picker's grid, tabs and skin tone.
-    Reacji(ReacjiMsg),
-    React(MsgId, String),
+    Reacji(ReacjiContext, ReacjiMsg),
+    React(ConvId, MsgId, String),
     OpenUrl(String),
     /// Something was copied to the clipboard: say so briefly.
     Copied,
@@ -718,7 +716,7 @@ impl Msg {
     /// What kind of message this is (for timing logs; no content).
     pub fn kind(&self) -> &'static str {
         match self {
-            Msg::Scrolled(..) | Msg::InboxScrolled(..) | Msg::Reacji(ReacjiMsg::Scrolled(_)) => "scrolled",
+            Msg::Scrolled(..) | Msg::InboxScrolled(..) | Msg::Reacji(_, ReacjiMsg::Scrolled(_)) => "scrolled",
             Msg::Measured(..) => "measured",
             Msg::Select(_) => "select",
             Msg::Tick => "tick",
@@ -1528,22 +1526,14 @@ impl App {
                 let fut = self.backend.delete(id.clone(), target);
                 return self.change(id, fut);
             }
-            Msg::OpenPicker(target) => {
-                if let Some(id) = self.selected.clone() {
-                    self.picker = Some((id, target));
-                    self.picker_query.clear();
-                    return Task::batch([operation::focus(PICKER_ID), self.reacji.reset("")]);
+            Msg::OpenPicker(conv, target) => return self.open_reacji(conv, target),
+            Msg::Reacji(context, m) => return self.on_reacji(context, m),
+            Msg::React(id, target, emoji) => {
+                // Reaction pills, like picker choices, belong to their original conversation.
+                if self.selected.as_ref() != Some(&id) {
+                    return Task::none();
                 }
-            }
-            Msg::ClosePicker => self.picker = None,
-            Msg::PickerQuery(q) => {
-                self.picker_query = q;
-                return self.reacji.reset(&self.picker_query);
-            }
-            Msg::Reacji(m) => return self.on_reacji(m),
-            Msg::React(target, emoji) => {
                 self.picker = None;
-                let Some(id) = self.selected.clone() else { return Task::none() };
                 let fut = self.backend.react(id.clone(), target, emoji);
                 return self.change(id, fut);
             }

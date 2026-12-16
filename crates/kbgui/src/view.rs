@@ -606,8 +606,8 @@ impl App {
         if let Some(d) = &self.dialog {
             return self.modal(self.dialog_view(d), Msg::Team(TeamMsg::Dialog(None)));
         }
-        if let Some((_, target)) = &self.picker {
-            return self.modal(self.reacji_picker(*target), Msg::ClosePicker);
+        if let Some(context) = &self.picker {
+            return self.modal(self.reacji_picker(context.clone()), Msg::Reacji(context.clone(), ReacjiMsg::Close));
         }
         if self.confirm_delete.is_some() {
             return self.modal(self.delete_view(), Msg::CancelDelete);
@@ -1529,7 +1529,9 @@ impl App {
         let own_text = m.sender == self.me && matches!(m.body, Body::Text(_));
         let mut acts: Vec<(Icon, &str, Msg)> = Vec::new();
         if matches!(m.body, Body::Text(_) | Body::Placeholder(_) | Body::Attachment(_)) && !m.sender.is_empty() {
-            acts.push((Icon::Reacji, "Add a reaction", Msg::OpenPicker(m.id)));
+            if let Some(conv) = self.selected.clone() {
+                acts.push((Icon::Reacji, "Add a reaction", Msg::OpenPicker(conv, m.id)));
+            }
             acts.push((Icon::Reply, "Reply", Msg::StartReply(m.id)));
         }
         if matches!(m.body, Body::Text(_)) {
@@ -1568,6 +1570,7 @@ impl App {
     /// Reaction pills: click to add or remove ours (ours are highlighted). As the official
     /// desktop client's (react-button.tsx): 26 px high, an 18 px emoji and the count.
     fn reactions<'a>(&self, id: MsgId, rs: &'a [(String, Vec<String>)]) -> El<'a> {
+        let Some(conv) = &self.selected else { return space().into() };
         let p = self.pal();
         let pill = |content: El<'a>, mine: bool| {
             let (bgc, border) = if mine { (p.blue_lighter2, p.blue) } else { (p.white, p.black_10) };
@@ -1583,13 +1586,13 @@ impl App {
             .align_y(Alignment::Center);
             let b = button(pill(label.into(), mine))
                 .padding(0)
-                .on_press(Msg::React(id, emoji.clone()))
+                .on_press(Msg::React(conv.clone(), id, emoji.clone()))
                 .style(style::plain(None));
             tip(p, b.into(), format!("{} by {}", emoji, users.join(", ")))
         });
         let add = button(pill(icon(Icon::Reacji, 16.0, p.black_50), false).center_x(37))
             .padding(0)
-            .on_press(Msg::OpenPicker(id))
+            .on_press(Msg::OpenPicker(conv.clone(), id))
             .style(style::plain(None));
         row(pills).push(add).spacing(4).wrap().into()
     }

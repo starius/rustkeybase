@@ -57,6 +57,9 @@ struct MockTeam {
 
 #[derive(Default)]
 struct State {
+    /// Calls initiated by GUI actions, before polling their futures.
+    #[cfg(test)]
+    reaction_requests: Vec<(ConvId, MsgId, String)>,
     password: Option<String>,
     /// Settings → "Show profile pictures" turned off, and how many picture requests were made.
     hide_avatars: bool,
@@ -166,6 +169,11 @@ fn fail<T>(msg: &str) -> Result<T, BackendError> {
 }
 
 impl MockBackend {
+    #[cfg(test)]
+    pub(crate) fn reaction_requests(&self) -> Vec<(ConvId, MsgId, String)> {
+        self.st.lock().unwrap().reaction_requests.clone()
+    }
+
     pub fn new() -> Self {
         let mut st = State { next_id: 1000, cache_on: true, cache_cap: kbcore::msgcache::DEFAULT_CAP, ..Default::default() };
         if std::env::var_os("RUSTKEYBASE_MOCK_CACHE_FULL").is_some() {
@@ -707,6 +715,8 @@ impl Backend for MockBackend {
     }
 
     fn react(&self, conv: ConvId, id: MsgId, emoji: String) -> BoxFuture<Vec<ChatMessage>> {
+        #[cfg(test)]
+        self.st.lock().unwrap().reaction_requests.push((conv.clone(), id, emoji.clone()));
         let me = self.st.lock().unwrap().account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
         self.change(conv, id, false, move |m| {
             match m.reactions.iter_mut().position(|(e, _)| *e == emoji) {
