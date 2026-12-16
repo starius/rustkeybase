@@ -710,6 +710,25 @@ fn whole_conversation_eviction_keeps_purge_marks() {
     let t = texts(&mut e, &conv);
     assert!((1..50).all(|i| t[&i] == "<deleted>") && t[&50].starts_with("message number 50"));
     assert!(!plain_has(&e, &conv, "message number 7 "));
+    // Evicted again, a history delete (by an admin only) arrives while nothing is cached.
+    e.cap = probe * 3;
+    e.touch(&conv, 0);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&[3; 32], 1, 1000, true))]);
+    assert!(e.range(&conv).is_none(), "evicted again");
+    let delh = |id: u64, upto: u64, admin: bool| Ingest {
+        conv: conv.to_vec(),
+        items: vec![msg(id, BOB, Body::DeleteHistory { upto })],
+        admin: if admin { BTreeSet::from([id]) } else { BTreeSet::new() },
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(delh(5000, 4000, false))]);
+    assert_eq!(e.known_deletes(&conv, &BTreeSet::new()).purge_below, 50);
+    commit(&mut e, &mut g, vec![Change::Ingest(delh(5001, 80, true))]);
+    assert_eq!(e.known_deletes(&conv, &BTreeSet::new()).purge_below, 80);
+    e.cap = u64::MAX;
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 99, true))]);
+    let t = texts(&mut e, &conv);
+    assert!((1..80).all(|i| t[&i] == "<deleted>") && t[&80].starts_with("message number 80"));
     // Leaving forgets it.
     commit(&mut e, &mut g, vec![Change::Drop(conv.to_vec())]);
     assert_eq!(e.known_deletes(&conv, &BTreeSet::new()).purge_below, 0);

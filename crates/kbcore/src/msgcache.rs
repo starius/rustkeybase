@@ -1560,7 +1560,15 @@ impl Work<'_> {
         }
         let Some((lo, hi, purge_below)) = self.m.convs.get(key).map(|e| (e.lo, e.hi, e.purge_below)) else {
             if self.m.kept.contains_key(key) {
+                // Not cached now, but it was: its deletes and history deletes are still kept.
                 self.tombstones(key, i)?;
+                for (id, _, op) in ops(&i.items) {
+                    if let Op::History(upto) = op
+                        && i.admin.contains(&id)
+                    {
+                        self.raise_purge(key, upto);
+                    }
+                }
             }
             return Ok(());
         };

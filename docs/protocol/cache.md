@@ -154,8 +154,12 @@ On each store, in id order:
   never hides the author's. A copy of the target stored or fetched later is purged if any
   claim is its author's or an admin's. Past 100,000 tombstones the oldest go, and past 16
   claims a new one is not kept; either way the conversation's **floor** rises above the target:
-  nothing below the floor is stored again (it is only shown as fetched), so a forgotten delete
-  can never be undone on disk.
+  nothing below the floor is stored again, so a forgotten delete can never be undone on disk.
+  Display below the floor falls back to what the app did before the cache existed: server
+  pages are rendered with the delete messages they carry (and the superseders the server
+  names), so a delete whose tombstone was dropped is applied only if it reaches the client
+  again that way. History deletes and the purge mark are kept for a conversation even while
+  nothing of it is cached (a history delete pushed then still raises the mark).
 - **Refetches:** a message fetched again (a page overlapping the range) keeps what was applied:
   a deleted record stays deleted, an edited one keeps its edit's text (the server's copy is the
   original), and the known superseders are applied again.
