@@ -20,7 +20,10 @@
 //! Limits: iced cannot tell whether the app still owns the clipboard. So a clipboard that cannot
 //! be read back as text (another app copied an image, or no access) is left alone, though it may
 //! still hold the phrase in a form iced could not read; and text another app copies in the
-//! instant between the read and the clearing write would be cleared. The copy handed to the
+//! instant between the read and the clearing write would be cleared. Likewise, the write count
+//! is checked when the clearing write is queued, not when iced performs it (iced offers no way
+//! to make the two one operation): a copy of this app landing in that instant would be erased.
+//! Either way only content copied in that instant is lost, never the phrase exposed. The copy handed to the
 //! clipboard is a plain `String` owned by iced and the system clipboard from then on (it cannot
 //! be wiped here), and a clipboard manager may keep its own history. Clearing on quit needs an
 //! orderly close (the window's close button), not a kill; once closing starts, the phrase can
@@ -267,11 +270,14 @@ impl App {
             Some(fp) => self.check_clipboard(fp),
             None => Task::none(),
         };
-        if self.secret_clip.checking == 0 {
-            return iced::exit();
-        }
+        // Even with nothing to check: the exit waits for the messages of this batch (a
+        // selection copied in it starts its check first).
         self.secret_clip.closing = true;
-        Task::batch([check, Task::perform(tokio::time::sleep(QUIT_GRACE), |_| Msg::SecretClip(SecretClipMsg::QuitNow))])
+        Task::batch([
+            check,
+            Task::done(Msg::SecretClip(SecretClipMsg::ExitIfIdle)),
+            Task::perform(tokio::time::sleep(QUIT_GRACE), |_| Msg::SecretClip(SecretClipMsg::QuitNow)),
+        ])
     }
 }
 
@@ -421,10 +427,18 @@ mod tests {
         let rt = runtime();
         let _rt = rt.enter();
         let mut a = app();
-        // Nothing copied: exits at once (not closing: no grace timer).
+        // Nothing copied: closing all the same, the exit waits for this batch of messages, and
+        // a selection copied in it is checked before the exit.
+        a.screen = page(PHRASE);
         let _ = a.close_requested();
-        assert!(!a.secret_clip.closing);
+        assert!(a.secret_clip.closing && a.secret_clip.checking == 0);
+        let _ = a.secret_clip_update(SecretClipMsg::SelectionCopied(Fingerprint::of("lamp")));
+        assert_eq!(a.secret_clip.checking, 1);
+        let _ = a.secret_clip_update(SecretClipMsg::ExitIfIdle);
+        let _ = a.secret_clip_update(SecretClipMsg::Checked);
+        assert_eq!(a.secret_clip.checking, 0);
         // A copy on the clipboard: checked first; closing until then.
+        let mut a = app();
         a.screen = page(PHRASE);
         let _ = a.secret_clip_update(SecretClipMsg::Copy);
         let _ = a.close_requested();
