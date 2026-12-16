@@ -1,5 +1,5 @@
 //! Desktop notifications (org.freedesktop.Notifications over the session bus), delivered by a
-//! worker thread, and why they fail: by fixed kinds only, never the error's text (D-Bus errors
+//! worker thread, whether the desktop has a notification service, and why they fail: by fixed kinds only, never the error's text (D-Bus errors
 //! can echo what was sent).
 
 use std::sync::Arc;
@@ -77,9 +77,12 @@ fn log_line(f: Failure, said: &mut Vec<Failure>) -> Option<String> {
 pub(super) struct Notifier {
     tx: std::sync::mpsc::Sender<NotifyJob>,
     generation: Arc<AtomicU64>,
-    /// The desktop has no notification service (seen at a failed notification; cleared by one
-    /// that works).
+    /// The desktop has no notification service (seen at the start or at a failed notification;
+    /// cleared by one that works).
     no_service: Arc<AtomicBool>,
+    /// Notifications can't reach the desktop at all: no service or no session bus. In Auto mode
+    /// the app shows its own popups instead.
+    unavailable: Arc<AtomicBool>,
 }
 
 enum NotifyJob {
@@ -93,27 +96,39 @@ impl Notifier {
         let (tx, rx) = std::sync::mpsc::channel::<NotifyJob>();
         let generation = Arc::new(AtomicU64::new(0));
         let no_service = Arc::new(AtomicBool::new(false));
-        let (current, missing) = (generation.clone(), no_service.clone());
+        let unavailable = Arc::new(AtomicBool::new(false));
+        let (current, missing, absent) = (generation.clone(), no_service.clone(), unavailable.clone());
         std::thread::Builder::new()
             .name("notifications".into())
             .spawn(move || {
                 let mut said = Vec::new();
+                let note = |r: Result<(), notify_rust::error::Error>, said: &mut Vec<Failure>| match r {
+                    Ok(()) => {
+                        missing.store(false, SeqCst);
+                        absent.store(false, SeqCst);
+                    }
+                    Err(e) => {
+                        let f = Failure::of(&e);
+                        missing.store(f == Failure::NoService, SeqCst);
+                        absent.store(matches!(f, Failure::NoService | Failure::NoBus), SeqCst);
+                        if let Some(line) = log_line(f, said) {
+                            kbcore::log_warn!("{line}");
+                        }
+                    }
+                };
+                // Whether there is a notification service at all (for Auto: else the popups).
+                // Only the service's name and version are asked; nothing is shown.
+                if !cfg!(test) {
+                    note(notify_rust::get_server_information().map(drop), &mut said);
+                }
                 for job in rx {
                     match job {
                         NotifyJob::Show { generation, summary, body } => {
                             if generation != current.load(SeqCst) {
                                 continue;
                             }
-                            match notify_rust::Notification::new().appname(crate::APP_NAME).summary(&summary).body(&body).show() {
-                                Ok(_) => missing.store(false, SeqCst),
-                                Err(e) => {
-                                    let f = Failure::of(&e);
-                                    missing.store(f == Failure::NoService, SeqCst);
-                                    if let Some(line) = log_line(f, &mut said) {
-                                        kbcore::log_warn!("{line}");
-                                    }
-                                }
-                            }
+                            let shown = notify_rust::Notification::new().appname(crate::APP_NAME).summary(&summary).body(&body).show();
+                            note(shown.map(drop), &mut said);
                         }
                         NotifyJob::Fence(ack) => {
                             let _ = ack.send(());
@@ -122,7 +137,7 @@ impl Notifier {
                 }
             })
             .expect("spawn the notification thread");
-        Notifier { tx, generation, no_service }
+        Notifier { tx, generation, no_service, unavailable }
     }
 
     pub(super) fn show(&self, summary: String, body: String) {
@@ -133,6 +148,16 @@ impl Notifier {
     /// The last notification failed because the desktop has no notification service.
     pub(super) fn no_service(&self) -> bool {
         self.no_service.load(SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(SeqCst)
+    }
+
+    /// The desktop can't show notifications (no service or no session bus).
+    pub(super) fn unavailable(&self) -> bool {
+        self.unavailable.load(SeqCst)
     }
 
     /// Invalidate everything queued so far (now, not when awaited); the future completes once

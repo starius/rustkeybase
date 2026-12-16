@@ -72,6 +72,7 @@ struct State {
     failed_once: HashSet<OutboxId>,
     next_id: MsgId,
     notify: NotifyLevel,
+    notify_via: NotifyVia,
     /// The message cache (on by default) and the conversations it holds.
     cache_on: bool,
     cached: HashSet<String>,
@@ -768,6 +769,17 @@ impl Backend for MockBackend {
         })
     }
 
+    fn notify_via(&self) -> BoxFuture<NotifyVia> {
+        self.call(|st| Ok(st.notify_via))
+    }
+
+    fn set_notify_via(&self, via: NotifyVia) -> BoxFuture<()> {
+        self.call(move |st| {
+            st.notify_via = via;
+            Ok(())
+        })
+    }
+
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
         self.send_inner(conv, outbox_id, text, reply_to, None)
     }
@@ -1090,13 +1102,15 @@ impl Backend for MockBackend {
             tokio::time::sleep(Duration::from_millis(1200)).await;
             Event::Connection(Connection::Connected)
         });
-        // Every 25 s, alice says something new.
-        let incoming = stream::unfold((st, 0usize), |(st, n)| async move {
-            tokio::time::sleep(Duration::from_secs(21)).await;
+        // Every 25 s (RUSTKEYBASE_MOCK_INCOMING_S), alice says something new.
+        let every = std::env::var("RUSTKEYBASE_MOCK_INCOMING_S").ok().and_then(|s| s.parse().ok()).unwrap_or(25u64).max(1);
+        let typed = every.min(4);
+        let incoming = stream::unfold((st, 0usize), move |(st, n)| async move {
+            tokio::time::sleep(Duration::from_secs(every - typed)).await;
             let typing = Event::Typing(ConvId("c1".into()), "alice".into(), true);
             let st2 = st.clone();
             let rest = stream::once(async move {
-                tokio::time::sleep(Duration::from_secs(4)).await;
+                tokio::time::sleep(Duration::from_secs(typed)).await;
                 (st2, n)
             });
             Some((stream::iter([typing]).chain(rest.map(|(st, n)| alice_says(&st, n)).flatten()), (st, n + 1)))

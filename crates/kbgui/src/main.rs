@@ -25,14 +25,14 @@ fn main() -> iced::Result {
     } else {
         Handle(Arc::new(real::RealBackend::new()))
     };
-    let mut a = iced::application(move || App::new(backend.clone()), timed_update, timed_view)
-        .title(|_: &App| APP_NAME.to_string())
+    // A daemon owns the main window and the bounded notification popup windows.
+    let mut a = iced::daemon(move || App::new(backend.clone()), timed_update, timed_view)
+        .title(|app: &App, w: iced::window::Id| {
+            if w == app.main_window { APP_NAME.to_string() } else { format!("{APP_NAME} notification") }
+        })
         .subscription(App::subscription)
-        .theme(|app: &App| if app.dark { iced::Theme::Dark } else { iced::Theme::Light })
-        .default_font(style::REGULAR)
-        .window_size((1100.0, 720.0))
-        // Closing goes through the app: a copied secret phrase is cleared from the clipboard first.
-        .exit_on_close_request(false);
+        .theme(|app: &App, _| if app.dark { iced::Theme::Dark } else { iced::Theme::Light })
+        .default_font(style::REGULAR);
     for f in style::FONTS {
         a = a.font(f);
     }
@@ -57,7 +57,10 @@ fn timed_update(app: &mut App, msg: app::Msg) -> iced::Task<app::Msg> {
 
 /// [`App::view`], timed at debug level: how long building the view took and the time since the
 /// previous view (while scrolling continuously: the frame time, layout and drawing included).
-fn timed_view(app: &App) -> iced::Element<'_, app::Msg> {
+fn timed_view(app: &App, window: iced::window::Id) -> iced::Element<'_, app::Msg> {
+    if window != app.main_window {
+        return app.popup_view(window);
+    }
     if !kbcore::log::enabled(kbcore::log::Level::Debug) {
         return app.view();
     }

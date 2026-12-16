@@ -84,6 +84,12 @@ B in the official client as the other side:
 
 - **Messages:** send and receive in a 1:1 chat both ways. Also check edit, delete, reactions,
   replies, typing, unread markers and desktop notifications (with each notification setting).
+  Then Settings → Notifications → *Show notifications* → *the app's own popups*: while A's
+  window shows another conversation, B's messages show a popup in the top-right corner of the
+  screen, with what the privacy setting allows; it goes after about 5 s but stays while the
+  pointer is on it; several stack (at most three); a click opens B's conversation and brings
+  the window to the front; Lock closes them all and none appear while locked. On a desktop
+  without a notification service (no notification daemon), *Automatic* shows the popups too.
 - **New chats:** start a new 1:1 and a group chat from "New chat".
 - **Attachments:** send a file and an image, and download B's (the preview shows; the saved
   file is identical to the sent one: compare `sha256sum`).

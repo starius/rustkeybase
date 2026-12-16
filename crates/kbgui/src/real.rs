@@ -479,6 +479,25 @@ impl Backend for RealBackend {
         self.with(move |c| async move { c.set_notify_level(l).await })
     }
 
+    fn notify_via(&self) -> BoxFuture<NotifyVia> {
+        self.with(|c| async move {
+            Ok(match c.notify_via().await? {
+                kv::NotifyVia::Auto => NotifyVia::Auto,
+                kv::NotifyVia::Desktop => NotifyVia::Desktop,
+                kv::NotifyVia::Popups => NotifyVia::Popups,
+            })
+        })
+    }
+
+    fn set_notify_via(&self, via: NotifyVia) -> BoxFuture<()> {
+        let v = match via {
+            NotifyVia::Auto => kv::NotifyVia::Auto,
+            NotifyVia::Desktop => kv::NotifyVia::Desktop,
+            NotifyVia::Popups => kv::NotifyVia::Popups,
+        };
+        self.with(move |c| async move { c.set_notify_via(v).await })
+    }
+
     fn bot_commands(&self, conv: ConvId) -> BoxFuture<BotCommands> {
         self.with(move |c| async move {
             let b = c.bot_commands(&conv.0).await?;

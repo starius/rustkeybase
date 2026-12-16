@@ -335,6 +335,16 @@ pub struct UserHit {
     pub full_name: Option<String>,
 }
 
+/// Where notifications are shown: the desktop's notification service, the app's own popups
+/// (top-right of the screen), or the service when there is one, else the popups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotifyVia {
+    #[default]
+    Auto,
+    Desktop,
+    Popups,
+}
+
 /// What desktop notifications may show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotifyLevel {
@@ -666,6 +676,9 @@ pub trait Backend: Send + Sync + 'static {
     fn avatars_shown(&self) -> BoxFuture<bool>;
     fn set_avatars_shown(&self, on: bool) -> BoxFuture<()>;
     fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()>;
+    /// Settings → "Show notifications" (kept in the vault; Auto by default).
+    fn notify_via(&self) -> BoxFuture<NotifyVia>;
+    fn set_notify_via(&self, via: NotifyVia) -> BoxFuture<()>;
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()>;
     /// "Mark as unread": message `from` becomes the first unread one.
     fn mark_unread(&self, conv: ConvId, from: MsgId) -> BoxFuture<()>;

@@ -197,7 +197,7 @@ use crate::rpc::Rpc;
 use crate::team::Team;
 use crate::user::UserSource;
 use crate::vault::{
-    ChainTail, NotifyLevel, SecretString, StoredDevice, Vault, VaultLock, VaultState,
+    ChainTail, NotifyLevel, NotifyVia, SecretString, StoredDevice, Vault, VaultLock, VaultState,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -3937,6 +3937,23 @@ impl Client {
             .update(|d| {
                 let changed = d.notify != level;
                 d.notify = level;
+                Ok(changed)
+            })
+            .await
+    }
+
+    /// Where notifications are shown (requires an unlocked vault).
+    pub async fn notify_via(&self) -> Result<NotifyVia> {
+        let (store, _, _) = self.current().await?;
+        Ok(store.read(|d| d.notify_via))
+    }
+
+    pub async fn set_notify_via(&self, via: NotifyVia) -> Result<()> {
+        let (store, _, _) = self.current().await?;
+        store
+            .update(|d| {
+                let changed = d.notify_via != via;
+                d.notify_via = via;
                 Ok(changed)
             })
             .await
