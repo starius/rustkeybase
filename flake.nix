@@ -23,6 +23,7 @@
         licenses = pkgs.lib.concatStringsSep " " [
           "LICENSE" "LICENSE-KEYBASE" "crates/kbgui/assets/fonts/Figtree-OFL.txt"
           "crates/kbgui/assets/fonts/SourceCodePro-OFL.txt"
+          "crates/kbgui/assets/fonts/NotoColorEmoji-OFL.txt"
         ];
         rustTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
       in rec {
@@ -36,8 +37,6 @@
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = runtimeLibs pkgs;
-          # Default for RUSTKEYBASE_EXTRA_FONTS, read at compile time (option_env!).
-          RUSTKEYBASE_DEFAULT_EXTRA_FONTS = "${pkgs.noto-fonts-color-emoji}/share/fonts/noto";
           postInstall = ''
             install -Dm644 -t $out/share/licenses/rustkeybase ${licenses}
           '';
@@ -101,7 +100,6 @@
           packages = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer pkg-config cargo-deny cargo-audit ];
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (runtimeLibs pkgs);
           RUSTKEYBASE_WRAPPER_LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (runtimeLibs pkgs);
-          RUSTKEYBASE_EXTRA_FONTS = "${pkgs.noto-fonts-color-emoji}/share/fonts/noto";
         };
       });
     };

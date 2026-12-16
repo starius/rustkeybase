@@ -21,9 +21,9 @@ nix build .#portable           # → ./result/bin/{rustkeybase,kbcli} for any gl
 nix build .#portable-tarball   # → ./result/rustkeybase-0.1.0-x86_64-linux.tar.gz
 ```
 
-`nix build .` gives a plain ELF executable, not a wrapper script. The libraries the GUI opens at run time (X11, xcb, xkbcommon, Wayland) are found through its `RUNPATH`, which points into the nix store; the color emoji font directory is compiled in as the default for `RUSTKEYBASE_EXTRA_FONTS`.
+`nix build .` gives a plain ELF executable, not a wrapper script. The libraries the GUI opens at run time (X11, xcb, xkbcommon, Wayland) are found through its `RUNPATH`, which points into the nix store.
 
-**Portable build** (`.#portable`, for distributions without nix): built with `cargo zigbuild --target x86_64-unknown-linux-gnu.2.28`, so it needs no glibc symbol newer than 2.28 (Debian 10+, Ubuntu 18.10+, RHEL 8+, Fedora 29+). All Rust code, `ring`'s C and assembly, and the unwinder (zig's libunwind, so no `libgcc_s`) are linked in; the binary links only to glibc (`libc`, `libm`, `libdl`, `libpthread`), uses the standard `/lib64/ld-linux-x86-64.so.2` and has no `RUNPATH`. It is built without pkg-config, so `x11-dl` and `tiny-xlib` don't bake nix store directories into their `dlopen` paths: the libraries are opened by soname from the system. The tarball adds the licenses and `README-portable.txt` with the runtime packages to install. Outside nix the app loads `NotoColorEmoji.ttf` from the usual font directories (`~/.local/share/fonts`, `/usr/share/fonts`, …) unless `RUSTKEYBASE_EXTRA_FONTS` is set.
+**Portable build** (`.#portable`, for distributions without nix): built with `cargo zigbuild --target x86_64-unknown-linux-gnu.2.28`, so it needs no glibc symbol newer than 2.28 (Debian 10+, Ubuntu 18.10+, RHEL 8+, Fedora 29+). All Rust code, `ring`'s C and assembly, and the unwinder (zig's libunwind, so no `libgcc_s`) are linked in; the binary links only to glibc (`libc`, `libm`, `libdl`, `libpthread`), uses the standard `/lib64/ld-linux-x86-64.so.2` and has no `RUNPATH`. It is built without pkg-config, so `x11-dl` and `tiny-xlib` don't bake nix store directories into their `dlopen` paths: the libraries are opened by soname from the system. The tarball adds the licenses and `README-portable.txt` with the runtime packages to install.
 
 The GUI can't be fully static: winit, softbuffer and xkbcommon `dlopen` the display libraries (`libX11`, `libX11-xcb`, `libxcb`, `libXcursor`, `libXi`, `libxkbcommon(-x11)`, `libwayland-client`), and `dlopen` is unavailable in a static musl binary and can't load the host's glibc-linked libraries from one. So the portable build targets an old glibc instead. Notifications, the portal check and *Show in folder* speak D-Bus in Rust (zbus); only rfd's portal file dialog `dlopen`s `libdbus-1.so.3`, and without it the app uses its built-in file browser.
 
@@ -42,15 +42,15 @@ The GUI can't be fully static: winit, softbuffer and xkbcommon `dlopen` the disp
 | `libwayland-client.so.0` | Wayland window (only under Wayland) | `libwayland-client0` | `libwayland-client` |
 | `libdbus-1.so.3` | the desktop's file dialog (optional: without it the built-in file browser is used) | `libdbus-1-3` | `dbus-libs` |
 
-Text fonts and the TLS roots are built in. Color emoji are optional (`fonts-noto-color-emoji` / `google-noto-color-emoji-fonts`).
+Text fonts, the color emoji font and the TLS roots are built in.
 
 On a minimal Debian or Ubuntu system, such as a minimal Qubes template, install them with:
 
 ```sh
 sudo apt install --no-install-recommends \
   libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0
-# optional: Wayland, the desktop file dialog, color emoji
-sudo apt install --no-install-recommends libwayland-client0 libdbus-1-3 fonts-noto-color-emoji
+# optional: Wayland, the desktop file dialog
+sudo apt install --no-install-recommends libwayland-client0 libdbus-1-3
 ```
 
 On Fedora: `sudo dnf install libX11 libX11-xcb libxcb libXcursor libXi libxkbcommon libxkbcommon-x11`. In Qubes, install them in the template, not in a disposable or app qube, where they are lost on restart. To see what the binary looks for, run `LD_DEBUG=libs ./rustkeybase 2>&1 | grep 'find library'`. On a system with nix, `nix build .` gives a binary that finds all of these in the nix store instead.
@@ -230,7 +230,9 @@ Known gaps, also shown in the app under *About security*:
 ## Layout
 
 - `crates/kbcore`: protocol core (crypto, msgpack, api, merkle, user, puk, team, teamops, impteam, channels, rpc, chat, vault, client) and `kbcli`.
-- `crates/kbgui`: the iced GUI (`rustkeybase` binary). `backend.rs` is the UI-facing interface; `real.rs` implements it on top of `kbcore::client::Client`; `markdown.rs` parses chat markdown like the official client. `selectable.rs` draws message text: iced's rich text plus a mouse selection (drag, double-click for a word, triple-click for all), copied with Ctrl+C or the right-click *Copy*; text reaches the clipboard only on one of those. A message's hover bar also has *Copy text* (the markdown as sent) and *Copy link* (`keybase://chat/<team>#<channel>/<id>` or `keybase://chat/<user>,<user>/<id>`, the official client's format); such links in a chat open that conversation (if it is in your inbox) at the message (`app/links.rs`). `icons.rs` draws original application icons from simple geometry; linked services use text abbreviations instead of logos. Embedded fonts: Figtree (SIL OFL, `crates/kbgui/assets/fonts/Figtree-OFL.txt`) and Source Code Pro for code (SIL OFL, `SourceCodePro-OFL.txt`); `nix build` installs the license files under `share/licenses/rustkeybase/`.
+- `crates/kbgui`: the iced GUI (`rustkeybase` binary). `backend.rs` is the UI-facing interface; `real.rs` implements it on top of `kbcore::client::Client`; `markdown.rs` parses chat markdown like the official client. `selectable.rs` draws message text: iced's rich text plus a mouse selection (drag, double-click for a word, triple-click for all), copied with Ctrl+C or the right-click *Copy*; text reaches the clipboard only on one of those. A message's hover bar also has *Copy text* (the markdown as sent) and *Copy link* (`keybase://chat/<team>#<channel>/<id>` or `keybase://chat/<user>,<user>/<id>`, the official client's format); such links in a chat open that conversation (if it is in your inbox) at the message (`app/links.rs`). `icons.rs` draws original application icons from simple geometry; linked services use text abbreviations instead of logos. Embedded fonts: Figtree (SIL OFL, `crates/kbgui/assets/fonts/Figtree-OFL.txt`) Source Code Pro for code (SIL OFL, `SourceCodePro-OFL.txt`) and Noto Color Emoji (SIL OFL, `NotoColorEmoji-OFL.txt`); `nix build` installs the license files under `share/licenses/rustkeybase/`.
+
+The bundled Noto Color Emoji font is from noto-emoji v2.051 (10.7 MB, SHA-256 `72a635cb3d2f3524c51620cdde406b217204e8a6a06c6a096ff8ed4b5fd6e27b`). `RUSTKEYBASE_EXTRA_FONTS=<dir>[:<dir>…]` replaces it with fonts from those directories; an empty value disables the bundled emoji font.
 - `docs/PLAN.md` holds the plan; `docs/protocol/*.md` are the protocol notes extracted from the upstream Go source.
 
 ## Follow-ups

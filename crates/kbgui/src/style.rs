@@ -23,7 +23,15 @@ pub const BOLD: Font = kb(font::Weight::Bold);
 pub const ITALIC: Font = Font { style: font::Style::Italic, ..REGULAR };
 /// Code, as the official client's fontTerminal.
 pub const MONO: Font = Font::with_name("Source Code Pro");
-/// Color emoji (see `extra_fonts` in main.rs); falls back like any font.
+/// Noto Color Emoji v2.051 (Unicode 17.0; SIL OFL, `NotoColorEmoji-OFL.txt`), built in so emoji
+/// look the same everywhere: `fonts/NotoColorEmoji.ttf` of
+/// <https://github.com/googlefonts/noto-emoji/tree/v2.051>, sha256
+/// 72a635cb3d2f3524c51620cdde406b217204e8a6a06c6a096ff8ed4b5fd6e27b. Its glyphs are PNG bitmaps
+/// (CBDT), which cosmic-text scales to the text size. Loaded by `extra_fonts` in main.rs unless
+/// `RUSTKEYBASE_EXTRA_FONTS` replaces it.
+pub const EMOJI_FONT: &[u8] = include_bytes!("../assets/fonts/NotoColorEmoji.ttf");
+/// Color emoji: only emoji spans use it (normal text keeps Figtree); cosmic-text also falls back
+/// to it, as the last resort, for characters no other font has.
 pub const EMOJI: Font = Font::with_name("Noto Color Emoji");
 /// Colors resolved for the current mode (names as in colors.tsx).
 #[derive(Debug, Clone, Copy)]
