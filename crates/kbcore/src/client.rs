@@ -514,6 +514,9 @@ struct Store {
     avatars_epoch: watch::Sender<u64>,
     /// Changes of that setting being saved: no picture work starts meanwhile.
     avatars_changing: std::sync::atomic::AtomicUsize,
+    /// Tests: a cap below the smallest one a user may set, used when the cache is opened.
+    #[cfg(test)]
+    test_cap: Mutex<Option<u64>>,
 }
 
 impl Store {
@@ -544,6 +547,8 @@ impl Store {
             cache_fence: Default::default(),
             avatars_epoch: watch::channel(0).0,
             avatars_changing: Default::default(),
+            #[cfg(test)]
+            test_cap: Default::default(),
         })
     }
 
@@ -764,6 +769,8 @@ impl Store {
         }
         let (off, uid, generation, cap) =
             self.read(|d| (d.cache.off, d.uid.clone(), d.cache.generation, d.cache.cap()));
+        #[cfg(test)]
+        let cap = self.test_cap.lock().unwrap().unwrap_or(cap);
         let dir = self.cache_dir();
         if off {
             // Turned off: nothing may stay on disk (a deletion interrupted earlier).
@@ -798,7 +805,13 @@ impl Store {
         };
         match self.fenced(move || msgcache::Engine::open_with_cap(&dir, &key, &uid, generation, cap)).await {
             Ok(e) => {
+                let over = e.status().bytes > cap;
                 let c = Arc::new(msgcache::Cache::new(e));
+                // The cap saved in the vault holds before anyone uses the cache: a lower cap
+                // saved just before a crash (or a cache from a larger cap) is enforced now.
+                if over && self.commit_to(c.clone(), Vec::new()).await.is_err() {
+                    return None;
+                }
                 *self.cache.lock().unwrap() = Some(c.clone());
                 Some(c)
             }
@@ -825,9 +838,15 @@ impl Store {
 
     /// [`Store::cache_commit`], run inside a cache operation.
     async fn commit_in_op(self: &Arc<Self>, changes: Vec<msgcache::Change>) -> Result<()> {
+        let Some(c) = self.open_cache() else { return Ok(()) };
+        self.commit_to(c, changes).await
+    }
+
+    /// Commit `changes` to the cache `c` (inside a cache operation). A failure deletes the
+    /// cache.
+    async fn commit_to(self: &Arc<Self>, c: Arc<msgcache::Cache>, changes: Vec<msgcache::Change>) -> Result<()> {
         {
             let s = self;
-            let Some(c) = s.open_cache() else { return Ok(()) };
             let c2 = c.clone();
             let r: Result<()> = async {
                 let Some(p) = s.fenced(move || c2.with(|e| e.prepare(changes))).await? else {
@@ -879,7 +898,14 @@ impl Store {
                 Ok(change)
             })
             .await?;
-            let Some(c) = s.open_cache_op().await else { return Ok(()) };
+            let Some(c) = s.open_cache_op().await else {
+                // Off (or no account): nothing to apply now; on, it must have opened.
+                return if s.read(|d| d.cache.off || d.uid.is_empty()) {
+                    Ok(())
+                } else {
+                    Err(client_err("the message cache could not be opened"))
+                };
+            };
             c.with(|e| {
                 e.set_cap(cap);
                 Ok(())
@@ -4510,6 +4536,33 @@ mod tests {
         c.lock().await;
         c.unlock("password1").await.unwrap();
         assert_eq!(c.cache_status().await.unwrap().cap, 256 << 20);
+        c.lock().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cap_change_fails_if_the_cache_cannot_open() {
+        let dir = std::env::temp_dir().join(format!("kbcore-capfail-{}", std::process::id()));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let st = VaultState {
+            uid: "00112233445566778899aabbccddee19".into(),
+            ..Default::default()
+        };
+        drop(Vault::create_with(&path, "password1", &st, fast).unwrap());
+        // A file where the cache's directory goes: the cache cannot open.
+        std::fs::write(msgcache::dir_for(&path), b"x").unwrap();
+        let c = Client::new(path.clone());
+        c.unlock("password1").await.unwrap();
+        assert!(c.set_cache_cap(256 << 20).await.is_err());
+        // Off, there is nothing to open: the setting is just saved.
+        c.set_cache_enabled(false).await.ok();
+        std::fs::write(msgcache::dir_for(&path), b"x").unwrap();
+        c.set_cache_cap(512 << 20).await.unwrap();
         c.lock().await;
         let _ = std::fs::remove_dir_all(dir);
     }

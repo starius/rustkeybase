@@ -170,7 +170,9 @@ On each store, in id order:
   shown, together with its stripped edits (the server's copies have their text), so the
   surviving edits apply to it again. One rule decides what is fetched again, for thread pages,
   the parents they quote and search alike: the stubs among the records read (search: failures
-  only; exploding messages never match) and the stripped edits of those stubs. Pages read from the cache give a stripped edit its target's current text in memory
+  only; exploding messages never match) and the stripped edits of those stubs. A stub fetched
+  again is shown (or searched, or quoted) only if every one of those edits came back verified;
+  otherwise it is "message not available" (what they edited away is never shown as current). Pages read from the cache give a stripped edit its target's current text in memory
   when the target is among them (`render` then shows it as edited, as before) and leave it out
   otherwise. If the chunk holding a target is damaged, its stripped edits stay stripped and the
   message is shown as the server sends it.
@@ -243,7 +245,9 @@ from 128 MiB to 64 GiB (`VaultState.cache.cap`, saved in the vault; `kbcli cache
 `Client::set_cache_cap`, run as a cache operation, serialized with commits). After a commit
 that leaves more, chunks are evicted until 90% of the cap remain. A new cap is in force at
 once: a lower one evicts down to it in a commit made right away, a higher one lets the cache
-grow. Eviction runs in rounds: evicting a target can give its newest edit's text back to a
+grow. The cap is saved before that commit; opening the cache enforces the saved cap (a commit
+that evicts) before anything uses it, so a crash in between, or files from a larger cap, still
+end within the cap. Setting the cap fails if the cache is on and cannot be opened. Eviction runs in rounds: evicting a target can give its newest edit's text back to a
 newer chunk (§3.2), so after those chunks are written the sizes are checked again and
 eviction goes on until 90% hold. (For live tests only, the environment variable
 `RUSTKEYBASE_TEST_CACHE_MIN_KIB` lowers the smallest cap allowed.)

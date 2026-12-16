@@ -30,7 +30,7 @@ pub(super) struct CachedPage {
     /// Its messages and what renders them: superseders, their deletes, reply parents.
     pub items: Vec<Item>,
     /// Stubs to fetch from the server (exploding messages, failures).
-    pub fetch: Vec<u64>,
+    pub fetch: Refetch,
     /// The cursor for the next older page (`None`: this is the beginning).
     pub older: Option<u64>,
     /// The newest id in the page, and the cached top.
@@ -129,14 +129,46 @@ pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: 
 /// and reply parents): the stubs `stub` selects, and the stripped edits of those stubs (without
 /// their text, a copy of the stub from the server would show what they edited away). The one
 /// rule for thread pages, quoted parents and search.
-pub(super) fn refetch_ids<'a>(recs: impl Iterator<Item = &'a Record> + Clone, stub: impl Fn(&Record) -> bool) -> Vec<u64> {
+pub(super) fn refetch_ids<'a>(recs: impl Iterator<Item = &'a Record> + Clone, stub: impl Fn(&Record) -> bool) -> Refetch {
     let stubs: BTreeSet<u64> = recs.clone().filter(|r| stub(r)).map(|r| r.id).collect();
-    let mut out: BTreeSet<u64> = stubs.clone();
-    out.extend(
-        recs.filter(|r| r.stripped_edit_of().is_some_and(|t| stubs.contains(&t)))
-            .map(|r| r.id),
-    );
-    out.into_iter().collect()
+    let mut ids: BTreeSet<u64> = stubs.clone();
+    let mut needs: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for r in recs {
+        if let Some(t) = r.stripped_edit_of()
+            && stubs.contains(&t)
+        {
+            ids.insert(r.id);
+            needs.entry(t).or_default().push(r.id);
+        }
+    }
+    Refetch {
+        ids: ids.into_iter().collect(),
+        needs,
+    }
+}
+
+/// What to fetch again (see [`refetch_ids`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Refetch {
+    pub ids: Vec<u64>,
+    /// Stub -> its stripped edits: it is shown only if every one of them comes back verified
+    /// (else what they edited away would show).
+    pub needs: BTreeMap<u64, Vec<u64>>,
+}
+
+/// After a refetch: a target whose stripped edits did not all come back verified is shown as
+/// not available (search does not match it, a quote does not show it).
+fn require_edits(items: &mut [Item], needs: &BTreeMap<u64, Vec<u64>>) {
+    let ok: BTreeSet<u64> = items.iter().filter(|i| i.msg.is_ok()).map(|i| i.id).collect();
+    for it in items.iter_mut() {
+        if let Some(n) = needs.get(&it.id)
+            && it.msg.is_ok()
+            && !n.iter().all(|e| ok.contains(e))
+        {
+            it.wipe();
+            it.msg = Err("message not available: an edit of it could not be fetched and verified".into());
+        }
+    }
 }
 
 /// Ids the records refer to that are not in `have`: superseders and reply parents.
@@ -436,14 +468,15 @@ impl Online {
     /// them, and store them (a failure that verifies now replaces its stub; a stripped edit's
     /// server copy is applied and stripped again). A failed fetch is logged; `items` then shows
     /// what the cache holds.
-    async fn refetch(&self, conv: &Conversation, items: &mut Vec<Item>, ids: &[u64]) -> Result<()> {
-        if ids.is_empty() {
+    async fn refetch(&self, conv: &Conversation, items: &mut Vec<Item>, fetch: &Refetch) -> Result<()> {
+        if fetch.ids.is_empty() {
             return Ok(());
         }
-        match self.with_superseders(conv, ids).await {
+        match self.with_superseders(conv, &fetch.ids).await {
             Ok(boxed) => {
-                let u = self.unbox(conv, &boxed).await?;
+                let mut u = self.unbox(conv, &boxed).await?;
                 self.cache_items(conv, &u.team, &u.items, &boxed, None).await;
+                require_edits(&mut u.items, &fetch.needs);
                 let got: BTreeSet<u64> = u.items.iter().map(|i| i.id).collect();
                 items.retain_mut(|i| {
                     let keep = !got.contains(&i.id);
@@ -813,7 +846,7 @@ mod tests {
         let p = read_page(&mut e, &conv, Want::Below(41), 50, 0).unwrap();
         assert_eq!(p.ids.iter().copied().collect::<Vec<_>>(), (1..=40).collect::<Vec<_>>());
         assert_eq!(p.older, None, "the beginning");
-        assert_eq!(p.fetch, vec![30, 31]);
+        assert_eq!(p.fetch.ids, vec![30, 31]);
         // Rendered as the whole thread renders them: edited, reaction removed.
         let shown = chat::render(&p.items, None, &HashMap::new());
         let m20 = shown.iter().find(|m| m.id == 20).unwrap();
@@ -846,7 +879,7 @@ mod tests {
         store(&mut e, vec![item(22, Body::Edit { target: 5, body: "second".into() })], None);
         store(&mut e, vec![item(23, Body::Delete { targets: vec![22] })], None);
         let p = read_page(&mut e, &conv, Want::Newest, 50, 0).unwrap();
-        assert_eq!(p.fetch, vec![5, 21]);
+        assert_eq!(p.fetch.ids, vec![5, 21]);
         assert!(!p.items.iter().any(|i| i.id == 5 || i.id == 21));
         msgcache::remove_dir(&dir).unwrap();
     }
@@ -865,12 +898,76 @@ mod tests {
         // The newest page quotes 5: the parent is fetched again, with its stripped edit.
         let p = read_page(&mut e, &conv, Want::Newest, 50, 0).unwrap();
         assert!(!p.ids.contains(&5));
-        assert_eq!(p.fetch, vec![5, 201]);
+        assert_eq!(p.fetch.ids, vec![5, 201]);
         // Search uses the same rule (failures only: exploding messages never match).
         let (lo, hi, _) = e.range(&conv).unwrap();
         let recs = e.read(&conv, lo, hi);
-        assert_eq!(refetch_ids(recs.iter(), |r| matches!(r.kind, Kind::Failed)), vec![5, 201]);
+        let r = refetch_ids(recs.iter(), |r| matches!(r.kind, Kind::Failed));
+        assert_eq!((r.ids, r.needs), (vec![5, 201], BTreeMap::from([(5, vec![201])])));
         msgcache::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_target_without_its_edits_is_not_shown() {
+        let needs = BTreeMap::from([(5, vec![21, 22])]);
+        let edit = |id: u64| item(id, Body::Edit { target: 5, body: format!("edit {id}") });
+        let shown = |items: &mut Vec<Item>| {
+            require_edits(items, &needs);
+            items.iter().find(|i| i.id == 5).unwrap().msg.is_ok()
+        };
+        assert!(shown(&mut vec![text(5, "original"), edit(21), edit(22)]));
+        assert!(!shown(&mut vec![text(5, "original"), edit(21)]), "an edit missing");
+        let mut bad = edit(22);
+        bad.msg = Err("bad signature".into());
+        let mut items = vec![text(5, "original"), edit(21), bad];
+        assert!(!shown(&mut items), "an edit that does not verify");
+        let five = items.iter().find(|i| i.id == 5).unwrap();
+        assert!(five.msg.as_ref().unwrap_err().contains("not available"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saved_cap_is_enforced_when_the_cache_opens() {
+        use crate::vault::{CacheState, KdfParams, Vault, VaultState};
+        let base = std::env::temp_dir().join(format!("kbcore-capopen-{}", hex::encode(crate::crypto::random_bytes::<8>())));
+        let path = base.join("v.bin");
+        std::fs::create_dir_all(&base).unwrap();
+        // A cache filled under a large cap (as if a lower cap was saved, then the process
+        // stopped before evicting).
+        let key = [3u8; 32];
+        let mut e = Engine::open(&msgcache::dir_for(&path), &key, ALICE, 0).unwrap();
+        let items: Vec<Item> = (1..=3000).map(|i| text(i, &format!("text number {i}"))).collect();
+        let ing = Ingest { conv: vec![1; 32], items, covered: Some((1, 3000, true)), ..Default::default() };
+        let p = e.prepare(vec![Change::Ingest(ing)]).unwrap().unwrap();
+        let generation = p.generation();
+        e.finish(p).unwrap();
+        let used = e.status().bytes;
+        drop(e);
+        let st = VaultState {
+            uid: ALICE.into(),
+            cache: CacheState {
+                key: crate::vault::SecretString::new(hex::encode(key)),
+                generation,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fast = KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 };
+        drop(Vault::create_with(&path, "password1", &st, fast).unwrap());
+        let c = Client::new(path.clone());
+        c.unlock("password1").await.unwrap();
+        let store = match &*c.shared.state.lock().await {
+            Lock::Unlocked { store, .. } => store.clone(),
+            Lock::Locked => panic!("locked"),
+        };
+        let cap = used / 2;
+        *store.test_cap.lock().unwrap() = Some(cap);
+        let cache = store.cache().await.expect("opens");
+        let s = cache.with(|e| Ok(e.status())).unwrap();
+        assert!(s.bytes <= cap, "{} > {cap}", s.bytes);
+        assert!(s.full_since.is_some());
+        assert!(store.read(|d| d.cache.generation) > generation, "committed");
+        c.lock().await;
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
