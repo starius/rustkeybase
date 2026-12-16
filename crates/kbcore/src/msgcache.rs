@@ -1558,6 +1558,12 @@ impl Work<'_> {
                 }
             }
         }
+        if self.m.convs.contains_key(key) && !self.m.kept.contains_key(key) {
+            // Cached now: what becomes known of its deletions is kept from here on, even
+            // after the whole conversation is evicted.
+            self.m.kept.insert(key.to_string(), Kept::default());
+            self.changed = true;
+        }
         let Some((lo, hi, purge_below)) = self.m.convs.get(key).map(|e| (e.lo, e.hi, e.purge_below)) else {
             if self.m.kept.contains_key(key) {
                 // Not cached now, but it was: its deletes and history deletes are still kept.

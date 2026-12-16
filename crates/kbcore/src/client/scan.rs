@@ -54,6 +54,16 @@ pub(super) fn applies_below(it: &Item, floor: u64) -> bool {
     })
 }
 
+/// Drop (and wipe) the superseders that can no longer change messages below `floor`.
+fn prune(supers: &mut BTreeMap<u64, Item>, floor: u64) {
+    let gone: Vec<u64> = supers.iter().filter(|(_, it)| !applies_below(it, floor)).map(|(id, _)| *id).collect();
+    for id in gone {
+        if let Some(mut it) = supers.remove(&id) {
+            it.wipe();
+        }
+    }
+}
+
 /// A background fetch, aborted when dropped.
 struct AbortOnDrop(tokio::task::JoinHandle<Result<RawPage>>);
 
@@ -103,15 +113,16 @@ impl Online {
                 }
             }
             if let Some(c) = scan.cursor
-                && let Some((page, carry)) = self.cached_scan_page(&conv, &cache, c).await?
+                && let Some((page, carry, floor)) = self.cached_scan_page(&conv, &cache, c).await?
             {
                 // Its deletes and edits of older messages apply to the pages below it, as a
-                // server page's do.
+                // server page's do; what was carried here and has passed its targets goes.
                 for it in carry {
                     if let Some(mut old) = scan.supers.insert(it.id, it) {
                         old.wipe();
                     }
                 }
+                prune(&mut scan.supers, floor);
                 scan.cursor = page.next;
                 scan.done = page.next.is_none();
                 return Ok(Some(page));
@@ -184,18 +195,7 @@ impl Online {
         // Keep only what can still apply to older pages, and no exploding plaintext (search
         // skips exploding messages, and kept here it would outlive its explosion): only the
         // deletes of exploding messages, which hold none.
-        let floor = ids.first().copied().unwrap_or(0);
-        let gone: Vec<u64> = scan
-            .supers
-            .iter()
-            .filter(|(_, it)| !applies_below(it, floor))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in gone {
-            if let Some(mut it) = scan.supers.remove(&id) {
-                it.wipe();
-            }
-        }
+        prune(&mut scan.supers, ids.first().copied().unwrap_or(0));
         scan.cursor = next;
         scan.done = next.is_none();
         Ok(Some(ScanPage {
@@ -251,5 +251,25 @@ mod tests {
         assert!(!keep(&item(154, Body::Edit { target: 7, body: "x".into() }, true)), "no exploding text");
         assert!(!keep(&item(155, Body::Delete { targets: vec![120] }, false)), "applied already");
         assert!(!keep(&item(156, Body::Text { body: "hi".into(), reply_to: None }, false)));
+    }
+
+    /// Page after page (cached or from the server), what has passed its targets is dropped.
+    #[test]
+    fn carried_changes_go_once_applied() {
+        use chat::Body;
+        let mut supers: BTreeMap<u64, Item> = [
+            item(300, Body::Edit { target: 150, body: "x".into() }, false),
+            item(301, Body::Edit { target: 50, body: "y".into() }, false),
+            item(302, Body::DeleteHistory { upto: 10 }, false),
+        ]
+        .into_iter()
+        .map(|it| (it.id, it))
+        .collect();
+        prune(&mut supers, 200);
+        assert_eq!(supers.keys().copied().collect::<Vec<_>>(), [300, 301, 302]);
+        prune(&mut supers, 100);
+        assert_eq!(supers.keys().copied().collect::<Vec<_>>(), [301, 302], "the edit of 150 was applied");
+        prune(&mut supers, 1);
+        assert_eq!(supers.keys().copied().collect::<Vec<_>>(), [302]);
     }
 }

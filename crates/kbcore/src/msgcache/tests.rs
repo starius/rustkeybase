@@ -735,6 +735,42 @@ fn whole_conversation_eviction_keeps_purge_marks() {
     remove_dir(&dir).unwrap();
 }
 
+#[test]
+fn first_deletes_after_eviction_are_kept() {
+    let dir = tmpdir();
+    let probe = {
+        let mut g = 0;
+        let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+        commit(&mut e, &mut g, vec![Change::Ingest(page(&[9; 32], 0, 255, true))]);
+        e.m.convs.values().next().unwrap().chunks[&0].size
+    };
+    remove_dir(&dir).unwrap();
+    let mut g = 0;
+    let mut e = Engine::open_with_cap(&dir, &KEY, UID, g, probe * 3).unwrap();
+    let conv = [4u8; 32];
+    // Cached with no deletes or retention ever seen.
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 100, true))]);
+    e.touch(&conv, 0);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&[2; 32], 1, 1000, true))]);
+    assert!(e.range(&conv).is_none(), "evicted");
+    // Its first delete and history delete arrive while nothing of it is cached.
+    let mut admin = Ingest {
+        conv: conv.to_vec(),
+        items: vec![msg(200, ALICE, Body::Delete { targets: vec![70] }), msg(201, BOB, Body::DeleteHistory { upto: 20 })],
+        ..Default::default()
+    };
+    admin.admin = BTreeSet::from([201]);
+    commit(&mut e, &mut g, vec![Change::Ingest(admin)]);
+    assert_eq!(e.known_deletes(&conv, &BTreeSet::new()).purge_below, 20);
+    e.cap = u64::MAX;
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 100, true))]);
+    let t = texts(&mut e, &conv);
+    assert!((1..20).all(|i| t[&i] == "<deleted>") && t[&20].starts_with("message number 20"));
+    assert_eq!(t[&70], "<deleted>");
+    assert!(!plain_has(&e, &conv, "message number 70 "));
+    remove_dir(&dir).unwrap();
+}
+
 /// A live check (`docs/MANUAL-TESTING.md`): open the cache of the vault `KB_VAULT`
 /// (`KB_VAULT_PASSWORD`), decrypt every chunk and require that `KB_NEEDLE` is in none of them
 /// and `KB_PRESENT` (if set) is in one.

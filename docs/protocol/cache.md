@@ -146,7 +146,8 @@ On each store, in id order:
   delete record keeps whether its sender was an admin, so it can be applied to a target that
   arrives later. Every verified delete also leaves a **tombstone** in the manifest
   (target id, deleters, admin flag; no content). A conversation's tombstones and purge mark
-  live in a small record apart from its cached range, so evicting chunks or the whole
+  live in a small record apart from its cached range, created when the conversation is first
+  cached (even with nothing deleted yet), so evicting chunks or the whole
   conversation, a damaged chunk or a range started over do not lose them; they go only when
   the conversation is left or cleared (or with the whole cache). A target outside the range
   gets one too. Claims are kept per deleter: a delete by someone who may not remove a cached
@@ -189,6 +190,8 @@ Rewritten chunks contain only live records, so there is no dead space to compact
 - **Search across the boundary:** a scan carries, from cached pages as from server pages, the deletes, history deletes
   and edits of messages older than the pages scanned so far, and applies them to the pages
   below (so a server page below the floor is filtered as a scan without the cache would).
+  After every page, cached or not, what has passed its targets is dropped and wiped, so a long
+  search holds only the changes still to apply.
 - **Search** reads the range from disk (pages of 1,024 ids, chunks decrypted in parallel on the
   process-wide pool of 4 blocking workers shared with unboxing; each worker keeps its slot
   until it returns and stops between chunks once the search is dropped), rendered exactly as thread
