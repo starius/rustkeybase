@@ -37,7 +37,7 @@ pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, SignupPage, SignupStep};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use read::ReadMarker;
-pub use secret_clip::{ClipState, SecretClip, SecretClipMsg};
+pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips};
 pub use cache::{CAP_PRESETS, CacheMsg, SETTINGS_ID};
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
 
@@ -457,7 +457,7 @@ pub struct App {
     /// one's timer clears it.
     pub toast: Option<(&'static str, u64)>,
     /// A secret phrase copied from the page showing it, to be cleared from the clipboard.
-    pub secret_clip: Option<SecretClip>,
+    pub secret_clip: SecretClips,
     /// The one active text selection (see `selectable`): only that widget keeps and copies its
     /// selection.
     pub text_selection: Option<crate::selectable::SelKey>,
@@ -770,7 +770,7 @@ impl App {
             notifier: Notifier::new(),
             hovered: None,
             toast: None,
-            secret_clip: None,
+            secret_clip: SecretClips::default(),
             text_selection: None,
             inbox_view: (0.0, 0.0),
             pending_jump: None,
@@ -1554,8 +1554,14 @@ impl App {
                 return self.copy_text(conv, id);
             }
             Msg::CopyLink(id) => return self.copy_link(id),
-            Msg::Copied => return self.show_toast("Copied"),
-            Msg::CopyValue(v) => return Task::batch([iced::clipboard::write(v), self.show_toast("Copied")]),
+            Msg::Copied => {
+                self.secret_clip.wrote();
+                return self.show_toast("Copied");
+            }
+            Msg::CopyValue(v) => {
+                self.secret_clip.wrote();
+                return Task::batch([iced::clipboard::write(v), self.show_toast("Copied")]);
+            }
             Msg::SecretClip(m) => return self.secret_clip_update(m),
             Msg::CloseRequested => return self.close_requested(),
             Msg::SelectText(k) => self.text_selection = Some(k),

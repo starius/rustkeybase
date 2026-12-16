@@ -127,12 +127,14 @@ impl App {
     pub(super) fn copy_link(&mut self, id: MsgId) -> Task<Msg> {
         let Some(c) = self.selected.as_ref().and_then(|s| self.conv(s)) else { return Task::none() };
         let link = message_link(c, id);
+        self.secret_clip.wrote();
         Task::batch([iced::clipboard::write(link), self.show_toast("Link copied")])
     }
 
     /// "Copy text": the message's text as sent (its markdown source).
     pub(super) fn copy_text(&mut self, conv: ConvId, id: MsgId) -> Task<Msg> {
         let Some(crate::backend::Body::Text(text)) = self.msg(&conv, id).map(|m| m.body.clone()) else { return Task::none() };
+        self.secret_clip.wrote();
         Task::batch([iced::clipboard::write(text), self.show_toast("Copied")])
     }
 }
