@@ -20,7 +20,7 @@ pub const CAP_PRESETS: [u64; 8] = [256 << 20, 512 << 20, 1 << 30, 2 << 30, 4 << 
 
 #[derive(Debug, Clone)]
 pub enum CacheMsg {
-    /// Settings: a size was picked (bytes). One below what is stored asks first.
+    /// Settings: a size was picked (bytes). A smaller one asks first.
     SetCap(u64),
     /// The answer to that question: lower it, or keep the size.
     ConfirmCap(bool),
@@ -40,7 +40,9 @@ impl App {
                 if !self.cache_controls_enabled() || c.cap == cap {
                     return Task::none();
                 }
-                if cap < c.bytes {
+                // Every decrease asks first: what is stored may have grown since the status
+                // shown (it is refreshed only now and then).
+                if cap < c.cap {
                     self.cache_cap_confirm = Some(cap);
                     return Task::none();
                 }
@@ -88,7 +90,8 @@ impl App {
         self.spawn(self.backend.cache_status(), move |r| Data::Cache(g, r))
     }
 
-    /// Run a change of the cache, then load its status: the controls are busy until then.
+    /// Run a change of the cache, then load its status (also after a failure: part of it may
+    /// have been saved): the controls are busy until then.
     pub(super) fn cache_change(&mut self, fut: crate::backend::BoxFuture<()>) -> Task<Msg> {
         if self.cache_busy {
             return Task::none();
@@ -102,11 +105,32 @@ impl App {
         let backend = self.backend.clone();
         self.spawn(
             async move {
-                fut.await?;
-                backend.cache_status().await
+                let change = fut.await;
+                (change, backend.cache_status().await)
             },
-            move |r| Data::Cache(g, r),
+            move |(change, status)| Data::CacheChanged(g, change, status),
         )
+    }
+
+    /// The answer to the latest change: the status after it is shown, and its failure. If the
+    /// status could not be loaded, the state is unknown (the controls wait for a reload).
+    pub(super) fn on_cache_changed(&mut self, change: Res<()>, status: Res<CacheStatus>) {
+        self.cache_busy = false;
+        self.cache_quiet = false;
+        match status {
+            Ok(c) => {
+                if !c.full {
+                    self.cache_notice_hidden = None;
+                }
+                self.cache = Some(c);
+            }
+            Err(_) => self.cache = None,
+        }
+        self.cache_error = match (change, &self.cache) {
+            (Err(e), _) => Some(e.0),
+            (Ok(()), None) => Some("Couldn't check the message cache after the change.".into()),
+            (Ok(()), Some(_)) => None,
+        };
     }
 
     /// The answer to the latest status load or change.
@@ -168,35 +192,55 @@ mod tests {
         let _ = a.load_cache_status(false);
         let _ = a.on_data(Data::Cache(a.cache_gen, Ok(st(100 << 20, GIB, None))));
         // Raising: busy until its status answers; an older load's answer is dropped.
+        let done = |a: &mut App, change: Res<()>, status: Res<CacheStatus>| {
+            let _ = a.on_data(Data::CacheChanged(a.cache_gen, change, status));
+        };
         let old = a.cache_gen;
         let _ = a.on_cache(CacheMsg::SetCap(2 * GIB));
         assert!(a.cache_busy && !a.cache_controls_enabled());
+        assert!(a.cache_cap_confirm.is_none(), "raising asks nothing");
         assert!(a.load_cache_status(true).units() == 0, "no load while a change is under way");
         let _ = a.on_data(Data::Cache(old, Ok(st(0, GIB, None))));
         assert!(a.cache_busy);
-        let _ = a.on_data(Data::Cache(a.cache_gen, Ok(st(100 << 20, 2 * GIB, None))));
+        done(&mut a, Ok(()), Ok(st(100 << 20, 2 * GIB, None)));
         assert!(!a.cache_busy);
         assert_eq!(a.cache.as_ref().map(|c| c.cap), Some(2 * GIB));
-        // Lowering, but not below what is stored: no question.
-        let _ = a.on_cache(CacheMsg::SetCap(256 << 20));
-        assert_eq!(a.cache_cap_confirm, None);
-        assert!(a.cache_busy);
-        let _ = a.on_data(Data::Cache(a.cache_gen, Ok(st(240 << 20, 256 << 20, Some(5)))));
-        // Below what is stored: asked first; "no" changes nothing.
-        let _ = a.on_cache(CacheMsg::SetCap(128 << 20));
-        assert_eq!(a.cache_cap_confirm, Some(128 << 20));
+        // Every decrease asks first, even one above the usage last seen (it may have grown);
+        // "no" changes nothing.
+        let _ = a.on_cache(CacheMsg::SetCap(GIB));
+        assert_eq!(a.cache_cap_confirm, Some(GIB));
         assert!(!a.cache_busy);
         let _ = a.on_cache(CacheMsg::ConfirmCap(false));
         assert!(a.cache_cap_confirm.is_none() && !a.cache_busy);
         // "Yes" lowers it.
-        let _ = a.on_cache(CacheMsg::SetCap(128 << 20));
+        let _ = a.on_cache(CacheMsg::SetCap(256 << 20));
         let _ = a.on_cache(CacheMsg::ConfirmCap(true));
         assert!(a.cache_busy && a.cache_cap_confirm.is_none());
-        // A failure shows inline and keeps the known state usable.
-        let _ = a.on_data(Data::Cache(a.cache_gen, Err(BackendError("too small".into()))));
-        assert!(a.cache_controls_enabled());
-        assert_eq!(a.cache_error.as_deref(), Some("too small"));
+        done(&mut a, Ok(()), Ok(st(100 << 20, 256 << 20, None)));
         assert_eq!(a.cache.as_ref().map(|c| c.cap), Some(256 << 20));
+        // A change that fails after saving its cap: the status after it shows what holds, with
+        // the error inline, and the controls stay usable.
+        let _ = a.on_cache(CacheMsg::SetCap(GIB));
+        done(&mut a, Err(BackendError("couldn't evict".into())), Ok(st(100 << 20, GIB, None)));
+        assert!(a.cache_controls_enabled());
+        assert_eq!(a.cache_error.as_deref(), Some("couldn't evict"));
+        assert_eq!(a.cache.as_ref().map(|c| c.cap), Some(GIB));
+        // If the status after a change cannot be loaded, the state is unknown: no control
+        // shows a stale size; opening the section asks again.
+        let _ = a.on_cache(CacheMsg::SetCap(2 * GIB));
+        done(&mut a, Err(BackendError("too small".into())), Err(BackendError("locked".into())));
+        assert!(a.cache.is_none() && !a.cache_controls_enabled());
+        assert_eq!(a.cache_error.as_deref(), Some("too small"));
+        let _ = a.on_cache(CacheMsg::SetCap(4 * GIB));
+        assert!(!a.cache_busy, "nothing to change while unknown");
+        let _ = a.on_cache(CacheMsg::SetCap(GIB));
+        let _ = a.load_cache_status(false);
+        let _ = a.on_data(Data::Cache(a.cache_gen, Ok(st(100 << 20, 2 * GIB, None))));
+        assert!(a.cache_controls_enabled() && a.cache_error.is_none());
+        // A successful change whose status cannot be loaded: unknown too, said so.
+        let _ = a.on_cache(CacheMsg::SetCap(4 * GIB));
+        done(&mut a, Ok(()), Err(BackendError("locked".into())));
+        assert!(a.cache.is_none() && a.cache_error.is_some());
     }
 
     #[test]

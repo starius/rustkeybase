@@ -150,8 +150,8 @@ Then check the message cache (Settings → *This computer*, or `kbcli cache-stat
   once in Settings → *This computer*) the cache is full: "24.0 KiB of 24.0 KiB…", a *Full* line,
   and the bar at the bottom ("Message cache is full (24.0 KiB)…") under the composer, covering
   nothing. × hides it until the next start. *Increase size* opens the size presets; pick
-  256 MiB: the *Full* line and the bar go. Picking a size below what the cache holds asks
-  first ("Lower the cache to …? … older history will be removed from the cache").
+  256 MiB: the *Full* line and the bar go. Picking any smaller size asks
+  first ("Lower the cache to …? It held … when last checked: older history may be removed").
 
 Finally, log out in Settings: the vault is deleted, but the device is **not** revoked (same
 as the official client). Revoke it from the official client.

@@ -531,6 +531,9 @@ pub enum Data {
     ThreadCached(ConvId, u64, Res<Option<(Vec<ChatMessage>, Option<MsgId>)>>),
     /// The message cache's state (after a load or a change).
     Cache(u64, Res<CacheStatus>),
+    /// A change of the cache (on/off, size, clear) and the status loaded after it, whether
+    /// or not it succeeded (a failed change may have saved part of it).
+    CacheChanged(u64, Res<()>, Res<CacheStatus>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
     Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     Newer(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
@@ -1973,6 +1976,8 @@ impl App {
             // A result for an older setting generation is stale (the user changed it since).
             Data::Cache(g, _) if g != self.cache_gen => {}
             Data::Cache(_, r) => self.on_cache_status(r),
+            Data::CacheChanged(g, ..) if g != self.cache_gen => {}
+            Data::CacheChanged(_, change, status) => self.on_cache_changed(change, status),
             Data::Notify(g, _, _) if g != self.notify_gen => {}
             Data::Notify(_, Ok(l), _) => self.notify = Some(l),
             Data::Notify(_, Err(e), save) => {

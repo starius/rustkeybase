@@ -714,10 +714,10 @@ impl App {
         r.wrap().vertical_spacing(6).into()
     }
 
-    /// Asking before a size below what the cache holds (that history is removed from it).
+    /// Asking before a smaller size (with the usage last seen: older history may be removed).
     fn cache_cap_confirm_view(&self, p: Pal, c: &CacheStatus, cap: u64) -> El<'_> {
         let msg = format!(
-            "Lower the cache to {}? It holds {} now: older history will be removed from the cache (it is downloaded and verified again when you scroll back to it or search it).",
+            "Lower the cache to {}? It held {} when last checked: older history may be removed from the cache (it is downloaded and verified again when you scroll back to it or search it).",
             cap_label(cap),
             human_bytes(c.bytes)
         );
