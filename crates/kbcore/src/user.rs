@@ -84,9 +84,25 @@ pub struct User {
     /// For a past incarnation: the Merkle root seqno of the reset that ended it (from the
     /// Merkle-anchored reset chain); `None` if not known.
     pub reset_merkle_seqno: Option<u64>,
+    /// Account resets so far, from the Merkle leaf's reset chain (a reset may add no sigchain
+    /// link, so the tail alone does not show it).
+    pub resets: u64,
 }
 
 impl User {
+    /// Where this Merkle-anchored snapshot stands in the account's history: (resets, chain
+    /// length). Neither ever goes down; a snapshot that differs in either is another state.
+    pub fn version(&self) -> (u64, Option<(u64, LinkId)>) {
+        (self.resets, self.tail)
+    }
+
+    /// Whether snapshot `self` may replace one at `prev` (never backwards: no fewer resets, no
+    /// shorter chain).
+    pub fn not_older_than(&self, prev: &(u64, Option<(u64, LinkId)>)) -> bool {
+        let seqno = |t: &Option<(u64, LinkId)>| t.map_or(0, |(s, _)| s);
+        self.resets >= prev.0 && seqno(&self.tail) >= seqno(&prev.1)
+    }
+
     pub fn is_active_sibkey(&self, kid: &Kid) -> bool {
         self.keys
             .get(kid)
@@ -441,6 +457,7 @@ pub fn verify_anchored(
 
 /// Date each past incarnation's end: the first reset at or after its last link.
 fn set_reset_times(user: &mut User, resets: &[crate::merkle::Reset]) {
+    user.resets = resets.len() as u64;
     for p in &mut user.past {
         let last = p.tail.map_or(0, |(s, _)| s);
         let end = resets.iter().find(|r| r.public_seqno >= last);

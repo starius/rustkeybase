@@ -58,6 +58,8 @@ fn chat_err(m: impl std::fmt::Display) -> Error {
 }
 
 // ---------------------------------------------------------------------------------------------
+/// Gregor category of changes of our own keys.
+pub const KEY_CHANGE_CATEGORY: &str = "user.key_change";
 /// Gregor category of key rotation requests (`team.clkr`).
 pub const CLKR_CATEGORY: &str = "team.clkr";
 
@@ -666,6 +668,66 @@ pub fn sender_uids(boxed: &[Value]) -> BTreeSet<String> {
         .collect()
 }
 
+/// The claimed (unverified) sender uid of a boxed message.
+pub fn claimed_sender(boxed: &Value) -> Option<String> {
+    let uid = hex::encode(bytes(field(boxed, "clientHeader")?, "sender"));
+    (uid.len() == 32).then_some(uid)
+}
+
+/// The claimed sender of `boxed` if it is in `users` but none of its incarnations has the
+/// claimed device, or the key that signed the header (unless it is the dummy key of pairwise
+/// MACs): the sender may have added that device since it was loaded. Then the sender is
+/// reloaded past the cache and the message tried again, as Go's `CheckKIDForUID` does.
+pub fn unknown_sender_key(boxed: &Value, users: &HashMap<String, User>) -> Option<String> {
+    let ch = field(boxed, "clientHeader")?;
+    let uid = claimed_sender(boxed)?;
+    let device = hex::encode(bytes(ch, "senderDevice"));
+    let user = users.get(&uid)?;
+    let incarnations = || std::iter::once(user).chain(user.past.iter());
+    let known_device = incarnations().any(|u| u.devices.contains_key(&device));
+    let known_key = match Kid::from_bytes(bytes(boxed, "verifyKey")) {
+        Ok(k) if k != dummy_signing_key().kid() => incarnations().any(|u| u.keys.contains_key(&k)),
+        _ => true,
+    };
+    (!known_device || !known_key).then_some(uid)
+}
+
+/// The failed items of `boxed` whose cached sender lacks their device or key
+/// ([`unknown_sender_key`]): each such sender is reloaded once with `reload` (past the cache),
+/// and if its chain moved, it replaces the copy in `users`. Returns the indices of the items
+/// to unbox again: all of those senders' items, the verified ones too (their revocation and
+/// reset decisions were made against the old snapshot).
+pub async fn reload_unknown_senders<F: std::future::Future<Output = Option<User>>>(
+    items: &[Item],
+    boxed: &[Value],
+    users: &mut HashMap<String, User>,
+    reload: impl Fn(String) -> F,
+) -> Vec<usize> {
+    let stale: BTreeSet<String> = items
+        .iter()
+        .zip(boxed)
+        .filter(|(it, _)| it.msg.is_err())
+        .filter_map(|(_, b)| unknown_sender_key(b, users))
+        .collect();
+    let mut moved = BTreeSet::new();
+    for uid in stale {
+        if let Some(u) = reload(uid.clone()).await
+            && u.uid == uid
+            && users.get(&uid).is_none_or(|old| old.version() != u.version() && u.not_older_than(&old.version()))
+        {
+            users.insert(uid.clone(), u);
+            moved.insert(uid);
+        }
+    }
+    items
+        .iter()
+        .zip(boxed)
+        .enumerate()
+        .filter(|(_, (_, b))| claimed_sender(b).is_some_and(|u| moved.contains(&u)))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 // ---------------------------------------------------------------------------------------------
 // signencrypt (chat/signencrypt/codec.go)
 
@@ -1161,17 +1223,55 @@ fn check_sender_key<'a>(
         .device_of(key)
         .filter(|d| d.id == device_id)
         .ok_or_else(|| chat_err("sender key does not belong to the sender device"))?;
-    let revoked_later = match (ki.status, ki.revoked_at) {
-        (KeyStatus::Active, _) => false,
-        (KeyStatus::Revoked, Some((_, at))) if at.saturating_mul(1000) > ctime => true,
-        _ => return Err(chat_err("key invalid for sender at message ctime")),
-    };
     Ok(SenderKey {
         device,
-        revoked_later,
+        revoked_later: key_valid_at(ki, ctime)?,
         past_incarnation,
         eldest_seqno: inc.subchain_start,
     })
+}
+
+/// The sender-key rule at a message's (server-supplied) `ctime`: valid if active, or revoked
+/// after `ctime` (then `true`: revoked later); an error if revoked at or before it.
+fn key_valid_at(ki: &crate::user::KeyInfo, ctime: i64) -> Result<bool> {
+    match (ki.status, ki.revoked_at) {
+        (KeyStatus::Active, _) => Ok(false),
+        (KeyStatus::Revoked, Some((_, at))) if at.saturating_mul(1000) > ctime => Ok(true),
+        _ => Err(chat_err("key invalid for sender at message ctime")),
+    }
+}
+
+/// A verified item checked again against a newer snapshot of its sender in `users` (a device
+/// revoked, an account reset since it was verified), with the rule unboxing applies
+/// ([`key_valid_at`]) to the keys of its device in the incarnation that sent it: a key revoked
+/// at or before the message's time turns it into the failure a fresh unbox gives; a later
+/// revocation or reset only adds the warning flags. A snapshot without that incarnation or
+/// device (older than the one it was verified with) changes nothing; flags are never cleared.
+pub fn recheck_sender(it: &mut Item, users: &HashMap<String, User>) {
+    let Ok(m) = &mut it.msg else { return };
+    let Some(u) = users.get(&m.sender_uid) else { return };
+    let Some((inc, past)) = std::iter::once((u, false))
+        .chain(u.past.iter().rev().map(|p| (p, true)))
+        .find(|(i, _)| i.subchain_start == m.sender_eldest_seqno)
+    else {
+        return;
+    };
+    let verdict = inc
+        .kid_to_device
+        .iter()
+        .filter(|(_, d)| **d == m.sender_device)
+        .filter_map(|(k, _)| inc.keys.get(k))
+        .try_fold(false, |later, ki| Ok::<_, Error>(later | key_valid_at(ki, m.ctime)?));
+    match verdict {
+        Ok(later) => {
+            m.revoked_later |= later;
+            m.past_incarnation |= past;
+        }
+        Err(e) => {
+            it.wipe();
+            it.msg = Err(e.to_string());
+        }
+    }
 }
 
 /// Hash over `int32_BE(v) || n || e` (`makeHeaderHash`/`makeBodyHash`).
@@ -2967,6 +3067,9 @@ pub enum Activity {
     /// per-user key changed, e.g. a device was revoked). Untrusted: the handler checks the
     /// verified team.
     RotateRequest(GregorItem),
+    /// Our own keys changed (`user.key_change`: a device added or revoked): reload our
+    /// sigchain (Go's `userHandler.keyChange`).
+    KeyChanged,
     /// A team's retention policy changed (`chat.teamretention`): refetch its conversations.
     TeamRetention { team_id: String },
     /// A server-counted unread badge for a conversation (from a newMessage/readMessage push).
@@ -3001,6 +3104,11 @@ pub fn parse_push(p: &crate::rpc::Push) -> Option<Activity> {
             category: CLKR_CATEGORY.into(),
             body: bytes(item, "body"),
         }));
+    }
+    if let Some(item) = update.and_then(|u| field(u, "creation"))
+        && string(item, "category") == KEY_CHANGE_CATEGORY
+    {
+        return Some(Activity::KeyChanged);
     }
     if let Some(item) = update.and_then(|u| field(u, "creation"))
         && string(item, "category").starts_with("team.")
@@ -3449,6 +3557,7 @@ mod tests {
             parse_push(&push("team.change")),
             Some(Activity::TeamChanged { .. })
         ));
+        assert!(matches!(parse_push(&push("user.key_change")), Some(Activity::KeyChanged)));
         assert_eq!(parse_clkr(br#"{"team_id":"x","generation":1}"#), None);
     }
 
@@ -3922,6 +4031,80 @@ mod tests {
         assert!(unbox(&b, &f.conv, &Keys::Public, &f.users).msg.is_err());
     }
 
+    /// The sender adds a second device after we loaded it: its messages fail against the
+    /// cached copy, the sender is reloaded once, and they unbox with the reloaded copy.
+    #[tokio::test]
+    async fn sender_device_added_after_load_is_reloaded() {
+        use crate::user::{Device, KeyInfo};
+        let first = fixture();
+        let uid = first.users.keys().next().unwrap().clone();
+        // The sender's view now: a new device (sorted first, so the fixture sends from it)
+        // with its own key, and a longer chain.
+        let mut now = fixture();
+        now.signer = SigningKey::from_seed(&[6; 32]);
+        let u = now.users.get_mut(&uid).unwrap();
+        let dev2 = "11".repeat(15) + "18";
+        u.keys.insert(
+            now.signer.kid(),
+            KeyInfo {
+                kid: now.signer.kid(),
+                sibkey: true,
+                status: KeyStatus::Active,
+                parent: None,
+                delegated_ctime: 0,
+                revoked_at: None,
+            },
+        );
+        u.devices.insert(
+            dev2.clone(),
+            Device { id: dev2.clone(), name: "new laptop".into(), typ: "desktop".into(), status: 1 },
+        );
+        u.kid_to_device.insert(now.signer.kid(), dev2);
+        u.tail = Some((2, [2; 32]));
+        let reloaded = u.clone();
+        let old = boxed(&first, 1, text("from the old device"), MT_TEXT);
+        let new = boxed(&now, 2, text("from the new device"), MT_TEXT);
+        let all = [old, new];
+
+        let mut users = first.users.clone();
+        let items: Vec<Item> = all.iter().map(|b| unbox(b, &first.conv, &Keys::Public, &users)).collect();
+        assert!(items[0].msg.is_ok());
+        assert!(items[1].msg.as_ref().unwrap_err().contains("sender key not found"));
+        assert_eq!(unknown_sender_key(&all[1], &users), Some(uid.clone()));
+        assert_eq!(unknown_sender_key(&all[0], &users), None);
+
+        // A reload that brings nothing new: nothing is tried again.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let same = first.users[&uid].clone();
+        let again = reload_unknown_senders(&items, &all, &mut users, |_| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let u = same.clone();
+            async move { Some(u) }
+        })
+        .await;
+        assert!(again.is_empty());
+        // A rate-limited reload (none): nothing either.
+        let again = reload_unknown_senders(&items, &all, &mut users, |_| async { None }).await;
+        assert!(again.is_empty());
+
+        // The reload shows the new device: one reload, and the failed message unboxes.
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        let again = reload_unknown_senders(&items, &all, &mut users, |u| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(u, uid);
+            let r = reloaded.clone();
+            async move { Some(r) }
+        })
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // Both of its messages: the verified one is decided again with the new snapshot.
+        assert_eq!(again, vec![0, 1]);
+        let m = unbox(&all[1], &first.conv, &Keys::Public, &users).msg.unwrap();
+        assert_eq!(m.device_name, "new laptop");
+        // Nothing unknown is left.
+        assert_eq!(unknown_sender_key(&all[1], &users), None);
+    }
+
     #[test]
     fn unbox_v2_and_tampering() {
         let f = fixture();
@@ -4026,6 +4209,43 @@ mod tests {
             .unwrap()
             .revoked_later
         );
+    }
+
+    /// A verified message checked again against a newer snapshot of its sender gets what a
+    /// fresh unbox with that snapshot gives: a failure for a key revoked at or before its time,
+    /// the warning for one revoked later; a snapshot without its incarnation changes nothing.
+    #[test]
+    fn recheck_matches_a_fresh_unbox() {
+        let f = fixture();
+        let b = boxed(&f, 1, text("hi"), MT_TEXT);
+        let verified = unbox(&b, &f.conv, &Keys::Public, &f.users);
+        assert!(verified.msg.as_ref().is_ok_and(|m| !m.revoked_later));
+        let revoked = |at: i64| {
+            let mut users = f.users.clone();
+            for k in users.values_mut().next().unwrap().keys.values_mut() {
+                k.status = KeyStatus::Revoked;
+                k.revoked_at = Some((3, at));
+            }
+            users
+        };
+        for at in [1_700_000_000, 1_800_000_001] {
+            let users = revoked(at);
+            let mut again = verified.clone();
+            recheck_sender(&mut again, &users);
+            let fresh = unbox(&b, &f.conv, &Keys::Public, &users);
+            assert_eq!(format!("{:?}", again.msg), format!("{:?}", fresh.msg), "revoked at {at}");
+        }
+        let mut again = verified.clone();
+        recheck_sender(&mut again, &revoked(1_700_000_000));
+        assert!(again.msg.is_err_and(|e| e.contains("key invalid for sender at message ctime")));
+        // An older snapshot (another incarnation only) or another sender: left as verified.
+        let mut users = revoked(1_700_000_000);
+        users.values_mut().next().unwrap().subchain_start += 5;
+        let mut again = verified.clone();
+        recheck_sender(&mut again, &users);
+        assert_eq!(format!("{:?}", again.msg), format!("{:?}", verified.msg));
+        recheck_sender(&mut again, &HashMap::new());
+        assert_eq!(format!("{:?}", again.msg), format!("{:?}", verified.msg));
     }
 
     #[test]

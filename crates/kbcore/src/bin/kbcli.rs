@@ -1862,6 +1862,9 @@ async fn run(args: &[String]) -> Result<(), String> {
                     kbcore::conn::ConnEvent::Activity(chat::Activity::TeamRetention { team_id }) => {
                         println!("[team retention policy changed: {team_id}]");
                     }
+                    kbcore::conn::ConnEvent::Activity(chat::Activity::KeyChanged) => {
+                        println!("[our keys changed]");
+                    }
                     kbcore::conn::ConnEvent::Activity(chat::Activity::RotateRequest(i)) => {
                         println!("[key rotation request: {:?}]", chat::parse_clkr(&i.body));
                     }

@@ -148,6 +148,32 @@ pub(super) fn refetch_ids<'a>(recs: impl Iterator<Item = &'a Record> + Clone, st
     }
 }
 
+/// What to fetch again of the failed messages `ids` (blocking): the cache's failure stubs
+/// among them with the stripped edits they need ([`refetch_ids`]), and the ids the cache does
+/// not hold (no stripped edits of them are known). Verified copies it holds are left alone.
+pub(super) fn failed_refetch(e: &mut Engine, conv: &[u8], ids: &BTreeSet<u64>) -> Refetch {
+    let recs = e.read_ids(conv, ids);
+    let mut have: BTreeSet<u64> = recs.iter().map(|r| r.id).collect();
+    let held = have.clone();
+    let mut next = related_ids(&recs, &have);
+    let mut extra = Vec::new();
+    for _ in 0..2 {
+        if next.is_empty() {
+            break;
+        }
+        have.extend(next.iter().copied());
+        let got = e.read_ids(conv, &next);
+        next = related_ids(&got, &have);
+        extra.extend(got);
+    }
+    // The records (and their plaintext) are wiped when dropped.
+    let mut fetch = refetch_ids(recs.iter().chain(&extra), |r| matches!(r.kind, Kind::Failed));
+    fetch.ids.extend(ids.iter().copied().filter(|i| !held.contains(i)));
+    fetch.ids.sort_unstable();
+    fetch.ids.dedup();
+    fetch
+}
+
 /// What to fetch again (see [`refetch_ids`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Refetch {
@@ -258,30 +284,12 @@ fn related_ids(recs: &[Record], have: &BTreeSet<u64>) -> BTreeSet<u64> {
     out
 }
 
-/// What is known now of the senders of cached messages, applied to them: a device revoked
-/// since the message was stored, or an account reset since, gives the warnings a fresh unbox
-/// gives (Go keeps what was known when it stored the message).
+/// Verified items checked again against their senders' snapshots in `users`
+/// ([`chat::recheck_sender`]: what a key revoked at or before a message's time turns into a
+/// failure, as unboxing would; a later revocation or reset adds the warning flags).
 pub(super) fn refresh_flags(items: &mut [Item], users: &HashMap<String, User>) {
     for it in items {
-        let Ok(m) = &mut it.msg else { continue };
-        let Some(u) = users.get(&m.sender_uid) else { continue };
-        if m.sender_eldest_seqno != u.subchain_start {
-            if !m.past_incarnation && u.past.iter().any(|p| p.subchain_start == m.sender_eldest_seqno) {
-                m.past_incarnation = true;
-            }
-            continue;
-        }
-        let keys: Vec<&crate::user::KeyInfo> = u
-            .kid_to_device
-            .iter()
-            .filter(|(_, d)| **d == m.sender_device)
-            .filter_map(|(k, _)| u.keys.get(k))
-            .filter(|k| k.sibkey)
-            .collect();
-        let active = keys.iter().any(|k| k.status == crate::user::KeyStatus::Active);
-        if !active && keys.iter().any(|k| k.revoked_at.is_some()) {
-            m.revoked_later = true;
-        }
+        chat::recheck_sender(it, users);
     }
 }
 
@@ -635,6 +643,39 @@ impl Online {
             }
         }
         users
+    }
+
+    /// Failed messages `ids` of `conv` tried again through the path thread pages take: the
+    /// cache's stubs with the stripped edits they need ([`refetch_ids`]; ids the cache does not
+    /// hold are fetched as they are), fetched with the superseders the server names, unboxed,
+    /// checked against the edits the cache knew ([`check_edits`], [`require_edits`]) and
+    /// stored as a page is. Returns the items and their senders (with their current flags).
+    pub(super) async fn refetch_failed(
+        &self,
+        conv: &Conversation,
+        ids: &BTreeSet<u64>,
+    ) -> Result<(Vec<Item>, HashMap<String, User>)> {
+        let mut fetch = Refetch {
+            ids: ids.iter().copied().collect(),
+            needs: BTreeMap::new(),
+        };
+        if let Some(cache) = self.cache_for(conv).await {
+            let (c, id, want) = (cache.clone(), conv.id.clone(), ids.clone());
+            let r = self
+                .store
+                .fenced(move || {
+                    c.with(|e| Ok(failed_refetch(e, &id, &want)))
+                })
+                .await;
+            // Without what the cache knows of their edits, nothing is tried again.
+            let Ok(f) = r else { return Ok((Vec::new(), HashMap::new())) };
+            fetch = f;
+        }
+        let mut items = Vec::new();
+        self.refetch(conv, &mut items, &fetch, true).await?;
+        let users = self.senders(&items).await;
+        refresh_flags(&mut items, &users);
+        Ok((items, users))
     }
 
     /// The cursor after a cached page that ends at `top` (`hi`: the cached top): the next
@@ -1035,6 +1076,12 @@ mod tests {
         assert_eq!(r.ids, vec![5, 201]);
         let n = &r.needs[&5];
         assert_eq!(n.edits, vec![Expected { id: 201, sender: ALICE.into(), header: [201; 32] }]);
+        // Retrying failures when a sender's chain moved takes the same rule: the stub comes
+        // with the edit it needs (so its original text is never shown alone); an id the cache
+        // does not hold is fetched as it is; verified copies are left alone.
+        let f = failed_refetch(&mut e, &conv, &BTreeSet::from([5, 7, 999]));
+        assert_eq!(f.ids, vec![5, 201, 999]);
+        assert_eq!(f.needs[&5].edits, n.edits);
         msgcache::remove_dir(&dir).unwrap();
     }
 

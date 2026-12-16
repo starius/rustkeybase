@@ -478,6 +478,17 @@ impl<T: Clone> Cache<T> {
         self.map.lock().unwrap().remove(key);
     }
 
+    /// The current entry's value, if it is loaded.
+    fn peek(&self, key: &str) -> Option<T> {
+        self.map.lock().unwrap().get(key).and_then(|(_, c)| c.get().cloned())
+    }
+
+    /// Replace the entry with a value just loaded.
+    fn put(&self, key: &str, value: T) {
+        let c = Arc::new(OnceCell::new_with(Some(value)));
+        self.map.lock().unwrap().insert(key.into(), (Instant::now(), c));
+    }
+
     fn clear(&self) {
         self.map.lock().unwrap().clear();
     }
@@ -1190,6 +1201,7 @@ use crate::user::LinkId;
 
 mod audits;
 mod ephemeral;
+mod reload;
 mod rotate;
 pub use audits::TeamAudits;
 pub use ephemeral::PAPER_ONLY as EXPLODING_PAPER_ONLY;
@@ -1257,6 +1269,8 @@ struct Online {
     ephemeral: ephemeral::EkState,
     /// Identify results, kits and the proof cache (see [`profile`]).
     ident: profile::Ident,
+    /// Users reloaded past the cache, and failed messages tried again (see [`reload`]).
+    reloads: reload::Reloads,
 }
 
 impl UserSource for Online {
@@ -1272,6 +1286,10 @@ impl UserSource for Online {
                 let u = user::load_user(&self.api, &self.merkle, UserRef::Uid(uid), pin.as_ref())
                     .await?;
                 self.store.update(|d| pin_user(d, &u)).await?;
+                if !self.user_loaded(&u, false) {
+                    // A newer snapshot was published meanwhile: that one.
+                    return self.users.peek(uid).ok_or_else(|| client_err("user load superseded"));
+                }
                 Ok(u)
             })
             .await
@@ -1286,6 +1304,9 @@ impl crate::impteam::Directory for Online {
         let pin = self.store.read(|d| d.user_pins.get(&u.uid).cloned());
         crate::impteam::check_eldest_pin(&u, pin.as_deref())?;
         self.store.update(|d| pin_user(d, &u)).await?;
+        if !self.user_loaded(&u, true) {
+            return Err(client_err("user changed while it was loading; try again"));
+        }
         Ok(u)
     }
 }
@@ -1356,7 +1377,13 @@ impl Online {
             ));
         }
         let puks = puk::fetch(&self.api, &user, &self.device_id, &self.keys.dh).await?;
-        *self.me.lock().unwrap() = Arc::new(Me { user, puks });
+        // Not over a later state of our account taken meanwhile (a profile load of ourselves
+        // that knows of a revocation or reset): that one is loaded again instead.
+        let me = Arc::new(Me { user, puks });
+        if !self.user_loaded_then(&me.user, false, || *self.me.lock().unwrap() = me.clone()) {
+            self.queue_reload(reload::Job::Reload(uid));
+            return Err(client_err("our account changed while it was loading; try again"));
+        }
         *last = Some(Instant::now());
         Ok(true)
     }
@@ -1527,6 +1554,8 @@ impl Online {
             users = back;
             items
         };
+        self.retry_unknown_senders(conv, &team, boxed, &mut items, &mut users)
+            .await;
         // The checks across messages (replays, forks) run in order, after the parallel part.
         self.index
             .lock()
@@ -2130,9 +2159,16 @@ impl Online {
                     Body::Leave => s.snippet = format!("{} left", m.sender_name),
                     _ => {}
                 },
-                Err(_) if it.id == ids[0] => s.snippet = "[unable to decrypt]".into(),
+                Err(_) if it.id == ids[0] => s.snippet = UNDECRYPTABLE_SNIPPET.into(),
                 Err(_) => {}
             }
+        }
+        // Tried again when a sender's sigchain moves (see `reload`).
+        let mut failed = self.reloads.snippet_failed.lock().unwrap();
+        if s.snippet == UNDECRYPTABLE_SNIPPET {
+            failed.insert(conv.id.clone());
+        } else {
+            failed.remove(&conv.id);
         }
         Ok(())
     }
@@ -2731,6 +2767,11 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                     o.queue_rotation(rotate::Job::Item(item));
                     continue;
                 }
+                ConnEvent::Activity(Activity::KeyChanged) => {
+                    // Coalesced and throttled; a moved chain updates the loaded threads.
+                    o.key_changed();
+                    continue;
+                }
                 ConnEvent::Activity(Activity::TeamChanged { team_ids }) => {
                     o.team_changed(&team_ids);
                     continue;
@@ -2868,6 +2909,9 @@ impl Loaded {
         }
     }
 }
+
+/// The snippet of a conversation whose newest message could not be unboxed.
+const UNDECRYPTABLE_SNIPPET: &str = "[unable to decrypt]";
 
 /// What a snippet or notification shows instead of a warned message's content.
 pub const WARNED_SNIPPET: &str = "[message with a verification warning]";
@@ -3280,8 +3324,10 @@ async fn open_session(
         paper_only: store.read(|d| d.device.is_none()),
         ephemeral: Default::default(),
         ident: Default::default(),
+        reloads: Default::default(),
     });
     spawn_dispatcher(&o, rx);
+    reload::spawn_reloader(&o);
     ephemeral::spawn_ephemeral(&o);
     audits::spawn_auditor(&o);
     rotate::spawn_rotator(&o);
