@@ -664,10 +664,12 @@ impl App {
             None => "…".to_string(),
             Some(c) if !c.enabled => "Off: no messages are stored on this computer.".into(),
             Some(c) => format!(
-                "{} used by {} messages of {} conversations (at most 1 GiB; the oldest history of the least used conversations goes first).",
+                "{} used by {} message{} of {} conversation{} (at most 1 GiB; the oldest history of the least used conversations goes first).",
                 human_bytes(c.bytes),
                 c.messages,
-                c.conversations
+                if c.messages == 1 { "" } else { "s" },
+                c.conversations,
+                if c.conversations == 1 { "" } else { "s" }
             ),
         };
         col = col.push(small(size));

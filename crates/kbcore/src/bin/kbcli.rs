@@ -783,9 +783,6 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
             let cached = c.thread_cached(&s.id).await.map_err(e)?;
             if let Some((m, _)) = &cached {
                 println!("from the cache: {} messages in {:?}", m.len(), t.elapsed());
-                if std::env::var_os("KB_SHOW_IDS").is_some() {
-                    println!("{:?}", m.iter().map(|m| m.id).collect::<Vec<_>>());
-                }
                 for m in m.iter().rev().take(2).rev() {
                     let text = kbcore::search::searchable_text(&m.body).unwrap_or_default();
                     println!("  cached #{:<4} {}: {text}", m.id, m.sender);
@@ -794,9 +791,6 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
             let t = std::time::Instant::now();
             let (msgs, mut cursor) = c.thread_page(&s.id).await.map_err(e)?;
             println!("newest page: {} messages in {:?}", msgs.len(), t.elapsed());
-            if std::env::var_os("KB_SHOW_IDS").is_some() {
-                println!("{:?}", msgs.iter().map(|m| m.id).collect::<Vec<_>>());
-            }
             let (mut n, t) = (msgs.len(), std::time::Instant::now());
             for _ in 0..pages {
                 let Some(before) = cursor else { break };

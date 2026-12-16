@@ -201,3 +201,5 @@ bytes per message, padding included).
 Live (test account, 1:1 conversation of ~140 messages, a fresh `kbcli history` process):
 the cached preview took 1–4 ms; the synced first page ~1.3 s both cold and warm, since a fresh
 process spends it loading and verifying the team and users, which the cache does not hold.
+In the GUI after a restart, the cached messages were on screen 0.25 s after the click; the
+synced view (with an edit, a delete and an exploding message made meanwhile) followed.
