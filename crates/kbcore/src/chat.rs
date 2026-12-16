@@ -902,6 +902,10 @@ pub struct Item {
     /// For an `Err` whose header was authenticated (signature or pairwise MAC checked, sender
     /// key valid) but whose exploding body has no key here: (username, device name).
     pub sender: Option<(String, String)>,
+    /// Cache provenance: the body contains this applied edit's text, or a failure still
+    /// requires that edit before a fetched original is safe to show. Set from trusted cache
+    /// metadata, never from a network message's claims about what it changes.
+    pub cached_edit: Option<u64>,
 }
 
 impl Item {
@@ -1417,6 +1421,7 @@ pub fn unbox_with(
         id: uint(&sh, "messageID"),
         ctime: int(&sh, "ctime"),
         sender: sender.filter(|_| msg.is_err()),
+        cached_edit: None,
         msg,
         explode,
     }

@@ -4289,6 +4289,7 @@ mod tests {
                 msg: Err("x".into()),
                 explode: None,
                 sender: None,
+                cached_edit: None,
             })
             .collect();
         msgcache::Change::Ingest(msgcache::Ingest {

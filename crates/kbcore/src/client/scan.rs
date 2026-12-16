@@ -520,6 +520,7 @@ mod tests {
             }),
             explode: exploding.then_some(chat::Explode { lifetime: 60, generation: 1, etime: i64::MAX }),
             sender: None,
+            cached_edit: None,
         }
     }
 

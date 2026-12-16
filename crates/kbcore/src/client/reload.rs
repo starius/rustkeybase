@@ -189,12 +189,13 @@ impl Online {
         for conv_id in convs {
             let Ok(conv) = self.conversation(&conv_id).await else { continue };
             // What is loaded of `uid` checked again with the new snapshot.
-            let (failed, flagged) = {
+            let (failed, flagged, unstore) = {
                 let mut all = self.loaded.lock().unwrap();
                 let Some(l) = all.get_mut(&conv_id) else { continue };
                 l.users.insert(uid.to_string(), user.clone());
                 let users = HashMap::from([(uid.to_string(), user.clone())]);
-                let (flagged, broke) = recheck_loaded(&mut l.items, &users);
+                let r = recheck_loaded(&mut l.items, &users);
+                let (flagged, broke) = (r.show, r.broke);
                 // Not what just failed the same check unboxing makes.
                 let failed: BTreeSet<u64> = l
                     .items
@@ -205,8 +206,12 @@ impl Online {
                     .map(|i| i.id)
                     .take(RETRY_MAX)
                     .collect();
-                (failed, flagged)
+                (failed, flagged, r.unstore)
             };
+            // The cache's copies go before the targets are fetched again (from the server).
+            if !unstore.is_empty() && self.cache_for(&conv).await.is_some() {
+                self.cache_commit(vec![crate::msgcache::Change::Unstore { conv: conv_id.clone(), ids: unstore }]).await;
+            }
             // One conversation failing does not stop the others.
             let Ok(team) = self.conv_team(&conv, 0).await else { continue };
             let (got, users) = if failed.is_empty() {
@@ -267,12 +272,12 @@ impl Online {
 /// message sent with a key revoked by then becomes a failure, later revocations and resets add
 /// warnings). Returns what has to be shown again (the items that changed, what they are shown
 /// on: an edit's or upload's target, a reaction's or delete's message, and the replies quoting
-/// them), and the items that became failures.
+/// them), the items that became failures, and what goes from the cache with them.
 fn recheck_loaded(
     items: &mut std::collections::BTreeMap<u64, Item>,
     users: &HashMap<String, User>,
-) -> (BTreeSet<u64>, BTreeSet<u64>) {
-    let (mut changed, mut broke) = (BTreeSet::new(), BTreeSet::new());
+) -> Rechecked {
+    let (mut changed, mut broke, mut unstore) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for it in items.values_mut() {
         let Ok(m) = &it.msg else { continue };
         if !users.contains_key(&m.sender_uid) {
@@ -284,10 +289,18 @@ fn recheck_loaded(
         if !matches!(&it.msg, Ok(m) if (m.revoked_later, m.past_incarnation) == before) {
             if it.msg.is_err() {
                 broke.insert(it.id);
+                // What the cache applied of it (an edit's text) goes with it.
+                unstore.insert(it.id);
             }
             changed.insert(it.id);
             changed.extend(targets);
         }
+    }
+    let derived = super::cached::invalid_derived(items.values());
+    for id in derived {
+        super::cached::reject_change_target(items.get_mut(&id).expect("derived item present"));
+        unstore.insert(id);
+        changed.insert(id);
     }
     let quoting: Vec<u64> = items
         .values()
@@ -297,7 +310,19 @@ fn recheck_loaded(
         .map(|i| i.id)
         .collect();
     changed.extend(quoting);
-    (changed, broke)
+    Rechecked { show: changed, broke, unstore }
+}
+
+/// What [`recheck_loaded`] changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Rechecked {
+    /// To show again: what changed, what it is shown on, the replies quoting it.
+    show: BTreeSet<u64>,
+    /// What became failures by the check unboxing makes.
+    broke: BTreeSet<u64>,
+    /// To make stubs in the cache: those and what the cache applied of them (their targets,
+    /// failed here until fetched again).
+    unstore: BTreeSet<u64>,
 }
 
 /// Take snapshot `u` at `now` unless a later state of its account was taken already, and then
@@ -531,6 +556,7 @@ mod tests {
             }),
             explode: None,
             sender: None,
+            cached_edit: None,
         };
         let text = |reply_to| Body::Text { body: "x".into(), reply_to };
         let mut items: std::collections::BTreeMap<u64, Item> = [
@@ -544,12 +570,14 @@ mod tests {
         .map(|i| (i.id, i))
         .collect();
         let users = HashMap::from([("aa".to_string(), u)]);
-        let (show, broke) = recheck_loaded(&mut items, &users);
-        assert_eq!(show, BTreeSet::from([1, 2, 3, 4]));
-        assert_eq!(broke, BTreeSet::from([2]));
-        assert!(items[&2].msg.is_err());
+        let r = recheck_loaded(&mut items, &users);
+        assert_eq!(r.show, BTreeSet::from([1, 2, 3, 4]));
+        assert_eq!(r.broke, BTreeSet::from([2]));
+        // A forged edit by another author never modified that target in the cache.
+        assert_eq!(r.unstore, BTreeSet::from([2]));
+        assert!(items[&2].msg.is_err() && items[&1].msg.is_ok());
         assert!(items[&3].msg.as_ref().is_ok_and(|m| m.revoked_later));
         // Nothing new: nothing to show again.
-        assert_eq!(recheck_loaded(&mut items, &users), (BTreeSet::new(), BTreeSet::new()));
+        assert_eq!(recheck_loaded(&mut items, &users), Rechecked::default());
     }
 }

@@ -112,7 +112,14 @@ of the shown messages are loaded (Merkle-anchored, as usual) and a message whose
 revoked since (or whose sender reset since) gets the same warning a fresh unbox gives ("sent
 from a device that has since been revoked"). Go keeps the warning as computed when the message
 was stored (`SenderDeviceRevokedAt`, `ResolveSkippedUnboxed` only for skipped messages); this
-is stricter. The first display from disk (before the sync) shows the stored flags.
+is stricter. The cached body also retains the id of the edit whose text it holds. That
+edit is loaded and checked with it, even when it lies outside the visible page or search
+range. If the edit no longer verifies, the derived plaintext becomes a failure stub in
+memory and on disk. A failure stub retains its applied-edit dependency, and stripped edits
+retain their target, author and header hash: fetching the original alone cannot undo a
+known edit. Missing edit identity leaves the target unavailable. A verified newer author
+edit can replace it; unrelated or forged changes never invalidate a target merely by
+naming its id. Deletes, history deletes and retention marks remain in force.
 
 Cached messages enter the conversation's thread index like downloaded ones, so newer pages
 must agree with their hashes (replays and forks are still detected across pages).

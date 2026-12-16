@@ -130,7 +130,17 @@ pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: 
 /// their text, a copy of the stub from the server would show what they edited away). The one
 /// rule for thread pages, quoted parents and search.
 pub(super) fn refetch_ids<'a>(recs: impl Iterator<Item = &'a Record> + Clone, stub: impl Fn(&Record) -> bool) -> Refetch {
-    let stubs: BTreeMap<u64, i64> = recs.clone().filter(|r| stub(r)).map(|r| (r.id, r.ctime)).collect();
+    let records: BTreeMap<_, _> = recs.clone().map(|r| (r.id, r)).collect();
+    let mut stubs: BTreeMap<u64, i64> = recs.clone().filter(|r| stub(r)).map(|r| (r.id, r.ctime)).collect();
+    // A cached derived body cannot vouch for itself if its applied edit is absent or
+    // no longer an edit. Fetch it as a stub too; missing identity stays fail-closed.
+    for r in recs.clone().filter(|r| r.edited_by > 0 && !matches!(&r.kind, Kind::Msg(m) if matches!(m.body, Body::Deleted))) {
+        if !records.get(&r.edited_by).is_some_and(|e| {
+            matches!(&e.kind, Kind::Msg(m) if matches!(&m.body, Body::Edit { target, .. } if *target == r.id))
+        }) {
+            stubs.insert(r.id, r.ctime);
+        }
+    }
     let mut ids: BTreeSet<u64> = stubs.keys().copied().collect();
     let mut needs: BTreeMap<u64, Need> = BTreeMap::new();
     for r in recs {
@@ -138,8 +148,21 @@ pub(super) fn refetch_ids<'a>(recs: impl Iterator<Item = &'a Record> + Clone, st
             && let Some(&ctime) = stubs.get(&t)
         {
             ids.insert(r.id);
-            let n = needs.entry(t).or_insert_with(|| Need { ctime, edits: Vec::new() });
+            let n = needs.entry(t).or_insert_with(|| Need { ctime, edits: Vec::new(), applied: None });
             n.edits.push(Expected { id: r.id, sender, header });
+        }
+    }
+    for (&id, &ctime) in &stubs {
+        let Some(r) = records.get(&id).filter(|r| r.edited_by > 0) else { continue };
+        let n = needs.entry(id).or_insert_with(|| Need { ctime, edits: Vec::new(), applied: None });
+        n.applied = Some(r.edited_by);
+        ids.insert(r.edited_by);
+        if !n.edits.iter().any(|e| e.id == r.edited_by)
+            && let Some(e) = records.get(&r.edited_by)
+            && let Kind::Msg(m) = &e.kind
+            && (matches!(&m.body, Body::Edit { target, .. } if *target == id) || matches!(m.body, Body::Deleted))
+        {
+            n.edits.push(Expected { id: e.id, sender: m.sender_uid.clone(), header: m.header_hash });
         }
     }
     Refetch {
@@ -189,6 +212,9 @@ pub(super) struct Need {
     /// The stub's time (for its placeholder).
     pub ctime: i64,
     pub edits: Vec<Expected>,
+    /// The exact edit applied to the cached body. Its identity must be available among
+    /// `edits`; retaining the id also prevents a later cache load forgetting an absence.
+    pub applied: Option<u64>,
 }
 
 /// A stripped edit as the cache knew it: a copy fetched again must have its sender and header
@@ -246,13 +272,44 @@ fn check_edits(items: &mut [Item], needs: &BTreeMap<u64, Need>, deleted: &BTreeS
 /// not match it, a quote shows it as unavailable instead of fetching the original).
 fn require_edits(items: &mut Vec<Item>, needs: &BTreeMap<u64, Need>) {
     let ok: BTreeSet<u64> = items.iter().filter(|i| i.msg.is_ok()).map(|i| i.id).collect();
+    let deleted: BTreeSet<u64> = items.iter()
+        .filter(|i| matches!(&i.msg, Ok(m) if matches!(m.body, Body::Deleted)))
+        .map(|i| i.id)
+        .collect();
+    let mut latest: BTreeMap<(u64, String), u64> = BTreeMap::new();
+    for it in items.iter() {
+        if let Ok(m) = &it.msg && let Body::Edit { target, .. } = m.body {
+            let id = latest.entry((target, m.sender_uid.clone())).or_default();
+            *id = (*id).max(it.id);
+        }
+    }
     for it in items.iter_mut() {
-        if let Some(n) = needs.get(&it.id)
-            && it.msg.is_ok()
-            && !n.edits.iter().all(|e| ok.contains(&e.id))
-        {
+        let Some(n) = needs.get(&it.id) else { continue };
+        let Ok(m) = &it.msg else {
+            it.cached_edit = n.applied.or(it.cached_edit);
+            continue;
+        };
+        if matches!(m.body, Body::Deleted) {
+            continue;
+        }
+        let replacement = n.applied.and_then(|applied| {
+            latest.get(&(it.id, m.sender_uid.clone())).copied().filter(|id| *id > applied)
+        });
+        let applied_known = replacement.is_some() || n.applied.is_none_or(|id| {
+            n.edits.iter().any(|e| e.id == id && e.sender == m.sender_uid)
+        });
+        // A newer verified author edit can supply the current text itself. If instead the
+        // applied edit was legitimately deleted, older edits define the fallback and must
+        // verify too before the fetched original can be shown.
+        let cutoff = replacement.or(n.applied.filter(|id| !deleted.contains(id)));
+        let edits_present = n.edits.iter()
+            .filter(|e| cutoff.is_none_or(|id| e.id >= id))
+            .filter(|e| e.sender == m.sender_uid)
+            .all(|e| ok.contains(&e.id));
+        if !applied_known || !edits_present {
             it.wipe();
             it.msg = Err(NOT_AVAILABLE.into());
+            it.cached_edit = n.applied.or(it.cached_edit);
         }
     }
     let present: BTreeSet<u64> = items.iter().map(|i| i.id).collect();
@@ -264,6 +321,7 @@ fn require_edits(items: &mut Vec<Item>, needs: &BTreeMap<u64, Need>) {
                 msg: Err(NOT_AVAILABLE.into()),
                 explode: None,
                 sender: None,
+                cached_edit: n.applied,
             });
         }
     }
@@ -274,6 +332,9 @@ fn related_ids(recs: &[Record], have: &BTreeSet<u64>) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     for r in recs {
         out.extend(r.supers.iter().copied());
+        if r.edited_by > 0 {
+            out.insert(r.edited_by);
+        }
         if let Kind::Msg(m) = &r.kind
             && let Body::Text { reply_to: Some(p), .. } = m.body
         {
@@ -284,12 +345,61 @@ fn related_ids(recs: &[Record], have: &BTreeSet<u64>) -> BTreeSet<u64> {
     out
 }
 
+const CHANGE_REJECTED: &str = "message not available: a change applied to it no longer verifies";
+
 /// Verified items checked again against their senders' snapshots in `users`
 /// ([`chat::recheck_sender`]: what a key revoked at or before a message's time turns into a
-/// failure, as unboxing would; a later revocation or reset adds the warning flags).
-pub(super) fn refresh_flags(items: &mut [Item], users: &HashMap<String, User>) {
-    for it in items {
-        chat::recheck_sender(it, users);
+/// failure, as unboxing would; a later revocation or reset adds the warning flags). A cached
+/// body's actual applied edit must remain verified and present. Raw changes that merely
+/// name another message do not invalidate it. Returns failures and derived bodies that
+/// need to become stubs in the cache ([`Online::recheck_cached`]).
+pub(super) fn refresh_flags(items: &mut [Item], users: &HashMap<String, User>) -> BTreeSet<u64> {
+    let mut rejected: BTreeSet<_> = items.iter()
+        .filter(|it| it.msg.is_err() && it.cached_edit.is_some())
+        .map(|it| it.id)
+        .collect();
+    for it in items.iter_mut() {
+        if it.msg.is_ok() {
+            chat::recheck_sender(it, users);
+            if it.msg.is_err() {
+                rejected.insert(it.id);
+            }
+        }
+    }
+    // Only the edit actually applied to a cached body can vouch for that derived body.
+    // Raw edits/uploads/deletes are reapplied by render, which already ignores failures.
+    let derived = invalid_derived(items.iter());
+    for it in items.iter_mut().filter(|it| derived.contains(&it.id)) {
+        reject_change_target(it);
+    }
+    rejected.extend(derived);
+    rejected
+}
+
+/// A derived cache body needs the actual verified edit by its author, not any change
+/// that merely names it. A missing dependency is equally unable to vouch for the body.
+pub(super) fn invalid_derived<'a>(items: impl Iterator<Item = &'a Item> + Clone) -> BTreeSet<u64> {
+    let edits: HashMap<_, _> = items.clone().filter_map(|it| {
+        let m = it.msg.as_ref().ok()?;
+        let Body::Edit { target, .. } = &m.body else { return None };
+        Some((it.id, (*target, m.sender_uid.as_str())))
+    }).collect();
+    items.filter_map(|it| {
+        let by = it.cached_edit?;
+        let m = it.msg.as_ref().ok()?;
+        if !matches!(m.body, Body::Text { .. } | Body::Attachment(_)) {
+            return None;
+        }
+        (!edits.get(&by).is_some_and(|(target, sender)| *target == it.id && *sender == m.sender_uid))
+            .then_some(it.id)
+    }).collect()
+}
+
+/// A message something rejected was applied to: not shown (it is fetched again).
+pub(super) fn reject_change_target(it: &mut Item) {
+    if it.msg.is_ok() {
+        it.wipe();
+        it.msg = Err(CHANGE_REJECTED.into());
     }
 }
 
@@ -466,7 +576,29 @@ impl Online {
         apply_known_deletes(&known, items);
         let mut known = known;
         let supers = std::mem::take(&mut known.supers).into_iter().filter(|r| !ids.contains(&r.id));
-        msgcache::into_items(supers)
+        let mut supers = msgcache::into_items(supers);
+        // A change rejected now is not applied (the server's copies of its targets are
+        // shown as they are), and the cache's copies of them become stubs.
+        self.recheck_cached(conv, &mut supers).await;
+        supers.retain(|i| i.msg.is_ok());
+        supers
+    }
+
+    /// Cached items (or ones shown with cached changes) checked again against what is known
+    /// of their senders now ([`refresh_flags`]); what it rejects, and what the cache applied
+    /// of it to other messages, becomes stubs in the cache, fetched again when shown. Returns
+    /// the senders and the rejected ids with their targets.
+    pub(super) async fn recheck_cached(
+        &self,
+        conv: &Conversation,
+        items: &mut [Item],
+    ) -> (HashMap<String, User>, BTreeSet<u64>) {
+        let users = self.senders(items).await;
+        let ids = refresh_flags(items, &users);
+        if !ids.is_empty() && self.cache_for(conv).await.is_some() {
+            self.cache_commit(vec![Change::Unstore { conv: conv.id.clone(), ids: ids.clone() }]).await;
+        }
+        (users, ids)
     }
 
     /// A conversation changed (pushed): apply its retention, or forget it if it may no longer
@@ -558,8 +690,7 @@ impl Online {
         let fetch = std::mem::take(&mut page.fetch);
         self.refetch(conv, &mut page.items, &fetch, true).await?;
         page.fetch = fetch;
-        let users = self.senders(&page.items).await;
-        refresh_flags(&mut page.items, &users);
+        let (users, _) = self.recheck_cached(conv, &mut page.items).await;
         self.index
             .lock()
             .unwrap()
@@ -586,6 +717,9 @@ impl Online {
             Ok((mut u, boxed)) => {
                 let deleted = self.known_deleted_edits(conv, &fetch.needs).await;
                 check_edits(&mut u.items, &fetch.needs, &deleted);
+                // Apply the guard before caching, so an unavailable dependency cannot
+                // make a fetched original the cache's new apparent current plaintext.
+                require_edits(&mut u.items, &fetch.needs);
                 self.cache_items_with(conv, &u.team, &u.items, &boxed, None, evict).await;
                 std::mem::take(&mut u.items)
             }
@@ -673,8 +807,7 @@ impl Online {
         }
         let mut items = Vec::new();
         self.refetch(conv, &mut items, &fetch, true).await?;
-        let users = self.senders(&items).await;
-        refresh_flags(&mut items, &users);
+        let (users, _) = self.recheck_cached(conv, &mut items).await;
         Ok((items, users))
     }
 
@@ -783,8 +916,7 @@ impl Online {
         // The scan's own superseders apply too (those fetched again for it may not be cached).
         scan::add_supers(&mut items, supers);
         let team = self.conv_team(conv, 0).await?;
-        let users = self.senders(&items).await;
-        refresh_flags(&mut items, &users);
+        let (users, _) = self.recheck_cached(conv, &mut items).await;
         let messages: Vec<ChatMessage> = chat::render(&items, Some(&team), &users)
             .into_iter()
             .filter(|m| ids.contains(&m.id))
@@ -966,6 +1098,7 @@ mod tests {
             }),
             explode: None,
             sender: None,
+            cached_edit: None,
         }
     }
 
@@ -1088,7 +1221,7 @@ mod tests {
     #[test]
     fn a_target_without_its_edits_is_not_shown() {
         let expect = |id: u64| Expected { id, sender: ALICE.into(), header: [id as u8; 32] };
-        let needs = BTreeMap::from([(5, Need { ctime: 7, edits: vec![expect(21), expect(22)] })]);
+        let needs = BTreeMap::from([(5, Need { ctime: 7, edits: vec![expect(21), expect(22)], applied: None })]);
         let edit = |id: u64| item(id, Body::Edit { target: 5, body: format!("edit {id}") });
         let check = |items: &mut Vec<Item>| {
             check_edits(items, &needs, &BTreeSet::new());
@@ -1151,6 +1284,141 @@ mod tests {
         let mut none = Vec::new();
         assert_eq!(check(&mut none), Some(false));
         assert_eq!((none[0].id, none[0].ctime), (5, 7));
+    }
+
+    #[test]
+    fn cached_derived_bodies_need_the_actual_authorized_edit() {
+        let mut applied = text(5, "derived from rejected edit");
+        applied.cached_edit = Some(21);
+        let mut rejected = item(21, Body::Edit { target: 5, body: "bad".into() });
+        rejected.msg = Err("revoked sender".into());
+        let raw = text(6, "unrelated original");
+        let mut forged = item(22, Body::Edit { target: 6, body: "forgery".into() });
+        forged.msg = Err("revoked sender".into());
+        let mut newer = text(7, "newer valid edit");
+        newer.cached_edit = Some(25);
+        let valid = item(25, Body::Edit { target: 7, body: "newer valid edit".into() });
+        let mut older_bad = item(24, Body::Edit { target: 7, body: "older".into() });
+        older_bad.msg = Err("revoked sender".into());
+        let mut missing = text(8, "unverified dependency");
+        missing.cached_edit = Some(99);
+        let mut wrong_author = text(9, "unverified author");
+        wrong_author.cached_edit = Some(26);
+        let mut other = item(26, Body::Edit { target: 9, body: "wrong author".into() });
+        other.msg.as_mut().unwrap().sender_uid = "bob".into();
+        let mut gone = item(10, Body::Deleted);
+        gone.cached_edit = Some(21);
+        let mut items = vec![applied, rejected, raw, forged, newer, valid, older_bad, missing, wrong_author, other, gone];
+        let ids = refresh_flags(&mut items, &HashMap::new());
+        assert_eq!(ids, BTreeSet::from([5, 8, 9]));
+        let get = |id| items.iter().find(|it| it.id == id).unwrap();
+        assert_eq!(get(5).cached_edit, Some(21));
+        assert!(get(6).msg.is_ok(), "a forged claim never invalidates a raw target");
+        assert!(get(7).msg.is_ok(), "an older rejected edit cannot invalidate a newer valid edit");
+        assert!(matches!(&get(10).msg, Ok(m) if matches!(m.body, Body::Deleted)));
+    }
+
+    #[test]
+    fn an_applied_edit_refetch_requires_the_targets_author_and_cached_identity() {
+        let mut other = item(21, Body::Edit { target: 5, body: "not the author's edit".into() });
+        other.msg.as_mut().unwrap().sender_uid = "bob".into();
+        let needs = BTreeMap::from([(5, Need {
+            ctime: 7, applied: Some(21),
+            edits: vec![Expected { id: 21, sender: "bob".into(), header: [21; 32] }],
+        })]);
+        let mut items = vec![text(5, "original"), other];
+        check_edits(&mut items, &needs, &BTreeSet::new());
+        require_edits(&mut items, &needs);
+        assert!(items[0].msg.is_err(), "an applied dependency must be the target author's edit");
+        assert_eq!(items[0].cached_edit, Some(21));
+        // Missing cached header identity cannot be replaced by any signed message the
+        // server happens to put under the remembered id.
+        let missing = BTreeMap::from([(5, Need { ctime: 7, applied: Some(21), edits: vec![] })]);
+        let mut items = vec![text(5, "original"), item(21, Body::Edit { target: 5, body: "unbound edit".into() })];
+        require_edits(&mut items, &missing);
+        assert!(items[0].msg.is_err());
+        assert_eq!(items[0].cached_edit, Some(21));
+    }
+
+    #[test]
+    fn a_newer_verified_author_edit_can_replace_a_rejected_applied_edit() {
+        let expected = |id| Expected { id, sender: ALICE.into(), header: [id as u8; 32] };
+        let needs = BTreeMap::from([(5, Need { ctime: 7, applied: Some(21), edits: vec![expected(21)] })]);
+        let newer = item(22, Body::Edit { target: 5, body: "new valid text".into() });
+        let mut items = vec![text(5, "original"), newer.clone()];
+        check_edits(&mut items, &needs, &BTreeSet::new());
+        require_edits(&mut items, &needs);
+        assert!(items[0].msg.is_ok(), "a newer authorized edit supplies the current text");
+        // A known still-newer edit cannot be skipped, nor can another author's edit recover
+        // a rejected prerequisite merely by claiming the target.
+        let needs = BTreeMap::from([(5, Need { ctime: 7, applied: Some(21), edits: vec![expected(21), expected(23)] })]);
+        let mut items = vec![text(5, "original"), newer.clone()];
+        require_edits(&mut items, &needs);
+        assert!(items[0].msg.is_err(), "the known latest edit still has to verify");
+        let mut other = newer;
+        other.msg.as_mut().unwrap().sender_uid = "bob".into();
+        let mut items = vec![text(5, "original"), other];
+        require_edits(&mut items, &needs);
+        assert!(items[0].msg.is_err(), "another author cannot replace the applied prerequisite");
+    }
+
+    #[test]
+    fn deleting_an_invalidated_applied_edit_still_requires_the_older_fallback() {
+        let (mut e, dir) = engine();
+        let conv = vec![1; 32];
+        store(&mut e, vec![
+            text(5, "original"),
+            item(21, Body::Edit { target: 5, body: "older".into() }),
+            item(22, Body::Edit { target: 5, body: "newest".into() }),
+        ], Some((1, 22, true)));
+        let p = e.prepare(vec![Change::Unstore { conv: conv.clone(), ids: BTreeSet::from([5, 22]) }]).unwrap().unwrap();
+        e.finish(p).unwrap();
+        // Deleting an edit while its derived target is already a failure stub must not
+        // hide the older stripped edits required to recover that target.
+        store(&mut e, vec![item(23, Body::Delete { targets: vec![22] })], None);
+        let page = read_page(&mut e, &conv, Want::Below(6), 1, 0).unwrap();
+        let needs = &page.fetch.needs;
+        assert_eq!(needs[&5].applied, Some(22));
+        assert!(needs[&5].edits.iter().any(|e| e.id == 21));
+        let gone = item(22, Body::Deleted);
+        let mut items = vec![text(5, "original must not return"), gone.clone()];
+        check_edits(&mut items, needs, &BTreeSet::from([22]));
+        require_edits(&mut items, needs);
+        assert!(items[0].msg.is_err(), "deleting the newest edit cannot skip an older author edit");
+        assert_eq!(items[0].cached_edit, Some(22));
+        let mut items = vec![
+            text(5, "original"), gone,
+            item(21, Body::Edit { target: 5, body: "verified older fallback".into() }),
+        ];
+        check_edits(&mut items, needs, &BTreeSet::from([22]));
+        require_edits(&mut items, needs);
+        assert!(items[0].msg.is_ok(), "a verified older fallback permits the normal render path");
+        drop(page);
+        drop(e);
+        msgcache::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_out_of_page_edit_is_loaded_and_a_missing_identity_stays_required() {
+        let (mut e, dir) = engine();
+        let conv = vec![1; 32];
+        let mut edited = text(5, "current text");
+        edited.cached_edit = Some(1001);
+        // Even if supers is missing the link, the applied provenance names the dependency.
+        assert_eq!(related_ids(&[Record::from_item(&edited)], &BTreeSet::from([5])), BTreeSet::from([1001]));
+        store(&mut e, vec![edited], Some((1, 1002, true)));
+        let page = read_page(&mut e, &conv, Want::Below(6), 1, 0).unwrap();
+        assert!(page.fetch.ids.contains(&1001));
+        assert_eq!(page.fetch.needs[&5].applied, Some(1001));
+        let mut original = vec![text(5, "original must not return")];
+        require_edits(&mut original, &page.fetch.needs);
+        assert!(original[0].msg.is_err());
+        assert_eq!(original[0].cached_edit, Some(1001));
+        let rec = Record::from_item(&original[0]);
+        assert_eq!(rec.edited_by, 1001, "a subsequent cache load still knows the missing dependency");
+        let next = refetch_ids(std::iter::once(&rec), |_| true);
+        assert_eq!(next.needs[&5].applied, Some(1001));
+        msgcache::remove_dir(&dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
