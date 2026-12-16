@@ -2068,6 +2068,8 @@ impl App {
         self.edit_deadlines.clear();
         self.exploded.clear();
         self.picker = None;
+        self.picker_query.zeroize();
+        self.reacji.clear_session();
         self.confirm_delete = None;
         self.kept_unread = None;
         self.reads.clear();

@@ -71,6 +71,12 @@ pub enum GridRow<'a> {
 }
 
 impl Reacji {
+    /// Forget the session's choices and search, keeping the opening counter so a late event
+    /// cannot match a new session's picker for the same conversation and message.
+    pub(super) fn clear_session(&mut self) {
+        *self = Self { epoch: self.epoch, ..Self::default() };
+    }
+
     /// The picker was opened, or its search changed: back to the top.
     pub fn reset(&mut self, query: &str) -> Task<Msg> {
         self.results = emoji::search(query);
@@ -265,6 +271,52 @@ mod tests {
         assert!(a.picker.is_none());
         assert_eq!(a.reacji.recent[0], wave);
         assert_eq!(backend.reaction_requests()[1], (conv, 9, ":wave::skin-tone-4:".into()));
+    }
+
+    #[test]
+    fn ending_session_forgets_emoji_state_without_reusing_picker_contexts() {
+        let (mut a, backend, conv) = app();
+        let context = open(&mut a, &conv, 7);
+        let first_open = context.clone();
+        let eyes = emoji::by_name("eyes").unwrap();
+        let _ = a.on_reacji(context, ReacjiMsg::Pick(eyes));
+        assert_eq!(a.reacji.recent[0], eyes);
+        let old = open(&mut a, &conv, 7);
+        let _ = a.on_reacji(old.clone(), ReacjiMsg::Query("germany".into()));
+        let _ = a.on_reacji(old.clone(), ReacjiMsg::Hover(eyes));
+        let _ = a.on_reacji(old.clone(), ReacjiMsg::Tone(5));
+        let _ = a.on_reacji(old.clone(), ReacjiMsg::Scrolled(1000.0));
+        assert!(!a.reacji.results.is_empty());
+
+        // Both locking and signing out use this common session cleanup.
+        a.end_session();
+        assert!(a.picker.is_none());
+        assert!(a.picker_query.is_empty());
+        assert!(a.reacji.results.is_empty());
+        assert_eq!((a.reacji.hover, a.reacji.tone, a.reacji.scroll), (None, 0, 0.0));
+        let defaults = Reacji::default().recent;
+        assert_eq!(a.reacji.recent, defaults);
+
+        a.selected = Some(conv.clone());
+        let current = open(&mut a, &conv, 7);
+        // Resetting the counter would reuse the first opening's context here.
+        assert_ne!(first_open, current);
+        assert_ne!(old, current);
+        let _ = a.on_reacji(current.clone(), ReacjiMsg::Query("eyes".into()));
+        for stale in [first_open, old] {
+            for event in [ReacjiMsg::Query("old session".into()), ReacjiMsg::Close, ReacjiMsg::Pick(eyes), ReacjiMsg::Submit] {
+                assert_eq!(a.on_reacji(stale.clone(), event).units(), 0);
+            }
+        }
+        assert_eq!(a.picker.as_ref(), Some(&current));
+        assert_eq!(a.picker_query, "eyes");
+        assert_eq!(a.reacji.recent, defaults);
+        assert_eq!(backend.reaction_requests(), [(conv.clone(), 7, ":eyes:".into())]);
+
+        let wave = emoji::by_name("wave").unwrap();
+        let _ = a.on_reacji(current, ReacjiMsg::Pick(wave));
+        assert_eq!(a.reacji.recent[0], wave);
+        assert_eq!(backend.reaction_requests()[1], (conv, 7, ":wave:".into()));
     }
 
     #[test]
