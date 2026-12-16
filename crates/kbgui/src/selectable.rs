@@ -1,8 +1,11 @@
 //! Rich text whose text can be selected with the mouse and copied: iced's `rich_text` (spans,
 //! links, highlights) plus a selection. Drag to select, double-click selects a word, triple-click
 //! everything; Ctrl+C or the right-click menu's "Copy" puts the selection on the clipboard (only
-//! then: nothing is copied by selecting alone). A click elsewhere clears it, so at most one
-//! selection exists at a time.
+//! then: nothing is copied by selecting alone).
+//!
+//! At most one selection is active: the app keeps the [`SelKey`] of the widget that last started
+//! one, and every widget is told which that is. A widget whose key is not it drops its
+//! selection, even if it never saw the click that started the other one.
 //!
 //! The selection lives in the widget's state, as cosmic-text cursors into the laid out
 //! paragraph; it survives re-layouts (resizes, scrolling within the virtualized thread) and
@@ -19,6 +22,15 @@ use iced::keyboard::{self, Key};
 use iced::{Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Shadow, Size, Theme, Vector, mouse};
 
 type Renderer = iced::Renderer;
+
+/// Which selectable text a selection belongs to: what it shows (`kind`: a thread message, an
+/// unsent one, a search hit…), its id, and the block of the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SelKey {
+    pub kind: u8,
+    pub id: u64,
+    pub block: u32,
+}
 
 /// Colors of the selection and of its context menu.
 #[derive(Debug, Clone, Copy)]
@@ -39,11 +51,34 @@ pub struct Selectable<'a, Message> {
     look: Look,
     on_link: Option<Box<dyn Fn(String) -> Message + 'a>>,
     on_copy: Option<Message>,
+    key: SelKey,
+    /// The app's active selection.
+    current: Option<SelKey>,
+    on_select: Box<dyn Fn(SelKey) -> Message + 'a>,
 }
 
-/// Selectable rich text of `spans`.
-pub fn selectable<'a, Message>(spans: Vec<Span<'a, String, Font>>, look: Look) -> Selectable<'a, Message> {
-    Selectable { spans, size: Pixels(14.0), font: None, color: None, width: Length::Shrink, look, on_link: None, on_copy: None }
+/// Selectable rich text of `spans`, known as `key`; `current` is the app's active selection
+/// and `on_select` claims it for a widget starting a selection.
+pub fn selectable<'a, Message>(
+    spans: Vec<Span<'a, String, Font>>,
+    look: Look,
+    key: SelKey,
+    current: Option<SelKey>,
+    on_select: impl Fn(SelKey) -> Message + 'a,
+) -> Selectable<'a, Message> {
+    Selectable {
+        spans,
+        size: Pixels(14.0),
+        font: None,
+        color: None,
+        width: Length::Shrink,
+        look,
+        on_link: None,
+        on_copy: None,
+        key,
+        current,
+        on_select: Box::new(on_select),
+    }
 }
 
 impl<'a, Message> Selectable<'a, Message> {
@@ -87,6 +122,9 @@ struct State {
     last_click: Option<iced::advanced::mouse::Click>,
     /// The context menu, at this point of the widget.
     menu: Option<Point>,
+    /// This widget claimed the selection while the app's was this: until the app has taken
+    /// the claim (or another one), the selection here stands.
+    claim: Option<Option<SelKey>>,
 }
 
 impl State {
@@ -171,6 +209,13 @@ fn whole(buffer: &Buffer) -> (Cursor, Cursor) {
 fn is_copy(event: &Event) -> bool {
     matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Character(c), modifiers, .. })
         if modifiers.command() && c.as_str().eq_ignore_ascii_case("c"))
+}
+
+impl<Message> Selectable<'_, Message> {
+    /// Whether this widget's selection is the active one (or claimed and not yet overtaken).
+    fn owns(&self, state: &State) -> bool {
+        self.current == Some(self.key) || state.claim.is_some_and(|c| c == self.current)
+    }
 }
 
 impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message> {
@@ -273,7 +318,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
             }
         }
         // The selection, under the text.
-        if let Some((s, e)) = state.range() {
+        if let Some((s, e)) = state.range().filter(|_| self.owns(state)) {
             for run in state.paragraph.buffer().layout_runs() {
                 if run.line_i < s.line || run.line_i > e.line {
                     continue;
@@ -314,6 +359,15 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
         let inside = cursor.position_in(bounds);
+        // The app took our claim, or another widget's selection is active now.
+        if self.current == Some(self.key) {
+            state.claim = None;
+        } else if !self.owns(state) {
+            state.claim = None;
+            if state.clear() {
+                shell.request_redraw();
+            }
+        }
         if let Event::Mouse(_) = event {
             let was = state.hovered_link;
             state.hovered_link = match inside {
@@ -348,6 +402,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                             state.sel = Some(whole(buffer));
                             state.dragging = false;
                         }
+                    }
+                    if self.current != Some(self.key) {
+                        state.claim = Some(self.current);
+                        shell.publish((self.on_select)(self.key));
                     }
                     shell.capture_event();
                     shell.request_redraw();
@@ -400,7 +458,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                 shell.request_redraw();
             }
             _ if is_copy(event) => {
-                if let Some(t) = state.selected_text() {
+                if let Some(t) = state.selected_text().filter(|_| self.owns(state)) {
                     clipboard.write(clipboard::Kind::Standard, t);
                     shell.capture_event();
                 }
@@ -436,6 +494,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         let state = tree.state.downcast_mut::<State>();
+        if !self.owns(state) {
+            return None;
+        }
         let at = state.menu?;
         let position = layout.position() + Vector::new(at.x, at.y) + translation;
         Some(overlay::Element::new(Box::new(Menu { state, position, look: self.look, on_copy: self.on_copy.clone() })))
@@ -542,6 +603,26 @@ mod tests {
         let mut b = Buffer::new(fs.raw(), Metrics::new(14.0, 18.0));
         b.set_text(fs.raw(), text, &Attrs::new(), Shaping::Advanced, None);
         b
+    }
+
+    /// A later row's selection is gone (not drawn, not copied) as soon as the app makes an
+    /// earlier row's the active one, even though it never saw that click.
+    #[test]
+    fn one_active_selection() {
+        let key = |id| SelKey { kind: 0, id, block: 0 };
+        let w = |id, current| selectable::<()>(vec![], Look { selection: Color::BLACK, menu_bg: Color::BLACK, menu_hover: Color::BLACK, menu_border: Color::BLACK, menu_text: Color::BLACK }, key(id), current, |_| ());
+        let mut st = State::default();
+        // Row 2 selected and active.
+        assert!(w(2, Some(key(2))).owns(&st));
+        // Row 1 clicked: its claim stands until the app answers.
+        st.claim = Some(Some(key(2)));
+        assert!(w(1, Some(key(2))).owns(&st));
+        let fresh = State::default();
+        assert!(!w(2, Some(key(1))).owns(&fresh), "row 2 lost it");
+        assert!(w(1, Some(key(1))).owns(&fresh));
+        // A claim overtaken by a third row's is void.
+        assert!(!w(1, Some(key(3))).owns(&st));
+        assert!(!w(1, None).owns(&fresh));
     }
 
     #[test]

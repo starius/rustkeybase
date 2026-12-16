@@ -441,6 +441,11 @@ pub struct App {
     /// A brief notice at the bottom of the window ("Copied"), and its number: only the latest
     /// one's timer clears it.
     pub toast: Option<(&'static str, u64)>,
+    /// The one active text selection (see `selectable`): only that widget keeps and copies its
+    /// selection.
+    pub text_selection: Option<crate::selectable::SelKey>,
+    /// The inbox list's scroll offset and height (for the pictures in view).
+    pub inbox_view: (f32, f32),
     /// A message a chat link asked for, shown once its conversation has loaded.
     pending_jump: Option<(ConvId, MsgId)>,
     /// Profile pictures (in memory only) and whether they are shown.
@@ -549,6 +554,8 @@ pub enum Data {
     Avatars(u64, bool, Vec<String>, Res<Vec<(String, Option<Image>)>>),
     /// The "Show profile pictures" setting, loaded.
     AvatarsShown(Res<bool>),
+    /// The setting change numbered so, to this value, was saved (or not).
+    AvatarsSaved(u64, bool, Res<()>),
     /// A page of the running thread search (of scan generation `scan`), or its end.
     Search(ConvId, u64, Option<Res<SearchPage>>),
 }
@@ -610,6 +617,10 @@ pub enum Msg {
     OpenUrl(String),
     /// Something was copied to the clipboard: say so briefly.
     Copied,
+    /// A text selection was started here: it is the active one.
+    SelectText(crate::selectable::SelKey),
+    /// The inbox list scrolled: its offset and height.
+    InboxScrolled(f32, f32),
     /// Copy a message's text (as sent) or a link to it.
     CopyText(MsgId),
     CopyLink(MsgId),
@@ -671,7 +682,7 @@ impl Msg {
     /// What kind of message this is (for timing logs; no content).
     pub fn kind(&self) -> &'static str {
         match self {
-            Msg::Scrolled(..) => "scrolled",
+            Msg::Scrolled(..) | Msg::InboxScrolled(..) => "scrolled",
             Msg::Measured(..) => "measured",
             Msg::Select(_) => "select",
             Msg::Tick => "tick",
@@ -726,6 +737,8 @@ impl App {
             notifier: Notifier::new(),
             hovered: None,
             toast: None,
+            text_selection: None,
+            inbox_view: (0.0, 0.0),
             pending_jump: None,
             avatars: Default::default(),
             compose: HashMap::new(),
@@ -1304,7 +1317,10 @@ impl App {
                 self.people.tab = Tab::Chat;
                 // In the background: never delays the thread.
                 let ids = self.identify_members(&id);
-                let focus = Task::batch([operation::focus(COMPOSER_ID), to_bottom(), info, bots, ids, left]);
+                // A chat link's jump scrolls instead: a snap to the bottom batched with it could
+                // run after it and undo it.
+                let snap = if self.link_jump_to(&id) { Task::none() } else { to_bottom() };
+                let focus = Task::batch([operation::focus(COMPOSER_ID), snap, info, bots, ids, left]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
                     Some(t) if t.msgs.loading() => focus,
@@ -1312,7 +1328,11 @@ impl App {
                 };
             }
             Msg::RetryThread(id) => return self.load_thread(id),
-            Msg::Scrolled(id, vp) => return self.scrolled(id, vp),
+            Msg::Scrolled(id, vp) => {
+                let t = self.scrolled(id, vp);
+                // Rows came into view: their senders' pictures.
+                return Task::batch([t, self.want_avatars()]);
+            }
             Msg::Measured(id, msg, key, h) => return self.measured(id, msg, key, h),
             Msg::LoadOlder(id) => {
                 if let Some(t) = self.threads.get_mut(&id) {
@@ -1499,6 +1519,11 @@ impl App {
             }
             Msg::CopyLink(id) => return self.copy_link(id),
             Msg::Copied => return self.show_toast("Copied"),
+            Msg::SelectText(k) => self.text_selection = Some(k),
+            Msg::InboxScrolled(top, h) => {
+                self.inbox_view = (top, h);
+                return self.want_avatars();
+            }
             Msg::ToastDone(n) => {
                 if self.toast.is_some_and(|(_, k)| k == n) {
                     self.toast = None;
@@ -2004,12 +2029,8 @@ impl App {
             Data::Done => {}
             Data::ReadMarker(id, op, r) => return self.read_marker_done(id, op, r),
             Data::Avatars(g, team, names, r) => self.avatars_loaded(g, team, names, r),
-            Data::AvatarsShown(r) => {
-                // Unknown (an error): stay off, nothing requested.
-                if self.avatars.shown.is_none() {
-                    self.avatars.shown = Some(r.unwrap_or(false));
-                }
-            }
+            Data::AvatarsShown(r) => return self.avatars_setting(r),
+            Data::AvatarsSaved(n, on, r) => return self.avatars_saved(n, on, r),
         }
         Task::none()
     }
@@ -2020,6 +2041,8 @@ impl App {
         self.session = None;
         self.avatars.clear();
         self.avatars.shown = None;
+        self.avatars.saving = None;
+        self.text_selection = None;
         self.notify = None;
         // A cache request of this session will not answer (its task is dropped).
         self.cache = None;

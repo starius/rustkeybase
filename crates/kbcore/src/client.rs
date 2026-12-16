@@ -507,6 +507,8 @@ struct Store {
     /// Held (shared) by every blocking worker that has the cache key or its plaintext;
     /// `close` takes it exclusively, so none outlives the unlocked state.
     cache_fence: Arc<tokio::sync::RwLock<()>>,
+    /// Bumped whenever "Show profile pictures" changes: picture work started before stops.
+    avatars_epoch: watch::Sender<u64>,
 }
 
 impl Store {
@@ -535,6 +537,7 @@ impl Store {
             cache_op: Default::default(),
             cache_invalid: Default::default(),
             cache_fence: Default::default(),
+            avatars_epoch: watch::channel(0).0,
         })
     }
 
@@ -3828,6 +3831,8 @@ impl Client {
 
     pub async fn set_avatars_shown(&self, on: bool) -> Result<()> {
         let (store, _, _) = self.current().await?;
+        // Picture work under way stops at once (turning them off), or is superseded.
+        store.avatars_epoch.send_modify(|e| *e += 1);
         store
             .update(|d| {
                 let changed = d.hide_avatars == on;
@@ -3839,28 +3844,46 @@ impl Client {
 
     /// The profile pictures of `names` (users, or teams if `teams`), decoded: one entry per
     /// name, `None` for those without a picture or whose picture failed (logged by kind only).
-    /// Nothing is fetched while pictures are turned off.
+    /// Nothing is fetched while pictures are turned off. The whole batch (lookups and
+    /// downloads) stops when the vault is locked or the session ends, and when the setting
+    /// changes; downloads share one small concurrency limit across batches
+    /// ([`crate::avatars::load`]).
     pub async fn avatars(&self, teams: bool, names: Vec<String>) -> Result<Vec<(String, Option<(u32, u32, Vec<u8>)>)>> {
         use futures_util::StreamExt;
-        if !self.avatars_shown().await? {
+        let (store, _, _) = self.current().await?;
+        let mut epoch = store.avatars_epoch.subscribe();
+        let start = *epoch.borrow_and_update();
+        if store.read(|d| d.hide_avatars) {
             return Ok(names.into_iter().map(|n| (n, None)).collect());
         }
         let o = self.online().await?;
-        let mut urls = Vec::with_capacity(names.len());
-        for chunk in names.chunks(crate::avatars::MAX_BATCH) {
-            urls.extend(o.guard(timed("avatar lookup", crate::avatars::lookup(&o.api, teams, chunk))).await?);
-        }
-        let pics: Vec<_> = futures_util::stream::iter(urls)
-            .map(|u| async move {
-                let u = u?;
-                crate::avatars::load(&u)
-                    .await
-                    .inspect_err(|e| crate::log_info!("avatar fetch failed: {}", e.kind()))
-                    .ok()
+        let work = async {
+            let mut urls = Vec::with_capacity(names.len());
+            for chunk in names.chunks(crate::avatars::MAX_BATCH) {
+                urls.extend(timed("avatar lookup", crate::avatars::lookup(&o.api, teams, chunk)).await?);
+            }
+            let pics: Vec<_> = futures_util::stream::iter(urls)
+                .map(|u| async move {
+                    let u = u?;
+                    crate::avatars::load(&u)
+                        .await
+                        .inspect_err(|e| crate::log_info!("avatar fetch failed: {}", e.kind()))
+                        .ok()
+                })
+                .buffered(crate::avatars::MAX_FETCHES)
+                .collect()
+                .await;
+            Ok(pics)
+        };
+        let pics = o
+            .guard(async {
+                tokio::select! {
+                    biased;
+                    _ = epoch.wait_for(|e| *e != start) => Err(client_err("profile pictures turned off")),
+                    r = work => r,
+                }
             })
-            .buffered(4)
-            .collect()
-            .await;
+            .await?;
         Ok(names.into_iter().zip(pics).collect())
     }
 

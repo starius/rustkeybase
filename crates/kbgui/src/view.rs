@@ -724,30 +724,55 @@ impl App {
             .into()
     }
 
-    fn inbox_rows<'a>(&'a self, convs: &'a [ConvSummary]) -> El<'a> {
-        let p = self.pal();
+    /// The inbox as shown: 1:1 and group chats newest first, then each big team (by name)
+    /// with its channels (by name). Hidden conversations are only found by the filter (as the
+    /// official inbox search).
+    pub(crate) fn inbox_groups<'a>(&self, convs: &'a [ConvSummary]) -> (Vec<&'a ConvSummary>, Vec<(&'a str, Vec<&'a ConvSummary>)>) {
         let needle = self.filter.to_lowercase();
-        // Hidden conversations are only found by the filter (as the official inbox search).
         let mut visible: Vec<&ConvSummary> = convs
             .iter()
             .filter(|c| (!c.hidden || !needle.is_empty()) && display_name(c).to_lowercase().contains(&needle))
             .collect();
         visible.sort_by_key(|c| std::cmp::Reverse(c.last_ts));
         let (big, small): (Vec<&ConvSummary>, Vec<&ConvSummary>) = visible.into_iter().partition(|c| c.channel.is_some());
+        let mut names: Vec<&str> = big.iter().map(|c| c.name.as_str()).collect();
+        names.sort();
+        names.dedup();
+        let teams = names
+            .into_iter()
+            .map(|team| {
+                let mut chans: Vec<&ConvSummary> = big.iter().copied().filter(|c| c.name == team).collect();
+                chans.sort_by(|a, b| a.channel.cmp(&b.channel));
+                (team, chans)
+            })
+            .collect();
+        (small, teams)
+    }
+
+    /// The picture of an inbox row of a 1:1 or group chat: (team?, name).
+    pub(crate) fn row_avatar<'a>(&'a self, c: &'a ConvSummary) -> (bool, &'a str) {
+        if c.is_team {
+            (true, &c.name)
+        } else {
+            (false, c.participants.iter().find(|u| **u != self.me).map_or(c.name.as_str(), |s| s.as_str()))
+        }
+    }
+
+    fn inbox_rows<'a>(&'a self, convs: &'a [ConvSummary]) -> El<'a> {
+        let p = self.pal();
+        let (small, teams) = self.inbox_groups(convs);
 
         let mut col = Column::new();
         for c in &small {
             col = col.push(self.small_row(c));
         }
-        if !big.is_empty() {
-            let mut teams: Vec<&str> = big.iter().map(|c| c.name.as_str()).collect();
-            teams.sort();
-            teams.dedup();
+        if !teams.is_empty() {
             col = col.push(
                 container(row![t("Big teams", 12.0, style::SEMIBOLD, p.black_50), container(hline(p.black_10)).width(Fill)].spacing(8).align_y(Alignment::Center))
                     .padding([12, 12]),
             );
-            for team in teams {
+            for (team, chans) in &teams {
+                let team = *team;
                 // The team heading opens the team's channels (the official channel browser).
                 col = col.push(
                     button(
@@ -762,17 +787,17 @@ impl App {
                     .on_press(Msg::Team(TeamMsg::OpenTeam(team.to_string())))
                     .style(style::plain(Some(p.blue_grey_dark))),
                 );
-                let mut chans: Vec<&&ConvSummary> = big.iter().filter(|c| c.name == team).collect();
-                chans.sort_by(|a, b| a.channel.cmp(&b.channel));
                 for c in chans {
                     col = col.push(self.channel_row(c));
                 }
             }
         }
-        if small.is_empty() && big.is_empty() {
+        if small.is_empty() && teams.is_empty() {
             col = col.push(container(t("No conversations.", 13.0, style::REGULAR, p.black_50)).padding(16));
         }
-        thin_scroll(scrollable(col).height(Fill), p).into()
+        thin_scroll(scrollable(col).height(Fill), p)
+            .on_scroll(|vp| Msg::InboxScrolled(vp.absolute_offset().y, vp.bounds().height))
+            .into()
     }
 
     fn small_row<'a>(&'a self, c: &'a ConvSummary) -> El<'a> {
@@ -824,12 +849,8 @@ impl App {
             }
         };
         let snippet = container(snippet).width(Fill).clip(true);
-        let ava = if c.is_team {
-            self.avatar(&c.name, 48.0, true)
-        } else {
-            let first = c.participants.iter().find(|u| **u != self.me).map_or(c.name.as_str(), |s| s.as_str());
-            self.avatar(first, 48.0, false)
-        };
+        let (team, name) = self.row_avatar(c);
+        let ava = self.avatar(name, 48.0, team);
         let content = row![ava, column![top, snippet].spacing(2).width(Fill)]
             .spacing(12)
             .align_y(Alignment::Center)
@@ -1121,7 +1142,8 @@ impl App {
             if let Some(r) = o.reply_to {
                 c = c.push(self.reply_quote(&self.quote_of(id, r)));
             }
-            c = c.push(self.markdown(&o.text, self.channels(), p.black_35, false, None));
+            let oid = u64::from_le_bytes(o.id.0[..8].try_into().unwrap_or_default());
+            c = c.push(self.markdown(&o.text, self.channels(), p.black_35, false, None, (1, oid)));
             if let Some(l) = o.explode {
                 c = c.push(
                     row![icon(Icon::Timer, 11.0, p.black_35), t(kbcore::ephemeral::format_short(l as i64 * 1000), 10.0, style::BOLD, p.black_35)]
@@ -1242,7 +1264,8 @@ impl App {
     /// Markdown body of a message.
     /// Rendered markdown; `edited` adds the official client's inline "EDITED" after the text.
     /// `highlight`: lowercase search text whose matches get a yellow background.
-    fn markdown<'a>(&self, src: &str, channels: bool, color: Color, edited: bool, highlight: Option<&str>) -> El<'a> {
+    /// `sel`: what the text is (kind and id of a [`crate::selectable::SelKey`]), for its selection.
+    fn markdown<'a>(&self, src: &str, channels: bool, color: Color, edited: bool, highlight: Option<&str>, sel: (u8, u64)) -> El<'a> {
         let p = self.pal();
         // Bounded work per message: an oversized one is shown as (cut) plain text.
         let (blocks, truncated) = markdown::parse_bounded(src, channels);
@@ -1273,22 +1296,24 @@ impl App {
                 .collect()
         };
         let look = selection_look(p);
+        let current = self.text_selection;
+        let key = |block: usize| crate::selectable::SelKey { kind: sel.0, id: sel.1, block: block as u32 };
         let edited_span = || span("  EDITED".to_string()).font(style::SEMIBOLD).size(10.0).color(p.black_20);
-        let para = |inl: &[Inline], suffix: bool| -> El<'a> {
+        let para = |inl: &[Inline], suffix: bool, i: usize| -> El<'a> {
             let mut sp = spans(inl);
             if suffix {
                 sp.push(edited_span());
             }
-            selectable(sp, look).size(14).on_link(Msg::OpenUrl).on_copy(Msg::Copied).width(Fill).into()
+            selectable(sp, look, key(i), current, Msg::SelectText).size(14).on_link(Msg::OpenUrl).on_copy(Msg::Copied).width(Fill).into()
         };
         let suffix_inline = edited && matches!(blocks.last(), Some(Block::Para(_)));
         let mut col = Column::new().spacing(4);
         for (i, b) in blocks.iter().enumerate() {
             let last = i + 1 == blocks.len();
             col = col.push(match b {
-                Block::Para(inl) => para(inl, last && suffix_inline),
+                Block::Para(inl) => para(inl, last && suffix_inline, i),
                 Block::Code(code) => container(
-                    selectable(vec![span(code.clone())], look).font(style::MONO).size(13).color(color).on_copy(Msg::Copied).width(Fill),
+                    selectable(vec![span(code.clone())], look, key(i), current, Msg::SelectText).font(style::MONO).size(13).color(color).on_copy(Msg::Copied).width(Fill),
                 )
                     .padding([6, 8])
                     .width(Fill)
@@ -1296,7 +1321,7 @@ impl App {
                     .into(),
                 Block::Quote(inl) => row![
                     container(space()).width(3).height(Length::Fill).style(style::rounded(p.black_20, 1.5, None)),
-                    para(inl, false),
+                    para(inl, false, i),
                 ]
                 .spacing(8)
                 .height(Length::Shrink)
@@ -1371,7 +1396,9 @@ impl App {
             body = body.push(container(quote).padding(Padding { bottom: 4.0, ..Padding::ZERO }));
         }
         let content: El<'a> = match &m.body {
-            Body::Text(s) => self.markdown(s, self.channels(), p.black, m.edited, self.search.as_ref().and_then(|x| x.highlight(m.id))),
+            Body::Text(s) => {
+                self.markdown(s, self.channels(), p.black, m.edited, self.search.as_ref().and_then(|x| x.highlight(m.id)), (0, m.id))
+            }
             Body::Placeholder(s) => t(s.as_str(), 14.0, style::REGULAR, p.black_50).into(),
             Body::Attachment(a) => match &self.selected {
                 Some(conv) => self.attachment_view(conv, m.id, a),

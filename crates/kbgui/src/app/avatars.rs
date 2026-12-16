@@ -1,8 +1,10 @@
 //! Profile pictures of users and teams, in memory only: looked up in batches for the names
-//! on screen (inbox, the open thread, its members, an open profile), never blocking anything:
-//! the letter avatar shows until a picture arrives, and stays if there is none or it fails.
-//! A bounded cache (by pixel bytes) drops the pictures wanted least recently. With Settings →
-//! "Show profile pictures" off, nothing is requested at all.
+//! on screen (the inbox rows in and near view, the thread rows laid out, the first members of
+//! the info panel, an open profile), at most [`MAX_IN_FLIGHT`] batches at a time, never
+//! blocking anything: the letter avatar shows until a picture arrives, and stays if there is
+//! none or it fails. A cache bounded by pixel bytes drops the pictures wanted least recently.
+//! With Settings → "Show profile pictures" off, nothing is requested at all; turning it on
+//! starts requests only once the setting is saved.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,6 +18,16 @@ use crate::backend::Image;
 const MAX_BYTES: usize = 24 << 20;
 /// Names per request (the backend batches lookups by its own limit too).
 const BATCH: usize = 50;
+/// Requests in flight at a time (the backend also limits downloads across all of them).
+const MAX_IN_FLIGHT: usize = 2;
+/// Members of the info panel whose pictures are wanted (its first rows).
+const MEMBERS: usize = 60;
+/// Height of an inbox row of a 1:1 or group chat, of the "Big teams" heading, of a team row
+/// and of a channel row (as `view::inbox_rows` lays them out).
+const SMALL_ROW: f32 = 56.0;
+const BIG_HEADING: f32 = 40.0;
+const TEAM_ROW: f32 = 32.0;
+const CHANNEL_ROW: f32 = 24.0;
 
 enum Entry {
     Pending,
@@ -26,8 +38,14 @@ enum Entry {
 
 #[derive(Default)]
 pub struct Avatars {
-    /// The setting; `None` until loaded (nothing is requested meanwhile).
+    /// The setting as saved; `None` until loaded (nothing is requested meanwhile).
     pub shown: Option<bool>,
+    /// A change of the setting being saved: its number and the value asked for.
+    pub saving: Option<(u64, bool)>,
+    /// Numbers setting changes: only the latest one's save result counts.
+    setting_gen: u64,
+    /// Requests in flight.
+    in_flight: usize,
     /// By (team?, lowercase name).
     entries: HashMap<(bool, String), Entry>,
     bytes: usize,
@@ -50,7 +68,13 @@ impl Avatars {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
+        self.in_flight = 0;
         self.generation += 1;
+    }
+
+    /// The checkbox: the value being saved, else the saved one.
+    pub fn checked(&self) -> bool {
+        self.saving.map(|(_, on)| on).or(self.shown).unwrap_or(false)
     }
 
     fn store(&mut self, team: bool, name: String, img: Option<Image>) {
@@ -69,21 +93,26 @@ impl Avatars {
         self.evict();
     }
 
-    /// Drop the least recently wanted pictures beyond the budget (never those wanted by the
-    /// latest pass, so what is on screen is not fetched again and again).
+    /// Drop the least recently wanted pictures beyond the budget. The budget always holds:
+    /// if even pictures wanted by the latest pass must go, they become letters (not fetched
+    /// again this session, so no fetch loop either).
     fn evict(&mut self) {
         while self.bytes > MAX_BYTES {
             let oldest = self
                 .entries
                 .iter()
                 .filter_map(|(k, e)| match e {
-                    Entry::Ready { used, .. } if *used < self.clock => Some((*used, k.clone())),
+                    Entry::Ready { used, .. } => Some((*used, k.clone())),
                     _ => None,
                 })
                 .min();
-            let Some((_, k)) = oldest else { break };
+            let Some((used, k)) = oldest else { break };
+            let keep_letter = used >= self.clock;
             if let Some(Entry::Ready { bytes, .. }) = self.entries.remove(&k) {
                 self.bytes -= bytes;
+            }
+            if keep_letter {
+                self.entries.insert(k, Entry::Missing);
             }
         }
     }
@@ -122,41 +151,64 @@ impl App {
         }
     }
 
-    /// The names whose pictures are on screen or about to be: us, the inbox (teams, and the
-    /// people of 1:1 and group chats), the open thread's senders, the info panel's members and
-    /// an open profile.
+    /// The names whose pictures are on screen or about to be: us, the inbox rows in and
+    /// within a screen of the view, the thread rows laid out (and their reply quotes), the
+    /// info panel's first members and an open profile.
     fn wanted_avatars(&self) -> HashSet<(bool, String)> {
         let mut out = HashSet::new();
-        let mut user = |n: &str| {
+        let mut add = |team: bool, n: &str| {
             if !n.is_empty() {
-                out.insert((false, n.to_ascii_lowercase()));
+                out.insert((team, n.to_ascii_lowercase()));
             }
         };
-        user(&self.me);
-        let mut teams = HashSet::new();
-        for c in self.inbox.data.iter().flatten() {
-            if c.is_team {
-                teams.insert(c.name.to_ascii_lowercase());
-            } else {
-                c.participants.iter().for_each(|p| user(p));
+        add(false, &self.me);
+        if let Some(convs) = self.inbox.data.as_deref() {
+            let (top, h) = self.inbox_view;
+            let h = if h > 0.0 { h } else { 1000.0 };
+            let (lo, hi) = (top - h, top + 2.0 * h);
+            let near = |y: f32, rh: f32| y + rh > lo && y < hi;
+            let (small, teams) = self.inbox_groups(convs);
+            let mut y = 0.0;
+            for c in small {
+                if near(y, SMALL_ROW) {
+                    let (team, name) = self.row_avatar(c);
+                    add(team, name);
+                }
+                y += SMALL_ROW;
+            }
+            if !teams.is_empty() {
+                y += BIG_HEADING;
+            }
+            for (team, chans) in teams {
+                if near(y, TEAM_ROW) {
+                    add(true, team);
+                }
+                y += TEAM_ROW + CHANNEL_ROW * chans.len() as f32;
             }
         }
         if let Some(t) = self.selected.as_ref().and_then(|s| self.threads.get(s)) {
-            t.msgs.data.iter().flatten().for_each(|m| user(&m.sender));
+            for i in t.render_range() {
+                if let Some(m) = t.row_msg(i) {
+                    add(false, &m.sender);
+                    if let Some((who, _)) = m.reply_to.as_ref().and_then(|r| r.parent.as_ref()) {
+                        add(false, who);
+                    }
+                }
+            }
         }
         if let Some(Ok(ti)) = self.info.as_ref().and_then(|i| i.team_info.as_ref()) {
-            ti.members.iter().for_each(|m| user(&m.username));
+            ti.members.iter().take(MEMBERS).for_each(|m| add(false, &m.username));
         }
         if let Some(p) = &self.people.profile {
-            user(&p.username);
+            add(false, &p.username);
         }
-        out.extend(teams.into_iter().map(|t| (true, t)));
         out
     }
 
-    /// Request the pictures wanted and not known yet (in batches), if pictures are shown.
+    /// Request the pictures wanted and not known yet, in batches, at most [`MAX_IN_FLIGHT`]
+    /// at a time (the rest when one finishes), if pictures are shown.
     pub(super) fn want_avatars(&mut self) -> Task<Msg> {
-        if self.avatars.shown != Some(true) || self.session.is_none() {
+        if self.avatars.shown != Some(true) || self.avatars.saving.is_some() || self.session.is_none() {
             return Task::none();
         }
         let wanted = self.wanted_avatars();
@@ -167,10 +219,7 @@ impl App {
             match self.avatars.entries.get_mut(&(team, name.clone())) {
                 Some(Entry::Ready { used, .. }) => *used = clock,
                 Some(_) => {}
-                None => {
-                    self.avatars.entries.insert((team, name.clone()), Entry::Pending);
-                    new[usize::from(team)].push(name);
-                }
+                None => new[usize::from(team)].push(name),
             }
         }
         let g = self.avatars.generation;
@@ -178,6 +227,13 @@ impl App {
         for (team, mut names) in [(false, std::mem::take(&mut new[0])), (true, std::mem::take(&mut new[1]))] {
             names.sort();
             for chunk in names.chunks(BATCH) {
+                if self.avatars.in_flight >= MAX_IN_FLIGHT {
+                    break;
+                }
+                for n in chunk {
+                    self.avatars.entries.insert((team, n.clone()), Entry::Pending);
+                }
+                self.avatars.in_flight += 1;
                 let chunk = chunk.to_vec();
                 let fut = self.backend.avatars(team, chunk.clone());
                 tasks.push(self.spawn(fut, move |r| Data::Avatars(g, team, chunk, r)));
@@ -191,6 +247,7 @@ impl App {
         if g != self.avatars.generation {
             return;
         }
+        self.avatars.in_flight = self.avatars.in_flight.saturating_sub(1);
         match r {
             Ok(list) => {
                 let mut got: HashMap<String, Option<Image>> =
@@ -205,18 +262,136 @@ impl App {
         }
     }
 
-    /// Settings → "Show profile pictures".
+    /// Settings → "Show profile pictures". Off stops at once (no new requests; the backend
+    /// cancels those under way). On starts requests only once the setting is saved, so the
+    /// backend never answers a request with "turned off" meanwhile.
     pub(super) fn set_avatars_shown(&mut self, on: bool) -> Task<Msg> {
+        self.avatars.setting_gen += 1;
+        let n = self.avatars.setting_gen;
+        self.avatars.saving = Some((n, on));
         self.avatars.clear();
-        self.avatars.shown = Some(on);
-        let save = self.spawn(self.backend.set_avatars_shown(on), |_| Data::Done);
-        Task::batch([save, self.want_avatars()])
+        if !on {
+            self.avatars.shown = Some(false);
+        }
+        self.spawn(self.backend.set_avatars_shown(on), move |r| Data::AvatarsSaved(n, on, r))
+    }
+
+    /// The setting change numbered `n` was saved (or not).
+    pub(super) fn avatars_saved(&mut self, n: u64, on: bool, r: Res<()>) -> Task<Msg> {
+        if self.avatars.saving.is_none_or(|(k, _)| k != n) {
+            return Task::none();
+        }
+        self.avatars.saving = None;
+        match r {
+            Ok(()) => {
+                self.avatars.shown = Some(on);
+                self.want_avatars()
+            }
+            Err(e) => {
+                // What the vault holds now is not known: read it again (nothing is requested
+                // meanwhile).
+                self.avatars.shown = None;
+                self.banner = Some(format!("Couldn't change the profile picture setting: {e}"));
+                self.spawn(self.backend.avatars_shown(), Data::AvatarsShown)
+            }
+        }
+    }
+
+    /// The setting, loaded (at the session's start, or again after a failed save).
+    pub(super) fn avatars_setting(&mut self, r: Res<bool>) -> Task<Msg> {
+        if self.avatars.shown.is_some() || self.avatars.saving.is_some() {
+            return Task::none();
+        }
+        // Unknown (an error): off, nothing requested.
+        self.avatars.shown = Some(r.unwrap_or(false));
+        self.want_avatars()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{Account, Handle};
+    use crate::backend::{ConvId, ConvSummary};
+
+    fn app() -> App {
+        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        let _ = a.enter_main(Account { username: "me".into() });
+        a
+    }
+
+    fn dm(i: usize) -> ConvSummary {
+        let name = format!("u{i}");
+        let mut c = crate::app::links::tests::conv(&name, false, None, &["me", &name]);
+        c.id = ConvId(format!("c{i}"));
+        c.last_ts = 1_000_000 - i as i64;
+        c
+    }
+
+    fn pending(a: &App) -> usize {
+        a.avatars.entries.values().filter(|e| matches!(e, Entry::Pending)).count()
+    }
+
+    /// Only the inbox rows near the view are wanted, and at most `MAX_IN_FLIGHT` requests run;
+    /// the rest follow as those finish.
+    #[test]
+    fn visible_rows_only_with_one_shared_limit() {
+        let mut a = app();
+        a.inbox.data = Some((0..5000).map(dm).collect());
+        a.inbox_view = (56.0 * 1000.0, 560.0);
+        let wanted = a.wanted_avatars();
+        // 10 rows in view, a screen above and two below (rows overlapping the edges too).
+        assert!(wanted.len() <= 1 + 32, "{}", wanted.len());
+        assert!(wanted.contains(&(false, "u1000".into())) && !wanted.contains(&(false, "u0".into())));
+        a.avatars.shown = Some(true);
+        a.inbox_view = (0.0, 56.0 * 200.0); // a very tall window: 600 rows near
+        let _ = a.want_avatars();
+        assert_eq!(a.avatars.in_flight, MAX_IN_FLIGHT);
+        assert_eq!(pending(&a), MAX_IN_FLIGHT * BATCH);
+        let _ = a.want_avatars();
+        assert_eq!(a.avatars.in_flight, MAX_IN_FLIGHT, "no more while those run");
+        let g = a.avatars.generation;
+        a.avatars_loaded(g, false, vec!["u0".into()], Ok(vec![]));
+        let _ = a.want_avatars();
+        assert_eq!(a.avatars.in_flight, MAX_IN_FLIGHT, "the next batch follows");
+    }
+
+    /// Turning pictures on requests nothing until the setting is saved; a stale or failed save
+    /// leaves the checkbox with what the vault holds.
+    #[test]
+    fn setting_saves_are_versioned_and_fetching_waits_for_them() {
+        let mut a = app();
+        a.inbox.data = Some((0..3).map(dm).collect());
+        let _ = a.avatars_setting(Ok(false));
+        assert_eq!(a.avatars.shown, Some(false));
+        let _ = a.set_avatars_shown(true);
+        let first = a.avatars.setting_gen;
+        assert!(a.avatars.checked() && pending(&a) == 0, "nothing before the save");
+        let _ = a.want_avatars();
+        assert_eq!(pending(&a), 0);
+        // Toggled again before the first save answered: the first answer is stale.
+        let _ = a.set_avatars_shown(false);
+        let _ = a.avatars_saved(first, true, Ok(()));
+        assert!(!a.avatars.checked() && pending(&a) == 0);
+        let off = a.avatars.setting_gen;
+        let _ = a.avatars_saved(off, false, Ok(()));
+        assert_eq!((a.avatars.shown, a.avatars.saving), (Some(false), None));
+        // On, saved: now it fetches.
+        let _ = a.set_avatars_shown(true);
+        let on = a.avatars.setting_gen;
+        let _ = a.avatars_saved(on, true, Ok(()));
+        assert!(pending(&a) > 0);
+        // A failed save: unknown until read back, and nothing requested meanwhile.
+        let _ = a.set_avatars_shown(false);
+        let n = a.avatars.setting_gen;
+        let _ = a.avatars_saved(n, false, Err(crate::backend::BackendError("disk full".into())));
+        assert_eq!(a.avatars.shown, None);
+        assert!(a.banner.is_some());
+        let _ = a.want_avatars();
+        assert_eq!(pending(&a), 0);
+        let _ = a.avatars_setting(Ok(true));
+        assert_eq!(a.avatars.shown, Some(true));
+    }
 
     fn img(side: u32) -> Option<Image> {
         Some(Image { width: side, height: side, rgba: vec![0; (side * side * 4) as usize] })
@@ -233,7 +408,7 @@ mod tests {
         }
         assert_eq!(a.bytes, fit * per);
         // u0 is wanted again; then a new pass stores one more: the least recently wanted
-        // other than u0 goes.
+        // goes (not u0).
         a.clock = 2;
         if let Some(Entry::Ready { used, .. }) = a.entries.get_mut(&(false, "u0".into())) {
             *used = 2;
@@ -243,6 +418,14 @@ mod tests {
         assert!(a.bytes <= MAX_BYTES);
         assert!(a.get(false, "u0").is_some() && a.get(false, "new").is_some());
         assert_eq!(a.entries.values().filter(|e| matches!(e, Entry::Ready { .. })).count(), fit);
+        // Even pictures of the latest pass go when they alone exceed the budget: they become
+        // letters, not fetched again.
+        a.clock = 10;
+        for i in 0..fit + 5 {
+            a.store(false, format!("w{i}"), img(96));
+        }
+        assert!(a.bytes <= MAX_BYTES);
+        assert!(a.entries.values().any(|e| matches!(e, Entry::Missing)));
         // Bad pixel data is a letter avatar.
         a.store(true, "t".into(), Some(Image { width: 2, height: 2, rgba: vec![0; 3] }));
         assert!(a.get(true, "t").is_none());

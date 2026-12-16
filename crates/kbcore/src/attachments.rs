@@ -2006,14 +2006,24 @@ pub async fn decode_avatar(data: Vec<u8>) -> Result<(u32, u32, Vec<u8>)> {
         {
             return Err(att_err("avatar: bad dimensions"));
         }
-        let side = crate::avatars::SIDE;
-        if img.width() > side || img.height() > side {
-            img = img.resize_to_fill(side, side, image::imageops::FilterType::Triangle);
-        }
+        img = square_avatar(img);
         let rgba = img.to_rgba8();
         Ok((rgba.width(), rgba.height(), rgba.into_raw()))
     })
     .await
+}
+
+/// The centered square of `img`, cropped first (so nothing is scaled up on the way: a 1x1024
+/// picture becomes 1x1, not 96x98304), then scaled down to [`crate::avatars::SIDE`] if larger.
+fn square_avatar(img: image::DynamicImage) -> image::DynamicImage {
+    let s = img.width().min(img.height());
+    let sq = img.crop_imm((img.width() - s) / 2, (img.height() - s) / 2, s, s);
+    let side = crate::avatars::SIDE;
+    if s > side {
+        sq.resize_exact(side, side, image::imageops::FilterType::Triangle)
+    } else {
+        sq
+    }
 }
 
 /// `decode_for_display` on the shared, bounded decoder pool (off the async threads).
@@ -2047,6 +2057,32 @@ pub async fn decode_local_preview(path: PathBuf) -> Result<(u32, u32, Vec<u8>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avatars_crop_before_scaling() {
+        let tall = image::DynamicImage::new_rgba8(1, 1024);
+        let sq = square_avatar(tall);
+        assert_eq!((sq.width(), sq.height()), (1, 1));
+        let wide = image::DynamicImage::new_rgba8(1000, 300);
+        let sq = square_avatar(wide);
+        assert_eq!((sq.width(), sq.height()), (crate::avatars::SIDE, crate::avatars::SIDE));
+        let small = square_avatar(image::DynamicImage::new_rgba8(40, 50));
+        assert_eq!((small.width(), small.height()), (40, 40));
+    }
+
+    #[test]
+    fn avatars_refuse_gif_and_oversized() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let (w, h, px) = rt.block_on(decode_avatar(png(192, 192))).unwrap();
+        assert_eq!((w, h, px.len()), (96, 96, 96 * 96 * 4));
+        assert!(rt.block_on(decode_avatar(png(2000, 10))).is_err());
+        assert!(rt.block_on(decode_avatar(b"GIF89a\x01\x00\x01\x00".to_vec())).is_err());
+    }
 
     fn sealed(plain: &[u8], key: &[u8; 32], signer: &SigningKey, nonce: &[u8; 16]) -> Vec<u8> {
         let mut out = Vec::new();

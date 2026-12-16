@@ -140,8 +140,18 @@ pub async fn fetch(url: &str) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-/// Fetch and decode the picture at `url`: RGBA pixels at most [`SIDE`] square.
+/// Pictures downloaded (and held until decoded) at a time, across all batches.
+pub const MAX_FETCHES: usize = 4;
+static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_FETCHES);
+
+/// Fetch and decode the picture at `url`: RGBA pixels at most [`SIDE`] square. At most
+/// [`MAX_FETCHES`] run at a time in the whole process, so neither connections nor buffered
+/// pictures grow with the number of batches.
 pub async fn load(url: &str) -> Result<(u32, u32, Vec<u8>)> {
+    let _permit = FETCHES
+        .acquire()
+        .await
+        .map_err(|_| decode_err("avatar: closed"))?;
     let data = fetch(url).await?;
     crate::attachments::decode_avatar(data).await
 }

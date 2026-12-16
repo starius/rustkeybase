@@ -102,6 +102,12 @@ impl App {
         Task::batch([select, self.try_pending_jump()])
     }
 
+    /// Whether a chat link is about to jump in conversation `conv` (so selecting it must not
+    /// snap to the bottom).
+    pub(super) fn link_jump_to(&self, conv: &ConvId) -> bool {
+        self.pending_jump.as_ref().is_some_and(|(c, _)| c == conv)
+    }
+
     /// The jump a chat link asked for, once its conversation's thread has loaded.
     pub(super) fn try_pending_jump(&mut self) -> Task<Msg> {
         let Some((conv, id)) = self.pending_jump.clone() else { return Task::none() };
@@ -132,10 +138,10 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn conv(name: &str, team: bool, channel: Option<&str>, people: &[&str]) -> ConvSummary {
+    pub(crate) fn conv(name: &str, team: bool, channel: Option<&str>, people: &[&str]) -> ConvSummary {
         ConvSummary {
             id: ConvId(name.into()),
             name: name.into(),
@@ -181,6 +187,41 @@ mod tests {
         // Without ourselves, without a message.
         let (t, id) = parse_chat_link("keybase://chat/RKBB249306").unwrap();
         assert!(id.is_none() && matches(&dm, &t, "rkba249306"));
+    }
+
+    /// A link into a loaded conversation selects it without snapping to the bottom, and jumps.
+    #[test]
+    fn link_navigation_jumps_without_the_bottom_snap() {
+        use crate::app::{Account, Handle, Thread};
+        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        let _ = a.enter_main(Account { username: "me".into() });
+        let dm = conv("bob", false, None, &["me", "bob"]);
+        let id = dm.id.clone();
+        a.inbox.data = Some(vec![dm]);
+        let mut t = Thread::default();
+        let msg = |id| crate::backend::ChatMessage {
+            id,
+            sender: "bob".into(),
+            sender_device: String::new(),
+            ts: id as i64 * 1000,
+            body: crate::backend::Body::Text("x".into()),
+            edited: false,
+            verification: crate::backend::Verification::Verified,
+            reactions: vec![],
+            reply_to: None,
+            explode: None,
+            sender_is_bot: false,
+            bot: None,
+        };
+        t.msgs.data = Some((1..=9).map(msg).collect());
+        a.threads.insert(id.clone(), t);
+        a.pending_jump = Some((id.clone(), 5));
+        assert!(a.link_jump_to(&id) && !a.link_jump_to(&ConvId("other".into())));
+        a.pending_jump = None;
+        let _ = a.open_chat_link("keybase://chat/bob,me/5");
+        assert_eq!(a.selected.as_ref(), Some(&id));
+        assert!(a.pending_jump.is_none(), "the jump ran");
+        assert!(a.threads[&id].jump.is_some(), "and was not undone by the selection");
     }
 
     #[test]

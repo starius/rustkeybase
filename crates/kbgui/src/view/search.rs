@@ -168,6 +168,7 @@ impl App {
                 p.black,
                 false,
                 s.highlight(m.id),
+                (2, m.id),
             );
             // A warned message keeps its warning here too (icon, and the warning as tooltip).
             let mut author = row![t(&m.sender, 12.0, style::BOLD, p.black)]

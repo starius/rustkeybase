@@ -681,9 +681,9 @@ impl App {
         col = col
             .push(t("Profile pictures", 15.0, style::SEMIBOLD, p.black))
             .push(
-                checkbox(self.avatars.shown.unwrap_or(false))
+                checkbox(self.avatars.checked())
                     .label("Show profile pictures")
-                    .on_toggle_maybe(self.avatars.shown.is_some().then_some(Msg::SetAvatars))
+                    .on_toggle_maybe((self.avatars.shown.is_some() || self.avatars.saving.is_some()).then_some(Msg::SetAvatars))
                     .size(16)
                     .text_size(14),
             )
