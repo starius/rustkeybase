@@ -24,6 +24,7 @@
           "LICENSE" "LICENSE-KEYBASE" "crates/kbgui/assets/fonts/Figtree-OFL.txt"
           "crates/kbgui/assets/fonts/SourceCodePro-OFL.txt"
           "crates/kbgui/assets/fonts/NotoColorEmoji-OFL.txt"
+          "crates/kbgui/assets/emoji/emoji-datasource-LICENSE.txt" "crates/kbgui/assets/emoji/CLDR-LICENSE.txt"
         ];
         rustTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
       in rec {

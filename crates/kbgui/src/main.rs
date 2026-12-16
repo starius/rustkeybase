@@ -1,5 +1,6 @@
 mod app;
 mod backend;
+mod emoji;
 mod icons;
 mod launch;
 mod markdown;

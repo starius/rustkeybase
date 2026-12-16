@@ -18,6 +18,16 @@ pub enum Icon {
     Info,
     Close,
     Reacji,
+    Clock,
+    Emoji,
+    HandWave,
+    Pawprint,
+    Apple,
+    Airplane,
+    Basketball,
+    Music,
+    Checkbox,
+    Flag,
     Reply,
     Clipboard,
     Link,
@@ -183,11 +193,57 @@ fn shapes(i: Icon) -> Vec<Shape> {
             s.push(Line((8., 8.), (16., 16.)));
             s.push(Line((16., 8.), (8., 16.)));
         }
-        Reacji => {
+        Reacji | Emoji => {
             s.push(Circle((12., 12.), 9., false));
             s.push(Circle((8., 9.), 0.9, true));
             s.push(Circle((16., 9.), 0.9, true));
             line(&mut s, &[(7., 14.), (9., 17.), (15., 17.), (17., 14.)]);
+        }
+        Clock => {
+            s.push(Circle((12., 12.), 9., false));
+            line(&mut s, &[(12., 6.), (12., 12.), (17., 15.)]);
+        }
+        HandWave => {
+            line(&mut s, &[(7., 20.), (4., 13.), (6., 12.), (9., 15.), (7., 5.),
+                (9., 4.), (11., 11.), (11., 3.), (13., 3.), (14., 11.),
+                (15., 4.), (17., 5.), (16., 13.), (19., 8.), (21., 9.), (19., 18.), (15., 21.), (7., 20.)]);
+        }
+        Pawprint => {
+            s.push(Circle((12., 16.), 4., false));
+            for p in [(5., 10.), (9., 5.), (15., 5.), (19., 10.)] {
+                s.push(Circle(p, 1.7, true));
+            }
+        }
+        Apple => {
+            line(&mut s, &[(12., 8.), (8., 7.), (4., 10.), (4., 16.), (8., 21.),
+                (12., 20.), (16., 21.), (20., 16.), (20., 10.), (16., 7.), (12., 8.)]);
+            line(&mut s, &[(12., 8.), (12., 4.), (16., 3.)]);
+        }
+        Airplane => {
+            line(&mut s, &[(12., 3.), (14., 11.), (21., 15.), (21., 17.), (14., 15.),
+                (14., 19.), (17., 21.), (7., 21.), (10., 19.), (10., 15.), (3., 17.),
+                (3., 15.), (10., 11.), (12., 3.)]);
+        }
+        Basketball => {
+            s.push(Circle((12., 12.), 9., false));
+            s.push(Line((3., 12.), (21., 12.)));
+            s.push(Line((12., 3.), (12., 21.)));
+            line(&mut s, &[(5., 6.), (9., 9.), (9., 15.), (5., 18.)]);
+            line(&mut s, &[(19., 6.), (15., 9.), (15., 15.), (19., 18.)]);
+        }
+        Music => {
+            s.push(Circle((6., 18.), 2.5, true));
+            s.push(Circle((17., 15.), 2.5, true));
+            line(&mut s, &[(8., 18.), (8., 6.), (19., 3.), (19., 15.)]);
+            s.push(Line((8., 10.), (19., 7.)));
+        }
+        Checkbox => {
+            s.push(Rect((3., 3.), (21., 21.)));
+            line(&mut s, &[(7., 12.), (10., 15.), (17., 8.)]);
+        }
+        Flag => {
+            s.push(Line((5., 3.), (5., 21.)));
+            line(&mut s, &[(5., 4.), (20., 4.), (17., 9.), (20., 14.), (5., 14.)]);
         }
         Reply => {
             line(&mut s, &[(9., 5.), (3., 11.), (9., 17.)]);
@@ -476,6 +532,16 @@ mod tests {
             Info,
             Close,
             Reacji,
+            Clock,
+            Emoji,
+            HandWave,
+            Pawprint,
+            Apple,
+            Airplane,
+            Basketball,
+            Music,
+            Checkbox,
+            Flag,
             Reply,
             Clipboard,
             Link,

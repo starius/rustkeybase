@@ -23,6 +23,7 @@ pub(crate) use attach::{MAX_PREVIEW, fit};
 mod device_login;
 mod people;
 mod picker;
+mod reacji;
 mod search;
 mod secret;
 mod signup;
@@ -134,20 +135,11 @@ const ABOUT: [&str; 10] = [
     "Not supported yet: team invites, creating, renaming or deleting subteams, sending exploding attachments, starting public chats, chats with users who have no per-user key or with social-network identities, and video/audio playback.",
 ];
 
-/// Reactions arrive as shortcodes; show them as emoji when known.
+/// Reactions arrive as shortcodes; show them as emoji when known (else as they are: a typed
+/// emoji, or a bot's text).
 fn emoji_glyph(code: &str) -> String {
-    markdown::shortcode_glyph(code).unwrap_or_else(|| code.to_string())
+    crate::emoji::shortcodes_glyph(code).unwrap_or_else(|| code.to_string())
 }
-
-/// The picker's first page (the official client's default reacji, then
-/// common ones).
-const COMMON_EMOJI: [&str; 32] = [
-    "+1", "-1", "tada", "joy", "sunglasses", "heart", "fire", "eyes", "pray", "ok_hand", "100", "white_check_mark",
-    "wave", "rocket", "smile", "slightly_smiling_face", "thinking_face", "clap", "muscle", "heart_eyes", "grin",
-    "wink", "sob", "cry", "scream", "rage", "thumbsup", "raised_hands", "star", "sparkles", "coffee", "beers",
-];
-
-const PICKER_MAX: usize = 64;
 
 /// The picker's names for lifetimes (`set-explode-popup/hooks.tsx`).
 fn lifetime_label(secs: u64) -> String {
@@ -520,43 +512,6 @@ impl App {
         .into()
     }
 
-    /// Emoji picker: common emoji, or shortcode search.
-    fn picker_view<'a>(&'a self, target: MsgId) -> El<'a> {
-        let p = self.pal();
-        let q = self.picker_query.trim().trim_matches(':').to_lowercase();
-        let found: Vec<(String, String)> = if q.is_empty() {
-            COMMON_EMOJI
-                .iter()
-                .filter_map(|c| Some((emojis::get_by_shortcode(c)?.as_str().to_string(), c.to_string())))
-                .collect()
-        } else {
-            let mut v: Vec<(String, String)> = emojis::iter()
-                .filter_map(|e| Some((e, e.shortcodes().find(|s| s.contains(&q))?)))
-                .map(|(e, s)| (e.as_str().to_string(), s.to_string()))
-                .collect();
-            v.sort_by_key(|(_, s)| (!s.starts_with(&q), s.len()));
-            v.truncate(PICKER_MAX);
-            v
-        };
-        let grid = row(found.into_iter().map(|(glyph, code)| {
-            button(container(t(glyph, 22.0, style::EMOJI, p.black)).center(32))
-                .padding(0)
-                .on_press(Msg::React(target, format!(":{code}:")))
-                .style(style::plain(Some(p.blue_grey)))
-                .into()
-        }))
-        .spacing(2)
-        .wrap();
-        let search = text_input("Search emoji (e.g. tada)", &self.picker_query)
-            .id(PICKER_ID)
-            .on_input(Msg::PickerQuery)
-            .size(14)
-            .font(style::REGULAR)
-            .padding([6, 8])
-            .style(style::input(p));
-        column![search, scrollable(grid).height(220)].spacing(8).width(320).into()
-    }
-
     fn main_view(&self) -> El<'_> {
         let p = self.pal();
         let mut chat = row![self.inbox_view(), vline(p.black_10), self.conversation_view()];
@@ -652,7 +607,7 @@ impl App {
             return self.modal(self.dialog_view(d), Msg::Team(TeamMsg::Dialog(None)));
         }
         if let Some((_, target)) = &self.picker {
-            return self.modal(self.picker_view(*target), Msg::ClosePicker);
+            return self.modal(self.reacji_picker(*target), Msg::ClosePicker);
         }
         if self.confirm_delete.is_some() {
             return self.modal(self.delete_view(), Msg::CancelDelete);

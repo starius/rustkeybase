@@ -25,6 +25,7 @@ mod links;
 mod secret_clip;
 mod people;
 mod picker;
+mod reacji;
 mod read;
 mod search;
 mod window;
@@ -37,6 +38,7 @@ pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, SignupPage, SignupStep};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use read::ReadMarker;
+pub use reacji::{COLS as REACJI_COLS, GridRow, REACJI_GRID_ID, ROW_H as REACJI_ROW_H, Reacji, ReacjiMsg};
 pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips, note_clipboard_write};
 pub use cache::{CAP_PRESETS, CacheMsg, SETTINGS_ID};
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
@@ -487,6 +489,8 @@ pub struct App {
     /// Emoji picker for a message, and its search text.
     pub picker: Option<(ConvId, MsgId)>,
     pub picker_query: String,
+    /// The emoji picker's grid, skin tone and recently used emoji.
+    pub reacji: Reacji,
     pub confirm_delete: Option<(ConvId, MsgId)>,
     /// Marked unread while open, with the newest message then loaded: not marked read again
     /// until the user selects it anew or a newer message arrives in it (the official client
@@ -635,6 +639,8 @@ pub enum Msg {
     OpenPicker(MsgId),
     ClosePicker,
     PickerQuery(String),
+    /// The emoji picker's grid, tabs and skin tone.
+    Reacji(ReacjiMsg),
     React(MsgId, String),
     OpenUrl(String),
     /// Something was copied to the clipboard: say so briefly.
@@ -712,7 +718,7 @@ impl Msg {
     /// What kind of message this is (for timing logs; no content).
     pub fn kind(&self) -> &'static str {
         match self {
-            Msg::Scrolled(..) | Msg::InboxScrolled(..) => "scrolled",
+            Msg::Scrolled(..) | Msg::InboxScrolled(..) | Msg::Reacji(ReacjiMsg::Scrolled(_)) => "scrolled",
             Msg::Measured(..) => "measured",
             Msg::Select(_) => "select",
             Msg::Tick => "tick",
@@ -783,6 +789,7 @@ impl App {
             deleted: std::collections::HashSet::new(),
             picker: None,
             picker_query: String::new(),
+            reacji: Reacji::default(),
             confirm_delete: None,
             kept_unread: None,
             reads: HashMap::new(),
@@ -1525,11 +1532,15 @@ impl App {
                 if let Some(id) = self.selected.clone() {
                     self.picker = Some((id, target));
                     self.picker_query.clear();
-                    return operation::focus(PICKER_ID);
+                    return Task::batch([operation::focus(PICKER_ID), self.reacji.reset("")]);
                 }
             }
             Msg::ClosePicker => self.picker = None,
-            Msg::PickerQuery(q) => self.picker_query = q,
+            Msg::PickerQuery(q) => {
+                self.picker_query = q;
+                return self.reacji.reset(&self.picker_query);
+            }
+            Msg::Reacji(m) => return self.on_reacji(m),
             Msg::React(target, emoji) => {
                 self.picker = None;
                 let Some(id) = self.selected.clone() else { return Task::none() };
