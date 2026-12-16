@@ -206,7 +206,7 @@ use crate::rpc::Rpc;
 use crate::team::Team;
 use crate::user::UserSource;
 use crate::vault::{
-    ChainTail, NotifyLevel, SecretString, StoredDevice, Vault, VaultLock, VaultState,
+    ChainTail, NotifyLevel, NotifyVia, SecretString, StoredDevice, Vault, VaultLock, VaultState,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -818,7 +818,7 @@ impl Store {
                 let c = Arc::new(msgcache::Cache::new(e));
                 // The cap saved in the vault holds before anyone uses the cache: a lower cap
                 // saved just before a crash (or a cache from a larger cap) is enforced now.
-                if over && self.commit_to(c.clone(), Vec::new()).await.is_err() {
+                if over && self.commit_to(c.clone(), Vec::new(), true).await.is_err() {
                     return None;
                 }
                 *self.cache.lock().unwrap() = Some(c.clone());
@@ -839,26 +839,32 @@ impl Store {
     /// be saved, such as a delete, must not be undone by what is on disk). Does nothing if the
     /// cache is off.
     async fn cache_commit(self: &Arc<Self>, changes: Vec<msgcache::Change>) -> Result<()> {
+        self.cache_commit_with(changes, true).await
+    }
+
+    /// [`Store::cache_commit`]; without `evict`, changes that would grow the cache past its
+    /// cap are not stored (what the search across all conversations fetches).
+    async fn cache_commit_with(self: &Arc<Self>, changes: Vec<msgcache::Change>, evict: bool) -> Result<()> {
         if self.cache().await.is_none() {
             return Ok(());
         }
-        self.cache_op(move |s| async move { s.commit_in_op(changes).await }).await
+        self.cache_op(move |s| async move { s.commit_in_op(changes, evict).await }).await
     }
 
     /// [`Store::cache_commit`], run inside a cache operation.
-    async fn commit_in_op(self: &Arc<Self>, changes: Vec<msgcache::Change>) -> Result<()> {
+    async fn commit_in_op(self: &Arc<Self>, changes: Vec<msgcache::Change>, evict: bool) -> Result<()> {
         let Some(c) = self.open_cache() else { return Ok(()) };
-        self.commit_to(c, changes).await
+        self.commit_to(c, changes, evict).await
     }
 
     /// Commit `changes` to the cache `c` (inside a cache operation). A failure deletes the
     /// cache.
-    async fn commit_to(self: &Arc<Self>, c: Arc<msgcache::Cache>, changes: Vec<msgcache::Change>) -> Result<()> {
+    async fn commit_to(self: &Arc<Self>, c: Arc<msgcache::Cache>, changes: Vec<msgcache::Change>, evict: bool) -> Result<()> {
         {
             let s = self;
             let c2 = c.clone();
             let r: Result<()> = async {
-                let Some(p) = s.fenced(move || c2.with(|e| e.prepare(changes))).await? else {
+                let Some(p) = s.fenced(move || c2.with(|e| e.prepare_with(changes, evict))).await? else {
                     return Ok(());
                 };
                 let generation = p.generation();
@@ -919,7 +925,7 @@ impl Store {
                 e.set_cap(cap);
                 Ok(())
             })?;
-            s.commit_in_op(Vec::new()).await
+            s.commit_in_op(Vec::new(), true).await
         })
         .await
     }
@@ -3955,6 +3961,23 @@ impl Client {
             .update(|d| {
                 let changed = d.notify != level;
                 d.notify = level;
+                Ok(changed)
+            })
+            .await
+    }
+
+    /// Where notifications are shown (requires an unlocked vault).
+    pub async fn notify_via(&self) -> Result<NotifyVia> {
+        let (store, _, _) = self.current().await?;
+        Ok(store.read(|d| d.notify_via))
+    }
+
+    pub async fn set_notify_via(&self, via: NotifyVia) -> Result<()> {
+        let (store, _, _) = self.current().await?;
+        store
+            .update(|d| {
+                let changed = d.notify_via != via;
+                d.notify_via = via;
                 Ok(changed)
             })
             .await

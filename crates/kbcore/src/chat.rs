@@ -4927,6 +4927,186 @@ mod tests {
         );
     }
 
+    /// The search across all conversations (`search::all::run`, the GUI's inbox search), warm
+    /// (everything cached: phase 1 only, chunks decrypted on 4 workers) and cold (cache off:
+    /// every conversation through the simulated server, 100 ms per page of 100, 3 at once):
+    /// one conversation of 20,000 messages and 19 of 1,000, chat-like text as `cache_speed`.
+    /// `cargo test -p kbcore --release search_all_speed -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn search_all_speed() {
+        use crate::msgcache::{BLOCK, Change, Engine, Ingest};
+        use crate::search::all::{self, Cursor, Page, Source, Step, Target};
+        const BIG: u64 = 20_000;
+        const SMALL: u64 = 1_000;
+        const CONVS: usize = 20;
+        const LATENCY: std::time::Duration = std::time::Duration::from_millis(100);
+        let f = fixture();
+        let words = [
+            "the", "a", "meeting", "tomorrow", "lunch", "deploy", "branch", "review", "ok", "thanks",
+            "build", "fails", "on", "my", "machine", "can", "you", "check", "logs", "server",
+            "coffee", "later", "weekend", "plans", "release", "notes", "bug", "fixed", "ticket",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let boxed: Vec<Value> = (1..=BIG)
+            .map(|id| {
+                let mut t = Vec::new();
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                for i in 0..(3 + seed % 28) {
+                    t.push(words[((seed >> (i % 50)) as usize + i as usize * 7) % words.len()]);
+                }
+                if id % 2000 == 0 {
+                    t.push("needle");
+                }
+                boxed(&f, id, text(&t.join(" ")), MT_TEXT)
+            })
+            .collect();
+        let team = std::sync::Arc::new(Team::default());
+        let items: Vec<Item> = unbox_parallel(&f.conv, &team, f.users.clone(), EkKeys::none(), &boxed, 4).await.unwrap().0;
+        // Conversation `i`: ids 1..=n of the corpus (the first one all of it).
+        let size = |i: usize| if i == 0 { BIG } else { SMALL };
+        let conv_id = |i: usize| vec![i as u8 + 1; 32];
+
+        struct Bench {
+            engine: std::sync::Mutex<Engine>,
+            cold: bool,
+            boxed: Vec<Value>,
+            conv: Conversation,
+            team: std::sync::Arc<Team>,
+            users: HashMap<String, User>,
+            sizes: Vec<u64>,
+            pool: std::sync::Arc<tokio::sync::Semaphore>,
+        }
+        struct BScan {
+            conv: usize,
+            cursor: Option<u64>,
+        }
+        impl Bench {
+            fn hits(&self, items: &[Item], q: &crate::search::Query) -> Vec<u64> {
+                render(items, None, &self.users)
+                    .into_iter()
+                    .filter(|m| m.text.as_ref().is_ok_and(|t| q.matches_text(&m.sender, m.ctime, t)))
+                    .map(|m| m.id)
+                    .collect()
+            }
+        }
+        impl Source for Bench {
+            type Msg = u64;
+            type Scan = BScan;
+            async fn targets(&self) -> crate::Result<Vec<Target>> {
+                Ok((0..self.sizes.len()).map(|i| Target { conv: i.to_string(), priority: -(i as f64) }).collect())
+            }
+            fn carry(&self, _: &BScan) -> Vec<all::Carried> {
+                Vec::new()
+            }
+            fn open(&self, conv: &str, cursor: Cursor, _: &[all::Carried]) -> crate::Result<BScan> {
+                let conv: usize = conv.parse().unwrap();
+                let cursor = match cursor {
+                    Cursor::Below(c) => Some(c),
+                    _ => Some(self.sizes[conv] + 1),
+                };
+                Ok(BScan { conv, cursor })
+            }
+            async fn cached(&self, s: &mut BScan, q: &crate::search::Query) -> crate::Result<Step<u64>> {
+                let Some(top) = s.cursor.filter(|c| !self.cold && *c > 1) else { return Ok(Step::Server) };
+                let from = top.saturating_sub(1024).max(1);
+                let jobs = self.engine.lock().unwrap().jobs(&[s.conv as u8 + 1; 32], from, top - 1);
+                let runs = jobs.into_iter().map(|job| {
+                    let pool = self.pool.clone();
+                    async move {
+                        let _p = pool.acquire_owned().await.unwrap();
+                        tokio::task::spawn_blocking(move || job.run()).await.unwrap().unwrap()
+                    }
+                });
+                let mut items: Vec<Item> = futures_util::future::join_all(runs)
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| (from..top).contains(&r.id))
+                    .filter_map(crate::msgcache::Record::into_item)
+                    .collect();
+                items.sort_by_key(|i| i.id);
+                let hits = self.hits(&items, q);
+                let scanned = items.len();
+                items.iter_mut().for_each(Item::wipe);
+                s.cursor = (from > 1).then_some(from);
+                Ok(Step::Page(Page { hits, scanned, oldest: None, next: s.cursor }))
+            }
+            async fn online(&self, s: &mut BScan, q: &crate::search::Query) -> crate::Result<Option<Page<u64>>> {
+                let Some(top) = s.cursor.filter(|c| *c > 1) else { return Ok(None) };
+                tokio::time::sleep(LATENCY).await;
+                let from = top.saturating_sub(100).max(1);
+                let page = &self.boxed[from as usize - 1..top as usize - 1];
+                let (mut items, _) =
+                    unbox_parallel(&self.conv, &self.team, self.users.clone(), EkKeys::none(), page, 4).await.unwrap();
+                let hits = self.hits(&items, q);
+                items.iter_mut().for_each(Item::wipe);
+                s.cursor = (from > 1).then_some(from);
+                Ok(Some(Page { hits, scanned: page.len(), oldest: None, next: s.cursor }))
+            }
+        }
+
+        // The cache, filled with every conversation.
+        let dir = std::env::temp_dir()
+            .join(format!("kbcore-bench-{}", hex::encode(crate::crypto::random_bytes::<8>())))
+            .join("v.cache");
+        let mut e = Engine::open(&dir, &[9u8; 32], "aa", 0).unwrap();
+        for i in 0..CONVS {
+            for c in items[..size(i) as usize].chunks(BLOCK as usize * 4) {
+                let ing = Ingest {
+                    conv: conv_id(i),
+                    items: c.to_vec(),
+                    covered: Some((c[0].id, c[c.len() - 1].id, c[0].id == 1)),
+                    ..Default::default()
+                };
+                let p = e.prepare(vec![Change::Ingest(ing)]).unwrap().unwrap();
+                e.finish(p).unwrap();
+            }
+        }
+        let total: u64 = (0..CONVS).map(size).sum();
+        let st = e.status();
+        let bench = |cold: bool, engine: Engine| Bench {
+            engine: std::sync::Mutex::new(engine),
+            cold,
+            boxed: boxed.clone(),
+            conv: f.conv.clone(),
+            team: team.clone(),
+            users: f.users.clone(),
+            sizes: (0..CONVS).map(size).collect(),
+            pool: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        };
+        let q = crate::search::Query::parse("needle", "me");
+        let mut times = Vec::new();
+        let g = e.generation();
+        let mut engine = Some(e);
+        for cold in [false, true] {
+            let src = bench(cold, engine.take().unwrap_or_else(|| Engine::open(&dir, &[9u8; 32], "aa", g).unwrap()));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let t = std::time::Instant::now();
+            all::run(&src, &q, None, all::TOTAL, &tx).await;
+            let took = t.elapsed();
+            drop(tx);
+            let (mut hits, mut scanned) = (0, 0);
+            while let Ok(ev) = rx.try_recv() {
+                if let all::Event::Conv { hits: h, scanned: n, .. } = ev {
+                    hits += h.len();
+                    scanned += n;
+                }
+            }
+            assert_eq!(scanned as u64, total);
+            assert_eq!(hits, (BIG / 2000) as usize);
+            times.push(took);
+        }
+        crate::msgcache::remove_dir(&dir).unwrap();
+        println!(
+            "search across {CONVS} conversations ({total} messages; cache {} bytes): warm (cached) {:?}, \
+             cold (cache off, 100 ms per page of 100, 3 conversations at once) {:?}",
+            st.bytes, times[0], times[1]
+        );
+    }
+
     #[test]
     fn thread_index_checks_across_pages() {
         let f = fixture();

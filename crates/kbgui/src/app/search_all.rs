@@ -1,0 +1,655 @@
+//! Search across all conversations, from the inbox's search box (the official inbox search:
+//! conversation names as you type, and below them the messages). Enter (or "Search messages
+//! for …") runs `Backend::search_all`: the message cache first, then the server, a few
+//! conversations at a time (`kbcore::search::all`). Hits stream in, grouped per conversation
+//! (newest first; conversations by their newest hit). Only a short excerpt of each hit is
+//! kept, wiped when the results go. Stop drops the search at once; Continue goes on from where
+//! every conversation stood (also after the hit limit). Esc or clearing the box returns to the
+//! inbox. Clicking a hit opens its conversation at the message.
+
+use std::collections::{HashMap, VecDeque};
+
+use kbcore::search::Query;
+use kbcore::search::all::{TOTAL, snippet};
+
+use super::*;
+
+/// Characters of a hit's excerpt (about two lines of the inbox column; the match starts in
+/// its first quarter).
+const SNIPPET: usize = 64;
+/// Changes remembered while a search runs (the oldest go first).
+const MAX_CHANGED: usize = 1000;
+
+/// What a message changed into while a search ran, as the search shows it: no text beyond a
+/// hit's excerpt.
+#[derive(Debug, Clone)]
+enum Changed {
+    /// Deleted or exploded.
+    Gone,
+    /// No longer a hit.
+    NoHit,
+    Hit(AllHit),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllStatus {
+    Running(AllPhase),
+    /// Every conversation searched.
+    Done,
+    /// Paused at the hit limit.
+    Limit,
+    Stopped,
+    /// The search could not start.
+    Failed(String),
+}
+
+/// A hit: what its row shows, no more (the excerpt is wiped when dropped).
+#[derive(Debug, Clone)]
+pub struct AllHit {
+    pub id: MsgId,
+    pub sender: String,
+    pub ts: Timestamp,
+    pub snippet: Zeroizing<String>,
+    pub warning: Option<String>,
+}
+
+/// One conversation's hits, newest first.
+#[derive(Debug, Clone)]
+pub struct AllGroup {
+    pub conv: ConvId,
+    pub hits: Vec<AllHit>,
+    /// Searching it failed (why).
+    pub failed: Option<String>,
+}
+
+impl AllGroup {
+    fn newest(&self) -> Timestamp {
+        self.hits.first().map_or(0, |h| h.ts)
+    }
+}
+
+#[derive(Debug)]
+pub struct AllSearch {
+    /// The text searched for (the inbox box, trimmed).
+    pub text: String,
+    pub query: Query,
+    /// Conversations with hits (or a failure), by their newest hit.
+    pub groups: Vec<AllGroup>,
+    pub status: AllStatus,
+    /// Every conversation and where it stands (empty until the search has its list).
+    pub plan: AllPlan,
+    /// Messages searched, and (online) the oldest time reached.
+    pub scanned: usize,
+    pub oldest: Option<Timestamp>,
+    /// Hits after which the running search pauses.
+    limit: usize,
+    /// Messages changed while the search runs: they win over pages fetched before the change
+    /// (kept only while it runs, at most [`MAX_CHANGED`], in `changed_order`).
+    changed: HashMap<(ConvId, MsgId), Changed>,
+    changed_order: VecDeque<(ConvId, MsgId)>,
+    /// More changes came than are remembered: the running search is restarted from where it
+    /// stands (pages fetched before are dropped with it), see [`App::all_rescan`].
+    rescan: bool,
+    run: Option<iced::task::Handle>,
+    /// The running search's request id (0: none): events of any other are dropped.
+    id: u64,
+    started: std::time::Instant,
+}
+
+impl AllSearch {
+    pub fn hits(&self) -> usize {
+        self.groups.iter().map(|g| g.hits.len()).sum()
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(self.status, AllStatus::Running(_))
+    }
+
+    /// Stopped, paused, or with conversations that failed: it can go on.
+    pub fn can_continue(&self) -> bool {
+        match self.status {
+            AllStatus::Stopped | AllStatus::Limit => true,
+            AllStatus::Done => self.plan.convs.iter().any(|c| c.failed),
+            _ => false,
+        }
+    }
+
+    /// The conversation stopped at [`PER_CONV`] hits (more are found in it).
+    pub fn capped(&self, conv: &ConvId) -> bool {
+        self.plan.convs.iter().any(|c| c.conv == conv.0 && c.capped)
+    }
+
+    /// (conversations searched, all) in the current phase.
+    pub fn progress(&self) -> (usize, usize) {
+        let phase = match self.status {
+            AllStatus::Running(p) => p,
+            _ => AllPhase::Online,
+        };
+        (self.plan.searched(phase), self.plan.convs.len())
+    }
+
+    /// The search stops running: what it remembered of changes goes (a continued search
+    /// fetches its pages afresh).
+    fn halt(&mut self) {
+        self.run = None;
+        self.id = 0;
+        self.changed.clear();
+        self.changed_order.clear();
+    }
+
+    /// Remember a change while the search runs. Past [`MAX_CHANGED`] none is forgotten:
+    /// the search is to be restarted instead, so no page fetched before a forgotten change
+    /// can bring back what it changed.
+    fn note(&mut self, key: (ConvId, MsgId), c: Changed) {
+        if !self.running() || self.rescan {
+            return;
+        }
+        if self.changed.insert(key.clone(), c).is_none() {
+            self.changed_order.push_back(key);
+            if self.changed_order.len() > MAX_CHANGED {
+                self.changed.clear();
+                self.changed_order.clear();
+                self.rescan = true;
+            }
+        }
+    }
+
+    fn group(&mut self, conv: &ConvId) -> &mut AllGroup {
+        let i = match self.groups.iter().position(|g| &g.conv == conv) {
+            Some(i) => i,
+            None => {
+                self.groups.push(AllGroup { conv: conv.clone(), hits: Vec::new(), failed: None });
+                self.groups.len() - 1
+            }
+        };
+        &mut self.groups[i]
+    }
+
+    fn add(&mut self, conv: &ConvId, h: AllHit) {
+        let g = self.group(conv);
+        if let Err(at) = g.hits.binary_search_by(|x| h.id.cmp(&x.id)) {
+            g.hits.insert(at, h);
+        }
+    }
+
+    fn remove(&mut self, conv: &ConvId, id: MsgId) {
+        if let Some(g) = self.groups.iter_mut().find(|g| &g.conv == conv) {
+            g.hits.retain(|h| h.id != id);
+        }
+        self.groups.retain(|g| !g.hits.is_empty() || g.failed.is_some());
+    }
+
+    /// Conversations by their newest hit; failed ones without hits last.
+    fn sort(&mut self) {
+        self.groups.sort_by_key(|g| std::cmp::Reverse(g.newest()));
+    }
+
+    fn log(&self, what: &str) {
+        let (n, all) = self.progress();
+        kbcore::log_debug!(
+            "search across conversations {what}: {n}/{all} conversations, {} messages, {} hits, {} ms",
+            self.scanned,
+            self.hits(),
+            self.started.elapsed().as_millis()
+        );
+    }
+}
+
+/// The row of hit `m` (its text kept only as an excerpt around the match).
+fn hit(q: &Query, m: &ChatMessage) -> AllHit {
+    let text = match &m.body {
+        Body::Text(t) => t.as_str(),
+        Body::Attachment(a) if a.title.is_empty() => a.filename.as_str(),
+        Body::Attachment(a) => a.title.as_str(),
+        _ => "",
+    };
+    AllHit {
+        id: m.id,
+        sender: m.sender.clone(),
+        ts: m.ts,
+        snippet: Zeroizing::new(snippet(text, &q.text, SNIPPET)),
+        warning: match &m.verification {
+            Verification::Warning(w) => Some(w.clone()),
+            Verification::Verified => None,
+        },
+    }
+}
+
+/// Whether `m` is a hit of `q` (deleted and exploded messages never are).
+fn shows(q: &Query, m: &ChatMessage) -> bool {
+    !matches!(m.body, Body::Deleted | Body::Exploded { .. }) && search_matches(q, m)
+}
+
+#[derive(Debug, Clone)]
+pub enum AllMsg {
+    /// Enter in the inbox search box, or "Search messages for …".
+    Start,
+    Stop,
+    Continue,
+    /// Open a hit: its conversation, at the message.
+    Open(ConvId, MsgId),
+    /// More hits of a conversation: its own search, with this query.
+    More(ConvId),
+    /// Back to the inbox (Esc).
+    Close,
+}
+
+impl App {
+    pub fn all_update(&mut self, m: AllMsg) -> Task<Msg> {
+        match m {
+            AllMsg::Start => {
+                self.filter_active = true;
+                let text = self.filter.trim().to_string();
+                let q = Query::parse(&text, &self.me);
+                if q.is_empty() {
+                    return Task::none();
+                }
+                if self.all.as_ref().is_some_and(|a| a.text == text && (a.running() || a.can_continue())) {
+                    return match self.all.as_ref().is_some_and(AllSearch::running) {
+                        true => Task::none(),
+                        false => self.all_update(AllMsg::Continue),
+                    };
+                }
+                self.all = Some(AllSearch {
+                    text,
+                    query: q,
+                    groups: Vec::new(),
+                    status: AllStatus::Running(AllPhase::Cached),
+                    plan: AllPlan::default(),
+                    scanned: 0,
+                    oldest: None,
+                    limit: TOTAL,
+                    changed: HashMap::new(),
+                    changed_order: VecDeque::new(),
+                    rescan: false,
+                    run: None,
+                    id: 0,
+                    started: std::time::Instant::now(),
+                });
+                return self.all_run(None);
+            }
+            AllMsg::Stop => {
+                if let Some(a) = self.all.as_mut().filter(|a| a.running()) {
+                    a.halt();
+                    a.status = AllStatus::Stopped;
+                    a.log("stopped");
+                }
+            }
+            AllMsg::Continue => {
+                let Some(a) = self.all.as_mut().filter(|a| a.can_continue()) else { return Task::none() };
+                a.limit = a.plan.hits().max(a.hits()) + TOTAL;
+                // Failed conversations are tried again.
+                for g in &mut a.groups {
+                    g.failed = None;
+                }
+                a.groups.retain(|g| !g.hits.is_empty());
+                let plan = (!a.plan.convs.is_empty()).then(|| a.plan.clone());
+                return self.all_run(plan);
+            }
+            AllMsg::Open(conv, id) => {
+                if self.conv(&conv).is_none() {
+                    return self.show_toast("Not in your conversations");
+                }
+                self.pending_jump = Some((conv.clone(), id));
+                let select = self.update(Msg::Select(conv));
+                return Task::batch([select, self.try_pending_jump()]);
+            }
+            AllMsg::More(conv) => {
+                let Some(text) = self.all.as_ref().map(|a| a.text.clone()) else { return Task::none() };
+                let select = self.update(Msg::Select(conv.clone()));
+                if self.selected.as_ref() != Some(&conv) {
+                    return select;
+                }
+                if self.search.as_ref().is_none_or(|s| s.conv != conv) {
+                    let _ = self.search_update(SearchMsg::Toggle);
+                }
+                let _ = self.search_update(SearchMsg::Input(text));
+                let run = self.search_update(SearchMsg::Submit);
+                return Task::batch([select, run]);
+            }
+            AllMsg::Close => {
+                self.filter.clear();
+                self.all = None;
+                self.filter_active = false;
+            }
+        }
+        Task::none()
+    }
+
+    /// Restart a search that saw more changes than it remembers: its stream (and every page
+    /// fetched before) is dropped, and it goes on from where each conversation stands.
+    pub(super) fn all_rescan(&mut self) -> Task<Msg> {
+        let Some(a) = self.all.as_mut().filter(|a| a.rescan) else { return Task::none() };
+        a.rescan = false;
+        if !a.running() {
+            return Task::none();
+        }
+        kbcore::log_debug!("search across conversations: restarted after many changes");
+        let plan = (!a.plan.convs.is_empty()).then(|| a.plan.clone());
+        self.all_run(plan)
+    }
+
+    /// The inbox search box changed: a message search for another text goes.
+    pub(super) fn all_filter_changed(&mut self) {
+        self.filter_active = true;
+        if self.all.as_ref().is_some_and(|a| a.text != self.filter.trim()) {
+            self.all = None;
+        }
+    }
+
+    /// Run (or go on with) the search.
+    fn all_run(&mut self, plan: Option<AllPlan>) -> Task<Msg> {
+        let Some(sess) = &self.session else { return Task::none() };
+        let g = sess.generation;
+        let id = self.req();
+        let Some(a) = &mut self.all else { return Task::none() };
+        a.halt();
+        a.id = id;
+        a.status = AllStatus::Running(AllPhase::Cached);
+        a.started = std::time::Instant::now();
+        let stream = self.backend.search_all(a.query.clone(), plan, a.limit);
+        let events = stream
+            .map(move |e| Msg::Data(g, Box::new(Data::All(id, Some(e)))))
+            .chain(iced::futures::stream::once(async move { Msg::Data(g, Box::new(Data::All(id, None))) }));
+        let (task, handle) = Task::stream(events).abortable();
+        a.run = Some(handle.abort_on_drop());
+        task
+    }
+
+    /// An event of search `id` (`None`: its stream ended).
+    pub(super) fn all_event(&mut self, id: u64, ev: Option<AllEvent>) {
+        let (exploded, deleted) = (&self.exploded, &self.deleted);
+        let threads = &self.threads;
+        let Some(a) = self.all.as_mut().filter(|a| a.id == id && id != 0) else { return };
+        match ev {
+            None => {
+                if a.running() {
+                    // Ended without saying how: as stopped (it can go on).
+                    a.halt();
+                    a.status = AllStatus::Stopped;
+                }
+            }
+            Some(AllEvent::Plan(p)) => a.plan = p,
+            Some(AllEvent::Phase(p)) => {
+                if p == AllPhase::Online {
+                    a.log("cached phase done");
+                }
+                a.status = AllStatus::Running(p);
+            }
+            Some(AllEvent::Conv { state, hits, scanned, oldest }) => {
+                a.plan.update(&state);
+                a.scanned += scanned;
+                if a.status == AllStatus::Running(AllPhase::Online)
+                    && let Some(o) = oldest
+                {
+                    a.oldest = Some(a.oldest.map_or(o, |x| x.min(o)));
+                }
+                let conv = ConvId(state.conv.clone());
+                let q = a.query.clone();
+                for m in hits {
+                    let mut m = super::settle(exploded, deleted, &conv, m);
+                    // What was seen since (the open thread's copy, a change) wins.
+                    let held = threads
+                        .get(&conv)
+                        .and_then(|t| t.msgs.data.as_ref())
+                        .and_then(|d| d.binary_search_by_key(&m.id, |x| x.id).ok().map(|i| &d[i]));
+                    let h = match a.changed.get(&(conv.clone(), m.id)) {
+                        Some(Changed::Hit(h)) => Some(h.clone()),
+                        Some(Changed::Gone | Changed::NoHit) => None,
+                        None => held.or(Some(&m)).filter(|c| shows(&q, c)).map(|c| hit(&q, c)),
+                    };
+                    if let Some(h) = h {
+                        a.add(&conv, h);
+                    }
+                    window::wipe(&mut m);
+                }
+                a.sort();
+            }
+            Some(AllEvent::Failed { state, error }) => {
+                a.plan.update(&state);
+                let conv = ConvId(state.conv.clone());
+                a.group(&conv).failed = Some(error);
+                a.sort();
+            }
+            Some(AllEvent::End { paused }) => {
+                a.halt();
+                a.status = if paused { AllStatus::Limit } else { AllStatus::Done };
+                a.log(if paused { "paused" } else { "done" });
+            }
+            Some(AllEvent::Error(e)) => {
+                a.halt();
+                a.status = AllStatus::Failed(e);
+            }
+        }
+    }
+
+    /// Message `m` of `conv` changed (pushed, or returned by an edit or delete): its hit
+    /// follows (gone when deleted or no longer matching).
+    pub(super) fn all_follow(&mut self, conv: &ConvId, m: &ChatMessage) {
+        let Some(a) = self.all.as_mut() else { return };
+        let gone = matches!(m.body, Body::Deleted | Body::Exploded { .. });
+        let c = if gone {
+            Changed::Gone
+        } else if shows(&a.query, m) {
+            Changed::Hit(hit(&a.query, m))
+        } else {
+            Changed::NoHit
+        };
+        a.note((conv.clone(), m.id), c);
+        let had = a.groups.iter().any(|g| &g.conv == conv && g.hits.iter().any(|h| h.id == m.id));
+        if !had {
+            return;
+        }
+        if gone || !shows(&a.query, m) {
+            a.remove(conv, m.id);
+        } else {
+            let h = hit(&a.query, m);
+            if let Some(x) = a.groups.iter_mut().filter(|g| &g.conv == conv).flat_map(|g| g.hits.iter_mut()).find(|x| x.id == m.id) {
+                *x = h;
+            }
+        }
+    }
+
+    /// Message `id` of `conv` exploded: not a hit.
+    pub(super) fn all_gone(&mut self, conv: &ConvId, id: MsgId) {
+        if let Some(a) = self.all.as_mut() {
+            a.note((conv.clone(), id), Changed::Gone);
+            a.remove(conv, id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kbcore::search::all::ConvState;
+
+    fn msg(id: MsgId, text: &str) -> ChatMessage {
+        ChatMessage {
+            id,
+            sender: "alice".into(),
+            sender_device: String::new(),
+            ts: id as i64 * 1000,
+            body: Body::Text(text.into()),
+            edited: false,
+            verification: Verification::Verified,
+            reactions: vec![],
+            reply_to: None,
+            explode: None,
+            sender_is_bot: false,
+            bot: None,
+        }
+    }
+
+    fn app() -> App {
+        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        let _ = a.enter_main(Account { username: "me".into() });
+        a
+    }
+
+    fn start(a: &mut App, text: &str) -> u64 {
+        let _ = a.update(Msg::Filter(text.into()));
+        let _ = a.all_update(AllMsg::Start);
+        a.all.as_ref().unwrap().id
+    }
+
+    fn state(conv: &str, cursor: AllCursor, hits: usize) -> ConvState {
+        ConvState { conv: conv.into(), cursor, hits, capped: false, cached: true, failed: false, carry: Vec::new() }
+    }
+
+    fn conv_ev(conv: &str, cursor: AllCursor, hits: Vec<ChatMessage>) -> AllEvent {
+        let n = hits.len();
+        AllEvent::Conv { state: state(conv, cursor, n), hits, scanned: 100, oldest: Some(1000) }
+    }
+
+    fn ids(a: &App) -> Vec<(String, Vec<MsgId>)> {
+        a.all.as_ref().unwrap().groups.iter().map(|g| (g.conv.0.clone(), g.hits.iter().map(|h| h.id).collect())).collect()
+    }
+
+    fn plan(convs: &[&str]) -> AllEvent {
+        AllEvent::Plan(AllPlan { convs: convs.iter().map(|c| ConvState::new(c.to_string())).collect() })
+    }
+
+    #[test]
+    fn hits_group_per_conversation_newest_first() {
+        let mut a = app();
+        let id = start(&mut a, "hello");
+        a.all_event(id, Some(plan(&["x", "y"])));
+        a.all_event(id, Some(conv_ev("x", AllCursor::Below(50), vec![msg(60, "hello"), msg(90, "Hello x")])));
+        a.all_event(id, Some(conv_ev("y", AllCursor::Below(10), vec![msg(95, "say hello")])));
+        // Older pages of x add older hits below.
+        a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(5, "hello old")])));
+        assert_eq!(ids(&a), [("y".to_string(), vec![95]), ("x".to_string(), vec![90, 60, 5])]);
+        let s = a.all.as_ref().unwrap();
+        assert_eq!(s.scanned, 300);
+        assert_eq!(&*s.groups[1].hits[0].snippet, "Hello x");
+        // Both had their cached part searched; online, only x is done.
+        assert_eq!(s.progress(), (2, 2));
+        a.all_event(id, Some(AllEvent::Phase(AllPhase::Online)));
+        assert_eq!(a.all.as_ref().unwrap().progress(), (1, 2));
+        a.all_event(id, Some(AllEvent::End { paused: false }));
+        assert_eq!(a.all.as_ref().unwrap().status, AllStatus::Done);
+        // Esc returns to the inbox.
+        let _ = a.update(Msg::CancelCompose);
+        assert!(a.all.is_none() && a.filter.is_empty());
+    }
+
+    #[test]
+    fn stop_drops_events_and_continue_goes_on_from_the_plan() {
+        let mut a = app();
+        let id = start(&mut a, "hello");
+        a.all_event(id, Some(plan(&["x", "y"])));
+        a.all_event(id, Some(conv_ev("x", AllCursor::Below(40), vec![msg(60, "hello")])));
+        let _ = a.all_update(AllMsg::Stop);
+        let s = a.all.as_ref().unwrap();
+        assert_eq!(s.status, AllStatus::Stopped);
+        assert!(s.run.is_none() && s.can_continue());
+        // An event of the stopped search that still arrives is dropped.
+        a.all_event(id, Some(conv_ev("y", AllCursor::Done, vec![msg(7, "hello")])));
+        assert_eq!(ids(&a).len(), 1);
+        // Continue: a new run from the plan as it stood, with a higher limit.
+        let _ = a.all_update(AllMsg::Continue);
+        let s = a.all.as_ref().unwrap();
+        assert!(s.running() && s.id != id);
+        assert_eq!(s.plan.convs[0].cursor, AllCursor::Below(40));
+        assert_eq!(s.limit, 1 + TOTAL);
+        // Enter on the same text while it runs does not restart it.
+        let running = s.id;
+        let _ = a.all_update(AllMsg::Start);
+        assert_eq!(a.all.as_ref().unwrap().id, running);
+        // Editing the text drops the results; the inbox filter keeps working.
+        let _ = a.update(Msg::Filter("hell".into()));
+        assert!(a.all.is_none());
+        assert_eq!(a.filter, "hell");
+        // Paused at the limit: Continue too.
+        let id = start(&mut a, "hello");
+        a.all_event(id, Some(AllEvent::End { paused: true }));
+        assert_eq!(a.all.as_ref().unwrap().status, AllStatus::Limit);
+        assert!(a.all.as_ref().unwrap().can_continue());
+    }
+
+    #[test]
+    fn hits_follow_edits_deletes_and_explosions() {
+        let mut a = app();
+        let id = start(&mut a, "hello");
+        let x = ConvId("x".into());
+        a.all_event(id, Some(conv_ev("x", AllCursor::Below(1), vec![msg(5, "hello"), msg(6, "hello six"), msg(7, "hello 7")])));
+        // An edit that keeps matching updates the excerpt; one that does not drops the hit.
+        a.changed(&x, &msg(7, "hello, edited"));
+        assert_eq!(&*a.all.as_ref().unwrap().groups[0].hits[0].snippet, "hello, edited");
+        a.changed(&x, &msg(6, "bye"));
+        let mut del = msg(5, "");
+        del.body = Body::Deleted;
+        a.changed(&x, &del);
+        assert_eq!(ids(&a), [("x".to_string(), vec![7])]);
+        a.purge_exploded(&x, 7);
+        assert!(ids(&a).is_empty());
+        // Pages searched before those changes do not bring them back.
+        a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(5, "hello"), msg(6, "hello six"), msg(7, "hello 7")])));
+        assert!(ids(&a).is_empty());
+        // Exploding messages are never hits.
+        let mut boom = msg(9, "hello boom");
+        boom.explode = Some(i64::MAX);
+        a.all_event(id, Some(conv_ev("y", AllCursor::Done, vec![boom])));
+        assert!(ids(&a).is_empty());
+    }
+
+    /// Changes are remembered only while the search runs, text-free (a hit's excerpt at most),
+    /// and only so many.
+    #[test]
+    fn remembered_changes_are_bounded_and_go_when_the_search_stops() {
+        let mut a = app();
+        let id = start(&mut a, "hello");
+        let x = ConvId("x".into());
+        for i in 0..MAX_CHANGED as u64 {
+            a.changed(&x, &msg(10_000 + i, "unrelated private words"));
+        }
+        let s = a.all.as_ref().unwrap();
+        assert_eq!((s.changed.len(), s.changed_order.len()), (MAX_CHANGED, MAX_CHANGED));
+        assert!(s.changed.values().all(|c| matches!(c, Changed::NoHit)), "no text of non-hits is kept");
+        // One more: nothing is forgotten, the search restarts (pages of the old run dropped).
+        a.all_event(id, Some(plan(&["x"])));
+        a.changed(&x, &msg(5, "hello, edited away"));
+        assert!(a.all.as_ref().unwrap().rescan);
+        let _ = a.update(Msg::Ignore);
+        let s = a.all.as_ref().unwrap();
+        assert!(!s.rescan && s.changed.is_empty() && s.running());
+        let new = s.id;
+        assert_ne!(new, id);
+        a.all_event(id, Some(conv_ev("x", AllCursor::Below(1), vec![msg(5, "hello, the original")])));
+        assert!(ids(&a).is_empty(), "a page of the old run is dropped");
+        a.changed(&x, &msg(5, "hello there"));
+        assert!(matches!(a.all.as_ref().unwrap().changed.get(&(x.clone(), 5)), Some(Changed::Hit(h)) if &*h.snippet == "hello there"));
+        // An exploding message (of any conversation, opened or not) keeps no text here.
+        let mut boom = msg(8, "hello boom");
+        boom.explode = Some(i64::MAX);
+        a.changed(&ConvId("unopened".into()), &boom);
+        assert!(matches!(a.all.as_ref().unwrap().changed.get(&(ConvId("unopened".into()), 8)), Some(Changed::NoHit)));
+        let _ = a.all_update(AllMsg::Stop);
+        assert!(a.all.as_ref().unwrap().changed.is_empty());
+        // Not running: nothing is remembered.
+        a.changed(&x, &msg(6, "hello"));
+        assert!(a.all.as_ref().unwrap().changed.is_empty());
+        // Done ends it too.
+        let id = start(&mut a, "other");
+        a.changed(&x, &msg(7, "other"));
+        a.all_event(id, Some(AllEvent::End { paused: false }));
+        assert!(a.all.as_ref().unwrap().changed.is_empty());
+    }
+
+    #[test]
+    fn failed_conversations_are_marked_and_retried() {
+        let mut a = app();
+        let id = start(&mut a, "hello");
+        a.all_event(id, Some(plan(&["x", "bad"])));
+        let mut st = ConvState::new("bad".into());
+        st.failed = true;
+        a.all_event(id, Some(AllEvent::Failed { state: st, error: "offline".into() }));
+        a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(3, "hello")])));
+        a.all_event(id, Some(AllEvent::End { paused: false }));
+        let s = a.all.as_ref().unwrap();
+        assert_eq!(s.groups.iter().map(|g| g.conv.0.as_str()).collect::<Vec<_>>(), ["x", "bad"]);
+        assert_eq!(s.groups[1].failed.as_deref(), Some("offline"));
+        assert!(s.can_continue(), "a failed conversation can be tried again");
+    }
+}

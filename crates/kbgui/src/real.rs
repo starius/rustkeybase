@@ -399,6 +399,13 @@ impl Backend for RealBackend {
         }))
     }
 
+    fn search_all(&self, query: Query, plan: Option<AllPlan>, limit: usize) -> AllStream {
+        match self.client.clone() {
+            Ok(c) => all_stream(AllSource(c), query, plan, limit),
+            Err(e) => Box::pin(stream::once(async move { AllEvent::Error(e) })),
+        }
+    }
+
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
         self.with(move |c| async move { Ok(message(c.send(&conv.0, outbox_id.0, &text, reply_to).await?)) })
     }
@@ -467,6 +474,25 @@ impl Backend for RealBackend {
             NotifyLevel::Off => kv::NotifyLevel::Off,
         };
         self.with(move |c| async move { c.set_notify_level(l).await })
+    }
+
+    fn notify_via(&self) -> BoxFuture<NotifyVia> {
+        self.with(|c| async move {
+            Ok(match c.notify_via().await? {
+                kv::NotifyVia::Auto => NotifyVia::Auto,
+                kv::NotifyVia::Desktop => NotifyVia::Desktop,
+                kv::NotifyVia::Popups => NotifyVia::Popups,
+            })
+        })
+    }
+
+    fn set_notify_via(&self, via: NotifyVia) -> BoxFuture<()> {
+        let v = match via {
+            NotifyVia::Auto => kv::NotifyVia::Auto,
+            NotifyVia::Desktop => kv::NotifyVia::Desktop,
+            NotifyVia::Popups => kv::NotifyVia::Popups,
+        };
+        self.with(move |c| async move { c.set_notify_via(v).await })
     }
 
     fn bot_commands(&self, conv: ConvId) -> BoxFuture<BotCommands> {
@@ -764,4 +790,41 @@ impl AddDeviceOps for RealAddDevice {
     fn cancel(&self) {
         self.ad.cancel()
     }
+}
+
+/// The client as the source of the search across all conversations, with its hits as the GUI
+/// shows messages.
+struct AllSource(kc::Client);
+
+impl kbcore::search::all::Source for AllSource {
+    type Msg = ChatMessage;
+    type Scan = kc::Scan;
+
+    async fn targets(&self) -> kbcore::Result<Vec<kbcore::search::all::Target>> {
+        self.0.search_targets().await
+    }
+
+    fn open(&self, conv: &str, cursor: AllCursor, carry: &[kbcore::search::all::Carried]) -> kbcore::Result<kc::Scan> {
+        self.0.scan_quiet(conv, cursor, carry)
+    }
+
+    fn carry(&self, scan: &kc::Scan) -> Vec<kbcore::search::all::Carried> {
+        scan.carried()
+    }
+
+    async fn cached(&self, scan: &mut kc::Scan, q: &Query) -> kbcore::Result<kbcore::search::all::Step<ChatMessage>> {
+        use kbcore::search::all::Step;
+        Ok(match self.0.cached(scan, q).await? {
+            Step::Page(p) => Step::Page(gui_page(p)),
+            Step::Server => Step::Server,
+        })
+    }
+
+    async fn online(&self, scan: &mut kc::Scan, q: &Query) -> kbcore::Result<Option<kbcore::search::all::Page<ChatMessage>>> {
+        Ok(self.0.online(scan, q).await?.map(gui_page))
+    }
+}
+
+fn gui_page(p: kbcore::search::all::Page<kc::ChatMessage>) -> kbcore::search::all::Page<ChatMessage> {
+    kbcore::search::all::Page { hits: messages(p.hits), scanned: p.scanned, oldest: p.oldest, next: p.next }
 }

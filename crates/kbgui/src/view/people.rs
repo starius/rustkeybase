@@ -1074,13 +1074,32 @@ impl App {
                         .font(style::REGULAR)
                         .into()
                 };
+                let via = |label: &'static str, v: NotifyVia| -> El<'_> {
+                    radio(label, v, self.notify_via, Msg::SetNotifyVia)
+                        .size(16)
+                        .text_size(14)
+                        .font(style::REGULAR)
+                        .into()
+                };
+                let missing = self.notifications_unavailable().then(|| {
+                    let text = match self.notify_via {
+                        Some(NotifyVia::Desktop) => "Your desktop has no notification service, so notifications can't be shown. Install a notification daemon (e.g. one from your desktop environment), or choose the app's own popups.",
+                        _ => "Your desktop has no notification service: notifications are shown in the app's own popups. For the desktop's, install a notification daemon (e.g. one from your desktop environment).",
+                    };
+                    t(text, 13.0, style::REGULAR, if self.notify_via == Some(NotifyVia::Desktop) { p.red } else { p.black_50 })
+                });
                 column![
-                    t("Desktop notifications", 17.0, style::BOLD, p.black),
-                    small("Notifications are shown by your desktop, outside this app's encrypted storage. Nothing is notified while the app is locked."),
+                    t("Notifications", 17.0, style::BOLD, p.black),
+                    small("Desktop notifications are shown (and may be kept) by your desktop, outside this app's encrypted storage; the app's own popups are not. Nothing is notified while the app is locked."),
                     opt("Show sender and message text", NotifyLevel::Full),
                     opt("Show only the sender", NotifyLevel::SenderOnly),
                     opt("No notifications", NotifyLevel::Off),
+                    t("Show notifications", 15.0, style::SEMIBOLD, p.black),
+                    via("Automatic: the desktop's, else the app's popups", NotifyVia::Auto),
+                    via("Desktop notifications", NotifyVia::Desktop),
+                    via("The app's own popups (top-right of the screen)", NotifyVia::Popups),
                 ]
+                .push(missing)
                 .spacing(12)
             }
             Section::Display => column![

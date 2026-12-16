@@ -493,6 +493,149 @@ fn eviction_keeps_recent_tails_and_frequent_history() {
     remove_dir(&dir).unwrap();
 }
 
+/// What the search across all conversations fetches is stored only into free space: it never
+/// evicts and never makes the cache full.
+#[test]
+fn search_pages_fill_free_space_only() {
+    let dir = tmpdir();
+    let probe = {
+        let mut g = 0;
+        let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+        commit(&mut e, &mut g, vec![Change::Ingest(page(&[9; 32], 0, 255, true))]);
+        e.m.convs.values().next().unwrap().chunks[&0].size
+    };
+    remove_dir(&dir).unwrap();
+    let mut g = 0;
+    let cap = probe * 12;
+    let mut e = Engine::open_with_cap(&dir, &KEY, UID, g, cap).unwrap();
+    let quiet = |e: &mut Engine, g: &mut u64, c: Change| {
+        if let Some(p) = e.prepare_with(vec![c], false).unwrap() {
+            *g = p.generation();
+            e.finish(p).unwrap();
+        }
+    };
+    let daily = [1u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&daily, 0, 2047, true))]);
+    let used = e.status().bytes;
+    // Room left: a search page is stored.
+    let other = [2u8; 32];
+    quiet(&mut e, &mut g, Change::Ingest(page(&other, 1000, 1255, false)));
+    assert_eq!(e.range(&other), Some((1000, 1255, false)));
+    // More than fits: not stored, nothing evicted, not full.
+    quiet(&mut e, &mut g, Change::Ingest(page(&other, 0, 999, false)));
+    assert_eq!(e.range(&other), Some((1000, 1255, false)));
+    assert_eq!(e.range(&daily), Some((0, 2047, true)));
+    let s = e.status();
+    assert!(s.bytes <= cap && s.bytes > used && s.full_since.is_none(), "{s:?}");
+    assert!(files(&dir).len() as u64 <= 12, "the refused chunks were removed");
+    // A page that does not fit still applies what it changes in the cache: a delete and an
+    // edit of cached messages (the new history itself is not stored).
+    let mut newer = page(&other, 1256, 2400, false);
+    newer.items.pop();
+    newer.items.pop();
+    newer.items.push(msg(2399, ALICE, Body::Delete { targets: vec![1100] }));
+    newer.items.push(edit(2400, ALICE, 1200, "edited words"));
+    quiet(&mut e, &mut g, Change::Ingest(newer));
+    assert_eq!(e.range(&other), Some((1000, 1255, false)));
+    assert!(!plain_has(&e, &other, "message number 1100 "), "the deleted text left the cache");
+    assert!(!plain_has(&e, &other, "message number 1200 "), "the edited-away text left the cache");
+    assert_eq!(shown(&mut e, &other, 1200).0, "edited words");
+    assert!(e.status().full_since.is_none());
+    // Such a page never grows the cache: an edit to a longer text leaves a stub (fetched
+    // again when shown), the edited-away words gone all the same.
+    let used = e.status().bytes;
+    let mut longer = page(&other, 1256, 2400, false);
+    longer.items.pop();
+    let long = "a much longer text ".repeat(400);
+    longer.items.push(edit(2400, ALICE, 1210, &long));
+    quiet(&mut e, &mut g, Change::Ingest(longer));
+    assert!(!plain_has(&e, &other, "message number 1210 "));
+    assert!(!plain_has(&e, &other, "a much longer text"));
+    assert!(e.read(&other, 1210, 1210)[0].needs_fetch(0), "a stub");
+    assert!(e.status().bytes <= used.max(cap), "{} > {used}", e.status().bytes);
+    // The same pages stored normally evict (and the cache is full).
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&other, 0, 999, false))]);
+    assert_eq!(e.range(&other).map(|r| r.1), Some(1255));
+    assert!(e.status().full_since.is_some());
+    // Retention purges apply in a store without eviction too.
+    quiet(&mut e, &mut g, Change::Purge { conv: other.to_vec(), upto: 1050, before_ms: None });
+    assert!(!plain_has(&e, &other, "message number 1010 "));
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn a_stubbed_edit_keeps_what_its_refetch_must_match() {
+    // A stripped edit whose text comes again in a store that may not grow the cache: it
+    // stays stripped (target, sender and header hash kept), not an unknown stub.
+    let rec = || Record::from_item(&edit(50, ALICE, 40, "the new words"));
+    let full = rec();
+    let mut stripped = rec();
+    assert!(stripped.strip());
+    let mut r = rec();
+    r.fit(&stripped.encoded(), false);
+    assert_eq!(r.stripped_edit(), Some((40, ALICE.to_string(), [50; 32])));
+    assert!(!r.needs_fetch(0));
+    // Any change, when stores must not change sizes at all.
+    let mut r = rec();
+    r.add_super(60);
+    r.fit(&full.encoded(), true);
+    assert_eq!(r.stripped_edit(), Some((40, ALICE.to_string(), [50; 32])));
+    let mut same = rec();
+    same.fit(&full.encoded(), true);
+    assert_eq!(same.stripped_edit(), None, "unchanged: kept");
+    // Other messages become stubs fetched again.
+    let mut t = Record::from_item(&text(40, ALICE, "a longer text than before"));
+    t.fit(&Record::from_item(&text(40, ALICE, "short")).encoded(), false);
+    assert!(t.needs_fetch(0));
+}
+
+#[test]
+fn sanitizing_stores_bound_the_compressed_size() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 0, 511, true))]);
+    let cap = e.status().bytes;
+    e.set_cap(cap);
+    // Edits of every cached message to texts a little shorter but that do not compress: no
+    // record grows, the chunks do.
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut noise = |n: usize| -> String {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                char::from(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[(seed % 62) as usize])
+            })
+            .collect()
+    };
+    let items: Vec<Item> = (0..512u64)
+        .map(|t| edit(1000 + t, ALICE, t, &noise(format!("message number {t} zebracanary").len() - 8)))
+        .collect();
+    let p = e
+        .prepare_with(
+            vec![Change::Ingest(Ingest {
+                conv: conv.to_vec(),
+                items,
+                covered: Some((1000, 1511, false)),
+                ..Default::default()
+            })],
+            false,
+        )
+        .unwrap()
+        .expect("the edited-away texts go");
+    g = p.generation();
+    e.finish(p).unwrap();
+    assert!(e.status().bytes <= cap, "{} > {cap}", e.status().bytes);
+    assert_eq!(e.range(&conv), Some((0, 511, true)));
+    assert!(!plain_has(&e, &conv, "zebracanary"), "the edited-away texts left the cache");
+    assert!(e.read(&conv, 0, 511).iter().all(|r| r.needs_fetch(0)), "stubs");
+    let _ = g;
+    remove_dir(&dir).unwrap();
+}
+
 /// Whether any decrypted chunk of `conv` contains `needle`.
 fn plain_has(e: &Engine, conv: &[u8], needle: &str) -> bool {
     let Some((lo, hi, _)) = e.range(conv) else { return false };

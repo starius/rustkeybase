@@ -457,4 +457,22 @@ mod tests {
         let _ = a.secret_clip_update(SecretClipMsg::Checked);
         assert_eq!(a.secret_clip.checking, 0);
     }
+
+    #[test]
+    fn daemon_main_window_exit_routes_keep_the_clipboard_guard() {
+        let rt = runtime();
+        let _rt = rt.enter();
+        for already_closed in [false, true] {
+            let mut a = app();
+            a.screen = page(PHRASE);
+            let _ = a.secret_clip_update(SecretClipMsg::Copy);
+            let main = a.main_window;
+            let message = if already_closed { Msg::WindowClosed(main) } else { Msg::CloseRequestedOf(main) };
+            let _ = a.update(message);
+            assert!(a.secret_clip.closing && a.secret_clip.shown.is_none());
+            assert_eq!(a.secret_clip.checking, 1, "main-window exit must first check the copied secret");
+            let _ = a.secret_clip_update(SecretClipMsg::SelectionCopied(Fingerprint::of("late copy")));
+            assert_eq!(a.secret_clip.checking, 2, "a same-batch copy must also be checked before exit");
+        }
+    }
 }

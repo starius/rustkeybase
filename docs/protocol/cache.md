@@ -243,6 +243,27 @@ Rewritten chunks contain only live records, so there is no dead space to compact
   are zeroized after use; messages kept for rendering are wiped as before. An inverted index
   was not built: a linear scan of 20,000 cached messages takes ~0.15 s (§7), and an index
   would be more plaintext-derived data on disk.
+- **Search across all conversations** (`search::all`, `Client::search_targets`,
+  `Client::scan_quiet`): the inbox is fetched again (one request) so each conversation's
+  newest message id is current. Phase 1 reads, a few conversations at once, the cached range
+  of every conversation whose range reaches that id (every change to a cached message is a
+  newer message, so such a range has them all), from its top down to `lo`, as the search above
+  does but without syncing first: no network for the messages (stubs that failed to verify are
+  fetched again as for any page). Phase 2 goes on, three conversations at a time in the
+  official priority order (recent activity and unread messages first), below `lo` through the
+  server; a conversation whose cache is behind, not cached, or with the cache off is scanned
+  there from its newest message (sync, cached range, server). The cursor is handed from one
+  phase to the next, so no message is read twice or skipped. No scan is kept between phases
+  (or across a stop): what a scan carries for older pages (the edits, deletes and history
+  deletes it saw above the cursor) is handed on without text (their ids, targets and header
+  hashes), and the reopened scan fetches them again before any page, cached or not, and
+  renders cached pages with them as server pages (they may not be cached). Each must come
+  back verified, with its body, the same targets and the same header hash (that very
+  message); for any that does not (missing, failed, bodiless, different) its targets are not
+  shown (a history delete's: everything below it), and a fetch
+  that fails fails the conversation (tried again later). So what was deleted or edited stays
+  so, also with the cache off. Its scans do not count as uses of the conversations
+  (`touch`, §5), and what they fetch is stored **only into free space**, see §5.
 - The preview shown before the sync leaves out what is not stored (exploding messages' ash
   lines, messages that failed to verify): the synced page shows them.
 
@@ -259,6 +280,27 @@ end within the cap. Setting the cap fails if the cache is on and cannot be opene
 newer chunk (§3.2), so after those chunks are written the sizes are checked again and
 eviction goes on until 90% hold. (For live tests only, the environment variable
 `RUSTKEYBASE_TEST_CACHE_MIN_KIB` lowers the smallest cap allowed.)
+
+**Search write-back.** Pages fetched by the search across all conversations (its syncs,
+server pages and refetched stubs) are committed with eviction off (`Engine::prepare_with`):
+when they fit under the cap they are stored like any page. Otherwise only what they change
+in the cache is applied (`Ingest::sanitize_only`): edits and deletes of cached messages,
+tombstones, history deletes and retention purges, and refreshed records inside the cached
+range; the new history is dropped (its chunk files removed) and the cached range does not
+grow. A record such a store would make larger (a longer refreshed message, a longer edit's
+text) is kept as a stub fetched again when shown (an edit is stripped instead, keeping its
+target, sender and header hash, §3.2), so it never grows the cache either. Sizes on disk are
+compressed and padded, so a record no longer than before can still take more room: if such a
+store leaves the cache larger than before and above its cap, it is made again with every
+record it changes a stub (or stripped). So removed plaintext never stays cached because a page did not fit. Such a
+search never evicts, so it cannot push the history of daily chats out, and never sets `full`
+(it only fills free space). A cache large enough for every conversation ends up holding all
+of them after one complete search; a smaller one keeps what it has, and the search fetches
+the rest again next time. It does not `touch` the conversations either, so their frequency and
+base (the GDSF priority below) do not change. Conversations it creates in the cache start with
+no uses (base 0, so their history goes first when something else evicts) but with the current
+time as their last use for the whole-conversation LRU, which only applies when the protected
+tails alone exceed the cap.
 
 **Full.** The cache is *full* when it had to evict history it would otherwise keep (a chunk
 or a whole conversation evicted to stay under the cap, including after the cap was lowered),
@@ -308,6 +350,16 @@ through kbcore, so it is not used), unboxing on 4 workers:
 
 Filling the cache with the 20,000 messages took 0.8 s; on disk 2.25 MB in 79 chunks (112
 bytes per message, padding included).
+
+Search across all conversations, `cargo test -p kbcore --release search_all_speed -- --ignored
+--nocapture` (`chat::tests`, the engine `search::all::run` over the cache and a simulated
+server as above): 20 conversations (one of 20,000 messages, 19 of 1,000; 39,000 messages,
+4.4 MB cached): **warm 0.20 s** (all from the cache), **cold 21.6 s** (cache off: 390 pages,
+three conversations at once; the long conversation's 200 pages take 20 s on their own).
+
+Live (test account, 21 conversations, 320 messages, GUI debug build): the first search
+(nothing cached) 4.4 s; the same search again 0.44 s, all of it from the cache (most of it the
+inbox request that starts every search).
 
 Live (test account, 1:1 conversation of ~140 messages, a fresh `kbcli history` process):
 the cached preview took 1–4 ms; the synced first page ~1.3 s both cold and warm, since a fresh

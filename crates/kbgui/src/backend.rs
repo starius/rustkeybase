@@ -247,6 +247,30 @@ pub struct SearchPage {
 
 pub type SearchStream = Pin<Box<dyn Stream<Item = Result<SearchPage, BackendError>> + Send>>;
 
+pub use kbcore::search::all::{Cursor as AllCursor, Phase as AllPhase, Plan as AllPlan};
+/// What the search across all conversations reports (its hits are messages as shown).
+pub type AllEvent = kbcore::search::all::Event<ChatMessage>;
+/// Dropping it stops the search at once.
+pub type AllStream = Pin<Box<dyn Stream<Item = AllEvent> + Send>>;
+
+/// Drive a search across all conversations as a stream: the search runs while the stream is
+/// polled, and stops when it is dropped.
+pub fn all_stream<S>(src: S, query: Query, plan: Option<AllPlan>, limit: usize) -> AllStream
+where
+    S: kbcore::search::all::Source<Msg = ChatMessage> + Send + 'static,
+    S::Scan: 'static,
+{
+    use iced::futures::{StreamExt, stream};
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let run = async move {
+        kbcore::search::all::run(&src, &query, plan, limit, &tx).await;
+    };
+    // The search yields nothing itself; it ends (dropping its sender) after its last event.
+    let run = stream::once(run).filter_map(|_| async { None });
+    let events = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) });
+    Box::pin(stream::select(run, events))
+}
+
 /// The search's matching on shown messages: a text, or an attachment's caption or filename.
 /// Exploding messages are never results (their text must not outlive them in a result list).
 pub fn search_matches(q: &Query, m: &ChatMessage) -> bool {
@@ -309,6 +333,16 @@ pub struct ReplyRef {
 pub struct UserHit {
     pub username: String,
     pub full_name: Option<String>,
+}
+
+/// Where notifications are shown: the desktop's notification service, the app's own popups
+/// (top-right of the screen), or the service when there is one, else the popups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotifyVia {
+    #[default]
+    Auto,
+    Desktop,
+    Popups,
 }
 
 /// What desktop notifications may show.
@@ -615,6 +649,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Search `conv`'s history back from `before` (`None`: from the newest message), a page at
     /// a time; the stream ends at the beginning. Dropping it stops the search at once.
     fn search(&self, conv: ConvId, query: Query, before: Option<MsgId>) -> SearchStream;
+    /// Search every conversation (the inbox search's "Messages"): the message cache first,
+    /// then the server, until `limit` hits; `plan` goes on with a stopped or paused search.
+    fn search_all(&self, query: Query, plan: Option<AllPlan>, limit: usize) -> AllStream;
     /// Send `text` (a reply if `reply_to`); calling again with the same
     /// `outbox_id` is a retry and must not produce a second message.
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage>;
@@ -643,6 +680,9 @@ pub trait Backend: Send + Sync + 'static {
     fn avatars_shown(&self) -> BoxFuture<bool>;
     fn set_avatars_shown(&self, on: bool) -> BoxFuture<()>;
     fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()>;
+    /// Settings → "Show notifications" (kept in the vault; Auto by default).
+    fn notify_via(&self) -> BoxFuture<NotifyVia>;
+    fn set_notify_via(&self, via: NotifyVia) -> BoxFuture<()>;
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()>;
     /// "Mark as unread": message `from` becomes the first unread one.
     fn mark_unread(&self, conv: ConvId, from: MsgId) -> BoxFuture<()>;

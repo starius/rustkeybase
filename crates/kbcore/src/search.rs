@@ -7,6 +7,8 @@
 //! `from:@user` (or `from:me`), `to:@user` (mentions), `before:` / `after:` a date
 //! (`2026-12-31`, `2026/12/31` or `12/31/2026`, UTC); the rest is matched as text, ignoring case.
 
+pub mod all;
+
 use crate::client::{ChatMessage, MsgBody};
 
 /// A parsed search query.

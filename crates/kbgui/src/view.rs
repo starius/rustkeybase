@@ -220,6 +220,41 @@ impl App {
         Pal::new(self.dark)
     }
 
+    /// A notification popup's window: the conversation (or "Keybase") and what the privacy
+    /// setting allows, two lines at most. A click opens the conversation.
+    pub fn popup_view(&self, window: iced::window::Id) -> El<'_> {
+        let p = self.pal();
+        let Some(n) = self.popup_of(window) else {
+            return container(space()).width(Fill).height(Fill).style(style::bg(p.white)).into();
+        };
+        let card = container(
+            row![
+                container(icon(Icon::Chat, 20.0, Color::WHITE))
+                    .center(36)
+                    .style(style::rounded(p.blue, 18.0, None)),
+                column![
+                    t(n.title.as_str(), 14.0, style::BOLD, p.black).wrapping(Wrapping::None),
+                    container(t(n.body.as_str(), 13.0, style::REGULAR, p.black_50)).max_height(36).clip(true),
+                ]
+                .spacing(2)
+                .width(Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .style(style::rounded(if n.hovered { p.blue_lighter2 } else { p.white }, 0.0, Some(p.black_20)));
+        mouse_area(card)
+            .on_press(Msg::Popup(PopupMsg::Open(window)))
+            .on_enter(Msg::Popup(PopupMsg::Hover(window, true)))
+            .on_exit(Msg::Popup(PopupMsg::Hover(window, false)))
+            .interaction(iced::mouse::Interaction::Pointer)
+            .into()
+    }
+
     pub fn view(&self) -> El<'_> {
         let p = self.pal();
         let body = match &self.screen {
@@ -753,6 +788,7 @@ impl App {
             icon(Icon::Search, 14.0, p.black_50),
             text_input("Search", &self.filter)
                 .on_input(Msg::Filter)
+                .on_submit(Msg::All(AllMsg::Start))
                 .size(14)
                 .font(style::REGULAR)
                 .padding([5, 8])
@@ -861,8 +897,14 @@ impl App {
                 }
             }
         }
+        let searching = !self.filter.trim().is_empty();
         if small.is_empty() && teams.is_empty() {
-            col = col.push(container(t("No conversations.", 13.0, style::REGULAR, p.black_50)).padding(16));
+            let none = if searching { "No conversation names match." } else { "No conversations." };
+            col = col.push(container(t(none, 13.0, style::REGULAR, p.black_50)).padding(16));
+        }
+        // Below the names: the messages of every conversation (Enter, or the button).
+        if searching {
+            col = col.push(self.all_section());
         }
         thin_scroll(scrollable(col).height(Fill), p)
             .on_scroll(|vp| Msg::InboxScrolled(vp.absolute_offset().y, vp.bounds().height))
