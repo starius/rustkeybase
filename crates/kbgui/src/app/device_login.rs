@@ -213,7 +213,13 @@ impl App {
             return Task::none();
         }
         match r {
-            Ok(Some(acct)) => self.enter_main(acct),
+            // An account created here whose paper key step was left unfinished (restart, crash,
+            // or an interrupted sign-up finished now) opens on that step: checked before the
+            // app opens.
+            Ok(Some(acct)) => {
+                let fut = self.backend.paper_key_prompt();
+                Task::perform(fut, move |r| Msg::Signup(SignupMsg::Prompt(acct.clone(), r)))
+            }
             Ok(None) => {
                 let mut f = Form::login();
                 f.error = Some(
@@ -332,6 +338,9 @@ mod tests {
         // Confirmed: the app opens.
         let _ = a.link_update(LinkMsg::Finish);
         let _ = a.link_update(LinkMsg::Finished(Ok(Some(acct()))));
+        // After asking whether a sign-up's paper key step is still to do.
+        assert!(matches!(a.screen, Screen::Finishing { busy: true, .. }));
+        let _ = a.signup_update(SignupMsg::Prompt(acct(), Ok(false)));
         assert!(matches!(a.screen, Screen::Main));
     }
 

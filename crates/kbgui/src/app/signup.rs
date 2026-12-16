@@ -126,8 +126,8 @@ pub enum SignupMsg {
     Done,
     /// The vault recorded that the paper key step is done.
     PromptDone(Res<()>),
-    /// After entering the app as `username`: is the paper key step still to do?
-    Prompt(String, Res<bool>),
+    /// After unlocking (on the finishing screen): is this account's paper key step still to do?
+    Prompt(Account, Res<bool>),
 }
 
 fn clean(e: BackendError) -> String {
@@ -390,12 +390,20 @@ impl App {
                     Err(e) => p.error = Some(clean(e)),
                 }
             }
-            SignupMsg::Prompt(username, r) => {
-                if matches!(r, Ok(true)) && matches!(self.screen, Screen::Main) && self.me == username {
-                    let mut p = SignupPage::new();
-                    p.account = Some(Account { username });
-                    p.step = SignupStep::PaperIntro;
-                    self.screen = Screen::Signup(Box::new(p));
+            SignupMsg::Prompt(acct, r) => {
+                if !matches!(self.screen, Screen::Finishing { busy: true, .. }) {
+                    return Task::none();
+                }
+                match r {
+                    Ok(true) => {
+                        let mut p = SignupPage::new();
+                        p.account = Some(acct);
+                        p.step = SignupStep::PaperIntro;
+                        self.screen = Screen::Signup(Box::new(p));
+                    }
+                    Ok(false) => return self.enter_main(acct),
+                    // Not into the app without knowing (Retry checks again).
+                    Err(e) => self.screen = Screen::Finishing { busy: false, error: Some(clean(e)) },
                 }
             }
         }
@@ -462,11 +470,19 @@ mod tests {
         assert!(matches!(&a.screen, Screen::Signup(p) if p.busy), "the vault records it first");
         let _ = a.signup_update(SignupMsg::PromptDone(Ok(())));
         assert!(matches!(a.screen, Screen::Main));
-        // A stale "still to do" for another account does nothing; for this one it comes back.
-        let _ = a.signup_update(SignupMsg::Prompt("someone".into(), Ok(true)));
+        // Only on the finishing screen (after unlock): a late answer does nothing.
+        let newbie = || Account { username: "newbie".into() };
+        let _ = a.signup_update(SignupMsg::Prompt(newbie(), Ok(true)));
         assert!(matches!(a.screen, Screen::Main));
-        let _ = a.signup_update(SignupMsg::Prompt("newbie".into(), Ok(true)));
+        a.screen = Screen::Finishing { busy: true, error: None };
+        let _ = a.signup_update(SignupMsg::Prompt(newbie(), Err(BackendError("vault".into()))));
+        assert!(matches!(a.screen, Screen::Finishing { busy: false, error: Some(_) }), "not into the app");
+        a.screen = Screen::Finishing { busy: true, error: None };
+        let _ = a.signup_update(SignupMsg::Prompt(newbie(), Ok(true)));
         assert!(matches!(&a.screen, Screen::Signup(p) if p.step == SignupStep::PaperIntro && p.phrase.is_none()));
+        a.screen = Screen::Finishing { busy: true, error: None };
+        let _ = a.signup_update(SignupMsg::Prompt(newbie(), Ok(false)));
+        assert!(matches!(a.screen, Screen::Main));
 
         let mut a = app();
         let mut p = SignupPage::new();

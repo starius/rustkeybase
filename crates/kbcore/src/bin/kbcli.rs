@@ -1115,15 +1115,13 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         Some("paperkey") => {
             let (c, _) = app_client().await?;
-            let r = c.create_paper_key().await.map_err(|e| e.to_string());
-            if r.is_ok() {
-                // The phrase goes to stdout: the GUI's paper key step after a sign-up is done.
-                if let Err(e) = c.paper_key_prompt_done().await {
-                    eprintln!("note: {e}");
+            let k = match c.create_paper_key().await {
+                Ok(k) => k,
+                Err(e) => {
+                    c.lock().await;
+                    return Err(e.to_string());
                 }
-            }
-            c.lock().await;
-            let k = r?;
+            };
             eprintln!("===============================");
             eprintln!("IMPORTANT: PAPER KEY GENERATION");
             eprintln!("===============================\n");
@@ -1134,7 +1132,21 @@ async fn run(args: &[String]) -> Result<(), String> {
             eprintln!("  4. it can provision new keys/devices, so put it in your wallet");
             eprintln!("  5. just like any other device, it'll be revokable/replaceable if you lose it\n");
             eprintln!("Your paper key is (shown only this once):\n");
-            println!("{}", k.phrase());
+            let shown = {
+                use std::io::Write;
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "{}", k.phrase()).and_then(|_| out.flush())
+            };
+            drop(k);
+            // Only once the phrase was written out: the GUI's paper key step after a sign-up
+            // is done.
+            if shown.is_ok()
+                && let Err(e) = c.paper_key_prompt_done().await
+            {
+                eprintln!("note: {e}");
+            }
+            c.lock().await;
+            shown.map_err(|e| e.to_string())?;
             eprintln!("\nWrite it down....now!");
             Ok(())
         }
