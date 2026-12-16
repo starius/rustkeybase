@@ -23,6 +23,7 @@ pub(crate) use attach::{MAX_PREVIEW, fit};
 mod device_login;
 mod people;
 mod picker;
+mod reacji;
 mod search;
 mod secret;
 mod signup;
@@ -135,20 +136,11 @@ const ABOUT: [&str; 11] = [
     "Not supported yet: team invites, creating, renaming or deleting subteams, sending exploding attachments, starting public chats, chats with users who have no per-user key or with social-network identities, and video/audio playback.",
 ];
 
-/// Reactions arrive as shortcodes; show them as emoji when known.
+/// Reactions arrive as shortcodes; show them as emoji when known (else as they are: a typed
+/// emoji, or a bot's text).
 fn emoji_glyph(code: &str) -> String {
-    markdown::shortcode_glyph(code).unwrap_or_else(|| code.to_string())
+    crate::emoji::shortcodes_glyph(code).unwrap_or_else(|| code.to_string())
 }
-
-/// The picker's first page (the official client's default reacji, then
-/// common ones).
-const COMMON_EMOJI: [&str; 32] = [
-    "+1", "-1", "tada", "joy", "sunglasses", "heart", "fire", "eyes", "pray", "ok_hand", "100", "white_check_mark",
-    "wave", "rocket", "smile", "slightly_smiling_face", "thinking_face", "clap", "muscle", "heart_eyes", "grin",
-    "wink", "sob", "cry", "scream", "rage", "thumbsup", "raised_hands", "star", "sparkles", "coffee", "beers",
-];
-
-const PICKER_MAX: usize = 64;
 
 /// The picker's names for lifetimes (`set-explode-popup/hooks.tsx`).
 fn lifetime_label(secs: u64) -> String {
@@ -543,43 +535,6 @@ impl App {
         .into()
     }
 
-    /// Emoji picker: common emoji, or shortcode search.
-    fn picker_view<'a>(&'a self, target: MsgId) -> El<'a> {
-        let p = self.pal();
-        let q = self.picker_query.trim().trim_matches(':').to_lowercase();
-        let found: Vec<(String, String)> = if q.is_empty() {
-            COMMON_EMOJI
-                .iter()
-                .filter_map(|c| Some((emojis::get_by_shortcode(c)?.as_str().to_string(), c.to_string())))
-                .collect()
-        } else {
-            let mut v: Vec<(String, String)> = emojis::iter()
-                .filter_map(|e| Some((e, e.shortcodes().find(|s| s.contains(&q))?)))
-                .map(|(e, s)| (e.as_str().to_string(), s.to_string()))
-                .collect();
-            v.sort_by_key(|(_, s)| (!s.starts_with(&q), s.len()));
-            v.truncate(PICKER_MAX);
-            v
-        };
-        let grid = row(found.into_iter().map(|(glyph, code)| {
-            button(container(t(glyph, 22.0, style::EMOJI, p.black)).center(32))
-                .padding(0)
-                .on_press(Msg::React(target, format!(":{code}:")))
-                .style(style::plain(Some(p.blue_grey)))
-                .into()
-        }))
-        .spacing(2)
-        .wrap();
-        let search = text_input("Search emoji (e.g. tada)", &self.picker_query)
-            .id(PICKER_ID)
-            .on_input(Msg::PickerQuery)
-            .size(14)
-            .font(style::REGULAR)
-            .padding([6, 8])
-            .style(style::input(p));
-        column![search, scrollable(grid).height(220)].spacing(8).width(320).into()
-    }
-
     fn main_view(&self) -> El<'_> {
         let p = self.pal();
         let mut chat = row![self.inbox_view(), vline(p.black_10), self.conversation_view()];
@@ -674,8 +629,8 @@ impl App {
         if let Some(d) = &self.dialog {
             return self.modal(self.dialog_view(d), Msg::Team(TeamMsg::Dialog(None)));
         }
-        if let Some((_, target)) = &self.picker {
-            return self.modal(self.picker_view(*target), Msg::ClosePicker);
+        if let Some(context) = &self.picker {
+            return self.modal(self.reacji_picker(context.clone()), Msg::Reacji(context.clone(), ReacjiMsg::Close));
         }
         if self.confirm_delete.is_some() {
             return self.modal(self.delete_view(), Msg::CancelDelete);
@@ -1604,7 +1559,9 @@ impl App {
         let own_text = m.sender == self.me && matches!(m.body, Body::Text(_));
         let mut acts: Vec<(Icon, &str, Msg)> = Vec::new();
         if matches!(m.body, Body::Text(_) | Body::Placeholder(_) | Body::Attachment(_)) && !m.sender.is_empty() {
-            acts.push((Icon::Reacji, "Add a reaction", Msg::OpenPicker(m.id)));
+            if let Some(conv) = self.selected.clone() {
+                acts.push((Icon::Reacji, "Add a reaction", Msg::OpenPicker(conv, m.id)));
+            }
             acts.push((Icon::Reply, "Reply", Msg::StartReply(m.id)));
         }
         if matches!(m.body, Body::Text(_)) {
@@ -1640,32 +1597,33 @@ impl App {
             .into()
     }
 
-    /// Reaction pills: click to add or remove ours (ours are highlighted).
+    /// Reaction pills: click to add or remove ours (ours are highlighted). As the official
+    /// desktop client's (react-button.tsx): 26 px high, an 18 px emoji and the count.
     fn reactions<'a>(&self, id: MsgId, rs: &'a [(String, Vec<String>)]) -> El<'a> {
+        let Some(conv) = &self.selected else { return space().into() };
         let p = self.pal();
+        let pill = |content: El<'a>, mine: bool| {
+            let (bgc, border) = if mine { (p.blue_lighter2, p.blue) } else { (p.white, p.black_10) };
+            container(content).center_y(26).padding([0, 6]).style(style::rounded(bgc, 4.0, Some(border)))
+        };
         let pills = rs.iter().map(|(emoji, users)| {
             let mine = users.contains(&self.me);
-            let (bgc, border) = if mine { (p.blue_lighter_20, p.blue) } else { (p.white, p.black_10) };
-            button(
-                container(
-                    row![t(emoji_glyph(emoji), 13.0, style::EMOJI, p.black), t(users.len().to_string(), 12.0, style::BOLD, p.black_50)]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                )
-                .padding([1, 8])
-                .style(style::rounded(bgc, 12.0, Some(border))),
-            )
-            .padding(0)
-            .on_press(Msg::React(id, emoji.clone()))
-            .style(style::plain(None))
-            .into()
+            let label = row![
+                t(emoji_glyph(emoji), 18.0, style::EMOJI, p.black).line_height(1.0),
+                t(users.len().to_string(), 12.0, style::BOLD, if mine { p.blue_dark } else { p.black_50 }),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            let b = button(pill(label.into(), mine))
+                .padding(0)
+                .on_press(Msg::React(conv.clone(), id, emoji.clone()))
+                .style(style::plain(None));
+            tip(p, b.into(), format!("{} by {}", emoji, users.join(", ")))
         });
-        let add = button(
-            container(icon(Icon::Reacji, 13.0, p.black_50)).padding([3, 8]).style(style::rounded(p.white, 12.0, Some(p.black_10))),
-        )
-        .padding(0)
-        .on_press(Msg::OpenPicker(id))
-        .style(style::plain(None));
+        let add = button(pill(icon(Icon::Reacji, 16.0, p.black_50), false).center_x(37))
+            .padding(0)
+            .on_press(Msg::OpenPicker(conv.clone(), id))
+            .style(style::plain(None));
         row(pills).push(add).spacing(4).wrap().into()
     }
 

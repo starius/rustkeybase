@@ -61,6 +61,9 @@ struct MockTeam {
 
 #[derive(Default)]
 struct State {
+    /// Calls initiated by GUI actions, before polling their futures.
+    #[cfg(test)]
+    reaction_requests: Vec<(ConvId, MsgId, String)>,
     password: Option<String>,
     /// Settings → "Show profile pictures" turned off, and how many picture requests were made.
     hide_avatars: bool,
@@ -194,6 +197,11 @@ fn fail<T>(msg: &str) -> Result<T, BackendError> {
 }
 
 impl MockBackend {
+    #[cfg(test)]
+    pub(crate) fn reaction_requests(&self) -> Vec<(ConvId, MsgId, String)> {
+        self.st.lock().unwrap().reaction_requests.clone()
+    }
+
     pub fn new() -> Self {
         let mut st = State { next_id: 1000, cache_on: true, cache_cap: kbcore::msgcache::DEFAULT_CAP, ..Default::default() };
         st.random_pw = std::env::var_os("RUSTKEYBASE_MOCK_RANDOM_PW").is_some();
@@ -756,6 +764,8 @@ impl Backend for MockBackend {
     }
 
     fn react(&self, conv: ConvId, id: MsgId, emoji: String) -> BoxFuture<Vec<ChatMessage>> {
+        #[cfg(test)]
+        self.st.lock().unwrap().reaction_requests.push((conv.clone(), id, emoji.clone()));
         let me = self.st.lock().unwrap().account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
         self.change(conv, id, false, move |m| {
             match m.reactions.iter_mut().position(|(e, _)| *e == emoji) {
@@ -1305,7 +1315,7 @@ fn seed(st: &mut State) {
         m(&me, t - day - hour, "here's the earlier draft, ignore the typos"),
         m("alice", t - day - hour + min, "thanks"),
         m(&me, t - 40 * min, "lunch tomorrow?"),
-        m("alice", t - 12 * min, "sure! 12:30 at the usual place?"),
+        m("alice", t - 12 * min, "sure! 12:30 at the usual place? 🍜☕ 👩🏽‍💻 🇺🇦 :eyes:"),
         m("alice", t - 11 * min, "also, I rotated my devices yesterday, so if you see a warning that's why"),
         m(&me, t - 10 * min, "*bold* _italic_ ~strike~ `code`, @alice @you #general :tada: https://keybase.io/docs\n> a quote\n```\nfn main() {\n    println!(\"hi\");\n}\n```"),
         m("alice", t - 9 * min, ":+1: :joy:"),
@@ -1331,7 +1341,15 @@ fn seed(st: &mut State) {
     });
     alice[o + 5].edited = true;
     alice[o + 6].body = Body::Deleted;
-    alice[o + 8].reactions = vec![(":+1:".into(), vec![me.clone()]), (":tada:".into(), vec!["bob".into(), "carol".into()])];
+    alice[o + 8].reactions = vec![
+        (":+1:".into(), vec![me.clone()]),
+        (":tada:".into(), vec!["bob".into(), "carol".into()]),
+        // As the official clients send them: a skin tone, an emoji newer than most lists.
+        (":eyes:".into(), vec!["bob".into()]),
+        (":+1::skin-tone-4:".into(), vec!["carol".into()]),
+        (":face_with_bags_under_eyes:".into(), vec!["bob".into()]),
+        (":flag-de:".into(), vec!["carol".into()]),
+    ];
     alice[o + 9].verification = Verification::Warning("signed by device alice-phone, revoked after this message was sent".into());
     alice[o + 11].reply_to = Some(ReplyRef { id: alice[o + 10].id, parent: Some((me.clone(), "*bold* _italic_ ~strike~ …".into())), warnings: vec![] });
 

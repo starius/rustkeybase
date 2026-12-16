@@ -18,7 +18,6 @@ getrandom = "0.4"
 zeroize = "1.9"
 sha2 = "0.10"
 subtle = "2.6"
-emojis = "0.9.1"
 notify-rust = { version = "~4.18.2", default-features = false, features = ["z-with-tokio"] }
 dirs = "6"
 # Already in the tree through winit/wayland-sys (dlib): probes the display libraries before

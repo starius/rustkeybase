@@ -1,6 +1,6 @@
 //! Chat markdown, after the official client (shared/common-adapters/markdown):
 //! `*bold*`, `_italic_`, `~strike~`, `` `code` ``, fenced ```` ``` ```` blocks,
-//! `> quotes`, links, @mentions, #channels and `:emoji:` shortcodes.
+//! `> quotes`, links, @mentions, #channels, `:emoji:` shortcodes and typed emoji.
 //!
 //! Like simple-markdown there, inline styles open only after a boundary
 //! (not inside a word), close at the first matching marker on the same line,
@@ -23,7 +23,7 @@ pub enum Inline {
     Mention(String),
     /// `#name`, without the `#`.
     Channel(String),
-    /// A shortcode turned into its emoji.
+    /// An emoji: typed, or a shortcode turned into its emoji.
     Emoji(String),
     LineBreak,
 }
@@ -145,42 +145,6 @@ fn name_len(s: &str, extra: &[char]) -> usize {
         .map_or(s.len(), |(i, _)| i)
 }
 
-const EMOJI_SKIN: &str = "::skin-tone-";
-
-/// `:code:` or `:code::skin-tone-N:` at the start of `s`: (emoji, consumed bytes).
-fn emoji_at(s: &str) -> Option<(String, usize)> {
-    let body = s.strip_prefix(':')?;
-    let n = name_len(body, &['+', '-']);
-    if n == 0 || body.as_bytes().get(n) != Some(&b':') {
-        return None;
-    }
-    let e = emojis::get_by_shortcode(&body[..n])?;
-    let mut used = n + 2;
-    let mut e = e;
-    if let Some(tone) = s[used - 1..].strip_prefix(EMOJI_SKIN)
-        && let [d, b':', ..] = *tone.as_bytes()
-    {
-        let t = match d {
-            b'2' => Some(emojis::SkinTone::Light),
-            b'3' => Some(emojis::SkinTone::MediumLight),
-            b'4' => Some(emojis::SkinTone::Medium),
-            b'5' => Some(emojis::SkinTone::MediumDark),
-            b'6' => Some(emojis::SkinTone::Dark),
-            _ => None,
-        };
-        if let Some(toned) = t.and_then(|t| e.with_skin_tone(t)) {
-            e = toned;
-            used += EMOJI_SKIN.len() - 1 + 2;
-        }
-    }
-    Some((e.as_str().to_string(), used))
-}
-
-/// The emoji for a shortcode such as `:+1:` (reactions), if known.
-pub fn shortcode_glyph(code: &str) -> Option<String> {
-    emoji_at(code).filter(|(_, n)| *n == code.len()).map(|(e, _)| e)
-}
-
 /// URL at `s` (http/https, or a `keybase://` link the app opens itself), trailing punctuation
 /// excluded. Linear in the URL's length: the
 /// parentheses are counted once, then trimming only updates the counts.
@@ -271,9 +235,17 @@ fn parse_inline(text: &str, st: Style, channels: bool, out: &mut Vec<Inline>) {
             }
         }
         if c == ':'
-            && let Some((e, n)) = emoji_at(rest)
+            && let Some((e, n)) = crate::emoji::shortcode_at(rest)
         {
-            emit(out, Some(Inline::Emoji(e)), &mut plain, i, i + n);
+            emit(out, Some(Inline::Emoji(e.to_string())), &mut plain, i, i + n);
+            i += n;
+            continue;
+        }
+        // Typed emoji too: drawn with the emoji font, not as a text font's black-and-white symbol.
+        if !c.is_ascii_alphabetic()
+            && let Some(n) = crate::emoji::glyph_at(rest)
+        {
+            emit(out, Some(Inline::Emoji(rest[..n].to_string())), &mut plain, i, i + n);
             i += n;
             continue;
         }
@@ -332,7 +304,7 @@ mod tests {
     fn never_panics() {
         for t in [":+1::skin-tone-é:", ":+1::skin-tone-", ":+1::skin-tone-2", "*é*", "`é", "```é", "> é\n>", "http://é.", "@é #é :é:"] {
             parse(t, true);
-            shortcode_glyph(t);
+            crate::emoji::shortcodes_glyph(t);
         }
         let parts = ["*", "_", "~", "`", "```", ">", "\n", ":", "::skin-tone-", "2", "+1", "joy", "@", "#", "é", "👍", "\\", "(", ")", "http://", "a.b", " ", "."];
         let mut x: u64 = 0x9e3779b97f4a7c15;
@@ -345,7 +317,7 @@ mod tests {
                 t.push_str(parts[(x % parts.len() as u64) as usize]);
             }
             emoji_only(&parse(&t, true));
-            shortcode_glyph(&t);
+            crate::emoji::shortcodes_glyph(&t);
             x = x.wrapping_add(1);
         }
     }
@@ -430,7 +402,13 @@ mod tests {
         assert_eq!(inlines("#general", false), vec![t("#general", N)]);
         assert_eq!(inlines(":+1: :nope:", false), vec![Inline::Emoji("👍".into()), t(" :nope:", N)]);
         assert_eq!(inlines(":+1::skin-tone-3:", false), vec![Inline::Emoji("👍🏼".into())]);
-        assert_eq!(shortcode_glyph(":tada:").as_deref(), Some("🎉"));
+        // Names as the official clients send them (emoji-datasource), beyond any short list.
+        assert_eq!(inlines(":eyes: :face_with_bags_under_eyes:", false), vec![Inline::Emoji("👀".into()), t(" ", N), Inline::Emoji("\u{1fae9}".into())]);
+        // Typed emoji get the emoji font; text symbols such as © stay text.
+        assert_eq!(inlines("hi 👀!", false), vec![t("hi ", N), Inline::Emoji("👀".into()), t("!", N)]);
+        assert_eq!(inlines("© 2026 ❤️", false), vec![t("© 2026 ", N), Inline::Emoji("❤️".into())]);
+        assert_eq!(inlines("*👍🏽*", false), vec![Inline::Emoji("👍🏽".into())]);
+        assert_eq!(inlines("👩🏽‍💻🇺🇦x", false), vec![Inline::Emoji("👩🏽‍💻".into()), Inline::Emoji("🇺🇦".into()), t("x", N)]);
     }
 
     #[test]

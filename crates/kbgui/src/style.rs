@@ -23,7 +23,15 @@ pub const BOLD: Font = kb(font::Weight::Bold);
 pub const ITALIC: Font = Font { style: font::Style::Italic, ..REGULAR };
 /// Code, as the official client's fontTerminal.
 pub const MONO: Font = Font::with_name("Source Code Pro");
-/// Color emoji (see `extra_fonts` in main.rs); falls back like any font.
+/// Noto Color Emoji v2.051 (Unicode 17.0; SIL OFL, `NotoColorEmoji-OFL.txt`), built in so emoji
+/// look the same everywhere: `fonts/NotoColorEmoji.ttf` of
+/// <https://github.com/googlefonts/noto-emoji/tree/v2.051>, sha256
+/// 72a635cb3d2f3524c51620cdde406b217204e8a6a06c6a096ff8ed4b5fd6e27b. Its glyphs are PNG bitmaps
+/// (CBDT), which cosmic-text scales to the text size. Loaded by `extra_fonts` in main.rs unless
+/// `RUSTKEYBASE_EXTRA_FONTS` replaces it.
+pub const EMOJI_FONT: &[u8] = include_bytes!("../assets/fonts/NotoColorEmoji.ttf");
+/// Color emoji: only emoji spans use it (normal text keeps Figtree); cosmic-text also falls back
+/// to it, as the last resort, for characters no other font has.
 pub const EMOJI: Font = Font::with_name("Noto Color Emoji");
 /// Colors resolved for the current mode (names as in colors.tsx).
 #[derive(Debug, Clone, Copy)]
@@ -38,7 +46,6 @@ pub struct Pal {
     pub blue: Color,
     pub blue_dark: Color,
     pub blue_lighter: Color,
-    pub blue_lighter_20: Color,
     pub blue_grey: Color,
     pub blue_grey_dark: Color,
     pub red: Color,
@@ -72,7 +79,6 @@ impl Pal {
             blue: color!(0x4C8EFF),
             blue_dark: color!(0x3663EA),
             blue_lighter: if dark { color!(0x4C8EFF) } else { color!(0xA8CCFF) },
-            blue_lighter_20: Color::from_rgba8(168, 204, 255, 0.2),
             blue_grey: if dark { color!(0x202020) } else { color!(0xF2F4F7) },
             blue_grey_dark: if dark { Color::from_rgba8(24, 45, 110, 0.5) } else { color!(0xE0E8F6) },
             red: color!(0xFF4D61),

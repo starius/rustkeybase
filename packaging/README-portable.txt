@@ -21,10 +21,9 @@ Runtime requirements
   dialog through xdg-desktop-portal). The portal file dialog also needs
   libdbus-1.so.3 (Debian/Ubuntu: libdbus-1-3; Fedora/RHEL: dbus-libs); without it the
   app uses its built-in file browser.
-- Optional: color emoji. Text fonts are built in. The app loads NotoColorEmoji.ttf
-  from the usual font directories (~/.local/share/fonts, /usr/share/fonts, ...;
-  Debian/Ubuntu: fonts-noto-color-emoji). RUSTKEYBASE_EXTRA_FONTS=<dir>[:<dir>...]
-  loads every .ttf/.otf in those directories instead.
+- No fonts: the text fonts and the color emoji font (Noto Color Emoji) are built in.
+  RUSTKEYBASE_EXTRA_FONTS=<dir>[:<dir>...] replaces the emoji font with every
+  .ttf/.otf in those directories.
 
 Not fully static
 ----------------
@@ -39,7 +38,7 @@ On a minimal Debian/Ubuntu system (e.g. a minimal Qubes template; install in the
 template, not in a disposable or app qube):
   sudo apt install --no-install-recommends \
     libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0
-  optional: libwayland-client0 libdbus-1-3 fonts-noto-color-emoji
+  optional: libwayland-client0 libdbus-1-3
 To see what the binary looks for:
   LD_DEBUG=libs ./rustkeybase 2>&1 | grep 'find library'
 
