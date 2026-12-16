@@ -214,7 +214,7 @@ impl Client {
 }
 
 /// No account, device or paper key in the vault: a device login may start.
-fn empty(d: &VaultState) -> bool {
+pub(super) fn empty(d: &VaultState) -> bool {
     d.username.is_empty() && d.device.is_none() && d.paper_phrase.expose().is_empty()
 }
 

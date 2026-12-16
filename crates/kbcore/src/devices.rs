@@ -216,32 +216,17 @@ fn revoke_links(
     let mut sigs = Vec::new();
     if let Some(p) = puk {
         seqno += 1;
-        let mut j = a.link(
+        let j = a.link(
             "per_user_key",
             &signer,
             seqno,
             &prev,
-            json!({
-                "encryption_kid": p.keys.dh.kid().to_hex(),
-                "generation": p.generation,
-                "reverse_sig": null,
-                "signing_kid": p.keys.sig.kid().to_hex(),
-            }),
+            crate::provision::puk_section(p.generation, &p.keys),
             Json::Null,
         );
-        let reverse = p.keys.sig.sign_info_v0(go_json(&j)?.as_bytes());
-        j["body"]["per_user_key"]["reverse_sig"] = json!(reverse.to_armored());
-        let payload = go_json(&j)?;
-        prev = crate::crypto::sha256(payload.as_bytes());
-        sigs.push(json!({
-            "sig": ours.sig.sign_info_v0(payload.as_bytes()).to_armored(),
-            "signing_kid": signer.to_hex(),
-            "type": "per_user_key",
-            "public_keys": {
-                "signing": p.keys.sig.kid().to_hex(),
-                "encryption": p.keys.dh.kid().to_hex(),
-            },
-        }));
+        let (item, id) = crate::provision::sign_puk_link(j, &ours.sig, &p.keys)?;
+        prev = id;
+        sigs.push(item);
     }
     seqno += 1;
     let typ = me

@@ -18,6 +18,12 @@
 //!
 //! With KB_VAULT set, every command acts as the vault's device (or its paper key in paper-only
 //! mode) instead of reading KB_USER / KB_PAPERKEY.
+//!   kbcli signup                create a new account (KB_USER; KB_EMAIL optional; device name
+//!                               KB_DEVICE_NAME, default as the official client) with this computer
+//!                               as its first device, keys in the new vault KB_VAULT; run again on
+//!                               the same vault to finish an interrupted sign-up
+//!   kbcli paperkey              make a paper key for the vault's account (KB_VAULT) and print it
+//!                               once on stdout (instructions on stderr); it is not stored
 //!   kbcli user <name>           load and verify another user's sigchain
 //!   kbcli team <name | a,b>     load and verify a team (implicit if it has a comma), derive its chat key
 //!   kbcli inbox                 list chat conversations (verified names)
@@ -1064,6 +1070,68 @@ async fn run(args: &[String]) -> Result<(), String> {
             c.lock().await;
             Ok(())
         }
+        Some("signup") => {
+            let (path, pw) = vault_args()?.ok_or("set KB_VAULT to the (new) vault to keep the new device's keys in")?;
+            let c = kbcore::client::Client::new(path);
+            let e = |e: kbcore::Error| e.to_string();
+            match c.vault_state() {
+                kbcore::client::VaultPresence::Missing => c.create_vault(&pw).await.map_err(e)?,
+                kbcore::client::VaultPresence::Locked => {
+                    if c.unlock(&pw).await.map_err(e)?.is_some() {
+                        // An interrupted sign-up (or another login) of this vault.
+                        let r = c.finish_pending().await.map_err(e);
+                        c.lock().await;
+                        let a = r?.ok_or("the interrupted sign-up was discarded; run kbcli signup again")?;
+                        println!("this vault holds the account {}", a.username);
+                        return Ok(());
+                    }
+                }
+            }
+            let username = read_input("KB_USER", "username", false)?;
+            let email = std::env::var("KB_EMAIL").ok().filter(|v| !v.trim().is_empty());
+            let name = std::env::var("KB_DEVICE_NAME")
+                .unwrap_or_else(|_| kbcore::provision::default_device_name().to_string());
+            match c.username_availability(&username).await.map_err(e)? {
+                kbcore::client::Availability::Available => {}
+                kbcore::client::Availability::Taken => {
+                    return Err(format!("{} Did you mean to log in?", kbcore::signup::USERNAME_TAKEN));
+                }
+                kbcore::client::Availability::Unavailable(m) => return Err(m),
+            }
+            eprintln!(
+                "By creating an account you accept the Keybase Acceptable Use Policy: {}",
+                kbcore::signup::AUP_URL
+            );
+            let r = c.signup(&username, email.as_deref(), &name).await;
+            let r = match r {
+                Ok(a) => c.device().await.map(|d| (a, d)).map_err(e),
+                Err(err) => Err(e(err)),
+            };
+            c.lock().await;
+            let (a, d) = r?;
+            println!("created the account {} with this computer as device {:?} (random password; keys in the vault)", a.username, d.name);
+            eprintln!("Next: make a paper key (kbcli paperkey) — it is the only way back into the account if this computer is lost.");
+            Ok(())
+        }
+        Some("paperkey") => {
+            let (c, _) = app_client().await?;
+            let r = c.create_paper_key().await.map_err(|e| e.to_string());
+            c.lock().await;
+            let k = r?;
+            eprintln!("===============================");
+            eprintln!("IMPORTANT: PAPER KEY GENERATION");
+            eprintln!("===============================\n");
+            eprintln!("This is a private key.");
+            eprintln!("  1. you must write it down");
+            eprintln!("  2. the first two words (\"{}\") are a public label", k.name());
+            eprintln!("  3. it can be used to recover data");
+            eprintln!("  4. it can provision new keys/devices, so put it in your wallet");
+            eprintln!("  5. just like any other device, it'll be revokable/replaceable if you lose it\n");
+            eprintln!("Your paper key is (shown only this once):\n");
+            println!("{}", k.phrase());
+            eprintln!("\nWrite it down....now!");
+            Ok(())
+        }
         Some("provision-device") => {
             let usage = "usage: kbcli provision-device <device name> [computer|phone]";
             let name = args.get(1).ok_or(usage)?;
@@ -1865,7 +1933,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | provision <name> | provision-device <name> [computer|phone] | add-device [computer|phone] | user <name> | id <name> | follow <name> | unfollow <name> | devices | revoke <device> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | signup | paperkey | provision <name> | provision-device <name> [computer|phone] | add-device [computer|phone] | user <name> | id <name> | follow <name> | unfollow <name> | devices | revoke <device> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }

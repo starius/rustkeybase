@@ -274,11 +274,11 @@ impl SignedLink {
         }
     }
 
-    /// The `sigs[]` item (`Delegator.post` args, flattened to strings).
-    fn arg(&self) -> Json {
+    /// The `sigs[]` item (`Delegator.post` args, flattened to strings). An eldest link has no
+    /// `eldest_kid` but `is_primary` and `new_eldest` instead.
+    pub(crate) fn arg(&self) -> Json {
         let id = self.sig.sig_id_base(true);
-        json!({
-            "eldest_kid": self.eldest.to_hex(),
+        let mut a = json!({
             "is_remote_proof": "0",
             "public_key": self.public_key.to_hex(),
             "sig": self.sig.to_armored(),
@@ -286,8 +286,49 @@ impl SignedLink {
             "sig_id_short": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&id[..27]),
             "signing_kid": self.sig.kid.to_hex(),
             "type": self.typ,
-        })
+        });
+        if self.typ == "eldest" {
+            a["is_primary"] = json!("1");
+            a["new_eldest"] = json!("1");
+        } else {
+            a["eldest_kid"] = json!(self.eldest.to_hex());
+        }
+        a
     }
+}
+
+/// A signed `per_user_key` link (`PerUserKeyProofReverseSigned`): the `sigs[]` item, the link
+/// id and the payload. `link` is the link body built by [`LinkArgs::link`] with
+/// `reverse_sig: null`; the reverse signature is by the new per-user signing key.
+pub(crate) fn sign_puk_link(
+    mut link: Json,
+    signer: &crate::crypto::SigningKey,
+    puk: &crate::crypto::PukKeys,
+) -> Result<(Json, [u8; 32])> {
+    let reverse = puk.sig.sign_info_v0(go_json(&link)?.as_bytes());
+    link["body"]["per_user_key"]["reverse_sig"] = json!(reverse.to_armored());
+    let payload = go_json(&link)?;
+    let id = crate::crypto::sha256(payload.as_bytes());
+    let item = json!({
+        "sig": signer.sign_info_v0(payload.as_bytes()).to_armored(),
+        "signing_kid": signer.kid().to_hex(),
+        "type": "per_user_key",
+        "public_keys": {
+            "signing": puk.sig.kid().to_hex(),
+            "encryption": puk.dh.kid().to_hex(),
+        },
+    });
+    Ok((item, id))
+}
+
+/// The `per_user_key` section of a link (`PerUserKeyProof`), reverse signature still null.
+pub(crate) fn puk_section(generation: u32, puk: &crate::crypto::PukKeys) -> Json {
+    json!({
+        "encryption_kid": puk.dh.kid().to_hex(),
+        "generation": generation,
+        "reverse_sig": null,
+        "signing_kid": puk.sig.kid().to_hex(),
+    })
 }
 
 /// Build the sibkey link (signed by `paper`, with the new signing key's reverse signature) and
@@ -296,6 +337,19 @@ pub fn delegation_links(
     user: &User,
     paper: &DeviceKeys,
     dev: &NewDevice,
+    root: &Root,
+    ctime: i64,
+) -> Result<[SignedLink; 2]> {
+    delegation_links_typed(user, paper, dev, "desktop", root, ctime)
+}
+
+/// [`delegation_links`] for a device of type `typ` (`desktop`, or `backup` for a paper key),
+/// signed by `paper` (any active device of the user).
+pub(crate) fn delegation_links_typed(
+    user: &User,
+    paper: &DeviceKeys,
+    dev: &NewDevice,
+    typ: &str,
     root: &Root,
     ctime: i64,
 ) -> Result<[SignedLink; 2]> {
@@ -317,7 +371,7 @@ pub fn delegation_links(
         let mut d = json!({"id": dev.id, "kid": kid.to_hex(), "status": 1});
         if sibkey {
             d["name"] = json!(dev.name);
-            d["type"] = json!("desktop");
+            d["type"] = json!(typ);
         }
         d
     };

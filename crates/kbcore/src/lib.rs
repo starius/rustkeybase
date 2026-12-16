@@ -29,6 +29,7 @@ pub mod pvl;
 pub mod qr;
 pub mod rpc;
 pub mod search;
+pub mod signup;
 pub mod team;
 pub mod teamops;
 pub mod user;

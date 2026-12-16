@@ -22,7 +22,7 @@ pub const BAD_PASSWORD: &str = "Invalid password. Server rejected login attempt.
 /// stream follows it in the scrypt output (`StretchPassphrase`, `DeriveKey(extraLen)`).
 const TRIPLESEC_V3_DKLEN: usize = 2 * 48 + 3 * 32;
 /// `extraLen`: pwh, eddsa, dh, lks (32 bytes each).
-const STREAM_LEN: usize = 128;
+pub const STREAM_LEN: usize = 128;
 const PWH: usize = 0;
 const EDDSA: usize = 32;
 const DH: usize = 64;
@@ -97,14 +97,43 @@ pub async fn lks_from_password(username: &str, uid: &str, password: &str) -> Res
         .as_str()
         .and_then(|s| hex::decode(s).ok())
         .ok_or_else(|| err("the server sent no password salt"))?;
-    let session = r["login_session"]
-        .as_str()
-        .and_then(|s| b64_decode(s).ok())
-        .ok_or_else(|| err("the server sent no login session"))?;
     let pw = Zeroizing::new(password.to_string());
     let stream = tokio::task::spawn_blocking(move || stretch(&pw, &salt))
         .await
         .map_err(|e| err(format!("key derivation task: {e}")))??;
+    // The session the login made is not used (Go keeps it; we have our own).
+    let l = login_with_stream(&api, username, uid, &stream).await?;
+    Ok(l.lks)
+}
+
+/// A passphrase login's result: the session it made (token and CSRF token) and the LKS part.
+pub struct StreamLogin {
+    pub token: Zeroizing<String>,
+    pub csrf: Zeroizing<String>,
+    pub lks: Lks,
+}
+
+/// Go's passphrase login (`pplPost`) with an already stretched passphrase stream: a fresh
+/// `login_session` from `getsalt`, then `login` with PDPKA4/5 signed by the stream's keys.
+/// The server must log in `uid`.
+pub async fn login_with_stream(
+    api: &Api,
+    username: &str,
+    uid: &str,
+    stream: &[u8; STREAM_LEN],
+) -> Result<StreamLogin> {
+    let r = api
+        .get_json(
+            "getsalt",
+            &[("email_or_username", username), ("pdpka_login", "1")],
+            Auth::None,
+            &[SC_OK],
+        )
+        .await?;
+    let session = r["login_session"]
+        .as_str()
+        .and_then(|s| b64_decode(s).ok())
+        .ok_or_else(|| err("the server sent no login session"))?;
     let now = crate::provision::unix_now();
     let p5 = pdpka(&stream[EDDSA..DH], username, &session, now)?;
     let p4 = pdpka(&stream[PWH..EDDSA], username, &session, now)?;
@@ -121,7 +150,6 @@ pub async fn lks_from_password(username: &str, uid: &str, password: &str) -> Res
         Some(SC_BAD_LOGIN_PASSWORD) => return Err(err(BAD_PASSWORD)),
         _ => return Err(err("the server does not know this user")),
     }
-    // The session the login made is not used (Go keeps it; we have our own).
     if r["uid"].as_str() != Some(uid) {
         return Err(err("the server logged in another user"));
     }
@@ -130,10 +158,36 @@ pub async fn lks_from_password(username: &str, uid: &str, password: &str) -> Res
         .filter(|g| *g >= 1)
         .ok_or_else(|| err("the server sent no passphrase generation"))?;
     let client_half = secret32(&stream[LKS..]).ok_or_else(|| err("bad passphrase stream"))?;
-    Ok(Lks {
-        client_half,
-        generation,
+    let text = |k: &str| {
+        r[k].as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| Zeroizing::new(s.to_string()))
+            .ok_or_else(|| err("the server sent no session"))
+    };
+    Ok(StreamLogin {
+        token: text("session")?,
+        csrf: text("csrf_token")?,
+        lks: Lks {
+            client_half,
+            generation,
+        },
     })
+}
+
+/// The password hash (`pwh`, `stream[0..32]`) a sign-up registers.
+pub fn pwh(stream: &[u8; STREAM_LEN]) -> &[u8] {
+    &stream[PWH..EDDSA]
+}
+
+/// `PDPKA5KID`: the KID of the Ed25519 key whose seed is `stream[32..64]`.
+pub fn pdpka5_kid(stream: &[u8; STREAM_LEN]) -> Result<crate::crypto::Kid> {
+    let seed = secret32(&stream[EDDSA..DH]).ok_or_else(|| err("bad passphrase stream"))?;
+    Ok(SigningKey::from_seed(&seed).kid())
+}
+
+/// The LKS client half (`stream[96..128]`).
+pub fn lks_client_half(stream: &[u8; STREAM_LEN]) -> Zeroizing<[u8; 32]> {
+    secret32(&stream[LKS..]).expect("32 bytes")
 }
 
 #[cfg(test)]

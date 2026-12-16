@@ -16,8 +16,10 @@ mod cached;
 mod kex2;
 mod profile;
 mod scan;
+mod signup;
 pub use add_device::{AddDevice, AddDeviceReadiness, NEED_PASSWORD, NO_PASSWORD, NewDeviceInfo};
 pub use scan::{Scan, ScanPage};
+pub use signup::{Availability, PaperKey};
 pub use attach::SaveMode;
 pub use cached::CacheStatus;
 pub use kex2::{DeviceLogin, OtherDevice};
@@ -3129,6 +3131,10 @@ async fn resume_pending(
         let phrase = Zeroizing::new(d.paper_phrase.expose().to_string());
         (d.uid.clone(), d.username.clone(), phrase)
     });
+    // Staged by a sign-up: finished with its own password stream.
+    if dev.signup.is_some() {
+        return signup::resume(events, store, one).await;
+    }
     // Staged by a device login: settled with the sigchain only (no paper key to post it).
     if phrase.is_empty()
         && let Some(staged) = dev.kex2.clone()

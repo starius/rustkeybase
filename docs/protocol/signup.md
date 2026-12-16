@@ -80,7 +80,7 @@ above paper key?" is asked until answered yes.
    (`3`), `skip_mail`, `pdpka5_kid`, `platform` (`runtime.GOOS`: `linux`), `verify_email`,
    and `email` or `no_email=1`. Reply: `uid`, `session`, `csrf_token`,
    `me.basics.passphrase_generation`. `CheckUIDAgainstUsername`: the uid must be
-   `sha256(username)[0..15] || 0x19`.
+   `sha256(lowercase(username))[0..15] || 0x19` (`user::uid_from_username`).
 3. `registerDevice` → `DeviceWrap` (desktop, `IsEldest`) → `DeviceKeygen`: fresh Ed25519
    signing key and Curve25519 encryption key, a new device id (15 random bytes || 0x18), an
    LKS server half (32 random bytes), and a per-user key seed (32 random bytes, generation 1).
@@ -154,18 +154,26 @@ above paper key?" is asked until answered yes.
   the passphrase stream (needed to log in again if the account is created but its keys are
   not posted) are written to the vault as a *pending sign-up* before `POST signup`. Go only
   stores the recovery stream after a failure (and nothing if it crashes before that).
-- **Nothing half-done is left behind.** After an interruption the next start (or *Retry*)
-  settles the pending sign-up:
-  - `GET getsalt?email_or_username=<name>&pdpka_login=1`: user not found (203) and nothing
-    was posted → discard, the vault is empty again ("start over"). Not found after a
-    possibly-sent `POST signup` → post it again with the same salt and password hash (a
-    fresh invitation code). Found with another salt → somebody else has the name: discard.
-  - Found with our salt: log in as Go's passphrase login does (`login` with `pdpka4/5` from
-    the stored stream) for a session, then look at the Merkle-anchored sigchain: our
-    eldest/subkey/per-user-key links there → finish; empty chain → post our `key/multi`
-    (rebuilt on a fresh Merkle root, same keys and seed); any other chain → refuse.
+- **Nothing half-done is left behind.** The pending sign-up records its step before each
+  request (`Staged` → `Joined` → `KeysSent` → `LksSent`). After an interruption the next start
+  (or *Retry*) settles it:
+  - `Staged` (nothing sent): discarded, the vault is empty again ("start over").
+  - `Joined` (`POST signup` may have been sent, our keys not): `GET user/lookup?username=…`
+    (`getsalt` is no use: it answers with a made-up salt for unknown names). No such user →
+    post `signup` again with the same salt and password hash (a fresh invitation). The user
+    exists with another salt → somebody else has the name: discarded (no key of ours was
+    ever sent). Our salt → continue below.
+  - From `Joined` on, with our salt: log in as Go's passphrase login does (`getsalt` for a
+    login session, `login` with `pdpka4/5` from the stored stream) for a session, then look at
+    the **Merkle-anchored** sigchain: our device there → finish; no links → post our
+    `key/multi` (rebuilt on a fresh Merkle root, same keys and seed; the server refuses it if
+    any link exists).
+  - From `KeysSent` on, unanchored answers never discard anything: the keys are dropped only
+    if the Merkle-anchored chain holds another link at seqno 1 (ours can then never be added).
+    Otherwise they stay pending, and the app keeps saying so.
   - Then `device/update` (LKS), retried until it succeeds.
-  Only then is the device marked provisioned and the recovery stream wiped.
+  Only then is the device marked provisioned and the recovery stream, seed and server half
+  wiped from the vault.
 - **Verified afterwards like a provisioned login.** After `key/multi` we poll our
   **Merkle-anchored** sigchain until it shows our device's sibkey and subkey active and the
   per-user-key link we made at seqno 3 (`wait_for_link`), with the eldest key equal to our

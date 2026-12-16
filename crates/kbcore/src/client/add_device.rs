@@ -196,7 +196,7 @@ impl Online {
     }
 
     /// Our checked self and LKS material, ready to approve a device.
-    async fn approver(&self) -> Result<Lks> {
+    pub(super) async fn approver(&self) -> Result<Lks> {
         self.not_paper()?;
         self.revoke_barrier().await?;
         self.reload_me().await?;

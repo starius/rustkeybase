@@ -73,7 +73,7 @@ fn is_word(w: &str) -> bool {
 }
 
 /// A uniformly random word (rejection sampling over 11 bits).
-fn random_word() -> &'static str {
+pub(crate) fn random_word() -> &'static str {
     let list = words();
     loop {
         let b = random_bytes::<2>();

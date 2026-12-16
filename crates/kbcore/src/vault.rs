@@ -193,6 +193,43 @@ pub struct StoredDevice {
     /// that signed this one in sent it (kex2 `ppsEncrypted`). Kept for approving new devices
     /// later (`docs/protocol/kex2.md` §6).
     pub lks: Option<StoredLks>,
+    /// Staged by a sign-up (`docs/protocol/signup.md` §2.2): what finishes the new account.
+    pub signup: Option<SignupStaged>,
+}
+
+/// How far a sign-up got. Each step is recorded before it is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SignupStep {
+    /// Nothing was sent: the account does not exist.
+    #[default]
+    Staged,
+    /// `POST signup` was (or is being) sent: the account may exist.
+    Joined,
+    /// The account exists (with our password); our keys may have been sent.
+    KeysSent,
+    /// Our keys are on the Merkle-anchored chain; the LKS `device/update` may have been sent.
+    LksSent,
+}
+
+/// A new account being made by this vault, until its device is on its sigchain and its local
+/// key storage is posted. All secrets are wiped from the vault when it is finished.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SignupStaged {
+    pub step: SignupStep,
+    /// The password salt (16 bytes, hex) registered with the account.
+    pub salt: String,
+    /// The passphrase stream (128 bytes, hex) of the random password: it logs in again if the
+    /// account was made but its keys were not posted. The password itself is not kept.
+    pub stream: SecretString,
+    /// The per-user key seed (generation 1, hex).
+    pub puk_seed: SecretString,
+    /// The LKS server half (32 bytes, hex) for `device/update`.
+    pub lks_server_half: SecretString,
+    /// The email given at sign-up (`kbcli` only), to send the same request again.
+    pub email: Option<SecretString>,
+    /// The passphrase generation the server reported (0 until known).
+    pub ppgen: i64,
 }
 
 /// A device staged by a device-to-device login, until it is on our sigchain.
@@ -223,6 +260,7 @@ impl StoredDevice {
             pending: true,
             kex2: None,
             lks: None,
+            signup: None,
         }
     }
 
