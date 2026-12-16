@@ -26,8 +26,23 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Message ids per chunk.
 pub const BLOCK: u64 = 256;
-/// The size cap: chunk and manifest bytes on disk.
+/// The size cap: chunk and manifest bytes on disk (the user can set it, see [`valid_cap`]).
 pub const DEFAULT_CAP: u64 = 1 << 30;
+/// The smallest and largest caps the user can set.
+pub const MIN_CAP: u64 = 128 << 20;
+pub const MAX_CAP: u64 = 64 << 30;
+/// A full cache stops being full once it holds less than this share of the cap.
+const FULL_CLEAR_PERCENT: u64 = 75;
+
+/// Whether `cap` is a size cap the user may set. For live tests only, the environment
+/// variable `RUSTKEYBASE_TEST_CACHE_MIN_KIB` lowers the minimum (to fill a cache quickly).
+pub fn valid_cap(cap: u64) -> bool {
+    let min = std::env::var("RUSTKEYBASE_TEST_CACHE_MIN_KIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(MIN_CAP, |k| k.saturating_mul(1024).min(MIN_CAP));
+    (min..=MAX_CAP).contains(&cap)
+}
 /// The newest chunks of every conversation that history eviction never takes.
 pub const PROTECTED_BLOCKS: u64 = 4;
 /// Eviction stops once this share of the cap is left.
@@ -706,6 +721,10 @@ pub struct Manifest {
     pub l: f64,
     /// Every chunk write gets the next version (bound into its associated data).
     pub next_version: u64,
+    /// The cache is full since this time (ms; 0: it is not): it had to evict history it would
+    /// otherwise keep to stay under the cap, and still holds at least
+    /// [`FULL_CLEAR_PERCENT`] of it (`docs/protocol/cache.md` §5).
+    pub full_since: i64,
     /// Hex conversation id -> its cached range.
     pub convs: BTreeMap<String, ConvEntry>,
     /// Hex conversation id -> what is known of its deletions, kept whatever happens to its
@@ -802,6 +821,10 @@ pub struct Status {
     pub conversations: usize,
     pub chunks: usize,
     pub messages: u64,
+    /// The size cap in force.
+    pub cap: u64,
+    /// Full since this time (ms), if it is full.
+    pub full_since: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1027,7 +1050,16 @@ impl Engine {
                 .flat_map(|e| e.chunks.values())
                 .map(|c| u64::from(c.count))
                 .sum(),
+            cap: self.cap,
+            full_since: (self.m.full_since > 0).then_some(self.m.full_since),
         }
+    }
+
+    /// Set the size cap (in force from the next commit, which evicts down to it if needed;
+    /// commit with no changes to apply it now). Callers validate a user's choice
+    /// ([`valid_cap`]).
+    pub fn set_cap(&mut self, cap: u64) {
+        self.cap = cap;
     }
 
     fn total_bytes(&self, m: &Manifest) -> u64 {
@@ -1180,6 +1212,7 @@ impl Engine {
             written: Vec::new(),
             obsolete: Vec::new(),
             changed: false,
+            evicted: false,
         };
         let r = (|| {
             for c in changes {
@@ -1187,6 +1220,7 @@ impl Engine {
             }
             w.flush()?;
             w.evict()?;
+            w.full_state();
             Ok(())
         })();
         let Work {
@@ -1357,6 +1391,8 @@ struct Work<'a> {
     written: Vec<String>,
     obsolete: Vec<String>,
     changed: bool,
+    /// This change evicted history to stay under the cap.
+    evicted: bool,
 }
 
 impl Work<'_> {
@@ -1402,6 +1438,7 @@ impl Work<'_> {
                     self.drop_conv(&k);
                 }
                 self.changed |= !std::mem::take(&mut self.m.kept).is_empty();
+                self.changed |= std::mem::take(&mut self.m.full_since) != 0;
             }
         }
         Ok(())
@@ -2050,11 +2087,32 @@ impl Work<'_> {
         // after writing them the sizes are checked again.
         loop {
             let evicted = self.evict_round(target)?;
+            if evicted {
+                self.evicted = true;
+                if self.m.full_since == 0 {
+                    self.m.full_since = chat::now_ms().max(1);
+                    self.changed = true;
+                }
+            }
             // Edits that got their text back (their targets were evicted).
             self.flush()?;
             if !evicted || self.eng.total_bytes(&self.m) <= target {
                 return Ok(());
             }
+        }
+    }
+
+    /// A full cache stops being full once it holds less than [`FULL_CLEAR_PERCENT`] of the cap
+    /// (after the cap was raised, conversations were left, ...), in a change that evicted
+    /// nothing. Eviction leaves it at 90%, so it does not flip back and forth as it fills up
+    /// again.
+    fn full_state(&mut self) {
+        if self.m.full_since > 0
+            && !self.evicted
+            && u128::from(self.eng.total_bytes(&self.m)) * 100 < u128::from(self.eng.cap) * u128::from(FULL_CLEAR_PERCENT)
+        {
+            self.m.full_since = 0;
+            self.changed = true;
         }
     }
 

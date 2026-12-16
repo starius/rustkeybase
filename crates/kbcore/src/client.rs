@@ -762,7 +762,8 @@ impl Store {
                 return None;
             }
         }
-        let (off, uid, generation) = self.read(|d| (d.cache.off, d.uid.clone(), d.cache.generation));
+        let (off, uid, generation, cap) =
+            self.read(|d| (d.cache.off, d.uid.clone(), d.cache.generation, d.cache.cap()));
         let dir = self.cache_dir();
         if off {
             // Turned off: nothing may stay on disk (a deletion interrupted earlier).
@@ -795,7 +796,7 @@ impl Store {
                 k
             }
         };
-        match self.fenced(move || msgcache::Engine::open(&dir, &key, &uid, generation)).await {
+        match self.fenced(move || msgcache::Engine::open_with_cap(&dir, &key, &uid, generation, cap)).await {
             Ok(e) => {
                 let c = Arc::new(msgcache::Cache::new(e));
                 *self.cache.lock().unwrap() = Some(c.clone());
@@ -819,7 +820,13 @@ impl Store {
         if self.cache().await.is_none() {
             return Ok(());
         }
-        self.cache_op(move |s| async move {
+        self.cache_op(move |s| async move { s.commit_in_op(changes).await }).await
+    }
+
+    /// [`Store::cache_commit`], run inside a cache operation.
+    async fn commit_in_op(self: &Arc<Self>, changes: Vec<msgcache::Change>) -> Result<()> {
+        {
+            let s = self;
             let Some(c) = s.open_cache() else { return Ok(()) };
             let c2 = c.clone();
             let r: Result<()> = async {
@@ -852,6 +859,32 @@ impl Store {
                 }
             }
             r
+        }
+    }
+
+    /// Set the cache's size cap (saved in the vault, in force at once: a lower cap evicts
+    /// down to it now, a higher one lets it grow, and may end its full state).
+    async fn set_cache_cap(self: &Arc<Self>, cap: u64) -> Result<()> {
+        if !msgcache::valid_cap(cap) {
+            return Err(client_err(format!(
+                "the cache size must be between {} MiB and {} GiB",
+                msgcache::MIN_CAP >> 20,
+                msgcache::MAX_CAP >> 30
+            )));
+        }
+        self.cache_op(move |s| async move {
+            s.update_closing(move |d| {
+                let change = d.cache.cap != cap;
+                d.cache.cap = cap;
+                Ok(change)
+            })
+            .await?;
+            let Some(c) = s.open_cache_op().await else { return Ok(()) };
+            c.with(|e| {
+                e.set_cap(cap);
+                Ok(())
+            })?;
+            s.commit_in_op(Vec::new()).await
         })
         .await
     }
@@ -4446,6 +4479,37 @@ mod tests {
         assert!(!within(status()).enabled);
         within(set(true));
         assert!(within(status()).enabled);
+        c.lock().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_status_and_size_cap() {
+        let dir = std::env::temp_dir().join(format!("kbcore-cachecap-{}", std::process::id()));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let st = VaultState {
+            uid: "00112233445566778899aabbccddee19".into(),
+            ..Default::default()
+        };
+        drop(Vault::create_with(&path, "password1", &st, fast).unwrap());
+        let c = Client::new(path.clone());
+        c.unlock("password1").await.unwrap();
+        let s = c.cache_status().await.unwrap();
+        assert!(s.enabled && !s.full && s.full_since.is_none());
+        assert_eq!(s.cap, msgcache::DEFAULT_CAP);
+        // The cap: validated, saved in the vault, in force at once.
+        assert!(c.set_cache_cap(1 << 20).await.is_err());
+        assert!(c.set_cache_cap(msgcache::MAX_CAP + 1).await.is_err());
+        c.set_cache_cap(256 << 20).await.unwrap();
+        assert_eq!(c.cache_status().await.unwrap().cap, 256 << 20);
+        c.lock().await;
+        c.unlock("password1").await.unwrap();
+        assert_eq!(c.cache_status().await.unwrap().cap, 256 << 20);
         c.lock().await;
         let _ = std::fs::remove_dir_all(dir);
     }

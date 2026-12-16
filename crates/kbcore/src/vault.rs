@@ -156,6 +156,19 @@ pub struct CacheState {
     pub key: SecretString,
     /// The generation of the newest committed manifest.
     pub generation: u64,
+    /// The size cap set by the user (bytes; 0: the default, `msgcache::DEFAULT_CAP`).
+    pub cap: u64,
+}
+
+impl CacheState {
+    /// The size cap in force: the user's, if it is one they may set, else the default.
+    pub fn cap(&self) -> u64 {
+        if crate::msgcache::valid_cap(self.cap) {
+            self.cap
+        } else {
+            crate::msgcache::DEFAULT_CAP
+        }
+    }
 }
 
 /// A device revocation about to be posted, or posted without a definitive answer.

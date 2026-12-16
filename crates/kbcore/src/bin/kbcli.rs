@@ -89,6 +89,7 @@
 //!                                          then older pages; served from and stored in the
 //!                                          message cache) and print what it took
 //!   kbcli cache-status                     the encrypted message cache: on/off and its size
+//!   kbcli cache-size <MiB>                 set the message cache's size cap (128 MiB-64 GiB)
 //!   kbcli cache-clear                      delete the message cache (and its key)
 //!   kbcli cache-on | cache-off             turn the message cache on, or off (deleting it)
 //!   kbcli bot-commands <conv>              the bot commands advertised into a conversation
@@ -820,12 +821,27 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
         "cache-status" => {
             let st = c.cache_status().await.map_err(e)?;
             println!(
-                "message cache: {}, {} bytes, {} conversations, {} messages",
+                "message cache: {}, {} bytes of {} KiB, {} conversations, {} messages",
                 if st.enabled { "on" } else { "off" },
                 st.bytes,
+                st.cap >> 10,
                 st.conversations,
                 st.messages
             );
+            if let Some(t) = st.full_since {
+                println!("FULL since {} (older history is evicted to stay under the cap)", fmt_time(t));
+            }
+        }
+        "cache-size" => {
+            // `<n>K` (KiB) is for live tests (see RUSTKEYBASE_TEST_CACHE_MIN_KIB).
+            let a = arg(1, "cache-size <MiB>")?;
+            let bytes = match a.strip_suffix('K') {
+                Some(k) => k.parse::<u64>().map(|k| k.saturating_mul(1 << 10)),
+                None => a.parse::<u64>().map(|m| m.saturating_mul(1 << 20)),
+            }
+            .map_err(|_| "usage: kbcli cache-size <MiB>".to_string())?;
+            c.set_cache_cap(bytes).await.map_err(e)?;
+            println!("message cache size cap: {} KiB", bytes >> 10);
         }
         "cache-clear" => {
             c.clear_cache().await.map_err(e)?;
@@ -1042,7 +1058,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             cmd @ ("team-info" | "team-audit" | "team-rotate" | "team-create" | "team-add" | "team-rm" | "team-role"
             | "team-leave" | "team-desc" | "team-dismiss" | "team-retry" | "channels" | "channel-create" | "channel-join"
             | "channel-leave" | "headline" | "mute" | "hide" | "convs" | "search" | "history"
-            | "cache-status" | "cache-clear" | "cache-on" | "cache-off"
+            | "cache-status" | "cache-size" | "cache-clear" | "cache-on" | "cache-off"
             | "bot-commands" | "say"),
         ) => run_app(cmd, args).await,
         Some("provision") => {

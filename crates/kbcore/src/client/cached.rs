@@ -620,6 +620,13 @@ pub struct CacheStatus {
     pub bytes: u64,
     pub conversations: usize,
     pub messages: u64,
+    /// The size cap (bytes): the user's setting, or the default.
+    pub cap: u64,
+    /// The cache is full: it had to evict history it would otherwise keep to stay under the
+    /// cap, and is still near it (`docs/protocol/cache.md` §5)...
+    pub full: bool,
+    /// ... since this time (ms).
+    pub full_since: Option<i64>,
     /// The vault file and the cache's directory (shown in Settings; never logged).
     pub vault: std::path::PathBuf,
     pub dir: std::path::PathBuf,
@@ -689,9 +696,19 @@ impl Client {
             bytes: s.bytes,
             conversations: s.conversations,
             messages: s.messages,
+            cap: store.read(|d| d.cache.cap()),
+            full: s.full_since.is_some(),
+            full_since: s.full_since,
             vault,
             dir,
         })
+    }
+
+    /// Set the message cache's size cap (bytes, [`msgcache::MIN_CAP`] to
+    /// [`msgcache::MAX_CAP`]); in force at once (a lower cap evicts down to it now).
+    pub async fn set_cache_cap(&self, cap: u64) -> Result<()> {
+        let (store, _, _) = self.current().await?;
+        store.set_cache_cap(cap).await
     }
 
     /// Turn the cache on or off. Off deletes its files and key at once.

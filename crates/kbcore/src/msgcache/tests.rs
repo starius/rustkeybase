@@ -413,7 +413,7 @@ fn deletes_edits_exploding_and_retention() {
     commit(&mut e, &mut g, vec![Change::Retain(BTreeSet::from([other.to_vec()]))]);
     assert_eq!(e.range(&conv), None);
     commit(&mut e, &mut g, vec![Change::Drop(other.to_vec())]);
-    assert_eq!(e.status(), Status { bytes: e.manifest_size, ..Default::default() });
+    assert_eq!(e.status(), Status { bytes: e.manifest_size, cap: DEFAULT_CAP, ..Default::default() });
     assert_eq!(files(&dir), vec![MANIFEST.to_string()]);
     remove_dir(&dir).unwrap();
 }
@@ -1229,4 +1229,69 @@ fn what_the_pending_cap_drops_is_fetched_again_not_lost() {
     assert_eq!(plain_count(&e, &conv, "two pending edit"), 1);
     assert_eq!(plain_count(&e, &conv, "message number 2 "), 0);
     remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn the_cap_can_change_and_a_full_cache_says_so() {
+    let dir = tmpdir();
+    let probe = {
+        let mut g = 0;
+        let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+        commit(&mut e, &mut g, vec![Change::Ingest(page(&[9; 32], 0, 255, true))]);
+        e.m.convs.values().next().unwrap().chunks[&0].size
+    };
+    remove_dir(&dir).unwrap();
+    let mut g = 0;
+    let mut e = Engine::open_with_cap(&dir, &KEY, UID, g, probe * 100).unwrap();
+    let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    // 10 chunks each, well under the cap: not full.
+    for conv in [&a, &b, &c] {
+        commit(&mut e, &mut g, vec![Change::Ingest(page(conv, 0, 2559, true))]);
+    }
+    assert_eq!(e.status().full_since, None);
+    let used = e.status().bytes;
+    // Lowering the cap evicts down to it at once, and the cache is full.
+    e.set_cap(used / 2);
+    commit(&mut e, &mut g, vec![]);
+    let s = e.status();
+    assert!(s.bytes <= used / 2 / 100 * LOW_WATER_PERCENT, "{} > {}", s.bytes, used / 2);
+    let since = s.full_since.expect("full");
+    // Kept across a restart (in the manifest).
+    drop(e);
+    let mut e = Engine::open_with_cap(&dir, &KEY, UID, g, used / 2).unwrap();
+    assert_eq!(e.status().full_since, Some(since));
+    // Hysteresis: growing back to the cap and evicting again keeps it full (same time); a
+    // little less use does not end it either.
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&[4; 32], 0, 1023, true))]);
+    assert_eq!(e.status().full_since, Some(since));
+    let x = e.status().bytes;
+    e.set_cap(x * 100 / 85);
+    commit(&mut e, &mut g, vec![]);
+    assert_eq!(e.status().full_since, Some(since), "at 85% of a slightly larger cap: still full");
+    // Raising the cap enough ends it, and filling up again without evicting does not set it.
+    e.set_cap(x * 2);
+    commit(&mut e, &mut g, vec![]);
+    assert_eq!(e.status().full_since, None);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&[5; 32], 0, 511, true))]);
+    assert_eq!(e.status().full_since, None);
+    // Full again by eviction, then use falling well below the cap (conversations left) ends it.
+    e.set_cap(e.status().bytes * 9 / 10);
+    commit(&mut e, &mut g, vec![]);
+    assert!(e.status().full_since.is_some());
+    let convs: Vec<Vec<u8>> = e.m.convs.keys().map(|k| hex::decode(k).unwrap()).collect();
+    commit(&mut e, &mut g, convs.iter().skip(1).map(|k| Change::Drop(k.clone())).collect());
+    assert_eq!(e.status().full_since, None);
+    // Clearing ends it too.
+    e.set_cap(e.status().bytes / 2);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&a, 0, 2559, true))]);
+    assert!(e.status().full_since.is_some());
+    commit(&mut e, &mut g, vec![Change::Clear]);
+    assert_eq!(e.status().full_since, None);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn caps_the_user_may_set() {
+    assert!(valid_cap(MIN_CAP) && valid_cap(DEFAULT_CAP) && valid_cap(MAX_CAP));
+    assert!(!valid_cap(MIN_CAP - 1) && !valid_cap(MAX_CAP + 1) && !valid_cap(0));
 }

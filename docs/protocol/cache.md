@@ -238,8 +238,26 @@ Rewritten chunks contain only live records, so there is no dead space to compact
 
 ## 5. Size cap and eviction
 
-The cap is 1 GiB of chunk and manifest bytes. After a commit that leaves more, chunks are
-evicted until 90% of the cap remain.
+The cap counts chunk and manifest bytes. It is 1 GiB unless the user sets another size,
+from 128 MiB to 64 GiB (`VaultState.cache.cap`, saved in the vault; `kbcli cache-size <MiB>`;
+`Client::set_cache_cap`, run as a cache operation, serialized with commits). After a commit
+that leaves more, chunks are evicted until 90% of the cap remain. A new cap is in force at
+once: a lower one evicts down to it in a commit made right away, a higher one lets the cache
+grow. Eviction runs in rounds: evicting a target can give its newest edit's text back to a
+newer chunk (§3.2), so after those chunks are written the sizes are checked again and
+eviction goes on until 90% hold. (For live tests only, the environment variable
+`RUSTKEYBASE_TEST_CACHE_MIN_KIB` lowers the smallest cap allowed.)
+
+**Full.** The cache is *full* when it had to evict history it would otherwise keep (a chunk
+or a whole conversation evicted to stay under the cap, including after the cap was lowered),
+and still holds at least 75% of the cap. The manifest records since when (`full_since`, ms;
+0: not full), so it survives restarts. It is set by the first commit that evicts; it ends at
+a commit that evicts nothing and leaves less than 75% of the cap in use: after the cap was
+raised enough, conversations were left or deleted, or retention purged enough. Clearing the
+cache (or turning it off) ends it too. Eviction leaves 90% of the cap, so a full cache that
+keeps filling up stays full (with the same time) instead of flipping on and off at each
+commit; using a little less (75% to 90%) does not end it either. `Client::cache_status`
+reports the cap, the bytes used, `full` and `full_since`; `kbcli cache-status` prints them.
 
 - **Protected:** the newest 4 chunks (up to 1,024 messages) of every conversation. Only if they
   alone exceed the cap are whole conversations evicted, least recently opened first.
