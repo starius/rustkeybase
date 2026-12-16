@@ -470,7 +470,7 @@ impl Online {
         conv: &Conversation,
         cache: &Arc<msgcache::Cache>,
         before: u64,
-    ) -> Result<Option<ScanPage>> {
+    ) -> Result<Option<(ScanPage, Vec<Item>)>> {
         let Some((lo, hi, start)) = cache.with(|e| Ok(e.range(&conv.id))).ok().flatten() else {
             return Ok(None);
         };
@@ -555,7 +555,11 @@ impl Online {
             .filter(|m| ids.contains(&m.id))
             .map(to_chat_message)
             .collect();
-        items.iter_mut().for_each(Item::wipe);
+        // What can still change older messages goes on with the scan (as from server pages).
+        let floor = ids.first().copied().unwrap_or(0);
+        let (carry, mut rest): (Vec<Item>, Vec<Item>) =
+            items.into_iter().partition(|it| scan::applies_below(it, floor));
+        rest.iter_mut().for_each(Item::wipe);
         let next = if from > lo {
             Some(from)
         } else if start {
@@ -563,12 +567,15 @@ impl Online {
         } else {
             Some(lo)
         };
-        Ok(Some(ScanPage {
-            messages,
-            raw,
-            oldest,
-            next,
-        }))
+        Ok(Some((
+            ScanPage {
+                messages,
+                raw,
+                oldest,
+                next,
+            },
+            carry,
+        )))
     }
 }
 

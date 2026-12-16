@@ -186,6 +186,9 @@ Rewritten chunks contain only live records, so there is no dead space to compact
 - Thread pages (`thread`, `older`, `newer`, `around`) are served from the range when they lie
   in it (visiting only the chunks that exist), else from the server (and stored). A page from disk is rendered with its superseders,
   the superseders' deletes and the replies' parents, all from their records.
+- **Search across the boundary:** a scan carries, from cached pages as from server pages, the deletes, history deletes
+  and edits of messages older than the pages scanned so far, and applies them to the pages
+  below (so a server page below the floor is filtered as a scan without the cache would).
 - **Search** reads the range from disk (pages of 1,024 ids, chunks decrypted in parallel on the
   process-wide pool of 4 blocking workers shared with unboxing; each worker keeps its slot
   until it returns and stops between chunks once the search is dropped), rendered exactly as thread

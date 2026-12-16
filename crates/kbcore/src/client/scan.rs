@@ -42,6 +42,18 @@ pub struct ScanPage {
 
 type RawPage = (Vec<Value>, bool);
 
+/// Whether a superseder seen by a scan can still change messages below `floor` (the oldest id
+/// scanned so far), and may be kept: a history delete, or anything targeting an older message
+/// — but no exploding plaintext (only the deletes of exploding messages, which hold none).
+pub(super) fn applies_below(it: &Item, floor: u64) -> bool {
+    it.msg.as_ref().is_ok_and(|m| {
+        let delete = matches!(m.body, chat::Body::Delete { .. } | chat::Body::DeleteHistory { .. });
+        let applies = matches!(m.body, chat::Body::DeleteHistory { .. })
+            || chat::targets(m).iter().any(|t| *t < floor);
+        applies && (it.explode.is_none() || delete)
+    })
+}
+
 /// A background fetch, aborted when dropped.
 struct AbortOnDrop(tokio::task::JoinHandle<Result<RawPage>>);
 
@@ -91,8 +103,15 @@ impl Online {
                 }
             }
             if let Some(c) = scan.cursor
-                && let Some(page) = self.cached_scan_page(&conv, &cache, c).await?
+                && let Some((page, carry)) = self.cached_scan_page(&conv, &cache, c).await?
             {
+                // Its deletes and edits of older messages apply to the pages below it, as a
+                // server page's do.
+                for it in carry {
+                    if let Some(mut old) = scan.supers.insert(it.id, it) {
+                        old.wipe();
+                    }
+                }
                 scan.cursor = page.next;
                 scan.done = page.next.is_none();
                 return Ok(Some(page));
@@ -169,14 +188,7 @@ impl Online {
         let gone: Vec<u64> = scan
             .supers
             .iter()
-            .filter(|(_, it)| {
-                !it.msg.as_ref().is_ok_and(|m| {
-                    let delete = matches!(m.body, chat::Body::Delete { .. } | chat::Body::DeleteHistory { .. });
-                    let applies = matches!(m.body, chat::Body::DeleteHistory { .. })
-                        || chat::targets(m).iter().any(|t| *t < floor);
-                    applies && (it.explode.is_none() || delete)
-                })
-            })
+            .filter(|(_, it)| !applies_below(it, floor))
             .map(|(id, _)| *id)
             .collect();
         for id in gone {
@@ -192,5 +204,52 @@ impl Online {
             oldest,
             next,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: u64, body: chat::Body, exploding: bool) -> Item {
+        Item {
+            id,
+            ctime: 1,
+            msg: Ok(chat::Message {
+                id,
+                ctime: 1,
+                typ: 0,
+                sender_uid: "aa".into(),
+                sender_device: String::new(),
+                sender_name: "alice".into(),
+                device_name: String::new(),
+                revoked_later: false,
+                past_incarnation: false,
+                sender_eldest_seqno: 1,
+                body,
+                header_hash: [0; 32],
+                body_hash: None,
+                prev: vec![],
+                outbox_id: vec![],
+                bot_uid: None,
+            }),
+            explode: exploding.then_some(chat::Explode { lifetime: 60, generation: 1, etime: i64::MAX }),
+            sender: None,
+        }
+    }
+
+    /// Cached pages and server pages keep the same superseders for the pages below them.
+    #[test]
+    fn what_carries_to_older_pages() {
+        use chat::Body;
+        let floor = 100;
+        let keep = |it: &Item| applies_below(it, floor);
+        assert!(keep(&item(150, Body::Delete { targets: vec![5] }, false)));
+        assert!(keep(&item(151, Body::Edit { target: 7, body: "x".into() }, false)));
+        assert!(keep(&item(152, Body::DeleteHistory { upto: 3 }, false)));
+        assert!(keep(&item(153, Body::Delete { targets: vec![8] }, true)), "deletes hold no text");
+        assert!(!keep(&item(154, Body::Edit { target: 7, body: "x".into() }, true)), "no exploding text");
+        assert!(!keep(&item(155, Body::Delete { targets: vec![120] }, false)), "applied already");
+        assert!(!keep(&item(156, Body::Text { body: "hi".into(), reply_to: None }, false)));
     }
 }
