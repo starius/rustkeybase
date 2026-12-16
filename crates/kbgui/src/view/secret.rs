@@ -32,6 +32,8 @@ impl App {
             .font(style::MONO)
             .size(if paper { 20 } else { 16 })
             .color(if paper { p.blue_dark } else { p.black })
+            // Closing: no more copies (they would outlive the clearing).
+            .suspended(self.secret_clip.closing)
             .on_copy_text(|copied| Msg::SecretClip(SecretClipMsg::SelectionCopied(Fingerprint::of(copied))));
         let boxed = if paper {
             container(text).center_x(Fill).padding(18).style(style::rounded(p.white, 4.0, Some(p.blue_dark)))
@@ -44,7 +46,7 @@ impl App {
                 .align_y(Alignment::Center),
         )
         .padding([6, 16])
-        .on_press(Msg::SecretClip(SecretClipMsg::Copy))
+        .on_press_maybe((!self.secret_clip.closing).then_some(Msg::SecretClip(SecretClipMsg::Copy)))
         .style(style::btn(p, Btn::Secondary));
         let mut col = column![boxed, copy].spacing(8).align_x(Alignment::Center).width(Fill);
         let hint = match (self.secret_clip.state(), paper) {

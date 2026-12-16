@@ -604,6 +604,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
             _ if is_copy(event) => {
                 if let Some(t) = state.selected_text().filter(|_| self.can_copy(state)) {
                     let m = self.on_copy_text.as_ref().map(|f| f(&t));
+                    crate::app::note_clipboard_write();
                     clipboard.write(clipboard::Kind::Standard, t);
                     shell.capture_event();
                     if let Some(m) = m {
@@ -721,6 +722,7 @@ where
                             Some(f) => Some(f(&t)),
                             None => self.on_copy.clone(),
                         };
+                        crate::app::note_clipboard_write();
                         clipboard.write(clipboard::Kind::Standard, t);
                         if let Some(m) = m {
                             shell.publish(m);

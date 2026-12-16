@@ -6,11 +6,16 @@
 //! app quits; each time only if the clipboard still holds what was copied.
 //!
 //! For that check the app keeps no copy of the phrase: only a salted SHA-256 of what was copied
-//! (for a selection, of the very text the widget put on the clipboard), compared in constant time
-//! with the clipboard read back (wiped after). The comparison's verdict comes back to `update`,
-//! which clears only if no clipboard write of this app came in between (a generation number):
-//! checks and the clearing write are thus serialized with the app's own copies. Nothing of the
-//! phrase is logged (fingerprints print as `Fingerprint(..)`).
+//! (for a selection, of the very text the widget put on the clipboard). One task reads the
+//! clipboard back, compares it in constant time (the text read is wiped after) and, only if it
+//! still holds the copy and no clipboard write of this app came since the check started (a
+//! global count, [`note_clipboard_write`]), clears it. Nothing of the phrase is logged
+//! (fingerprints print as `Fingerprint(..)`).
+//!
+//! Counted writes: the app's own copies (secret copies, "Copy text", "Copy link", copying a
+//! path) and copies of `selectable` text (Ctrl+C or its menu). Not counted: copy and cut in
+//! iced's own text fields (`text_input`, `text_editor`), which the app cannot intercept: such a
+//! copy made in the instant between a check's read and its clearing write would be cleared.
 //!
 //! Limits: iced cannot tell whether the app still owns the clipboard. So a clipboard that cannot
 //! be read back as text (another app copied an image, or no access) is left alone, though it may
@@ -18,7 +23,10 @@
 //! instant between the read and the clearing write would be cleared. The copy handed to the
 //! clipboard is a plain `String` owned by iced and the system clipboard from then on (it cannot
 //! be wiped here), and a clipboard manager may keep its own history. Clearing on quit needs an
-//! orderly close (the window's close button), not a kill.
+//! orderly close (the window's close button), not a kill; once closing starts, the phrase can
+//! no longer be copied.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
@@ -29,6 +37,21 @@ use super::*;
 pub const CLEAR_AFTER: Duration = Duration::from_secs(60);
 /// On quit, give the clipboard this long to be checked and cleared before exiting anyway.
 const QUIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Clipboard writes of this app, counted: a check from before one clears nothing.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// This app is writing to the clipboard (any copy): checks under way must not clear that.
+pub fn note_clipboard_write() {
+    WRITES.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The clearing step of a check that started when `writes` had counted `start`: clear only if
+/// the clipboard (read back as `current`) still holds `fp`'s text and nothing was written
+/// since. Counts the clearing write itself.
+pub fn clear_now(writes: &AtomicU64, start: u64, fp: &Fingerprint, current: Option<&str>) -> bool {
+    fp.still_there(current) && writes.compare_exchange(start, start + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
 
 /// Copies, numbered: the timer of an older one does nothing.
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -96,48 +119,16 @@ pub struct SecretClip {
 pub struct SecretClips {
     /// The copy from the phrase on screen.
     pub shown: Option<SecretClip>,
-    /// Bumped by every clipboard write of this app: a check from before one clears nothing.
-    generation: u64,
-    /// Checks under way (clipboard read back, verdict not handled yet).
+    /// Checks under way (read back, compare, maybe clear).
     checking: usize,
-    /// The window is closing: exit once no check is under way (or the grace runs out).
-    closing: bool,
-}
-
-/// What to do with a check's verdict.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Verdict {
-    pub clear: bool,
-    pub exit: bool,
+    /// The window is closing: secret copying is off; exit once no check is under way (or the
+    /// grace runs out).
+    pub closing: bool,
 }
 
 impl SecretClips {
     pub fn state(&self) -> Option<ClipState> {
         self.shown.as_ref().map(|c| c.state)
-    }
-
-    /// The app wrote to the clipboard (any copy): earlier checks must not clear that.
-    pub fn wrote(&mut self) {
-        self.generation += 1;
-    }
-
-    /// A check starts: its generation, to hand back with its verdict.
-    fn start(&mut self) -> u64 {
-        self.checking += 1;
-        self.generation
-    }
-
-    /// The verdict of the check started at `generation`: whether the clipboard still held the
-    /// copy (`ours`). Clear only if nothing was written since; exit if closing and it was the
-    /// last check.
-    pub fn checked(&mut self, generation: u64, ours: bool) -> Verdict {
-        self.checking = self.checking.saturating_sub(1);
-        let clear = ours && generation == self.generation;
-        if clear {
-            // The clearing write: any other check under way is about older content.
-            self.wrote();
-        }
-        Verdict { clear, exit: self.closing && self.checking == 0 }
     }
 }
 
@@ -149,8 +140,10 @@ pub enum SecretClipMsg {
     SelectionCopied(Fingerprint),
     /// The copy numbered so has been on the clipboard for [`CLEAR_AFTER`].
     Expire(u64),
-    /// A check's verdict: its generation, and whether the clipboard still held the copy.
-    Checked(u64, bool),
+    /// A check is done.
+    Checked,
+    /// Closing: exit if no check is under way (any more).
+    ExitIfIdle,
     /// Closing: the checks took too long, exit anyway.
     QuitNow,
 }
@@ -179,19 +172,25 @@ impl App {
         let Some(phrase) = self.shown_secret() else { return Task::none() };
         let source = Fingerprint::of(phrase);
         let seq = next_seq();
-        self.secret_clip.wrote();
         self.secret_clip.shown = Some(SecretClip { seq, source, fp: Some(fp), state: ClipState::Copied });
         Task::batch([self.show_toast("Copied"), expire_after(seq)])
     }
 
-    /// Read the clipboard back; its verdict comes back as [`SecretClipMsg::Checked`].
+    /// Read the clipboard back and clear it if it still holds `fp`'s text and nothing was
+    /// written since now; [`SecretClipMsg::Checked`] when done.
     fn check_clipboard(&mut self, fp: Fingerprint) -> Task<Msg> {
-        let generation = self.secret_clip.start();
-        iced::clipboard::read().map(move |current| {
-            let current = current.map(Zeroizing::new);
-            let ours = fp.still_there(current.as_ref().map(|c| c.as_str()));
-            Msg::SecretClip(SecretClipMsg::Checked(generation, ours))
-        })
+        self.secret_clip.checking += 1;
+        let start = WRITES.load(Ordering::SeqCst);
+        iced::clipboard::read()
+            .then(move |current| {
+                let current = current.map(Zeroizing::new);
+                if clear_now(&WRITES, start, &fp, current.as_ref().map(|c| c.as_str())) {
+                    iced::clipboard::write(String::new())
+                } else {
+                    Task::none()
+                }
+            })
+            .chain(Task::done(Msg::SecretClip(SecretClipMsg::Checked)))
     }
 
     pub(super) fn secret_clip_update(&mut self, m: SecretClipMsg) -> Task<Msg> {
@@ -204,14 +203,15 @@ impl App {
                 let fp = Fingerprint::of(phrase);
                 // Handed over to the clipboard: not ours to wipe from here on.
                 let text = phrase.to_string();
+                note_clipboard_write();
                 let watch = self.watch_copy(fp);
                 Task::batch([iced::clipboard::write(text), watch])
             }
             // The widget already put the selection on the clipboard.
             SecretClipMsg::SelectionCopied(fp) => {
                 if self.secret_clip.closing || self.shown_secret().is_none() {
-                    // Not from a phrase on screen any more: nothing to watch it for, clear now.
-                    self.secret_clip.wrote();
+                    // Not from a phrase on screen any more (or copied in the same batch of
+                    // events as the close request): nothing to watch it for, clear now.
                     return self.check_clipboard(fp);
                 }
                 self.watch_copy(fp)
@@ -224,10 +224,20 @@ impl App {
                     None => Task::none(),
                 }
             }
-            SecretClipMsg::Checked(generation, ours) => {
-                let v = self.secret_clip.checked(generation, ours);
-                let clear = if v.clear { iced::clipboard::write(String::new()) } else { Task::none() };
-                if v.exit { clear.chain(iced::exit()) } else { clear }
+            SecretClipMsg::Checked => {
+                self.secret_clip.checking = self.secret_clip.checking.saturating_sub(1);
+                // Not at once: a copy published in the same batch of events starts its check
+                // first.
+                if self.secret_clip.closing && self.secret_clip.checking == 0 {
+                    return Task::done(Msg::SecretClip(SecretClipMsg::ExitIfIdle));
+                }
+                Task::none()
+            }
+            SecretClipMsg::ExitIfIdle => {
+                if self.secret_clip.checking == 0 {
+                    return iced::exit();
+                }
+                Task::none()
             }
             SecretClipMsg::QuitNow => iced::exit(),
         }
@@ -275,28 +285,37 @@ mod tests {
     use crate::mock::MockBackend;
 
     /// A clipboard to run the checks against: text, or something unreadable (`None`: an
-    /// image, or no access).
-    struct Fake(Option<String>);
+    /// image, or no access), and its own count of writes.
+    struct Fake {
+        content: Option<String>,
+        writes: AtomicU64,
+    }
 
     impl Fake {
-        fn read(&self) -> Option<Zeroizing<String>> {
-            self.0.clone().map(Zeroizing::new)
+        fn new(content: Option<&str>) -> Self {
+            Fake { content: content.map(String::from), writes: AtomicU64::new(0) }
         }
-    }
 
-    /// Read `c` back for `fp` (what [`App::check_clipboard`] does): the verdict to hand back.
-    fn read_back(clips: &mut SecretClips, fp: &Fingerprint, c: &Fake) -> (u64, bool) {
-        let g = clips.start();
-        (g, fp.still_there(c.read().as_ref().map(|s| s.as_str())))
-    }
-
-    /// Hand the verdict back (what `Checked` does), clearing `c` if so.
-    fn settle(clips: &mut SecretClips, (g, ours): (u64, bool), c: &mut Fake) -> Verdict {
-        let v = clips.checked(g, ours);
-        if v.clear {
-            c.0 = Some(String::new());
+        /// A check's start: the count of writes then.
+        fn start(&self) -> u64 {
+            self.writes.load(Ordering::SeqCst)
         }
-        v
+
+        /// A check's end (what [`App::check_clipboard`] does after its read).
+        fn finish(&mut self, start: u64, fp: &Fingerprint) -> bool {
+            let current = self.content.clone().map(Zeroizing::new);
+            let clear = clear_now(&self.writes, start, fp, current.as_ref().map(|c| c.as_str()));
+            if clear {
+                self.content = Some(String::new());
+            }
+            clear
+        }
+
+        /// Something is copied in this app.
+        fn copy(&mut self, text: &str) {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            self.content = Some(text.into());
+        }
     }
 
     const PHRASE: &str = "fiber lamp pencil ocean tiger cradle anchor velvet hollow spirit marble orbit lunar";
@@ -304,27 +323,20 @@ mod tests {
     #[test]
     fn clears_only_what_is_still_there() {
         let fp = Fingerprint::of(PHRASE);
-        let mut clips = SecretClips::default();
-        let mut run = |c: &mut Fake| {
-            let r = read_back(&mut clips, &fp, c);
-            settle(&mut clips, r, c)
+        let run = |content: Option<&str>| {
+            let mut c = Fake::new(content);
+            let start = c.start();
+            c.finish(start, &fp);
+            c.content
         };
         // Still the phrase: cleared.
-        let mut c = Fake(Some(PHRASE.into()));
-        assert!(run(&mut c).clear);
-        assert_eq!(c.0.as_deref(), Some(""));
+        assert_eq!(run(Some(PHRASE)).as_deref(), Some(""));
         // Something else copied since: left alone.
-        let mut c = Fake(Some("my grocery list".into()));
-        assert!(!run(&mut c).clear);
-        assert_eq!(c.0.as_deref(), Some("my grocery list"));
+        assert_eq!(run(Some("my grocery list")).as_deref(), Some("my grocery list"));
         // Nearly the phrase is not the phrase.
-        let mut c = Fake(Some(format!("{PHRASE} ")));
-        run(&mut c);
-        assert_eq!(c.0, Some(format!("{PHRASE} ")));
+        assert_eq!(run(Some(&format!("{PHRASE} "))), Some(format!("{PHRASE} ")));
         // Unreadable (say, an image copied since): not proven ours, left alone.
-        let mut c = Fake(None);
-        assert!(!run(&mut c).clear);
-        assert_eq!(c.0, None);
+        assert_eq!(run(None), None);
         // Salted: two fingerprints of the same text differ, both match it.
         let other = Fingerprint::of(PHRASE);
         assert_ne!(other.hash, fp.hash);
@@ -334,22 +346,20 @@ mod tests {
 
     #[test]
     fn a_check_never_clears_a_later_write() {
-        let old = Fingerprint::of(PHRASE);
-        let mut clips = SecretClips::default();
-        let mut c = Fake(Some(PHRASE.into()));
-        // The old copy's check reads the phrase back...
-        let r = read_back(&mut clips, &old, &c);
-        assert!(r.1);
-        // ...then, before its verdict is handled, the phrase is copied afresh (or anything else
-        // is copied in this app): the stale check clears nothing.
-        clips.wrote();
-        assert!(!settle(&mut clips, r, &mut c).clear);
-        assert_eq!(c.0.as_deref(), Some(PHRASE));
-        // Two checks under way: the first one's clearing makes the second one stale.
-        let (r1, r2) = (read_back(&mut clips, &old, &c), read_back(&mut clips, &old, &c));
-        assert!(settle(&mut clips, r1, &mut c).clear);
-        c.0 = Some(PHRASE.into());
-        assert!(!settle(&mut clips, r2, &mut c).clear);
+        let fp = Fingerprint::of(PHRASE);
+        let mut c = Fake::new(Some(PHRASE));
+        // A check starts; before it clears, the phrase is copied afresh in this app (button,
+        // selection, any copy): the stale check clears nothing, the new copy stays.
+        let start = c.start();
+        c.copy(PHRASE);
+        assert!(!c.finish(start, &fp));
+        assert_eq!(c.content.as_deref(), Some(PHRASE));
+        // Two checks under way: the first one's clearing counts as a write, so the second
+        // one, finding the phrase copied again after it, leaves it.
+        let (s1, s2) = (c.start(), c.start());
+        assert!(c.finish(s1, &fp));
+        c.content = Some(PHRASE.into());
+        assert!(!c.finish(s2, &fp));
     }
 
     fn app() -> App {
@@ -363,10 +373,14 @@ mod tests {
         Screen::Signup(Box::new(p))
     }
 
+    fn runtime() -> tokio::runtime::Runtime {
+        // The timers (toast, clearing) are made in a runtime.
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+    }
+
     #[test]
     fn copy_follows_the_phrase_on_screen() {
-        // The timers (toast, clearing) are made in a runtime.
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = runtime();
         let _rt = rt.enter();
         let mut a = app();
         // Nothing shown: nothing copied.
@@ -384,7 +398,7 @@ mod tests {
         assert_eq!(a.secret_clip.state(), Some(ClipState::Copied));
         let _ = a.secret_clip_update(SecretClipMsg::Expire(seq));
         assert!(a.secret_clip.state() == Some(ClipState::Expired) && a.secret_clip.checking == 1);
-        let _ = a.secret_clip_update(SecretClipMsg::Checked(a.secret_clip.generation, true));
+        let _ = a.secret_clip_update(SecretClipMsg::Checked);
         assert_eq!(a.secret_clip.checking, 0);
         // A copied selection is watched from the start, with the fingerprint of what was copied.
         let _ = a.secret_clip_update(SecretClipMsg::SelectionCopied(Fingerprint::of("lamp pencil")));
@@ -394,7 +408,7 @@ mod tests {
         a.screen = page("another phrase");
         let _ = a.secret_clip_check();
         assert!(a.secret_clip.shown.is_none() && a.secret_clip.checking == 1);
-        let _ = a.secret_clip_update(SecretClipMsg::Checked(a.secret_clip.generation, false));
+        let _ = a.secret_clip_update(SecretClipMsg::Checked);
         // The page goes (Done, lock…): the watch ends with it.
         let _ = a.secret_clip_update(SecretClipMsg::Copy);
         a.screen = Screen::Loading;
@@ -404,7 +418,7 @@ mod tests {
 
     #[test]
     fn closing_waits_for_the_clipboard() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = runtime();
         let _rt = rt.enter();
         let mut a = app();
         // Nothing copied: exits at once (not closing: no grace timer).
@@ -415,14 +429,18 @@ mod tests {
         let _ = a.secret_clip_update(SecretClipMsg::Copy);
         let _ = a.close_requested();
         assert!(a.secret_clip.closing && a.secret_clip.checking == 1 && a.secret_clip.shown.is_none());
-        // Asking again does not skip the check.
+        // Asking again does not skip the check; the Copy button does nothing any more.
         let _ = a.close_requested();
-        assert!(a.secret_clip.closing && a.secret_clip.checking == 1);
-        // A copy made meanwhile is checked as well, and the exit waits for both.
+        let _ = a.secret_clip_update(SecretClipMsg::Copy);
+        assert!(a.secret_clip.closing && a.secret_clip.checking == 1 && a.secret_clip.shown.is_none());
+        // The check ends; a selection copied in the same batch of events is checked before
+        // the exit, which waits for that check too.
+        let _ = a.secret_clip_update(SecretClipMsg::Checked);
         let _ = a.secret_clip_update(SecretClipMsg::SelectionCopied(Fingerprint::of("lamp")));
-        assert_eq!(a.secret_clip.checking, 2);
-        let g = a.secret_clip.generation;
-        assert_eq!(a.secret_clip.checked(g - 1, true), Verdict { clear: false, exit: false });
-        assert_eq!(a.secret_clip.checked(g, true), Verdict { clear: true, exit: true });
+        assert_eq!(a.secret_clip.checking, 1);
+        let _ = a.secret_clip_update(SecretClipMsg::ExitIfIdle);
+        assert_eq!(a.secret_clip.checking, 1);
+        let _ = a.secret_clip_update(SecretClipMsg::Checked);
+        assert_eq!(a.secret_clip.checking, 0);
     }
 }

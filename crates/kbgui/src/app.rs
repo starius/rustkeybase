@@ -37,7 +37,7 @@ pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, SignupPage, SignupStep};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use read::ReadMarker;
-pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips};
+pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips, note_clipboard_write};
 pub use cache::{CAP_PRESETS, CacheMsg, SETTINGS_ID};
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
 
@@ -1554,12 +1554,9 @@ impl App {
                 return self.copy_text(conv, id);
             }
             Msg::CopyLink(id) => return self.copy_link(id),
-            Msg::Copied => {
-                self.secret_clip.wrote();
-                return self.show_toast("Copied");
-            }
+            Msg::Copied => return self.show_toast("Copied"),
             Msg::CopyValue(v) => {
-                self.secret_clip.wrote();
+                secret_clip::note_clipboard_write();
                 return Task::batch([iced::clipboard::write(v), self.show_toast("Copied")]);
             }
             Msg::SecretClip(m) => return self.secret_clip_update(m),
