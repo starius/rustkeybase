@@ -30,6 +30,13 @@ type El<'a> = Element<'a, Msg>;
 const TAB_WIDTH: f32 = 160.0;
 const INBOX_WIDTH: f32 = 260.0;
 const INFO_WIDTH: f32 = 320.0;
+/// A message action button (square); the bar is this plus 2 px, which must not exceed the
+/// shortest message row (one 14 px line: 18.2 px plus 4 px of padding).
+const ACTION_PX: f32 = 20.0;
+/// Most actions a message can have.
+const MAX_ACTIONS: f32 = 5.0;
+/// The column reserved at the right of every message row for the action bar.
+const ACTIONS_W: f32 = ACTION_PX * MAX_ACTIONS + 2.0 * (MAX_ACTIONS - 1.0) + 2.0 + 12.0;
 
 fn t<'a>(s: impl text::IntoFragment<'a>, size: f32, font: iced::Font, c: Color) -> text::Text<'a> {
     text(s).size(size).font(font).color(c)
@@ -1404,10 +1411,12 @@ impl App {
                 .into(),
             None => space().into(),
         };
-        let line = row![container(main).width(Fill), self.explode_badge(m), bot, actions].align_y(Alignment::Start);
+        // The actions' column is always reserved; the bar itself floats over it (a stack sized
+        // by the row alone), so hovering never changes the row's layout or measured height.
+        let line = row![container(main).width(Fill), self.explode_badge(m), bot, space().width(ACTIONS_W)].align_y(Alignment::Start);
         let found = self.search.as_ref().and_then(Search::selected_id) == Some(m.id);
         let bgc = if found { p.yellow_alt } else if hovered { p.blue_grey } else { Color::TRANSPARENT };
-        mouse_area(container(line).width(Fill).style(style::bg(bgc)))
+        mouse_area(container(stack![line, actions]).width(Fill).style(style::bg(bgc)))
             .on_enter(Msg::Hover(m.id))
             .on_exit(Msg::Unhover(m.id))
             .into()
@@ -1431,10 +1440,14 @@ impl App {
         .into()
     }
 
-    /// React / reply / edit / delete / mark as unread, shown while the message is hovered (a
-    /// same-sized blank otherwise, so nothing reflows).
+    /// React / reply / edit / delete / mark as unread, shown while the message is hovered: a
+    /// bar laid over the row's top right corner (nothing otherwise). It is no taller than the
+    /// shortest row (one line of text), so it never needs more room than the row has.
     fn message_actions<'a>(&self, m: &ChatMessage, visible: bool) -> El<'a> {
         let p = self.pal();
+        if !visible {
+            return space().into();
+        }
         let own_text = m.sender == self.me && matches!(m.body, Body::Text(_));
         let mut acts: Vec<(Icon, &str, Msg)> = Vec::new();
         if matches!(m.body, Body::Text(_) | Body::Placeholder(_) | Body::Attachment(_)) && !m.sender.is_empty() {
@@ -1451,25 +1464,21 @@ impl App {
         if m.body != Body::Deleted {
             acts.push((Icon::Envelope, "Mark as unread", Msg::MarkUnread(m.id)));
         }
-        // Five 28px buttons 2px apart, in a 2px-padded box, 12px from the edge.
-        let w = 28.0 * 5.0 + 2.0 * 4.0 + 4.0 + 12.0;
-        if !visible || acts.is_empty() {
-            return space().width(w).into();
+        if acts.is_empty() {
+            return space().into();
         }
         let buttons = acts.into_iter().map(|(ic, label, msg)| {
-            let b = button(container(icon(ic, 14.0, p.black_50)).center(24))
-                .padding(2)
+            let b = button(container(icon(ic, 13.0, p.black_50)).center(ACTION_PX))
+                .padding(0)
                 .on_press(msg)
                 .style(style::plain(Some(p.black_05)));
             tip(p, b.into(), label.into())
         });
-        container(
-            container(row(buttons).spacing(2)).padding(2).style(style::rounded(p.white, 4.0, Some(p.black_10))),
-        )
-        .width(w)
-        .align_x(Alignment::End)
-        .padding(Padding { top: 4.0, right: 12.0, ..Padding::ZERO })
-        .into()
+        container(container(row(buttons).spacing(2)).padding(1).style(style::rounded(p.white, 4.0, Some(p.black_10))))
+            .width(Fill)
+            .align_x(Alignment::End)
+            .padding(Padding { right: 12.0, ..Padding::ZERO })
+            .into()
     }
 
     /// Reaction pills: click to add or remove ours (ours are highlighted).

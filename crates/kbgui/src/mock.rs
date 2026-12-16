@@ -1158,6 +1158,9 @@ fn seed(st: &mut State) {
         m("bob", t - 5 * hour, "who's bringing the projector?"),
         m("carol", t - 5 * hour + 2 * min, "I can"),
         m("carol", t - 5 * hour + 3 * min, "but I need someone to carry the cables\nthere are a lot of them"),
+        m("carol", t - 5 * hour + 4 * min, "HDMI and USB-C"),
+        m("carol", t - 5 * hour + 4 * min, "and the long power strip"),
+        m("carol", t - 5 * hour + 5 * min, "see https://keybase.io/docs for the *room* booking"),
         m(&me, t - 4 * hour, "I'll help 🙂"),
     ];
     let general = vec![
