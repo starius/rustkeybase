@@ -426,6 +426,9 @@ pub struct App {
     pub cache: Option<CacheStatus>,
     pub cache_busy: bool,
     pub cache_error: Option<String>,
+    /// Bumped by every cache status load or change (and at session end): only the answer to
+    /// the latest one is shown.
+    cache_gen: u64,
     /// Bumped on every setting change: a load or failed save of an older generation is stale.
     notify_gen: u64,
     /// Bumped whenever the policy changes or the session ends: a queued notification job only
@@ -500,7 +503,7 @@ pub enum Data {
     /// The newest cached messages for thread request `req`, shown until it finishes.
     ThreadCached(ConvId, u64, Res<Option<(Vec<ChatMessage>, Option<MsgId>)>>),
     /// The message cache's state (after a load or a change).
-    Cache(Res<CacheStatus>),
+    Cache(u64, Res<CacheStatus>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
     Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     Newer(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
@@ -696,6 +699,7 @@ impl App {
             cache: None,
             cache_busy: false,
             cache_error: None,
+            cache_gen: 0,
             notify_gen: 0,
             notifier: Notifier::new(),
             hovered: None,
@@ -969,7 +973,9 @@ impl App {
 
     /// Load the message cache's state (Settings).
     pub(crate) fn load_cache_status(&mut self) -> Task<Msg> {
-        self.spawn(self.backend.cache_status(), Data::Cache)
+        self.cache_gen += 1;
+        let g = self.cache_gen;
+        self.spawn(self.backend.cache_status(), move |r| Data::Cache(g, r))
     }
 
     /// Refetch after possibly missed pushes: the inbox and the open thread;
@@ -1607,6 +1613,8 @@ impl App {
                 }
                 self.cache_busy = true;
                 self.cache_error = None;
+                self.cache_gen += 1;
+                let g = self.cache_gen;
                 let fut = self.backend.set_cache_enabled(on);
                 let backend = self.backend.clone();
                 return self.spawn(
@@ -1614,7 +1622,7 @@ impl App {
                         fut.await?;
                         backend.cache_status().await
                     },
-                    Data::Cache,
+                    move |r| Data::Cache(g, r),
                 );
             }
             Msg::ClearCache => {
@@ -1623,6 +1631,8 @@ impl App {
                 }
                 self.cache_busy = true;
                 self.cache_error = None;
+                self.cache_gen += 1;
+                let g = self.cache_gen;
                 let fut = self.backend.clear_cache();
                 let backend = self.backend.clone();
                 return self.spawn(
@@ -1630,7 +1640,7 @@ impl App {
                         fut.await?;
                         backend.cache_status().await
                     },
-                    Data::Cache,
+                    move |r| Data::Cache(g, r),
                 );
             }
             Msg::ToggleTheme => self.dark = !self.dark,
@@ -1885,7 +1895,8 @@ impl App {
                 }
             },
             // A result for an older setting generation is stale (the user changed it since).
-            Data::Cache(r) => {
+            Data::Cache(g, _) if g != self.cache_gen => {}
+            Data::Cache(_, r) => {
                 self.cache_busy = false;
                 match r {
                     Ok(c) => {
@@ -1946,6 +1957,11 @@ impl App {
     fn end_session(&mut self) {
         self.session = None;
         self.notify = None;
+        // A cache request of this session will not answer (its task is dropped).
+        self.cache = None;
+        self.cache_busy = false;
+        self.cache_error = None;
+        self.cache_gen += 1;
         self.notify_gen += 1;
         self.compose.clear();
         self.stash.clear();

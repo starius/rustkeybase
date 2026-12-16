@@ -487,6 +487,30 @@ mod tests {
     }
 
     #[test]
+    fn cache_settings_show_only_the_latest_answer() {
+        let mut a = app();
+        let _ = a.enter_main(Account { username: "me".into() });
+        let st = |enabled| CacheStatus { enabled, ..Default::default() };
+        // A status load is overtaken by turning the cache off: its (older) answer is dropped.
+        let _ = a.load_cache_status();
+        let load = a.cache_gen;
+        let _ = a.update(Msg::SetCache(false));
+        assert!(a.cache_busy);
+        let _ = a.on_data(Data::Cache(a.cache_gen, Ok(st(false))));
+        let _ = a.on_data(Data::Cache(load, Ok(st(true))));
+        assert_eq!(a.cache.map(|c| c.enabled), Some(false));
+        assert!(!a.cache_busy);
+        // A change in flight when the session ends does not leave the controls busy.
+        let _ = a.update(Msg::ClearCache);
+        assert!(a.cache_busy);
+        let g = a.cache_gen;
+        a.end_session();
+        assert!(!a.cache_busy && a.cache.is_none());
+        let _ = a.on_data(Data::Cache(g, Ok(st(true))));
+        assert!(a.cache.is_none());
+    }
+
+    #[test]
     fn background_results_merge_into_a_profile_identify() {
         let mut a = app();
         a.people.profile = Some(ProfilePanel {
