@@ -21,6 +21,9 @@ subtle = "2.6"
 emojis = "0.9.1"
 notify-rust = { version = "~4.18.2", default-features = false, features = ["z-with-tokio"] }
 dirs = "6"
+# Already in the tree through winit/wayland-sys (dlib): probes the display libraries before
+# the window opens (src/libs.rs).
+libloading = "0.8.9"
 # Already in the tree through notify-rust: talks to the file manager (FileManager1) and
 # checks for the desktop portal.
 zbus = { version = "~5.19", default-features = false, features = ["tokio"] }

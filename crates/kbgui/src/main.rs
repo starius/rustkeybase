@@ -2,6 +2,7 @@ mod app;
 mod backend;
 mod icons;
 mod launch;
+mod libs;
 mod markdown;
 mod mock;
 mod real;
@@ -20,6 +21,8 @@ pub(crate) const APP_NAME: &str = "rustkeybase";
 pub(crate) const CLIENT_NOTICE: &str = "An independent, unofficial client for the Keybase service. Not affiliated with or endorsed by Keybase.";
 
 fn main() -> iced::Result {
+    // A missing display library would panic inside winit: say what to install instead.
+    libs::check_or_exit();
     // The in-memory fake is for UI work: RUSTKEYBASE_MOCK=1 (or =locked).
     let backend = if std::env::var_os("RUSTKEYBASE_MOCK").is_some() {
         Handle(Arc::new(mock::MockBackend::new()))

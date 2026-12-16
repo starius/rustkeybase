@@ -30,8 +30,9 @@ Not fully static
 ----------------
 `ldd rustkeybase` lists only glibc, but the display libraries above are opened at run
 time and must be installed. Every X11 or Wayland desktop has them; minimal installs may
-need libxkbcommon-x11. If the app fails to open its window, install the
-package listed above. The binary does not run on musl distributions (Alpine), on
+need libxkbcommon-x11. If a display library or its dependencies cannot be loaded,
+the app lists it at start with packages to install, and exits instead of opening
+its window. The binary does not run on musl distributions (Alpine), on
 non-x86_64 machines, or on NixOS without nix-ld (use `nix build .` there).
 
 On a minimal Debian/Ubuntu system (e.g. a minimal Qubes template; install in the
