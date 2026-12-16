@@ -191,6 +191,7 @@ pub fn shortcode_at(s: &str) -> Option<(&'static str, usize)> {
     if e.n[0] == &body[..n]
         && let Some(rest) = s[used..].strip_prefix(SKIN)
         && let Some(end) = rest.find(':').filter(|&end| (1..=2).contains(&end))
+        && rest[..end].bytes().all(|b| b.is_ascii_digit())
         && let Ok(tone) = rest[..end].parse::<usize>()
         && let Some(v) = tone.checked_sub(2).and_then(|t| e.v.get(t))
         && !rest[..end].starts_with('0')
@@ -312,6 +313,23 @@ mod tests {
         assert_eq!(shortcodes_glyph(":tada:").as_deref(), Some("🎉"));
         assert_eq!(shortcodes_glyph(":tada: "), None);
         assert_eq!(shortcodes_glyph(""), None);
+    }
+
+    #[test]
+    fn malformed_skin_tone_suffixes_stay_text() {
+        for suffix in ["+2", "+6", "02", "002", "0", "1", "7", "99", "999", "", " 2", "٢"] {
+            let code = format!(":+1::skin-tone-{suffix}:");
+            assert_eq!(shortcode_at(&code), Some(("👍", 4)), "{code}");
+            assert_eq!(shortcodes_glyph(&code), None, "{code}");
+        }
+        // Mixed couple variants use decimal indices beyond the five single skin tones,
+        // as in the official generated parser. They must keep working.
+        let couple = e("man-heart-man");
+        assert!(couple.v.len() > 5);
+        let code = format!(":man-heart-man::skin-tone-{}:", couple.v.len() + 1);
+        assert_eq!(shortcode_at(&code), Some((*couple.v.last().unwrap(), code.len())));
+        assert_eq!(e("+1").glyph(u8::MAX), "👍");
+        assert_eq!(e("+1").code(u8::MAX), ":+1:");
     }
 
     #[test]
