@@ -255,6 +255,48 @@ impl Backend for MockBackend {
         })
     }
 
+    /// Taken in the mock: `alice`, `bob` and `carol`; `keybase` is reserved.
+    fn username_availability(&self, username: String) -> BoxFuture<Availability> {
+        self.call(move |_| {
+            let name = username.trim().to_lowercase();
+            kbcore::signup::check_username(&name).map_err(|e| BackendError(e.to_string()))?;
+            Ok(match name.as_str() {
+                "alice" | "bob" | "carol" => Availability::Taken,
+                "keybase" => Availability::Unavailable("This username is reserved by the Keybase team, possibly for your organization. Contact reservations@keybase.io to claim it.".into()),
+                _ => Availability::Available,
+            })
+        })
+    }
+
+    fn signup(&self, username: String, device_name: String) -> BoxFuture<Account> {
+        self.call(move |st| {
+            let name = kbcore::provision::check_device_name(&device_name).map_err(|e| BackendError(e.to_string()))?;
+            let username = username.trim().to_lowercase();
+            kbcore::signup::check_username(&username).map_err(|e| BackendError(e.to_string()))?;
+            if matches!(username.as_str(), "alice" | "bob" | "carol" | "keybase") {
+                return fail(kbcore::signup::USERNAME_TAKEN);
+            }
+            st.device = Some(name);
+            st.lks = true;
+            let acct = Account { username };
+            st.account = Some(acct.clone());
+            seed(st);
+            Ok(acct)
+        })
+    }
+
+    fn create_paper_key(&self) -> BoxFuture<Secret> {
+        self.call(|st| {
+            if st.device.is_none() {
+                return fail("this app acts as your paper key: provision this computer first (Settings)");
+            }
+            if !st.lks {
+                return fail("To make a paper key, rustkeybase needs your Keybase password once (Devices → Add a device asks for it).");
+            }
+            Ok(kbcore::signup::paper_phrase())
+        })
+    }
+
     fn device_login(&self, username: String, device_name: String, phone: bool) -> BoxFuture<DeviceLogin> {
         let st = self.st.clone();
         self.call(move |_| {
@@ -277,7 +319,7 @@ impl Backend for MockBackend {
 
     fn device(&self) -> BoxFuture<DeviceInfo> {
         self.call(|st| {
-            Ok(DeviceInfo { name: st.device.clone().unwrap_or_default(), paper_only: st.device.is_none() })
+            Ok(DeviceInfo { name: st.device.clone().unwrap_or_default(), paper_only: st.device.is_none(), pending: false })
         })
     }
 

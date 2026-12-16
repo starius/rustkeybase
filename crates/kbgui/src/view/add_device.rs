@@ -1,7 +1,7 @@
 //! Devices → "Add a device", after the official `devices/add-device` and the code page as an
 //! existing device shows it (`provision/code-page`).
 
-use iced::widget::{Column, button, column, container, image, row, space, text_input};
+use iced::widget::{Column, button, checkbox, column, container, image, row, space, text_input};
 use iced::{Alignment, Color, Fill};
 
 use super::{El, t};
@@ -45,8 +45,46 @@ impl App {
                     .into()
                 };
                 col = col.push(row![choice("Add a computer", false), choice("Add a phone or tablet", true)].spacing(16));
-                col = col.push(t("Paper keys are made in the official app (keybase paperkey).", 12.0, style::REGULAR, p.black_50));
-                actions = actions.push(close("Cancel", true));
+                let making = busy && f.paper;
+                col = col.push(
+                    button(
+                        column![
+                            icon(Icon::Lock, 28.0, p.blue),
+                            t(if making { "Creating…" } else { "Create a paper key" }, 14.0, style::SEMIBOLD, p.black),
+                        ]
+                        .spacing(6)
+                        .align_x(Alignment::Center),
+                    )
+                    .padding([16, 20])
+                    .width(416)
+                    .on_press_maybe((!busy).then_some(Msg::Add(AddMsg::Paper)))
+                    .style(style::btn(p, Btn::Secondary)),
+                );
+                col = col.push(t(
+                    "A paper key is a list of words you write down: it can sign in new devices and recover your account if you lose your devices.",
+                    12.0,
+                    style::REGULAR,
+                    p.black_50,
+                ));
+                actions = actions.push(close("Cancel", !(busy && f.paper)));
+            }
+            AddStage::PaperShown { phrase, wrote } => {
+                col = col
+                    .push(t("Paper key generated!", 20.0, style::BOLD, p.black))
+                    .push(body(
+                        "Here is your unique paper key, it will allow you to perform important Keybase tasks in the future. This is the only time you'll see this so be sure to write it down."
+                            .into(),
+                    ))
+                    .push(self.paper_phrase_box(phrase))
+                    .push(body("The first two words are its public name in your devices. Keep it as safe as a wallet: it can sign in new devices and recover your data.".into()))
+                    .push(
+                        checkbox(*wrote)
+                            .label("Yes, I wrote this down.")
+                            .on_toggle(|on| Msg::Add(AddMsg::Wrote(on)))
+                            .size(16)
+                            .text_size(14),
+                    );
+                actions = actions.push(self.add_btn("Done", Btn::Primary, wrote.then_some(Msg::Add(AddMsg::Close))));
             }
             AddStage::Password { input, changed, busy, .. } => {
                 col = col.push(t("Enter your Keybase password", 20.0, style::BOLD, p.black));

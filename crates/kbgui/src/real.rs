@@ -250,6 +250,24 @@ impl Backend for RealBackend {
         })
     }
 
+    fn username_availability(&self, username: String) -> BoxFuture<Availability> {
+        self.with(move |c| async move { c.username_availability(&username).await })
+    }
+
+    fn signup(&self, username: String, device_name: String) -> BoxFuture<Account> {
+        self.with(move |c| async move {
+            let a = c.signup(&username, None, &device_name).await?;
+            Ok(Account { username: a.username })
+        })
+    }
+
+    fn create_paper_key(&self) -> BoxFuture<Secret> {
+        self.with(|c| async move {
+            let k = c.create_paper_key().await?;
+            Ok(zeroize::Zeroizing::new(k.phrase().to_string()))
+        })
+    }
+
     fn finish_login(&self) -> BoxFuture<Option<Account>> {
         self.with(|c| async move { Ok(c.finish_pending().await?.map(|a| Account { username: a.username })) })
     }
@@ -257,7 +275,7 @@ impl Backend for RealBackend {
     fn device(&self) -> BoxFuture<DeviceInfo> {
         self.with(|c| async move {
             let d = c.device().await?;
-            Ok(DeviceInfo { name: d.name, paper_only: d.paper_only })
+            Ok(DeviceInfo { name: d.name, paper_only: d.paper_only, pending: d.pending })
         })
     }
 

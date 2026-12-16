@@ -19,6 +19,7 @@ mod attach;
 mod avatars;
 mod commands;
 mod device_login;
+mod signup;
 mod links;
 mod people;
 mod picker;
@@ -31,6 +32,7 @@ pub use picker::{FILENAME_ID, FilePicker, Kind, LOCATION_ID, PickMode, PickerMsg
 pub use commands::{CommandDone, SuggestMsg, Suggestion};
 pub use add_device::{ADD_PASSWORD_ID, ADD_PHRASE_ID, AddFlow, AddMsg, AddStage, kind as add_kind};
 pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
+pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, SignupPage, SignupStep};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use read::ReadMarker;
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
@@ -104,6 +106,8 @@ pub enum Screen {
     Login(Form),
     /// Logging in with another device: the secret phrase page.
     DeviceLink(LinkPage),
+    /// Creating an account (and its paper key).
+    Signup(Box<SignupPage>),
     /// After unlocking: finishing an interrupted login (busy), or why it is not finished yet.
     Finishing { busy: bool, error: Option<String> },
     Main,
@@ -572,6 +576,8 @@ pub enum Msg {
     TogglePaperOnly,
     /// Login with another device (kex2).
     Link(LinkMsg),
+    /// Creating an account.
+    Signup(SignupMsg),
     ToggleReveal,
     Submit,
     SetupDone(Res<()>),
@@ -1250,6 +1256,7 @@ impl App {
             }
             Msg::Submit => return self.submit(),
             Msg::Link(m) => return self.link_update(m),
+            Msg::Signup(m) => return self.signup_update(m),
             Msg::SetupDone(r) => match r {
                 Ok(()) => {
                     self.screen = Screen::Login(Form::login());

@@ -72,7 +72,7 @@ impl App {
                 .push(t(e, 14.0, style::REGULAR, p.black).align_x(Alignment::Center))
                 .push(
                     t(
-                        "A login of this computer was interrupted after it was sent. Its keys stay in this vault until Keybase shows this computer on your account (then the app opens) or shows it can no longer be added (then you log in again).",
+                        "A login or account creation on this computer was interrupted after it was sent. Its keys stay in this vault until Keybase shows this computer on your account (then the app opens) or shows it can no longer be added (then you log in again). For a new account these are its only keys: keep this vault.",
                         13.0,
                         style::REGULAR,
                         p.black_50,

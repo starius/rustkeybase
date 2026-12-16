@@ -2,7 +2,8 @@
 //! `devices/add-device` and the code page on an existing device: computer or phone, then our
 //! secret phrase (and QR code) for the new device or a field for the one it shows, then "Add
 //! <name>?" before anything is signed. The Keybase password is asked once if the vault has no
-//! current key-storage secret (only that secret is kept).
+//! current key-storage secret (only that secret is kept). "Create a paper key" makes one and
+//! shows its phrase once (`devices/paper-key.tsx`): "Yes, I wrote this down." closes it.
 
 use iced::widget::image;
 
@@ -29,6 +30,8 @@ pub enum AddStage {
     Code { handle: AddDevice, phone: bool, qr: Option<image::Handle>, input: Zeroizing<String>, busy: bool, entered: bool },
     /// The new device connected: add it?
     Confirm { handle: AddDevice, dev: NewDevice, busy: bool },
+    /// A new paper key's phrase, shown once (wiped as the stage is dropped).
+    PaperShown { phrase: Secret, wrote: bool },
 }
 
 /// The "Add a device" dialog. Leaving it (close, lock) stops the exchange.
@@ -38,6 +41,8 @@ pub struct AddFlow {
     pub attempt: u64,
     pub stage: AddStage,
     pub error: Option<String>,
+    /// "Create a paper key" was chosen (rather than a computer or phone).
+    pub paper: bool,
 }
 
 impl Drop for AddFlow {
@@ -68,6 +73,10 @@ pub enum AddMsg {
     /// "Yes, add it" (true) or turn it down.
     Confirm(bool),
     Finished(u64, Res<NewDevice>),
+    /// "Create a paper key".
+    Paper,
+    PaperMade(u64, Res<Secret>),
+    Wrote(bool),
 }
 
 /// Add-device attempts, numbered from 1.
@@ -89,6 +98,10 @@ impl App {
     }
 
     fn add_start(&mut self, n: u64, phone: bool) -> Task<Msg> {
+        if self.add_flow(n).is_some_and(|f| f.paper) {
+            let fut = self.backend.create_paper_key();
+            return self.spawn(fut, move |r| Data::Add(AddMsg::PaperMade(n, r)));
+        }
         let fut = self.backend.add_device(phone);
         self.spawn(fut, move |r| Data::Add(AddMsg::Started(n, r)))
     }
@@ -98,14 +111,16 @@ impl App {
             AddMsg::Open => {
                 if self.people.devices.add.is_none() {
                     let attempt = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    self.people.devices.add = Some(AddFlow { attempt, stage: AddStage::Choose, error: None });
+                    self.people.devices.add = Some(AddFlow { attempt, stage: AddStage::Choose, error: None, paper: false });
                     self.people.devices.added = None;
                 }
             }
             AddMsg::Close => {
                 let busy = matches!(
-                    self.people.devices.add.as_ref().map(|f| &f.stage),
-                    Some(AddStage::Confirm { busy: true, .. } | AddStage::Password { busy: true, .. })
+                    self.people.devices.add.as_ref().map(|f| (&f.stage, f.paper)),
+                    Some((AddStage::Confirm { busy: true, .. } | AddStage::Password { busy: true, .. }, _))
+                        | Some((AddStage::Starting { .. }, true))
+                        | Some((AddStage::PaperShown { wrote: false, .. }, _))
                 );
                 if busy {
                     return Task::none();
@@ -125,6 +140,7 @@ impl App {
                 }
                 f.stage = AddStage::Starting { phone };
                 f.error = None;
+                f.paper = false;
                 let n = f.attempt;
                 let fut = self.backend.add_device_readiness();
                 return self.spawn(fut, move |r| Data::Add(AddMsg::Readiness(n, phone, r)));
@@ -275,6 +291,35 @@ impl App {
                 f.error = None;
                 let fut = handle.0.finish(true);
                 return self.spawn(fut, move |r| Data::Add(AddMsg::Finished(n, r)));
+            }
+            AddMsg::Paper => {
+                let Some(f) = self.people.devices.add.as_mut() else { return Task::none() };
+                if !matches!(f.stage, AddStage::Choose) {
+                    return Task::none();
+                }
+                f.stage = AddStage::Starting { phone: false };
+                f.error = None;
+                f.paper = true;
+                let n = f.attempt;
+                let fut = self.backend.add_device_readiness();
+                return self.spawn(fut, move |r| Data::Add(AddMsg::Readiness(n, false, r)));
+            }
+            AddMsg::PaperMade(n, r) => {
+                let Some(f) = self.add_flow(n) else { return Task::none() };
+                match r {
+                    Ok(phrase) => f.stage = AddStage::PaperShown { phrase, wrote: false },
+                    Err(e) => {
+                        f.stage = AddStage::Choose;
+                        f.error = Some(clean(e));
+                    }
+                }
+                // The new paper key is in the device list either way (or it will show up).
+                return self.update(Msg::People(PeopleMsg::ReloadDevices));
+            }
+            AddMsg::Wrote(on) => {
+                if let Some(AddFlow { stage: AddStage::PaperShown { wrote, .. }, .. }) = &mut self.people.devices.add {
+                    *wrote = on;
+                }
             }
             AddMsg::Finished(n, r) => {
                 let Some(f) = self.add_flow(n) else { return Task::none() };

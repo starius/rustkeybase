@@ -24,6 +24,7 @@ mod device_login;
 mod people;
 mod picker;
 mod search;
+mod signup;
 use people::to_profile;
 
 pub(crate) type El<'a> = Element<'a, Msg>;
@@ -240,6 +241,7 @@ impl App {
             Screen::Unlock(f) => self.unlock_view(f),
             Screen::Login(f) => self.login_view(f),
             Screen::DeviceLink(pg) => self.device_link_view(pg),
+            Screen::Signup(pg) => self.signup_view(pg),
             Screen::Finishing { busy, error } => self.finishing_view(*busy, error.as_deref()),
             Screen::Main => self.main_view(),
         };
@@ -378,6 +380,7 @@ impl App {
             );
             fields.push(link("Use the paper key without provisioning a device"));
             fields.push(self.use_device_link(f));
+            fields.push(self.create_account_link(f));
             "Your paper key signs in this computer as a new device of your account. The paper key itself is not kept."
         };
         self.card("Log in", subtitle.into(), fields, f, "Log in")

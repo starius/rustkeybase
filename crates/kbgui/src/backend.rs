@@ -6,6 +6,7 @@
 //! data; the kbcore client will implement the same trait.
 
 pub use kbcore::attachments::SaveMode;
+pub use kbcore::signup::Availability;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -379,6 +380,8 @@ pub struct DeviceInfo {
     pub name: String,
     /// Acting as the paper key, without a device of its own.
     pub paper_only: bool,
+    /// A login or sign-up of this computer was interrupted: it is finished first.
+    pub pending: bool,
 }
 
 /// A proof's state as the profile shows it (the official tracker's icons).
@@ -547,6 +550,13 @@ pub trait Backend: Send + Sync + 'static {
     /// Start logging in with another device of the account (a computer, or a phone if
     /// `phone`): this computer becomes a new device named `device_name`.
     fn device_login(&self, username: String, device_name: String, phone: bool) -> BoxFuture<DeviceLogin>;
+    /// Sign-up: whether `username` can be had (`user/username_available`; local rules first).
+    fn username_availability(&self, username: String) -> BoxFuture<Availability>;
+    /// Create the account `username` with a random password and this computer as its first
+    /// device `device_name` (docs/protocol/signup.md), then log in as it.
+    fn signup(&self, username: String, device_name: String) -> BoxFuture<Account>;
+    /// Make a paper key (signed by this device) and return its phrase, to be shown once.
+    fn create_paper_key(&self) -> BoxFuture<Secret>;
     /// After unlocking: the account once usable. An interrupted provisioning is settled first;
     /// `Ok(None)` if it never added this computer (log in again). An error keeps it pending.
     fn finish_login(&self) -> BoxFuture<Option<Account>>;
