@@ -18,6 +18,7 @@ pub mod impteam;
 pub mod kex2;
 pub mod log;
 pub mod merkle;
+pub mod msgcache;
 pub mod msgpack;
 pub mod passphrase;
 pub mod pgp;

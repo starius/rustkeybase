@@ -842,20 +842,30 @@ impl Item {
     /// Wipe the plaintext this item holds (texts, edits, captions), for an item that is dropped
     /// from memory.
     pub fn wipe(&mut self) {
-        use zeroize::Zeroize;
         if let Ok(m) = &mut self.msg {
-            match &mut m.body {
-                Body::Text { body, .. } | Body::Edit { body, .. } => body.zeroize(),
-                Body::Headline { headline } => headline.zeroize(),
-                Body::Reaction { emoji, .. } => emoji.zeroize(),
-                Body::Attachment(a) | Body::AttachmentUploaded { attachment: a, .. } => {
-                    a.object.title.zeroize();
-                    a.object.filename.zeroize();
-                }
-                _ => {}
-            }
-            m.body = Body::Empty;
+            m.wipe_body(Body::Empty);
         }
+    }
+}
+
+impl Message {
+    /// Wipe the plaintext of the body (texts, edits, captions, system texts) and replace it with
+    /// `with`.
+    pub fn wipe_body(&mut self, with: Body) {
+        use zeroize::Zeroize;
+        match &mut self.body {
+            Body::Text { body, .. } | Body::Edit { body, .. } => body.zeroize(),
+            Body::Headline { headline } => headline.zeroize(),
+            Body::Metadata { title } => title.zeroize(),
+            Body::System { text } => text.zeroize(),
+            Body::Reaction { emoji, .. } => emoji.zeroize(),
+            Body::Attachment(a) | Body::AttachmentUploaded { attachment: a, .. } => {
+                a.object.title.zeroize();
+                a.object.filename.zeroize();
+            }
+            _ => {}
+        }
+        self.body = with;
     }
 }
 

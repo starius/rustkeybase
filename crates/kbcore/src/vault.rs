@@ -279,7 +279,7 @@ struct LockInner {
     vault_id: Mutex<Option<FileId>>,
 }
 
-type FileId = (u64, u64);
+pub(crate) type FileId = (u64, u64);
 
 #[cfg(unix)]
 fn file_id(m: &std::fs::Metadata) -> Option<FileId> {
@@ -601,7 +601,7 @@ fn ensure_dir(path: &Path) -> Result<()> {
 /// fsync the dir. A unique temp name means concurrent saves never share a file, and a pre-existing
 /// file (possibly with other permissions) is never reused. The temp file is removed on failure.
 /// Returns the identity of the file written.
-fn write_atomic(path: &Path, data: &[u8]) -> Result<Option<FileId>> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<Option<FileId>> {
     let dir = parent_dir(path);
     ensure_dir(path)?;
     let name = path

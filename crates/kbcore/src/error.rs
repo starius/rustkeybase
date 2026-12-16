@@ -37,6 +37,9 @@ pub enum Error {
     Identify(String),
     #[error("device: {0}")]
     Device(String),
+    /// The local message cache (a damaged or rolled-back file, or a write that failed).
+    #[error("message cache: {0}")]
+    Cache(String),
     #[error("api {endpoint}: {status}")]
     Api { endpoint: String, status: ApiStatus },
     #[error("http {endpoint}: {source}")]
@@ -67,6 +70,7 @@ impl Error {
             Error::Login(_) => "login".into(),
             Error::Identify(_) => "identify".into(),
             Error::Device(_) => "device".into(),
+            Error::Cache(_) => "message cache".into(),
             Error::Api { endpoint, status } => format!(
                 "api {}: code {} (http {})",
                 op_name(endpoint),

@@ -1,0 +1,491 @@
+use super::*;
+
+const UID: &str = "00112233445566778899aabbccddee19";
+const ALICE: &str = "aa000000000000000000000000000019";
+const BOB: &str = "bb000000000000000000000000000019";
+const KEY: [u8; 32] = [7; 32];
+
+fn tmpdir() -> PathBuf {
+    let d = std::env::temp_dir().join(format!("kbcore-cache-{}", hex::encode(random_bytes::<8>())));
+    std::fs::create_dir_all(&d).unwrap();
+    d.join("vault.bin.cache")
+}
+
+fn typ_of(b: &Body) -> i64 {
+    match b {
+        Body::Text { .. } => chat::MT_TEXT,
+        Body::Attachment(_) => chat::MT_ATTACHMENT,
+        Body::Edit { .. } => chat::MT_EDIT,
+        Body::Delete { .. } => chat::MT_DELETE,
+        Body::Reaction { .. } => chat::MT_REACTION,
+        Body::DeleteHistory { .. } => chat::MT_DELETEHISTORY,
+        Body::Join => chat::MT_JOIN,
+        _ => chat::MT_SYSTEM,
+    }
+}
+
+fn msg(id: u64, sender: &str, body: Body) -> Item {
+    let ctime = 1_700_000_000_000 + id as i64 * 1000;
+    Item {
+        id,
+        ctime,
+        msg: Ok(Message {
+            id,
+            ctime,
+            typ: typ_of(&body),
+            sender_uid: sender.into(),
+            sender_device: "dd".repeat(16),
+            sender_name: if sender == ALICE { "alice".into() } else { "bob".into() },
+            device_name: "laptop".into(),
+            revoked_later: id.is_multiple_of(7),
+            past_incarnation: false,
+            sender_eldest_seqno: 1,
+            body,
+            header_hash: [id as u8; 32],
+            body_hash: Some([(id >> 8) as u8; 32]),
+            prev: vec![(id.saturating_sub(1), [1; 32])],
+            outbox_id: vec![9; 16],
+            bot_uid: None,
+        }),
+        explode: None,
+        sender: None,
+    }
+}
+
+fn text(id: u64, sender: &str, t: &str) -> Item {
+    msg(id, sender, Body::Text { body: t.into(), reply_to: None })
+}
+
+fn page(conv: &[u8], from: u64, to: u64, start: bool) -> Ingest {
+    Ingest {
+        conv: conv.to_vec(),
+        items: (from..=to).map(|i| text(i, ALICE, &format!("message number {i} zebracanary"))).collect(),
+        covered: Some((from, to, start)),
+        ..Default::default()
+    }
+}
+
+/// A commit as the client does it, with the vault's generation kept in `g`.
+fn commit(e: &mut Engine, g: &mut u64, changes: Vec<Change>) {
+    if let Some(p) = e.prepare(changes).unwrap() {
+        *g = p.generation();
+        e.finish(p).unwrap();
+    }
+}
+
+fn texts(e: &mut Engine, conv: &[u8]) -> BTreeMap<u64, String> {
+    let (lo, hi, _) = e.range(conv).unwrap();
+    e.read(conv, lo, hi)
+        .into_iter()
+        .map(|r| match &r.kind {
+            Kind::Msg(m) => (
+                r.id,
+                match &m.body {
+                    Body::Text { body, .. } => body.clone(),
+                    Body::Deleted => "<deleted>".into(),
+                    other => format!("{other:?}"),
+                },
+            ),
+            Kind::Exploding { .. } => (r.id, "<exploding>".into()),
+            Kind::Failed => (r.id, "<failed>".into()),
+        })
+        .collect()
+}
+
+fn files(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+fn grep(dir: &Path, needle: &[u8]) -> bool {
+    files(dir).iter().any(|f| {
+        let d = std::fs::read(dir.join(f)).unwrap();
+        d.windows(needle.len()).any(|w| w == needle)
+    })
+}
+
+#[test]
+fn roundtrip_files_and_no_plaintext() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    let mut p = page(&conv, 1, 600, true);
+    p.items[10] = msg(
+        11,
+        BOB,
+        Body::Text {
+            body: "a reply".into(),
+            reply_to: Some(3),
+        },
+    );
+    commit(&mut e, &mut g, vec![Change::Ingest(p)]);
+    assert_eq!(g, 1);
+    assert_eq!(e.range(&conv), Some((1, 600, true)));
+    let got = e.read(&conv, 1, 600);
+    assert_eq!(got.len(), 600);
+    let m = got[10].message().unwrap();
+    assert_eq!(m.sender_uid, BOB);
+    assert_eq!(m.body, Body::Text { body: "a reply".into(), reply_to: Some(3) });
+    assert_eq!(m.prev, vec![(10, [1; 32])]);
+    assert_eq!(m.header_hash, [11; 32]);
+    assert!(got[6].message().unwrap().revoked_later);
+    // Three chunks (ids 0-255, 256-511, 512-767) and the manifest, all sealed.
+    assert_eq!(files(&dir).len(), 4);
+    assert!(!grep(&dir, b"zebracanary"));
+    assert!(!grep(&dir, b"alice"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        for f in files(&dir) {
+            let mode = std::fs::metadata(dir.join(&f)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{f}");
+        }
+    }
+    // Sizes are padded, and the status counts what is on disk.
+    let s = e.status();
+    let on_disk: u64 = files(&dir).iter().map(|f| std::fs::metadata(dir.join(f)).unwrap().len()).sum();
+    assert_eq!(s.bytes, on_disk);
+    assert_eq!((s.conversations, s.chunks, s.messages), (1, 3, 600));
+    for c in e.m.convs.values().flat_map(|e| e.chunks.values()) {
+        assert_eq!((c.size as usize - HEADER_LEN - NONCE_LEN - TAG_LEN) % PAD, 0);
+    }
+    // Reopened with the vault's generation: the same.
+    drop(e);
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    assert_eq!(texts(&mut e, &conv).len(), 600);
+    // Another key or account opens nothing (and clears it).
+    drop(e);
+    let mut other = Engine::open(&dir, &KEY, BOB, g).unwrap();
+    assert_eq!(other.range(&conv), None);
+    assert_eq!(files(&dir), Vec::<String>::new());
+    assert!(other.prepare(vec![]).unwrap().is_none());
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn chunks_are_bound_to_their_place() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let (a, b) = ([1u8; 32], [2u8; 32]);
+    commit(
+        &mut e,
+        &mut g,
+        vec![Change::Ingest(page(&a, 1, 600, true)), Change::Ingest(page(&b, 1, 600, true))],
+    );
+    let chunk = |e: &Engine, c: &[u8], block: u64| e.m.convs[&hex::encode(c)].chunks[&block].clone();
+    // Swapped between conversations, or moved to another position (even with the manifest's
+    // hash adjusted, as if the manifest were forged): authentication fails, and the chunk is
+    // dropped with what is older.
+    for (src, dst) in [((a, 1u64), (b, 1u64)), ((a, 0), (a, 1))] {
+        let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+        let s = chunk(&e, &src.0, src.1);
+        let d = chunk(&e, &dst.0, dst.1);
+        let data = std::fs::read(dir.join(&s.file)).unwrap();
+        let saved = std::fs::read(dir.join(&d.file)).unwrap();
+        std::fs::write(dir.join(&d.file), &data).unwrap();
+        e.m.convs.get_mut(&hex::encode(dst.0)).unwrap().chunks.get_mut(&dst.1).unwrap().hash =
+            hex::encode(sha256(&data));
+        let got = e.read(&dst.0, 0, 600);
+        assert!(got.iter().all(|r| r.id >= 512), "only the chunk above survives");
+        assert_eq!(e.range(&dst.0), Some((512, 600, false)));
+        std::fs::write(dir.join(&d.file), &saved).unwrap();
+    }
+    // A corrupted byte, or an older version of the same chunk: rejected by the hash.
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let c = chunk(&e, &a, 2);
+    let mut data = std::fs::read(dir.join(&c.file)).unwrap();
+    let n = data.len();
+    data[n - 5] ^= 1;
+    std::fs::write(dir.join(&c.file), &data).unwrap();
+    assert!(e.read(&a, 0, 600).is_empty());
+    assert_eq!(e.range(&a), None, "the top chunk failed: nothing is left");
+    // The next commit persists that, and deletes the bad file.
+    commit(&mut e, &mut g, vec![]);
+    assert!(!files(&dir).contains(&c.file));
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    assert_eq!(e.range(&a), None);
+    assert_eq!(texts(&mut e, &b).len(), 600);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn rollback_never_resurrects_deleted_messages() {
+    let dir = tmpdir();
+    let snapshot = dir.with_extension("old");
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 100, true))]);
+    // Snapshot of the files at this generation.
+    std::fs::create_dir_all(&snapshot).unwrap();
+    for f in files(&dir) {
+        std::fs::copy(dir.join(&f), snapshot.join(&f)).unwrap();
+    }
+    // Alice deletes message 50 (its chunk is rewritten without the text).
+    let del = Ingest {
+        conv: conv.to_vec(),
+        items: vec![msg(101, ALICE, Body::Delete { targets: vec![50] })],
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(del)]);
+    assert_eq!(texts(&mut e, &conv)[&50], "<deleted>");
+    assert_eq!(e.range(&conv), Some((1, 101, true)));
+    drop(e);
+    // The old files are put back (manifest and chunks): the old manifest's generation is not the
+    // vault's, so everything is dropped instead.
+    for f in files(&snapshot) {
+        std::fs::copy(snapshot.join(&f), dir.join(&f)).unwrap();
+    }
+    let e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    assert_eq!(e.range(&conv), None);
+    assert!(files(&dir).is_empty());
+    drop(e);
+    // Only the old chunk put back under the current manifest: its hash is not the manifest's.
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 100, true))]);
+    let del = Ingest {
+        conv: conv.to_vec(),
+        items: vec![msg(101, ALICE, Body::Delete { targets: vec![50] })],
+        ..Default::default()
+    };
+    let before = e.m.convs[&hex::encode(conv)].chunks[&0].file.clone();
+    let old = std::fs::read(dir.join(&before)).unwrap();
+    commit(&mut e, &mut g, vec![Change::Ingest(del)]);
+    let now = e.m.convs[&hex::encode(conv)].chunks[&0].file.clone();
+    assert!(!files(&dir).contains(&before), "the replaced chunk is deleted");
+    std::fs::write(dir.join(&now), &old).unwrap();
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    assert!(e.read(&conv, 1, 101).is_empty());
+    std::fs::remove_dir_all(&snapshot).unwrap();
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn interrupted_commits() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 300, true))]);
+    let committed = files(&dir);
+    // Crash after the chunks were written, before the vault saved the generation: the old
+    // state is intact and the new files are garbage.
+    let p = e.prepare(vec![Change::Ingest(page(&conv, 301, 700, false))]).unwrap().unwrap();
+    assert!(files(&dir).len() > committed.len());
+    drop(p);
+    drop(e);
+    std::fs::write(dir.join(".manifest.0123.tmp"), b"half a manifest").unwrap();
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    assert_eq!(files(&dir), committed);
+    assert_eq!(texts(&mut e, &conv).len(), 300);
+    // Crash after the vault saved the generation, before the manifest: the manifest is
+    // behind the vault, so the cache is dropped.
+    let p = e.prepare(vec![Change::Ingest(page(&conv, 301, 700, false))]).unwrap().unwrap();
+    let vault_gen = p.generation();
+    drop(p);
+    drop(e);
+    let e = Engine::open(&dir, &KEY, UID, vault_gen).unwrap();
+    assert_eq!(e.range(&conv), None);
+    assert!(files(&dir).is_empty());
+    // An aborted commit (the vault write failed) leaves no files behind.
+    let mut e = e;
+    let mut g = vault_gen;
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 10, true))]);
+    let before = files(&dir);
+    let p = e.prepare(vec![Change::Ingest(page(&conv, 11, 20, false))]).unwrap().unwrap();
+    e.abort(p);
+    assert_eq!(files(&dir), before);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn deletes_edits_exploding_and_retention() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    let mut first = page(&conv, 1, 20, true);
+    // 5: Bob's. 6: exploding. 7: failed to verify.
+    first.items[4] = text(5, BOB, "bob says zebracanary");
+    first.items[5].explode = Some(chat::Explode {
+        lifetime: 60,
+        generation: 1,
+        etime: 1,
+    });
+    first.items[6].msg = Err("bad signature".into());
+    commit(&mut e, &mut g, vec![Change::Ingest(first)]);
+    let t = texts(&mut e, &conv);
+    assert_eq!(t[&6], "<exploding>");
+    assert_eq!(t[&7], "<failed>");
+    let recs = e.read(&conv, 6, 7);
+    assert!(recs.iter().all(|r| r.message().is_none() && r.needs_fetch(0)));
+    assert!(!recs[0].needs_fetch(chat::SHOW_EXPLOSION_MS + 2), "ash lines go after a week");
+    // A later failure does not replace a verified message.
+    let mut again = page(&conv, 3, 3, false);
+    again.items[0].msg = Err("transient".into());
+    commit(&mut e, &mut g, vec![Change::Ingest(again)]);
+    assert!(texts(&mut e, &conv)[&3].starts_with("message number 3"));
+    // Pushed: an edit of 1, a reaction to 2, Bob's delete of Alice's 3 (refused, linked), Alice's
+    // delete of 4 (applied), Bob's delete of his 5 (applied), an exploding reaction to 8.
+    let mut reaction = msg(26, ALICE, Body::Reaction { target: 8, emoji: ":fire:".into() });
+    reaction.explode = Some(chat::Explode { lifetime: 60, generation: 1, etime: i64::MAX });
+    let push = Ingest {
+        conv: conv.to_vec(),
+        items: vec![
+            msg(21, ALICE, Body::Edit { target: 1, body: "edited".into() }),
+            msg(22, BOB, Body::Reaction { target: 2, emoji: ":+1:".into() }),
+            msg(23, BOB, Body::Delete { targets: vec![3] }),
+            msg(24, ALICE, Body::Delete { targets: vec![4] }),
+            msg(25, BOB, Body::Delete { targets: vec![5] }),
+            reaction,
+        ],
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(push)]);
+    assert_eq!(e.range(&conv), Some((1, 26, true)));
+    let t = texts(&mut e, &conv);
+    assert!(t[&3].starts_with("message number 3"));
+    assert_eq!(t[&4], "<deleted>");
+    assert_eq!(t[&5], "<deleted>");
+    assert_eq!(t[&26], "<exploding>");
+    let supers = |e: &mut Engine, id: u64| e.read(&conv, id, id)[0].supers.clone();
+    assert_eq!(supers(&mut e, 1), vec![21]);
+    assert_eq!(supers(&mut e, 2), vec![22]);
+    assert_eq!(supers(&mut e, 3), vec![23]);
+    assert_eq!(supers(&mut e, 8), Vec::<u64>::new());
+    assert!(!grep(&dir, b"zebracanary"));
+    // An admin's delete of another's message applies.
+    let admin_del = Ingest {
+        conv: conv.to_vec(),
+        items: vec![msg(27, BOB, Body::Delete { targets: vec![9] })],
+        admin: BTreeSet::from([27]),
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(admin_del)]);
+    assert_eq!(texts(&mut e, &conv)[&9], "<deleted>");
+    // A pushed message after a gap does not join the range (but deletes still purge).
+    let gap = Ingest {
+        conv: conv.to_vec(),
+        items: vec![msg(40, ALICE, Body::Delete { targets: vec![10] })],
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(gap)]);
+    assert_eq!(e.range(&conv), Some((1, 27, true)));
+    assert_eq!(texts(&mut e, &conv)[&10], "<deleted>");
+    // History delete by an admin (only): everything below 13 but bookkeeping goes.
+    let delh = |id: u64, admin: bool| Ingest {
+        conv: conv.to_vec(),
+        items: vec![msg(id, BOB, Body::DeleteHistory { upto: 13 })],
+        covered: Some((id, id, false)),
+        admin: if admin { BTreeSet::from([id]) } else { BTreeSet::new() },
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(delh(28, false))]);
+    assert!(texts(&mut e, &conv)[&12].starts_with("message number"));
+    commit(&mut e, &mut g, vec![Change::Ingest(delh(29, true))]);
+    let t = texts(&mut e, &conv);
+    assert!((1..13).filter(|i| ![6, 7].contains(i)).all(|i| t[&i] == "<deleted>" || i == 4 || i == 5 || i == 9 || i == 10));
+    assert!(t[&1] == "<deleted>" && t[&12] == "<deleted>" && t[&13].starts_with("message number"));
+    // Retention: the expunge mark and an expire-after age.
+    let cut = 1_700_000_000_000 + 16 * 1000;
+    commit(&mut e, &mut g, vec![Change::Purge { conv: conv.to_vec(), upto: 15, before_ms: Some(cut) }]);
+    let t = texts(&mut e, &conv);
+    assert_eq!((t[&14].as_str(), t[&15].as_str()), ("<deleted>", "<deleted>"));
+    assert!(t[&16].starts_with("message number"));
+    // Older pages stored later are purged below the marks too.
+    drop(e);
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 20, true))]);
+    assert_eq!(texts(&mut e, &conv)[&14], "<deleted>");
+    // Forgetting conversations.
+    let other = [2u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&other, 1, 5, true))]);
+    commit(&mut e, &mut g, vec![Change::Retain(BTreeSet::from([other.to_vec()]))]);
+    assert_eq!(e.range(&conv), None);
+    commit(&mut e, &mut g, vec![Change::Drop(other.to_vec())]);
+    assert_eq!(e.status(), Status { bytes: e.manifest_size, ..Default::default() });
+    assert_eq!(files(&dir), vec![MANIFEST.to_string()]);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn ranges_merge_extend_and_restart() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 500, 600, false))]);
+    // An older adjacent page extends it down; an older page with a gap is not stored.
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 400, 499, false))]);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 100, 200, false))]);
+    assert_eq!(e.range(&conv), Some((400, 600, false)));
+    // A reaction stored before its (older) target: attached when the target is stored.
+    let r = Ingest {
+        conv: conv.to_vec(),
+        items: vec![msg(601, BOB, Body::Reaction { target: 300, emoji: ":)".into() })],
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(r)]);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 399, true))]);
+    assert_eq!(e.range(&conv), Some((1, 601, true)));
+    assert_eq!(e.read(&conv, 300, 300)[0].supers, vec![601]);
+    // A newer page after a gap starts the range over.
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 900, 1000, false))]);
+    assert_eq!(e.range(&conv), Some((900, 1000, false)));
+    assert_eq!(texts(&mut e, &conv).len(), 101);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn eviction_keeps_recent_tails_and_frequent_history() {
+    let dir = tmpdir();
+    let mut g = 0;
+    // Room for about 20 chunks of 256 small messages.
+    let probe = {
+        let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+        commit(&mut e, &mut g, vec![Change::Ingest(page(&[9; 32], 0, 255, true))]);
+        e.m.convs.values().next().unwrap().chunks[&0].size
+    };
+    remove_dir(&dir).unwrap();
+    let mut g = 0;
+    let cap = probe * 20;
+    let mut e = Engine::open_with_cap(&dir, &KEY, UID, g, cap).unwrap();
+    let (daily, old) = ([1u8; 32], [2u8; 32]);
+    // 10 chunks each.
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&daily, 0, 2559, true))]);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&old, 0, 2559, true))]);
+    for _ in 0..5 {
+        e.touch(&daily, chat::now_ms());
+    }
+    e.touch(&old, chat::now_ms());
+    // A third conversation's history arrives: the cap is passed.
+    let big = [3u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&big, 0, 2559, true))]);
+    let s = e.status();
+    assert!(s.bytes <= cap / 100 * LOW_WATER_PERCENT, "{} > {}", s.bytes, cap);
+    let chunks = |e: &Engine, c: &[u8]| e.m.convs.get(&hex::encode(c)).map_or(0, |e| e.chunks.len()) as u64;
+    // Every conversation keeps its newest chunks; the frequently used one keeps the most.
+    for c in [&daily, &old, &big] {
+        assert!(chunks(&e, c) >= PROTECTED_BLOCKS, "{}", chunks(&e, c));
+        let (lo, hi, _) = e.range(c).unwrap();
+        assert_eq!(hi, 2559);
+        assert_eq!(lo % BLOCK, 0, "evicted from the bottom");
+    }
+    assert!(chunks(&e, &daily) > chunks(&e, &old), "{} {}", chunks(&e, &daily), chunks(&e, &old));
+    assert!(e.m.l > 0.0);
+    let on_disk: u64 = files(&dir).iter().map(|f| std::fs::metadata(dir.join(f)).unwrap().len()).sum();
+    assert_eq!(e.status().bytes, on_disk);
+    // Protected tails alone over the cap: whole conversations go, least recently used first.
+    let mut e = Engine::open_with_cap(&dir, &KEY, UID, g, probe * 6).unwrap();
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&[4; 32], 2560, 2600, false))]);
+    assert!(e.status().bytes <= probe * 6);
+    assert!(e.range(&[4; 32]).is_some(), "the newest conversation stays");
+    remove_dir(&dir).unwrap();
+}
