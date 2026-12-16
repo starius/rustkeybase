@@ -309,6 +309,11 @@ impl Record {
         true
     }
 
+    /// The target of an edit whose text was stripped.
+    pub fn stripped_edit_of(&self) -> Option<u64> {
+        self.edit_of().filter(|_| self.stripped).map(|(t, _)| t)
+    }
+
     /// The target and sender of an edit (`None`: not an edit).
     fn edit_of(&self) -> Option<(u64, &str)> {
         match &self.message()?.body {
@@ -877,6 +882,8 @@ pub struct Engine {
     uid: String,
     m: Manifest,
     cap: u64,
+    /// At most this many pending links per conversation ([`MAX_PENDING`]).
+    max_pending: usize,
     manifest_size: u64,
     /// Files dropped outside a commit (damaged chunks), deleted after the next one.
     garbage: Vec<String>,
@@ -947,6 +954,7 @@ impl Engine {
             uid: uid.to_string(),
             m,
             cap,
+            max_pending: MAX_PENDING,
             manifest_size: size,
             garbage: Vec::new(),
         };
@@ -1432,6 +1440,25 @@ impl Work<'_> {
         self.changed = true;
     }
 
+    /// Pending links dropped at the cap (target -> superseders): those edits and uploads can no
+    /// longer be found from their target, so they never apply again: their texts go now.
+    fn forget_links(&mut self, key: &str, dropped: Vec<(u64, Vec<u64>)>) -> Result<()> {
+        for (t, supers) in dropped {
+            for s in supers {
+                let Some(r) = self.record(key, s)? else { continue };
+                let changed = match r.message().map(|m| &m.body) {
+                    Some(Body::AttachmentUploaded { target, .. }) if *target == t => r.purge(),
+                    Some(Body::Edit { target, .. }) if *target == t => r.strip(),
+                    _ => false,
+                };
+                if changed {
+                    self.mark(key, s);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Record that `by` changes message `target` (an edit, reaction, upload or refused delete).
     fn link(&mut self, key: &str, target: u64, by: u64) -> Result<()> {
         let Some(e) = self.m.convs.get_mut(key) else { return Ok(()) };
@@ -1440,11 +1467,12 @@ impl Work<'_> {
             if !v.contains(&by) {
                 v.push(by);
             }
-            while e.pending.len() > MAX_PENDING {
-                e.pending.pop_first();
+            let mut dropped = Vec::new();
+            while e.pending.len() > self.eng.max_pending {
+                dropped.extend(e.pending.pop_first());
             }
             self.changed = true;
-            return Ok(());
+            return self.forget_links(key, dropped);
         }
         if let Some(r) = self.record(key, target)?
             && r.add_super(by)
@@ -1551,11 +1579,13 @@ impl Work<'_> {
         let gone = purged || target.is_some_and(|(deleted, _)| deleted);
         // Edits of `t` with their senders, newest first; uploads of it.
         let mut edits: Vec<(u64, String)> = Vec::new();
-        let mut uploads: Vec<u64> = Vec::new();
+        let mut uploads: Vec<(u64, String)> = Vec::new();
         for &id in &ids {
             let Some(r) = self.record(key, id)? else { continue };
-            match r.message().map(|m| &m.body) {
-                Some(Body::AttachmentUploaded { target: g, .. }) if *g == t => uploads.push(id),
+            match r.message().map(|m| (&m.body, &m.sender_uid)) {
+                Some((Body::AttachmentUploaded { target: g, .. }, sender)) if *g == t => {
+                    uploads.push((id, sender.clone()))
+                }
                 _ => {
                     if let Some((g, sender)) = r.edit_of()
                         && g == t
@@ -1566,21 +1596,23 @@ impl Work<'_> {
             }
         }
         edits.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+        // A known delete that removes the target if `sender` wrote it (if they did not, what
+        // they change never applies either).
+        let deleted_for = |sender: &str| tomb.as_ref().is_some_and(|x| x.admin || x.senders.contains(sender));
         let mut newest_of: BTreeSet<String> = BTreeSet::new();
         for (id, sender) in edits {
             let newest = newest_of.insert(sender.clone());
-            let deleted_for = tomb.as_ref().is_some_and(|x| x.admin || x.senders.contains(&sender));
-            let needed = target.is_none() && !gone && newest && !deleted_for;
+            let needed = target.is_none() && !gone && newest && !deleted_for(&sender);
             if !needed && let Some(r) = self.record(key, id)? && r.strip() {
                 self.mark(key, id);
             }
         }
-        // A deleted attachment's uploads go too; an edited one's uploads lose their caption
-        // (the edited caption is shown over them).
+        // A deleted attachment's uploads go too (also while it is not cached, as its edits);
+        // an edited one's uploads lose their caption (the edited caption is shown over them).
         let edited = target.is_some_and(|(deleted, applied)| !deleted && applied > 0);
-        for id in uploads {
+        for (id, sender) in uploads {
             let Some(r) = self.record(key, id)? else { continue };
-            let changed = if gone {
+            let changed = if gone || (target.is_none() && deleted_for(&sender)) {
                 r.purge()
             } else if edited
                 && let Kind::Msg(m) = &mut r.kind
@@ -1875,10 +1907,11 @@ impl Work<'_> {
         if history {
             self.purge(key, 0, None)?;
         }
-        // Edits just stored, by target (one whose target has no record is linked nowhere).
+        // Edits and uploads just stored, by target (one whose target has no record is linked
+        // nowhere).
         let mut batch: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for (id, _, op) in ops(&i.items) {
-            if let Op::Link(target, Some(_)) = op
+            if let Op::Link(target, _) = op
                 && stored.contains(&id)
             {
                 batch.entry(target).or_default().push(id);
@@ -1995,6 +2028,22 @@ impl Work<'_> {
             return Ok(());
         }
         let target = cap / 100 * LOW_WATER_PERCENT;
+        // Rounds: evicting can give edits their text back (rewritten chunks that grow), so
+        // after writing them the sizes are checked again.
+        loop {
+            let evicted = self.evict_round(target)?;
+            // Edits that got their text back (their targets were evicted).
+            self.flush()?;
+            if !evicted || self.eng.total_bytes(&self.m) <= target {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Evict until the manifest's sizes are at most `target` (or nothing is left to evict).
+    /// Returns whether anything was evicted.
+    fn evict_round(&mut self, target: u64) -> Result<bool> {
+        let mut evicted = false;
         while self.eng.total_bytes(&self.m) > target {
             let mut best: Option<(f64, String, u64)> = None;
             for (k, e) in &self.m.convs {
@@ -2014,6 +2063,7 @@ impl Work<'_> {
                 Some((h, key, block)) => {
                     self.m.l = self.m.l.max(h);
                     self.evict_block(&key, block)?;
+                    evicted = true;
                 }
                 None => {
                     let lru = self
@@ -2023,14 +2073,16 @@ impl Work<'_> {
                         .min_by_key(|(_, e)| e.last_access)
                         .map(|(k, _)| k.clone());
                     match lru {
-                        Some(k) => self.drop_conv(&k),
+                        Some(k) => {
+                            self.drop_conv(&k);
+                            evicted = true;
+                        }
                         None => break,
                     }
                 }
             }
         }
-        // Edits that got their text back (their targets were evicted).
-        self.flush()
+        Ok(evicted)
     }
 
     /// Drop the oldest chunk of a conversation; links from newer messages to its messages are
@@ -2063,8 +2115,9 @@ impl Work<'_> {
                 e.pending.insert(id, s);
             }
         }
-        while e.pending.len() > MAX_PENDING {
-            e.pending.pop_first();
+        let mut dropped = Vec::new();
+        while e.pending.len() > self.eng.max_pending {
+            dropped.extend(e.pending.pop_first());
         }
         if e.lo > e.hi || e.chunks.is_empty() {
             self.m.convs.remove(key);
@@ -2082,7 +2135,7 @@ impl Work<'_> {
                 self.mark(key, by);
             }
         }
-        Ok(())
+        self.forget_links(key, dropped)
     }
 }
 

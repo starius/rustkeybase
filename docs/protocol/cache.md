@@ -155,11 +155,16 @@ On each store, in id order:
   targets, edits and deletes arrive, so a server copy of an edit fetched again (which has its
   text) is stripped again, as is an edit whose target arrives later. When the chunk holding a
   target is evicted, the newest edit it holds gives the text back to that edit's record (it is
-  needed again to show the target fetched from the server). The uploads of a deleted
-  attachment are purged, and an edited attachment's uploads lose their caption. If the edit a
+  needed again to show the target fetched from the server); eviction then checks the sizes
+  again and goes on until the cap's low-water mark is kept with those texts written. A link to
+  a target below `lo` dropped at the pending cap (20,000 targets) strips its edits and purges
+  its uploads (they can no longer be found from the target). The uploads of a deleted
+  attachment are purged — also while it is not cached, when a known delete removes it for the
+  upload's sender — and an edited attachment's uploads lose their caption. If the edit a
   target holds is deleted on its own (by its sender; no client does this, deletes name the
   message with its edits), the target's text goes and it becomes a stub fetched again when
-  shown. Pages read from the cache give a stripped edit its target's current text in memory
+  shown, together with its stripped edits (the server's copies have their text), so the
+  surviving edits apply to it again. Pages read from the cache give a stripped edit its target's current text in memory
   when the target is among them (`render` then shows it as edited, as before) and leave it out
   otherwise. If the chunk holding a target is damaged, its stripped edits stay stripped and the
   message is shown as the server sends it.

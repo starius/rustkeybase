@@ -15,6 +15,7 @@ fn typ_of(b: &Body) -> i64 {
     match b {
         Body::Text { .. } => chat::MT_TEXT,
         Body::Attachment(_) => chat::MT_ATTACHMENT,
+        Body::AttachmentUploaded { .. } => chat::MT_ATTACHMENTUPLOADED,
         Body::Edit { .. } => chat::MT_EDIT,
         Body::Delete { .. } => chat::MT_DELETE,
         Body::Reaction { .. } => chat::MT_REACTION,
@@ -1069,5 +1070,106 @@ fn caches_of_an_older_format_are_deleted() {
     let e = Engine::open(&dir, &KEY, UID, g).unwrap();
     assert_eq!(e.range(&conv), None);
     assert!(files(&dir).is_empty(), "{:?}", files(&dir));
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn links_dropped_at_the_cap_take_their_edits_text() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    e.max_pending = 2;
+    let conv = [1u8; 32];
+    // Cached: 11..40; edits of 1, 2 and 3 (below the range): the link of 1 is dropped.
+    let mut p = page(&conv, 11, 40, false);
+    p.items[10] = edit(21, ALICE, 1, "alfa pending edit");
+    p.items[11] = edit(22, ALICE, 2, "bravo pending edit");
+    p.items[12] = edit(23, ALICE, 3, "charlie pending edit");
+    commit(&mut e, &mut g, vec![Change::Ingest(p)]);
+    assert_eq!(e.m.convs[&hex::encode(conv)].pending.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(plain_count(&e, &conv, "alfa pending edit"), 0);
+    assert_eq!(plain_count(&e, &conv, "bravo pending edit"), 1);
+    assert_eq!(plain_count(&e, &conv, "charlie pending edit"), 1);
+    // A newer edit of 1 later: its own text is needed; nothing brings the old one back.
+    commit(&mut e, &mut g, vec![push(&conv, vec![edit(41, ALICE, 1, "delta pending edit")])]);
+    assert_eq!(plain_count(&e, &conv, "alfa pending edit"), 0);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn uploads_of_deleted_attachments_go_while_they_are_not_cached() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let up = |id: u64, sender: &str| {
+        msg(id, sender, Body::AttachmentUploaded {
+            target: 5,
+            attachment: Box::new(crate::attachments::Attachment {
+                object: crate::attachments::Asset {
+                    title: "caption zulu".into(),
+                    filename: "secret-file.jpg".into(),
+                    ..Default::default()
+                },
+                previews: vec![],
+                preview: None,
+                uploaded: true,
+            }),
+        })
+    };
+    // 5 is below the range. conv: the upload, then its delete; conv2: the delete first;
+    // conv3: Bob's (false) delete claim leaves Alice's upload.
+    let (conv, conv2, conv3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    let mut p = page(&conv, 11, 30, false);
+    p.items[14] = up(25, ALICE);
+    commit(&mut e, &mut g, vec![Change::Ingest(p)]);
+    assert_eq!(plain_count(&e, &conv, "secret-file.jpg"), 1);
+    commit(&mut e, &mut g, vec![push(&conv, vec![msg(31, ALICE, Body::Delete { targets: vec![5] })])]);
+    let mut p = page(&conv2, 11, 30, false);
+    p.items[13] = msg(24, ALICE, Body::Delete { targets: vec![5] });
+    p.items[14] = up(25, ALICE);
+    commit(&mut e, &mut g, vec![Change::Ingest(p)]);
+    let mut p = page(&conv3, 11, 30, false);
+    p.items[13] = msg(24, BOB, Body::Delete { targets: vec![5] });
+    p.items[14] = up(25, ALICE);
+    commit(&mut e, &mut g, vec![Change::Ingest(p)]);
+    for c in [&conv, &conv2] {
+        for gone in ["caption zulu", "secret-file.jpg"] {
+            assert_eq!(plain_count(&e, c, gone), 0, "{gone}");
+        }
+    }
+    assert_eq!(plain_count(&e, &conv3, "secret-file.jpg"), 1);
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn texts_given_back_by_eviction_stay_under_the_cap() {
+    let dir = tmpdir();
+    let probe = {
+        let mut g = 0;
+        let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+        commit(&mut e, &mut g, vec![Change::Ingest(page(&[9; 32], 0, 255, true))]);
+        e.m.convs.values().next().unwrap().chunks[&0].size
+    };
+    remove_dir(&dir).unwrap();
+    let mut g = 0;
+    let cap = probe * 24;
+    let mut e = Engine::open_with_cap(&dir, &KEY, UID, g, cap).unwrap();
+    // 2,560 messages; the 200 oldest are edited (by the newest ones) with long texts that do not
+    // compress: evicting them gives the texts back to the newest chunk.
+    let conv = [1u8; 32];
+    let mut p = page(&conv, 0, 2559, true);
+    for i in 0..200u64 {
+        let long = hex::encode(random_bytes::<600>());
+        p.items[(2300 + i) as usize] = edit(2300 + i, ALICE, 1 + i, &long);
+    }
+    commit(&mut e, &mut g, vec![Change::Ingest(p)]);
+    let target = cap / 100 * LOW_WATER_PERCENT;
+    assert!(e.status().bytes <= target, "{} > {target}", e.status().bytes);
+    let on_disk: u64 = files(&dir).iter().map(|f| std::fs::metadata(dir.join(f)).unwrap().len()).sum();
+    assert_eq!(e.status().bytes, on_disk);
+    if let Some((lo, _, _)) = e.range(&conv) {
+        assert!(lo > 200, "the edited messages were evicted");
+        assert!(!stripped(&mut e, &conv, 2300 + 199));
+    }
     remove_dir(&dir).unwrap();
 }

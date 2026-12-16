@@ -113,7 +113,18 @@ pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: 
         next = related_ids(&got, &have);
         extra.extend(got);
     }
-    let fetch = recs.iter().filter(|r| r.needs_fetch(now)).map(|r| r.id).collect();
+    let mut fetch: Vec<u64> = recs.iter().filter(|r| r.needs_fetch(now)).map(|r| r.id).collect();
+    // A stub's stripped edits are fetched with it: without their text, a copy of it from the
+    // server would show what they edited away (the edit it held was deleted on its own).
+    let stubs: BTreeSet<u64> = fetch.iter().copied().collect();
+    fetch.extend(
+        recs.iter()
+            .chain(&extra)
+            .filter(|r| r.stripped_edit_of().is_some_and(|t| stubs.contains(&t)))
+            .map(|r| r.id),
+    );
+    fetch.sort_unstable();
+    fetch.dedup();
     let items = msgcache::into_items(recs.into_iter().chain(extra));
     Some(CachedPage {
         ids,
@@ -780,6 +791,22 @@ mod tests {
         // Pages outside the range are not served.
         assert!(read_page(&mut e, &conv, Want::Below(1002), 50, 0).is_none());
         assert!(read_page(&mut e, &conv, Want::Above(1000), 50, 0).is_none());
+        msgcache::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn stubs_are_fetched_with_their_stripped_edits() {
+        let (mut e, dir) = engine();
+        let conv = [1u8; 32];
+        store(&mut e, (1..=20).map(|i| text(i, &format!("text {i}"))).collect(), Some((1, 20, true)));
+        // 5 is edited twice, then only the second edit is deleted: 5 is fetched again, with the
+        // first edit (stripped, so the server's copy is needed to show it).
+        store(&mut e, vec![item(21, Body::Edit { target: 5, body: "first".into() })], None);
+        store(&mut e, vec![item(22, Body::Edit { target: 5, body: "second".into() })], None);
+        store(&mut e, vec![item(23, Body::Delete { targets: vec![22] })], None);
+        let p = read_page(&mut e, &conv, Want::Newest, 50, 0).unwrap();
+        assert_eq!(p.fetch, vec![5, 21]);
+        assert!(!p.items.iter().any(|i| i.id == 5 || i.id == 21));
         msgcache::remove_dir(&dir).unwrap();
     }
 
