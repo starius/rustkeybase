@@ -157,14 +157,20 @@ On each store, in id order:
   target is evicted, the newest edit it holds gives the text back to that edit's record (it is
   needed again to show the target fetched from the server); eviction then checks the sizes
   again and goes on until the cap's low-water mark is kept with those texts written. A link to
-  a target below `lo` dropped at the pending cap (20,000 targets) strips its edits and purges
-  its uploads (they can no longer be found from the target). The uploads of a deleted
+  a target below `lo` dropped at the pending cap (20,000 targets) strips its edits and turns
+  its uploads into stubs (they can no longer be found from the target; an upload is not
+  deleted, it is fetched again when shown). A target stored while its newest authorized edit
+  not yet applied has no text here (stripped, e.g. after the cap dropped its link and the
+  server names it again) is not stored with its original text: it stays a stub until it is
+  fetched again with that edit. The uploads of a deleted
   attachment are purged — also while it is not cached, when a known delete removes it for the
   upload's sender — and an edited attachment's uploads lose their caption. If the edit a
   target holds is deleted on its own (by its sender; no client does this, deletes name the
   message with its edits), the target's text goes and it becomes a stub fetched again when
   shown, together with its stripped edits (the server's copies have their text), so the
-  surviving edits apply to it again. Pages read from the cache give a stripped edit its target's current text in memory
+  surviving edits apply to it again. One rule decides what is fetched again, for thread pages,
+  the parents they quote and search alike: the stubs among the records read (search: failures
+  only; exploding messages never match) and the stripped edits of those stubs. Pages read from the cache give a stripped edit its target's current text in memory
   when the target is among them (`render` then shows it as edited, as before) and leave it out
   otherwise. If the chunk holding a target is damaged, its stripped edits stay stripped and the
   message is shown as the server sends it.

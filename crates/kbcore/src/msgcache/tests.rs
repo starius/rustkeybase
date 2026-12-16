@@ -1173,3 +1173,60 @@ fn texts_given_back_by_eviction_stay_under_the_cap() {
     }
     remove_dir(&dir).unwrap();
 }
+
+#[test]
+fn what_the_pending_cap_drops_is_fetched_again_not_lost() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    e.max_pending = 2;
+    let conv = [1u8; 32];
+    let upload = |id: u64| {
+        msg(id, ALICE, Body::AttachmentUploaded {
+            target: 1,
+            attachment: Box::new(crate::attachments::Attachment {
+                object: crate::attachments::Asset {
+                    filename: "kept-file.jpg".into(),
+                    ..Default::default()
+                },
+                previews: vec![],
+                preview: None,
+                uploaded: true,
+            }),
+        })
+    };
+    // Cached: 11..40, with an upload for 1 and edits of 2, 3, 4 (all below the range): the
+    // links of 1 and 2 are dropped.
+    let mut p = page(&conv, 11, 40, false);
+    p.items[10] = upload(21);
+    p.items[11] = edit(22, ALICE, 2, "two pending edit");
+    p.items[12] = edit(23, ALICE, 3, "three pending edit");
+    p.items[13] = edit(24, ALICE, 4, "four pending edit");
+    commit(&mut e, &mut g, vec![Change::Ingest(p)]);
+    assert_eq!(plain_count(&e, &conv, "two pending edit"), 0);
+    // The upload is not deleted: a stub, fetched again when shown.
+    assert_eq!(texts(&mut e, &conv)[&21], "<failed>");
+    assert!(e.read(&conv, 21, 21)[0].needs_fetch(0));
+    // The targets arrive; the server names 2's edit (whose text the cache no longer has): 2
+    // is not stored with its original text, but as a stub fetched again (with the edit).
+    let mut older = page(&conv, 1, 10, true);
+    older.server_supers = BTreeMap::from([(2, vec![22])]);
+    commit(&mut e, &mut g, vec![Change::Ingest(older)]);
+    let t = texts(&mut e, &conv);
+    assert_eq!(t[&2], "<failed>");
+    assert_eq!(t[&3], "three pending edit");
+    assert_eq!(plain_count(&e, &conv, "message number 2 "), 0);
+    // Fetched again (as a page does with a stub and its stripped edits): the edit applies; the
+    // upload is a message again.
+    commit(&mut e, &mut g, vec![push(&conv, vec![
+        text(2, ALICE, "message number 2 original"),
+        edit(22, ALICE, 2, "two pending edit"),
+        upload(21),
+    ])]);
+    let t = texts(&mut e, &conv);
+    assert_eq!(t[&2], "two pending edit");
+    assert!(t[&21].contains("kept-file.jpg"), "{}", t[&21]);
+    assert_eq!(plain_count(&e, &conv, "two pending edit"), 1);
+    assert_eq!(plain_count(&e, &conv, "message number 2 "), 0);
+    remove_dir(&dir).unwrap();
+}

@@ -113,18 +113,7 @@ pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: 
         next = related_ids(&got, &have);
         extra.extend(got);
     }
-    let mut fetch: Vec<u64> = recs.iter().filter(|r| r.needs_fetch(now)).map(|r| r.id).collect();
-    // A stub's stripped edits are fetched with it: without their text, a copy of it from the
-    // server would show what they edited away (the edit it held was deleted on its own).
-    let stubs: BTreeSet<u64> = fetch.iter().copied().collect();
-    fetch.extend(
-        recs.iter()
-            .chain(&extra)
-            .filter(|r| r.stripped_edit_of().is_some_and(|t| stubs.contains(&t)))
-            .map(|r| r.id),
-    );
-    fetch.sort_unstable();
-    fetch.dedup();
+    let fetch = refetch_ids(recs.iter().chain(&extra), |r| r.needs_fetch(now));
     let items = msgcache::into_items(recs.into_iter().chain(extra));
     Some(CachedPage {
         ids,
@@ -134,6 +123,20 @@ pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: 
         top,
         hi,
     })
+}
+
+/// What has to be fetched from the server again to show `recs` (a page with its superseders
+/// and reply parents): the stubs `stub` selects, and the stripped edits of those stubs (without
+/// their text, a copy of the stub from the server would show what they edited away). The one
+/// rule for thread pages, quoted parents and search.
+pub(super) fn refetch_ids<'a>(recs: impl Iterator<Item = &'a Record> + Clone, stub: impl Fn(&Record) -> bool) -> Vec<u64> {
+    let stubs: BTreeSet<u64> = recs.clone().filter(|r| stub(r)).map(|r| r.id).collect();
+    let mut out: BTreeSet<u64> = stubs.clone();
+    out.extend(
+        recs.filter(|r| r.stripped_edit_of().is_some_and(|t| stubs.contains(&t)))
+            .map(|r| r.id),
+    );
+    out.into_iter().collect()
 }
 
 /// Ids the records refer to that are not in `have`: superseders and reply parents.
@@ -414,19 +417,9 @@ impl Online {
             return Ok(None);
         };
         let team = self.conv_team(conv, 0).await?;
-        if !page.fetch.is_empty() {
-            match self.with_superseders(conv, &page.fetch).await {
-                Ok(boxed) => {
-                    let u = self.unbox(conv, &boxed).await?;
-                    // A failure that verifies now replaces its stub.
-                    self.cache_items(conv, &u.team, &u.items, &boxed, None).await;
-                    let got: BTreeSet<u64> = u.items.iter().map(|i| i.id).collect();
-                    page.items.retain(|i| !got.contains(&i.id));
-                    page.items.extend(u.items);
-                }
-                Err(e) => crate::log::failed(module_path!(), "fetching messages the cache does not hold", &e),
-            }
-        }
+        let fetch = std::mem::take(&mut page.fetch);
+        self.refetch(conv, &mut page.items, &fetch).await?;
+        page.fetch = fetch;
         let users = self.senders(&page.items).await;
         refresh_flags(&mut page.items, &users);
         self.index
@@ -437,6 +430,33 @@ impl Online {
             .check(&mut page.items);
         let items = std::mem::take(&mut page.items);
         Ok(Some((Unboxed { items, team, users }, page)))
+    }
+
+    /// Fetch `ids` (with the superseders the server names) to replace what `items` holds of
+    /// them, and store them (a failure that verifies now replaces its stub; a stripped edit's
+    /// server copy is applied and stripped again). A failed fetch is logged; `items` then shows
+    /// what the cache holds.
+    async fn refetch(&self, conv: &Conversation, items: &mut Vec<Item>, ids: &[u64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        match self.with_superseders(conv, ids).await {
+            Ok(boxed) => {
+                let u = self.unbox(conv, &boxed).await?;
+                self.cache_items(conv, &u.team, &u.items, &boxed, None).await;
+                let got: BTreeSet<u64> = u.items.iter().map(|i| i.id).collect();
+                items.retain_mut(|i| {
+                    let keep = !got.contains(&i.id);
+                    if !keep {
+                        i.wipe();
+                    }
+                    keep
+                });
+                items.extend(u.items);
+            }
+            Err(e) => crate::log::failed(module_path!(), "fetching messages the cache does not hold", &e),
+        }
+        Ok(())
     }
 
     /// The verified users who sent (or were the restricted bots of) `items`, as far as they
@@ -553,8 +573,12 @@ impl Online {
         .unwrap_or_default();
         let raw = recs.len();
         let oldest = recs.iter().map(|r| r.ctime).filter(|&t| t > 0).min();
-        // Stubs (exploding messages, failures) never match a search: they are left out.
+        // Exploding messages never match a search: they are left out. Messages the cache holds
+        // no content of (failures, and messages whose newest edit it holds no text of) are
+        // fetched again, as for thread pages.
+        let fetch = refetch_ids(recs.iter().chain(&extra), |r| matches!(r.kind, Kind::Failed));
         let mut items: Vec<Item> = msgcache::into_items(recs.into_iter().chain(extra));
+        self.refetch(conv, &mut items, &fetch).await?;
         let team = self.conv_team(conv, 0).await?;
         let users = self.senders(&items).await;
         refresh_flags(&mut items, &users);
@@ -807,6 +831,28 @@ mod tests {
         let p = read_page(&mut e, &conv, Want::Newest, 50, 0).unwrap();
         assert_eq!(p.fetch, vec![5, 21]);
         assert!(!p.items.iter().any(|i| i.id == 5 || i.id == 21));
+        msgcache::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn quoted_parents_and_search_fetch_what_the_cache_cannot_show() {
+        let (mut e, dir) = engine();
+        let conv = [1u8; 32];
+        let mut items: Vec<Item> = (1..=200).map(|i| text(i, &format!("text {i}"))).collect();
+        items[199] = item(200, Body::Text { body: "a reply".into(), reply_to: Some(5) });
+        store(&mut e, items, Some((1, 200, true)));
+        // 5's applied edit is deleted on its own: 5 is a stub, its first edit stripped.
+        store(&mut e, vec![item(201, Body::Edit { target: 5, body: "first".into() })], None);
+        store(&mut e, vec![item(202, Body::Edit { target: 5, body: "second".into() })], None);
+        store(&mut e, vec![item(203, Body::Delete { targets: vec![202] })], None);
+        // The newest page quotes 5: the parent is fetched again, with its stripped edit.
+        let p = read_page(&mut e, &conv, Want::Newest, 50, 0).unwrap();
+        assert!(!p.ids.contains(&5));
+        assert_eq!(p.fetch, vec![5, 201]);
+        // Search uses the same rule (failures only: exploding messages never match).
+        let (lo, hi, _) = e.range(&conv).unwrap();
+        let recs = e.read(&conv, lo, hi);
+        assert_eq!(refetch_ids(recs.iter(), |r| matches!(r.kind, Kind::Failed)), vec![5, 201]);
         msgcache::remove_dir(&dir).unwrap();
     }
 

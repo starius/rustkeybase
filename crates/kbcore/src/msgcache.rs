@@ -297,6 +297,14 @@ impl Record {
         }
     }
 
+    /// Make a stored message a stub fetched again when shown (its content goes).
+    fn unstore(&mut self) -> bool {
+        let Kind::Msg(m) = &mut self.kind else { return false };
+        m.wipe_body(Body::Empty);
+        (self.kind, self.edited_by, self.stripped) = (Kind::Failed, 0, false);
+        true
+    }
+
     /// Remove the text of an edit. Returns whether the record changed.
     fn strip(&mut self) -> bool {
         let Kind::Msg(m) = &mut self.kind else { return false };
@@ -1441,13 +1449,16 @@ impl Work<'_> {
     }
 
     /// Pending links dropped at the cap (target -> superseders): those edits and uploads can no
-    /// longer be found from their target, so they never apply again: their texts go now.
+    /// longer be found from their target, so their texts go now. An edit is stripped (a target
+    /// arriving later that names it is kept a stub until the edit is fetched again); an upload
+    /// becomes a stub fetched again when shown.
     fn forget_links(&mut self, key: &str, dropped: Vec<(u64, Vec<u64>)>) -> Result<()> {
         for (t, supers) in dropped {
             for s in supers {
                 let Some(r) = self.record(key, s)? else { continue };
                 let changed = match r.message().map(|m| &m.body) {
-                    Some(Body::AttachmentUploaded { target, .. }) if *target == t => r.purge(),
+                    // Not deleted: a stub, fetched again (with its keys and caption) when shown.
+                    Some(Body::AttachmentUploaded { target, .. }) if *target == t => r.unstore(),
                     Some(Body::Edit { target, .. }) if *target == t => r.strip(),
                     _ => false,
                 };
@@ -1501,13 +1512,19 @@ impl Work<'_> {
             return Ok(());
         }
         let (sender, supers, edited_by) = (m.sender_uid.clone(), r.supers.clone(), r.edited_by);
+        let editable = r.editable_text().is_some();
         let (mut delete, mut edit): (bool, Option<(u64, Zeroizing<String>)>) = (false, None);
+        // The newest authorized edit not applied yet whose text was stripped.
+        let mut lost = 0;
         for s in supers {
             let Some(sr) = self.record(key, s)? else { continue };
             let Some(sm) = sr.message() else { continue };
             match &sm.body {
                 Body::Delete { targets } if targets.contains(&id) && (sr.admin || sm.sender_uid == sender) => {
                     delete = true;
+                }
+                Body::Edit { target, .. } if *target == id && sr.stripped && sm.sender_uid == sender && s > edited_by => {
+                    lost = lost.max(s);
                 }
                 Body::Edit { target, body }
                     if *target == id
@@ -1524,6 +1541,11 @@ impl Work<'_> {
         let r = self.record(key, id)?.expect("present");
         let changed = if delete {
             r.purge()
+        } else if editable && edit.as_ref().is_none_or(|(e, _)| lost > *e) && lost > 0 {
+            // Its newest edit has no text here (the copy from the server has it): rather than
+            // store the original text as if it were current, it stays a stub fetched again
+            // (with that edit) when shown.
+            r.unstore()
         } else if let Some((by, text)) = edit {
             r.set_edit(by, &sender, &text)
         } else {
@@ -1568,11 +1590,7 @@ impl Work<'_> {
             && applied > 0
             && self.record(key, applied)?.is_some_and(|r| r.is_deleted())
         {
-            let r = self.record(key, t)?.expect("present");
-            if let Kind::Msg(m) = &mut r.kind {
-                m.wipe_body(Body::Empty);
-            }
-            (r.kind, r.edited_by) = (Kind::Failed, 0);
+            self.record(key, t)?.expect("present").unstore();
             self.mark(key, t);
             target = None;
         }
