@@ -1232,7 +1232,7 @@ fn seed(st: &mut State) {
         m(&me, t - day - hour, "here's the earlier draft, ignore the typos"),
         m("alice", t - day - hour + min, "thanks"),
         m(&me, t - 40 * min, "lunch tomorrow?"),
-        m("alice", t - 12 * min, "sure! 12:30 at the usual place?"),
+        m("alice", t - 12 * min, "sure! 12:30 at the usual place? 🍜☕ 👩🏽‍💻 🇺🇦 :eyes:"),
         m("alice", t - 11 * min, "also, I rotated my devices yesterday, so if you see a warning that's why"),
         m(&me, t - 10 * min, "*bold* _italic_ ~strike~ `code`, @alice @you #general :tada: https://keybase.io/docs\n> a quote\n```\nfn main() {\n    println!(\"hi\");\n}\n```"),
         m("alice", t - 9 * min, ":+1: :joy:"),
@@ -1258,7 +1258,15 @@ fn seed(st: &mut State) {
     });
     alice[o + 5].edited = true;
     alice[o + 6].body = Body::Deleted;
-    alice[o + 8].reactions = vec![(":+1:".into(), vec![me.clone()]), (":tada:".into(), vec!["bob".into(), "carol".into()])];
+    alice[o + 8].reactions = vec![
+        (":+1:".into(), vec![me.clone()]),
+        (":tada:".into(), vec!["bob".into(), "carol".into()]),
+        // As the official clients send them: a skin tone, an emoji newer than most lists.
+        (":eyes:".into(), vec!["bob".into()]),
+        (":+1::skin-tone-4:".into(), vec!["carol".into()]),
+        (":face_with_bags_under_eyes:".into(), vec!["bob".into()]),
+        (":flag-de:".into(), vec!["carol".into()]),
+    ];
     alice[o + 9].verification = Verification::Warning("signed by device alice-phone, revoked after this message was sent".into());
     alice[o + 11].reply_to = Some(ReplyRef { id: alice[o + 10].id, parent: Some((me.clone(), "*bold* _italic_ ~strike~ …".into())), warnings: vec![] });
 

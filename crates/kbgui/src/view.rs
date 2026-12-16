@@ -1565,32 +1565,32 @@ impl App {
             .into()
     }
 
-    /// Reaction pills: click to add or remove ours (ours are highlighted).
+    /// Reaction pills: click to add or remove ours (ours are highlighted). As the official
+    /// desktop client's (react-button.tsx): 26 px high, an 18 px emoji and the count.
     fn reactions<'a>(&self, id: MsgId, rs: &'a [(String, Vec<String>)]) -> El<'a> {
         let p = self.pal();
+        let pill = |content: El<'a>, mine: bool| {
+            let (bgc, border) = if mine { (p.blue_lighter2, p.blue) } else { (p.white, p.black_10) };
+            container(content).center_y(26).padding([0, 6]).style(style::rounded(bgc, 4.0, Some(border)))
+        };
         let pills = rs.iter().map(|(emoji, users)| {
             let mine = users.contains(&self.me);
-            let (bgc, border) = if mine { (p.blue_lighter_20, p.blue) } else { (p.white, p.black_10) };
-            button(
-                container(
-                    row![t(emoji_glyph(emoji), 13.0, style::EMOJI, p.black), t(users.len().to_string(), 12.0, style::BOLD, p.black_50)]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                )
-                .padding([1, 8])
-                .style(style::rounded(bgc, 12.0, Some(border))),
-            )
-            .padding(0)
-            .on_press(Msg::React(id, emoji.clone()))
-            .style(style::plain(None))
-            .into()
+            let label = row![
+                t(emoji_glyph(emoji), 18.0, style::EMOJI, p.black).line_height(1.0),
+                t(users.len().to_string(), 12.0, style::BOLD, if mine { p.blue_dark } else { p.black_50 }),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            let b = button(pill(label.into(), mine))
+                .padding(0)
+                .on_press(Msg::React(id, emoji.clone()))
+                .style(style::plain(None));
+            tip(p, b.into(), format!("{} by {}", emoji, users.join(", ")))
         });
-        let add = button(
-            container(icon(Icon::Reacji, 13.0, p.black_50)).padding([3, 8]).style(style::rounded(p.white, 12.0, Some(p.black_10))),
-        )
-        .padding(0)
-        .on_press(Msg::OpenPicker(id))
-        .style(style::plain(None));
+        let add = button(pill(icon(Icon::Reacji, 16.0, p.black_50), false).center_x(37))
+            .padding(0)
+            .on_press(Msg::OpenPicker(id))
+            .style(style::plain(None));
         row(pills).push(add).spacing(4).wrap().into()
     }
 
