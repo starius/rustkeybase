@@ -213,6 +213,19 @@ fn retention_change(conv: &Conversation) -> Option<Change> {
     })
 }
 
+/// Purge `items` below the known purge mark, and those a known delete removes.
+fn apply_known_deletes(known: &msgcache::Known, items: &mut [Item]) {
+    for it in items.iter_mut() {
+        let deleted = known
+            .deleted
+            .get(&it.id)
+            .is_some_and(|t| it.msg.as_ref().is_ok_and(|m| t.removes(&m.sender_uid)));
+        if it.id < known.purge_below || deleted {
+            msgcache::purge_item(it);
+        }
+    }
+}
+
 /// The range a page fetched below `before` covers (`more`: there is older history).
 pub(super) fn covered_below(boxed: &[Value], before: u64, more: bool) -> Option<(u64, u64, bool)> {
     let top = before.checked_sub(1)?;
@@ -275,21 +288,38 @@ impl Online {
         self.cache_commit(changes).await;
     }
 
+    /// Purge what the cache knows was deleted (below its history-delete or retention mark,
+    /// or deleted by a delete it saw) from messages just unboxed: every page from the server
+    /// goes through this before it is stored or rendered.
+    pub(super) async fn cache_purge_known(&self, conv: &Conversation, items: &mut [Item]) {
+        if items.is_empty() {
+            return;
+        }
+        let Some(cache) = self.store.cache().await else { return };
+        let ids: BTreeSet<u64> = items.iter().map(|i| i.id).collect();
+        let (c, id) = (cache.clone(), conv.id.clone());
+        let Ok(known) = self.store.fenced(move || c.with(|e| Ok(e.known_deletes(&id, &ids)))).await else {
+            return;
+        };
+        apply_known_deletes(&known, items);
+    }
+
     /// Messages fetched from the server get what the cache knows about them: those below its
-    /// history-delete or retention mark are purged, and the cached superseders of the others
+    /// history-delete or retention mark, and those it saw deleted, are purged, and the cached
+    /// superseders of the others
     /// (deletes, edits of messages older than the cached range) are returned to render them
     /// with, so a server that sends an old copy again cannot undo a change seen before.
     pub(super) async fn cache_known(&self, conv: &Conversation, items: &mut [Item]) -> Vec<Item> {
         let Some(cache) = self.store.cache().await else { return Vec::new() };
         let ids: BTreeSet<u64> = items.iter().map(|i| i.id).collect();
         let (c, id, want) = (cache.clone(), conv.id.clone(), ids.clone());
-        let Ok((below, recs)) = self.store.fenced(move || c.with(|e| Ok(e.known_below(&id, &want)))).await else {
+        let Ok(known) = self.store.fenced(move || c.with(|e| Ok(e.known_below(&id, &want)))).await else {
             return Vec::new();
         };
-        for it in items.iter_mut().filter(|i| i.id < below) {
-            msgcache::purge_item(it);
-        }
-        recs.into_iter()
+        apply_known_deletes(&known, items);
+        let mut known = known;
+        std::mem::take(&mut known.supers)
+            .into_iter()
             .filter(|r| !ids.contains(&r.id))
             .filter_map(Record::into_item)
             .collect()

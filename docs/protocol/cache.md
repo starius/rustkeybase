@@ -67,7 +67,10 @@ Commits, opening, clearing and turning the cache off are serialized and each run
 completion in its own task (a commit started before a lock still saves its generation; none
 starts after). A commit that fails — a chunk that cannot be written, a vault write that fails
 — deletes the cache and forgets its key (fail closed): a change that could not be saved, such
-as a delete, is never undone by what stays on disk. Turning the cache off saves the setting
+as a delete, is never undone by what stays on disk. If neither the key nor the files can be
+removed, the cache stays unusable for the rest of the unlocked session (not opened again;
+every use retries the deletion). Limit: if the vault and the disk both refuse writes until
+the app restarts, the old cache is trusted again after the next unlock. Turning the cache off saves the setting
 (and drops the key) before deleting the files. Every blocking worker that holds the key or
 decrypted chunks holds a shared fence that locking waits for, so none outlives the unlocked
 state; the preview returns nothing once a lock has started.
@@ -141,7 +144,12 @@ On each store, in id order:
   `render` decides) replaces the target's body with "deleted": its chunk is rewritten without
   the text. An unauthorized one is linked like an edit, so the thread shows the warning. The
   delete record keeps whether its sender was an admin, so it can be applied to a target that
-  arrives later.
+  arrives later. Every verified delete also leaves a **tombstone** in the manifest (target id,
+  delete id, deleter, admin flag; no content), whatever happens to the chunks: eviction, a
+  damaged chunk or a range started over do not lose it, and a target outside the range gets
+  one too. A copy of the target stored or fetched later is purged if the tombstone's deleter
+  is its author or an admin. Tombstones go with the conversation (left, cleared); at most
+  100,000 are kept per conversation (the oldest targets go first).
 - **Refetches:** a message fetched again (a page overlapping the range) keeps what was applied:
   a deleted record stays deleted, an edited one keeps its edit's text (the server's copy is the
   original), and the known superseders are applied again.
@@ -151,10 +159,11 @@ On each store, in id order:
 - **Retention:** the conversation's `expunge.upto` from the inbox purges like a history delete;
   an *expire after* policy purges cached messages older than its age at every sync. Purges
   cover chunks written in the same change (a first page with its own history delete).
-- **Pages from the server below the range** (scrolling, jumps, search) get what the cache
-  knows before they are stored or rendered: messages below its purge mark are purged, and its
-  cached superseders of them (deletes, edits) are rendered with them, so an old copy sent again
-  cannot undo a change seen before.
+- **Pages from the server** — every page, as part of verifying it — are purged below the
+  conversation's purge mark and where a tombstone applies, before they are stored or rendered.
+  Pages for scrolling either way, jumps and search are also rendered with the cached
+  superseders of their messages (edits of messages older than the range), so an old copy sent
+  again cannot undo a change seen before.
 - **Leaving / removal / team removal / reset conversations:** a conversation that is no longer
   in the inbox (or whose membership is not active) is deleted from the cache.
 - **Account:** logging out deletes the cache directory; a revoked device or a reset of our own

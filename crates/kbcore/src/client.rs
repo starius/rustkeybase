@@ -501,6 +501,9 @@ struct Store {
     /// Serializes every cache operation that opens, commits, clears or turns off the cache
     /// (each runs in its own task to completion, whatever happens to its caller).
     cache_op: Arc<tokio::sync::Mutex<()>>,
+    /// A deletion of the cache failed entirely (neither its key nor its files could be
+    /// removed): it must not be opened again, and every use retries the deletion.
+    cache_invalid: std::sync::atomic::AtomicBool,
     /// Held (shared) by every blocking worker that has the cache key or its plaintext;
     /// `close` takes it exclusively, so none outlives the unlocked state.
     cache_fence: Arc<tokio::sync::RwLock<()>>,
@@ -530,6 +533,7 @@ impl Store {
             provisioning: Default::default(),
             cache: Default::default(),
             cache_op: Default::default(),
+            cache_invalid: Default::default(),
             cache_fence: Default::default(),
         })
     }
@@ -702,6 +706,15 @@ impl Store {
         if let Some(c) = self.open_cache() {
             return Some(c);
         }
+        if self.cache_invalid.load(std::sync::atomic::Ordering::SeqCst) {
+            // An earlier deletion failed: retry it, and use nothing until it succeeds.
+            if let Err(e) = self.wipe_cache().await {
+                crate::log::failed(module_path!(), "deleting the message cache", &e);
+            }
+            if self.cache_invalid.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+        }
         let (off, uid, generation) = self.read(|d| (d.cache.off, d.uid.clone(), d.cache.generation));
         let dir = self.cache_dir();
         if off {
@@ -787,7 +800,7 @@ impl Store {
             .await;
             if let Err(e) = &r {
                 crate::log::failed(module_path!(), "updating the message cache", e);
-                if let Err(e) = s.wipe_cache(true).await {
+                if let Err(e) = s.wipe_cache().await {
                     crate::log::failed(module_path!(), "deleting the message cache", &e);
                 }
             }
@@ -798,28 +811,33 @@ impl Store {
 
     /// Close the cache and delete its files; with `forget_key`, also its key (first: if the
     /// files cannot be deleted, they can no longer be read). Run inside a cache operation.
-    async fn wipe_cache(self: &Arc<Self>, forget_key: bool) -> Result<()> {
+    ///
+    /// Until the key is gone from the vault or the files are gone, the cache is unusable in
+    /// this unlocked state ([`Store::cache_invalid`]): it is not opened again, and the next use
+    /// retries the deletion.
+    async fn wipe_cache(self: &Arc<Self>) -> Result<()> {
+        self.cache_invalid.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(c) = self.cache.lock().unwrap().take() {
             c.close();
         }
-        let mut r = Ok(());
-        if forget_key {
-            r = self
-                .update_closing(|d| {
-                    let had = !d.cache.key.expose().is_empty();
-                    d.cache.key = SecretString::default();
-                    Ok(had)
-                })
-                .await;
-        }
+        let key = self
+            .update_closing(|d| {
+                let had = !d.cache.key.expose().is_empty();
+                d.cache.key = SecretString::default();
+                Ok(had)
+            })
+            .await;
         let dir = self.cache_dir();
-        blocking(move || msgcache::remove_dir(&dir)).await?;
-        r
+        let files = blocking(move || msgcache::remove_dir(&dir)).await;
+        if key.is_ok() || files.is_ok() {
+            self.cache_invalid.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        files.and(key)
     }
 
     /// Delete the cache (files and key: a new one is made when it is used again).
     async fn remove_cache(self: &Arc<Self>) -> Result<()> {
-        self.cache_op(|s| async move { s.wipe_cache(true).await }).await
+        self.cache_op(|s| async move { s.wipe_cache().await }).await
     }
 
     /// Turn the cache on or off; off deletes it (the setting is saved first, so nothing is
@@ -1404,6 +1422,8 @@ impl Online {
             .entry(conv.id.clone())
             .or_default()
             .check(&mut items);
+        // What the message cache saw deleted stays deleted, whatever the server sends again.
+        self.cache_purge_known(conv, &mut items).await;
         Ok(Unboxed { items, team, users })
     }
 
@@ -1555,12 +1575,15 @@ impl Online {
             .collect();
         let top = boxed.iter().filter_map(msg_id).max().unwrap_or(after);
         let next = self.newer_cursor(&conv, top, end).await?;
-        let page = self.unbox(&conv, &boxed).await?;
+        let mut page = self.unbox(&conv, &boxed).await?;
+        let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
+        let known = self.cache_known(&conv, &mut page.items).await;
         if whole && top > after {
             self.cache_items(&conv, &page.team, &page.items, &boxed, Some((after + 1, top, false)))
                 .await;
         }
-        let shown = self.show_page(&conv, page, &boxed).await?;
+        page.items.extend(known);
+        let shown = self.show_ids(&conv, page, &boxed, ids).await?;
         Ok((shown, next))
     }
 
@@ -1650,17 +1673,10 @@ impl Online {
         }
     }
 
-    /// Keep a verified page with what is loaded of its conversation and render it: with the
-    /// superseders of its messages that are loaded or that the server names (fetched and
-    /// verified, as Go does), and the parents its replies quote. Only the page's messages are
-    /// returned.
-    async fn show_page(&self, conv: &Conversation, page: Unboxed, boxed: &[Value]) -> Result<Vec<ChatMessage>> {
-        let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
-        self.show_ids(conv, page, boxed, ids).await
-    }
-
-    /// [`Self::show_page`] for the messages `ids` of `page` (the rest of `page` are what they are
-    /// rendered with: superseders, reply parents).
+    /// Keep a verified page with what is loaded of its conversation and render its messages
+    /// `ids` (the rest of `page` are what they are rendered with): with the superseders of its
+    /// messages that are loaded or that the server names (fetched and verified, as Go does),
+    /// and the parents its replies quote. Only the messages `ids` are returned.
     async fn show_ids(
         &self,
         conv: &Conversation,
@@ -4086,6 +4102,29 @@ mod tests {
         assert!(store.read(|d| d.cache.key.expose().is_empty()));
         std::fs::set_permissions(&cdir, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Used again: a fresh cache under a new key, without the old conversation.
+        let c = store.cache().await.unwrap();
+        assert!(c.with(|e| Ok(e.range(&[1; 32]))).unwrap().is_none());
+        store.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_deletion_keeps_the_cache_unusable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (store, dir) = cache_store("invalid");
+        store.cache_commit(vec![one_page(&[1; 32])]).await.unwrap();
+        // Neither the vault (its key) nor the cache directory can be written.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(store.cache_dir(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(store.remove_cache().await.is_err());
+        assert!(store.read(|d| !d.cache.key.expose().is_empty()), "the key could not go");
+        assert!(store.cache_dir().join("manifest").exists(), "nor the files");
+        assert!(store.cache().await.is_none(), "but the old cache is not used again");
+        assert!(store.cache_commit(vec![one_page(&[2; 32])]).await.is_ok());
+        assert!(store.open_cache().is_none());
+        // Once it can be deleted, the next use does, and starts afresh.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(store.cache_dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let c = store.cache().await.unwrap();
         assert!(c.with(|e| Ok(e.range(&[1; 32]))).unwrap().is_none());
         store.close().await;

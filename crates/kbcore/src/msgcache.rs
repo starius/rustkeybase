@@ -45,6 +45,8 @@ const MANIFEST: &str = "manifest";
 /// Refuse to inflate more than this (a damaged chunk).
 const MAX_PLAIN: u64 = 64 << 20;
 /// Superseder links kept for messages below a conversation's range.
+/// At most this many delete tombstones per conversation (the oldest targets go first).
+const MAX_TOMBSTONES: usize = 100_000;
 const MAX_PENDING: usize = 20_000;
 const MAX_FREQ: u32 = 1_000;
 
@@ -607,6 +609,12 @@ pub struct Manifest {
     pub next_version: u64,
     /// Hex conversation id -> its cached range.
     pub convs: BTreeMap<String, ConvEntry>,
+    /// Hex conversation id -> every verified delete seen in it (target -> who deleted it),
+    /// kept whatever happens to the chunks (eviction, damage, a range started over): a copy of
+    /// the target stored or shown later is purged if the delete was its author's or an
+    /// admin's. Ids and the deleter only, no content. Forgotten with the conversation (left,
+    /// cleared).
+    pub tombstones: BTreeMap<String, BTreeMap<u64, Tombstone>>,
 }
 
 /// One conversation's cached range `[lo, hi]`.
@@ -630,6 +638,36 @@ pub struct ConvEntry {
     pub base: f64,
     /// Last use (ms).
     pub last_access: i64,
+}
+
+/// What the cache knows about messages it may not hold (see [`Engine::known_below`]).
+#[derive(Debug, Default)]
+pub struct Known {
+    /// Everything below is purged (history deletes, retention).
+    pub purge_below: u64,
+    /// Cached superseders of the messages (deletes, edits, reactions).
+    pub supers: Vec<Record>,
+    /// Deletes of the messages.
+    pub deleted: BTreeMap<u64, Tombstone>,
+}
+
+/// A delete of one message (see [`Manifest::tombstones`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tombstone {
+    /// The delete's id.
+    pub by: u64,
+    /// Its sender.
+    pub sender: String,
+    /// The sender had the admin rights to remove others' messages.
+    pub admin: bool,
+}
+
+impl Tombstone {
+    /// Whether it removes a message sent by `author`.
+    pub fn removes(&self, author: &str) -> bool {
+        self.admin || self.sender == author
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -922,9 +960,30 @@ impl Engine {
     /// What the cache knows about messages `ids` of `conv` that it does not hold (below its
     /// range): everything below the first id returned is purged (history deletes, retention),
     /// and the records are the cached superseders of `ids` (deletes, edits, reactions).
-    pub fn known_below(&mut self, conv: &[u8], ids: &BTreeSet<u64>) -> (u64, Vec<Record>) {
-        let Some(e) = self.m.convs.get(&hex::encode(conv)) else {
-            return (0, Vec::new());
+    /// [`Self::known_below`] without the superseders (reads no chunk).
+    pub fn known_deletes(&self, conv: &[u8], ids: &BTreeSet<u64>) -> Known {
+        let key = hex::encode(conv);
+        Known {
+            purge_below: self.m.convs.get(&key).map_or(0, |e| e.purge_below),
+            supers: Vec::new(),
+            deleted: match self.m.tombstones.get(&key) {
+                Some(t) => ids.iter().filter_map(|id| t.get(id).map(|x| (*id, x.clone()))).collect(),
+                None => BTreeMap::new(),
+            },
+        }
+    }
+
+    pub fn known_below(&mut self, conv: &[u8], ids: &BTreeSet<u64>) -> Known {
+        let key = hex::encode(conv);
+        let deleted = match self.m.tombstones.get(&key) {
+            Some(t) => ids.iter().filter_map(|id| t.get(id).map(|x| (*id, x.clone()))).collect(),
+            None => BTreeMap::new(),
+        };
+        let Some(e) = self.m.convs.get(&key) else {
+            return Known {
+                deleted,
+                ..Default::default()
+            };
         };
         let supers: BTreeSet<u64> = ids
             .iter()
@@ -932,8 +991,12 @@ impl Engine {
             .flatten()
             .copied()
             .collect();
-        let below = e.purge_below;
-        (below, self.read_ids(conv, &supers))
+        let purge_below = e.purge_below;
+        Known {
+            purge_below,
+            supers: self.read_ids(conv, &supers),
+            deleted,
+        }
     }
 
     fn job(&self, conv: &str, block: u64, c: &ChunkRef) -> BlockJob {
@@ -1208,19 +1271,27 @@ impl Work<'_> {
                     self.drop_conv(&key);
                 }
             }
-            Change::Drop(conv) => self.drop_conv(&hex::encode(conv)),
+            Change::Drop(conv) => {
+                let key = hex::encode(conv);
+                self.drop_conv(&key);
+                self.changed |= self.m.tombstones.remove(&key).is_some();
+            }
             Change::Retain(keep) => {
                 let keep: BTreeSet<String> = keep.iter().map(hex::encode).collect();
                 let gone: Vec<String> = self.m.convs.keys().filter(|k| !keep.contains(*k)).cloned().collect();
                 for k in gone {
                     self.drop_conv(&k);
                 }
+                let before = self.m.tombstones.len();
+                self.m.tombstones.retain(|k, _| keep.contains(k));
+                self.changed |= self.m.tombstones.len() != before;
             }
             Change::Clear => {
                 let all: Vec<String> = self.m.convs.keys().cloned().collect();
                 for k in all {
                     self.drop_conv(&k);
                 }
+                self.changed |= !std::mem::take(&mut self.m.tombstones).is_empty();
             }
         }
         Ok(())
@@ -1292,6 +1363,16 @@ impl Work<'_> {
     /// Apply to record `id` the deletes and edits among its cached superseders (when it
     /// arrives after them, or is fetched again).
     fn reapply(&mut self, key: &str, id: u64) -> Result<()> {
+        let tomb = self.m.tombstones.get(key).and_then(|t| t.get(&id)).cloned();
+        let Some(r) = self.record(key, id)? else { return Ok(()) };
+        if let Some(t) = tomb
+            && r.message().is_some_and(|m| t.removes(&m.sender_uid))
+        {
+            if r.purge() {
+                self.mark(key, id);
+            }
+            return Ok(());
+        }
         let Some(r) = self.record(key, id)? else { return Ok(()) };
         let Some(m) = r.message() else { return Ok(()) };
         if matches!(m.body, Body::Deleted) || r.supers.is_empty() {
@@ -1331,7 +1412,36 @@ impl Work<'_> {
         Ok(())
     }
 
+    /// Remember that `by` (from `sender`) deletes `target`.
+    fn tombstone(&mut self, key: &str, target: u64, by: u64, sender: &str, admin: bool) {
+        let e = self.m.tombstones.entry(key.to_string()).or_default();
+        let t = Tombstone { by, sender: sender.to_string(), admin };
+        match e.get_mut(&target) {
+            // An admin's delete covers every author: keep it over an author's.
+            Some(old) if old.admin || !admin => return,
+            Some(old) => *old = t,
+            None => {
+                e.insert(target, t);
+            }
+        }
+        while e.len() > MAX_TOMBSTONES {
+            e.pop_first();
+        }
+        self.changed = true;
+    }
+
     fn ingest(&mut self, key: &str, i: &Ingest) -> Result<()> {
+        // Every delete is remembered (for a conversation the cache holds or held), wherever
+        // its target is.
+        if self.m.convs.contains_key(key) || self.m.tombstones.contains_key(key) || i.covered.is_some() {
+            for (id, sender, op) in ops(&i.items) {
+                if let Op::Delete(targets) = op {
+                    for t in targets {
+                        self.tombstone(key, t, id, &sender, i.admin.contains(&id));
+                    }
+                }
+            }
+        }
         let mut recs: BTreeMap<u64, Record> = i
             .items
             .iter()

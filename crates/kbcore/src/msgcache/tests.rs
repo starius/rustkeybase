@@ -541,9 +541,10 @@ fn known_changes_survive_refetches_and_apply_to_late_targets() {
     newer.items[16] = msg(27, BOB, Body::Reaction { target: 5, emoji: ":+1:".into() });
     newer.items[17] = msg(28, BOB, Body::Edit { target: 7, body: "forged".into() });
     commit(&mut e, &mut g, vec![Change::Ingest(newer)]);
-    let (below, known) = e.known_below(&conv, &BTreeSet::from([5, 6, 7, 8]));
-    assert_eq!(below, 0);
-    assert_eq!(known.iter().map(|r| r.id).collect::<Vec<_>>(), vec![25, 26, 27, 28]);
+    let known = e.known_below(&conv, &BTreeSet::from([5, 6, 7, 8]));
+    assert_eq!(known.purge_below, 0);
+    assert_eq!(known.supers.iter().map(|r| r.id).collect::<Vec<_>>(), vec![25, 26, 27, 28]);
+    assert_eq!(known.deleted.keys().copied().collect::<Vec<_>>(), vec![6]);
     // The older page arrives with the originals.
     commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, 10, true))]);
     let t = texts(&mut e, &conv);
@@ -572,6 +573,48 @@ fn known_changes_survive_refetches_and_apply_to_late_targets() {
     for w in ["message number 5 ", "message number 6 ", "message number 12 ", "message number 13 "] {
         assert!(!plain_has(&e, &conv, w), "{w}");
     }
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn deletes_are_remembered_through_eviction_and_outside_the_range() {
+    let dir = tmpdir();
+    let probe = {
+        let mut g = 0;
+        let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+        commit(&mut e, &mut g, vec![Change::Ingest(page(&[9; 32], 0, 255, true))]);
+        e.m.convs.values().next().unwrap().chunks[&0].size
+    };
+    remove_dir(&dir).unwrap();
+    let mut g = 0;
+    let mut e = Engine::open_with_cap(&dir, &KEY, UID, g, probe * 12).unwrap();
+    let conv = [1u8; 32];
+    // Cached: 1..1500; Alice deletes her 5 (with 300), and (outside the range) her 3000.
+    let mut first = page(&conv, 1, 1500, true);
+    first.items[299] = msg(300, ALICE, Body::Delete { targets: vec![5, 3000] });
+    commit(&mut e, &mut g, vec![Change::Ingest(first)]);
+    assert_eq!(texts(&mut e, &conv)[&5], "<deleted>");
+    // Other history pushes the old chunks (the delete's too) out.
+    let other = [2u8; 32];
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&other, 1800, 2000, false))]);
+    for _ in 0..20 {
+        e.touch(&other, chat::now_ms());
+    }
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&other, 1, 1799, true))]);
+    let (lo, _, _) = e.range(&conv).unwrap();
+    assert!(lo > 300, "the target's and the delete's chunks evicted");
+    let ids = BTreeSet::from([5, 3000]);
+    let k = e.known_deletes(&conv, &ids);
+    assert_eq!(k.deleted.keys().copied().collect::<Vec<_>>(), vec![5, 3000]);
+    assert!(k.deleted[&5].removes(ALICE) && !k.deleted[&5].removes(BOB));
+    // The original comes again (the server replays it), now with room: stored deleted.
+    e.cap = u64::MAX;
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, lo - 1, true))]);
+    assert_eq!(texts(&mut e, &conv)[&5], "<deleted>");
+    assert!(!plain_has(&e, &conv, "message number 5 "));
+    // Forgotten with the conversation.
+    commit(&mut e, &mut g, vec![Change::Drop(conv.to_vec())]);
+    assert!(e.known_deletes(&conv, &ids).deleted.is_empty());
     remove_dir(&dir).unwrap();
 }
 
