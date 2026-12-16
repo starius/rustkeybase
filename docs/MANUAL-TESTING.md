@@ -9,6 +9,8 @@ Reading is harmless. The actions below write signed data to Keybase's servers:
 
 | Action | Written to | Undo |
 |---|---|---|
+| Creating an account | a new account: its sigchain (eldest device, per-user key) | none here (delete it in the official app) |
+| Creating a paper key | your sigchain: a new paper key device | revoke the paper key |
 | Logging in (provisioning) | your sigchain: a new device | revoke the device |
 | Follow / unfollow | your sigchain | the opposite action |
 | Revoking a device | your sigchain, plus a new per-user key | none (that is the purpose) |
@@ -110,6 +112,9 @@ B in the official client as the other side:
   key, the dialog asks for the Keybase password once: a wrong one is refused; after a password
   change it asks again. On an account with a random password, it explains to use another device.
   Revoke the test devices afterwards.
+- **Paper keys:** Devices → Add a device → *Create a paper key*. The phrase is shown once; *Done*
+  needs *Yes, I wrote this down.* The official `keybase device list` for A shows the new paper
+  key under its first two words. Log in a second machine with it, then revoke both.
 - **Bots (optional):** make C a restricted bot in A's team and advertise a command (see the
   official `keybase chat api` docs). Check the bot label, `!` suggestions, and that C's client
   can read commands sent to it but not other messages.
@@ -141,6 +146,23 @@ Then check the message cache (Settings → *This computer*, or `kbcli cache-stat
 
 Finally, log out in Settings: the vault is deleted, but the device is **not** revoked (same
 as the official client). Revoke it from the official client.
+
+### Creating an account
+
+Only with a throwaway username (it is public and can't be reused). On a fresh vault (or after
+logging out), click *Create an account*:
+
+- Type a taken name (`chris`): "Sorry, this username is already taken. Did you mean to log in as
+  chris?" and *log in as* fills the login form. A reserved or invalid name (`a`, `keybase`) is
+  explained; *Continue* stays off until the policy box is ticked.
+- Name the computer and *Create account*. Then the paper key page: check the skip warning, then
+  create one, tick *Yes, I wrote this down.* and *Done*. The app opens.
+- From B (official): `keybase id <new>` is valid (no proofs yet), `keybase sigs list <new>` shows
+  eldest, subkey, per_user_key, then the paper key's sibkey and subkey. Chat both ways,
+  including exploding messages.
+- Log in on a second machine with the paper key, then revoke that device from rustkeybase.
+- Interrupt a sign-up (kill the app while *Creating your account…*): at the next unlock it is
+  finished ("Finishing login…") or, if Keybase never got it, you are back at the login screen.
 
 ## Stage 4: your real account
 
