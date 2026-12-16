@@ -2,6 +2,8 @@
 //!
 //! `RUSTKEYBASE_MOCK=locked` starts with an existing vault (password
 //! `password123`, user `you`) instead of the first-run flow.
+//! `RUSTKEYBASE_MOCK_CACHE_FULL=1` starts with a full message cache (as if filled up to its
+//! 1 GiB cap); raising the size in Settings ends it, lowering it evicts.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -73,6 +75,11 @@ struct State {
     /// The message cache (on by default) and the conversations it holds.
     cache_on: bool,
     cached: HashSet<String>,
+    /// Its size cap, bytes pretended to be stored besides the cached conversations (to fill
+    /// it), and since when it is full (ms).
+    cache_cap: u64,
+    cache_filler: u64,
+    cache_full_since: Option<i64>,
     teams: BTreeMap<String, MockTeam>,
     /// Users we follow (`bob` from the start; his twitter proof broke since).
     following: HashSet<String>,
@@ -160,7 +167,11 @@ fn fail<T>(msg: &str) -> Result<T, BackendError> {
 
 impl MockBackend {
     pub fn new() -> Self {
-        let mut st = State { next_id: 1000, cache_on: true, ..Default::default() };
+        let mut st = State { next_id: 1000, cache_on: true, cache_cap: kbcore::msgcache::DEFAULT_CAP, ..Default::default() };
+        if std::env::var_os("RUSTKEYBASE_MOCK_CACHE_FULL").is_some() {
+            st.cache_filler = st.cache_cap / 100 * 92;
+            st.cache_full_since = Some(now());
+        }
         if std::env::var("RUSTKEYBASE_MOCK").as_deref() == Ok("locked") {
             st.password = Some("password123".into());
             st.account = Some(Account { username: "you".into() });
@@ -347,7 +358,7 @@ impl Backend for MockBackend {
 
     fn logout(&self) -> BoxFuture<()> {
         self.call(|st| {
-            *st = State { next_id: 1000, cache_on: true, ..Default::default() };
+            *st = State { next_id: 1000, cache_on: true, cache_cap: kbcore::msgcache::DEFAULT_CAP, ..Default::default() };
             Ok(())
         })
     }
@@ -563,9 +574,12 @@ impl Backend for MockBackend {
             let messages: u64 = st.cached.iter().filter_map(|c| st.convs.get(c)).map(|c| c.msgs.len() as u64).sum();
             Ok(CacheStatus {
                 enabled: st.cache_on,
-                bytes: messages * 160,
+                bytes: messages * 160 + st.cache_filler,
                 conversations: st.cached.len(),
                 messages,
+                cap: st.cache_cap,
+                full: st.cache_full_since.is_some(),
+                full_since: st.cache_full_since,
                 vault: "/home/you/.local/share/rustkeybase/vault".into(),
                 dir: "/home/you/.local/share/rustkeybase/vault.cache".into(),
             })
@@ -577,6 +591,25 @@ impl Backend for MockBackend {
             st.cache_on = on;
             if !on {
                 st.cached.clear();
+                (st.cache_filler, st.cache_full_since) = (0, None);
+            }
+            Ok(())
+        })
+    }
+
+    fn set_cache_cap(&self, cap: u64) -> BoxFuture<()> {
+        self.call(move |st| {
+            if !kbcore::msgcache::valid_cap(cap) {
+                return fail("the cache size must be between 128 MiB and 64 GiB");
+            }
+            st.cache_cap = cap;
+            // As the core (cache.md §5): a lower cap evicts down to 90% and is full; one that
+            // leaves less than 75% in use ends it.
+            if st.cache_filler > cap {
+                st.cache_filler = cap / 100 * 90;
+                st.cache_full_since.get_or_insert_with(now);
+            } else if st.cache_filler < cap / 100 * 75 {
+                st.cache_full_since = None;
             }
             Ok(())
         })
@@ -585,6 +618,7 @@ impl Backend for MockBackend {
     fn clear_cache(&self) -> BoxFuture<()> {
         self.call(|st| {
             st.cached.clear();
+            (st.cache_filler, st.cache_full_since) = (0, None);
             Ok(())
         })
     }

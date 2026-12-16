@@ -330,6 +330,9 @@ impl Backend for RealBackend {
                 bytes: s.bytes,
                 conversations: s.conversations,
                 messages: s.messages,
+                cap: s.cap,
+                full: s.full,
+                full_since: s.full_since,
                 vault: s.vault,
                 dir: s.dir,
             })
@@ -338,6 +341,10 @@ impl Backend for RealBackend {
 
     fn set_cache_enabled(&self, on: bool) -> BoxFuture<()> {
         self.with(move |c| async move { c.set_cache_enabled(on).await })
+    }
+
+    fn set_cache_cap(&self, cap: u64) -> BoxFuture<()> {
+        self.with(move |c| async move { c.set_cache_cap(cap).await })
     }
 
     fn clear_cache(&self) -> BoxFuture<()> {

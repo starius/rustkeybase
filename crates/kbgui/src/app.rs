@@ -15,6 +15,7 @@ use crate::backend::*;
 use crate::teams::{Info, TeamData, TeamDialog, TeamMsg};
 
 mod add_device;
+mod cache;
 mod attach;
 mod avatars;
 mod commands;
@@ -35,6 +36,7 @@ pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, SignupPage, SignupStep};
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use read::ReadMarker;
+pub use cache::{CAP_PRESETS, CacheMsg, SETTINGS_ID};
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
 
 pub const MIN_PASSWORD: usize = 8;
@@ -435,6 +437,13 @@ pub struct App {
     /// Bumped by every cache status load or change (and at session end): only the answer to
     /// the latest one is shown.
     cache_gen: u64,
+    /// The latest status load is a background refresh: a failure is not shown.
+    cache_quiet: bool,
+    /// A lower size waiting for the user's confirmation (it evicts history).
+    pub cache_cap_confirm: Option<u64>,
+    /// The full bar was hidden while full since this time: it stays hidden until then changes
+    /// (or the cache is seen not full). Per session.
+    cache_notice_hidden: Option<Option<i64>>,
     /// Bumped on every setting change: a load or failed save of an older generation is stale.
     notify_gen: u64,
     /// Bumped whenever the policy changes or the session ends: a queued notification job only
@@ -664,6 +673,8 @@ pub enum Msg {
     /// Settings: turn the message cache on or off, or clear it.
     SetCache(bool),
     ClearCache,
+    /// The cache's size, and the full bar.
+    Cache(CacheMsg),
     Resend(ConvId, OutboxId),
     ToggleTheme,
     ToggleAbout,
@@ -741,6 +752,9 @@ impl App {
             cache_busy: false,
             cache_error: None,
             cache_gen: 0,
+            cache_quiet: false,
+            cache_cap_confirm: None,
+            cache_notice_hidden: None,
             notify_gen: 0,
             notifier: Notifier::new(),
             hovered: None,
@@ -821,6 +835,10 @@ impl App {
                 let g = *g;
                 b.events().map(move |e| Msg::Data(g, Box::new(Data::Event(e))))
             }));
+        }
+        // The cache's status (the full bar).
+        if self.session.is_some() && matches!(self.screen, Screen::Main) {
+            subs.push(iced::time::every(cache::REFRESH).map(|_| Msg::Cache(CacheMsg::Refresh)));
         }
         // Typing indicators expire; exploding messages count down and explode.
         if !self.typing.is_empty() || self.any_live_exploding() || !self.edit_deadlines.is_empty() {
@@ -991,7 +1009,9 @@ impl App {
         let notify = self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false));
         let notify = Task::batch([notify, self.spawn(self.backend.avatars_shown(), Data::AvatarsShown)]);
         let device = self.spawn(self.backend.device(), Data::Device);
-        Task::batch([self.load_inbox(), notify, device])
+        // For the full bar.
+        let cache = self.load_cache_status(true);
+        Task::batch([self.load_inbox(), notify, device, cache])
     }
 
     fn load_inbox(&mut self) -> Task<Msg> {
@@ -1023,14 +1043,6 @@ impl App {
         });
         let fresh = self.spawn(self.backend.thread(id.clone()), move |r| Data::Thread(id, req, r));
         Task::batch([cached, fresh])
-    }
-
-    /// Load the message cache's state (Settings).
-    pub(crate) fn load_cache_status(&mut self) -> Task<Msg> {
-        self.cache_error = None;
-        self.cache_gen += 1;
-        let g = self.cache_gen;
-        self.spawn(self.backend.cache_status(), move |r| Data::Cache(g, r))
     }
 
     /// Refetch after possibly missed pushes: the inbox and the open thread;
@@ -1699,41 +1711,14 @@ impl App {
                 }
             }
             Msg::SetCache(on) => {
-                if self.cache_busy {
-                    return Task::none();
-                }
-                self.cache_busy = true;
-                self.cache_error = None;
-                self.cache_gen += 1;
-                let g = self.cache_gen;
                 let fut = self.backend.set_cache_enabled(on);
-                let backend = self.backend.clone();
-                return self.spawn(
-                    async move {
-                        fut.await?;
-                        backend.cache_status().await
-                    },
-                    move |r| Data::Cache(g, r),
-                );
+                return self.cache_change(fut);
             }
             Msg::ClearCache => {
-                if self.cache_busy {
-                    return Task::none();
-                }
-                self.cache_busy = true;
-                self.cache_error = None;
-                self.cache_gen += 1;
-                let g = self.cache_gen;
                 let fut = self.backend.clear_cache();
-                let backend = self.backend.clone();
-                return self.spawn(
-                    async move {
-                        fut.await?;
-                        backend.cache_status().await
-                    },
-                    move |r| Data::Cache(g, r),
-                );
+                return self.cache_change(fut);
             }
+            Msg::Cache(m) => return self.on_cache(m),
             Msg::ToggleTheme => self.dark = !self.dark,
             Msg::ToggleAbout => self.about = !self.about,
             Msg::Lock => {
@@ -1987,16 +1972,7 @@ impl App {
             },
             // A result for an older setting generation is stale (the user changed it since).
             Data::Cache(g, _) if g != self.cache_gen => {}
-            Data::Cache(_, r) => {
-                self.cache_busy = false;
-                match r {
-                    Ok(c) => {
-                        self.cache = Some(c);
-                        self.cache_error = None;
-                    }
-                    Err(e) => self.cache_error = Some(e.0),
-                }
-            }
+            Data::Cache(_, r) => self.on_cache_status(r),
             Data::Notify(g, _, _) if g != self.notify_gen => {}
             Data::Notify(_, Ok(l), _) => self.notify = Some(l),
             Data::Notify(_, Err(e), save) => {
@@ -2046,12 +2022,6 @@ impl App {
         Task::none()
     }
 
-    /// Whether the message cache can be turned on or off (or cleared) now: its state is known
-    /// and no change is under way.
-    pub(crate) fn cache_controls_enabled(&self) -> bool {
-        !self.cache_busy && self.cache.is_some()
-    }
-
     /// End the session (cancels in-flight work, stale results are dropped by
     /// generation) and forget everything in memory.
     fn end_session(&mut self) {
@@ -2066,6 +2036,9 @@ impl App {
         self.cache_busy = false;
         self.cache_error = None;
         self.cache_gen += 1;
+        self.cache_quiet = false;
+        self.cache_cap_confirm = None;
+        self.cache_notice_hidden = None;
         self.notify_gen += 1;
         self.compose.clear();
         self.stash.clear();
@@ -2351,7 +2324,7 @@ fn notification_text(m: &ChatMessage) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2721,7 +2694,7 @@ mod tests {
         UserHit { username: u.into(), full_name: None }
     }
 
-    fn app() -> App {
+    pub(crate) fn app() -> App {
         let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
         a.new_chat = Some(NewChat::default());
         a

@@ -2,7 +2,7 @@
 //! shared/tracker, shared/devices, shared/settings).
 
 use iced::widget::{
-    Column, button, checkbox, column, container, mouse_area, radio, row, scrollable, space, text_input,
+    Column, Row, button, checkbox, column, container, mouse_area, radio, row, scrollable, space, text_input,
 };
 use iced::{Alignment, Color, Fill, Length, Padding};
 
@@ -14,19 +14,28 @@ use crate::style::{self, Btn, Icon, Pal, icon};
 /// Selection kind of the paths in Settings (messages use 0 and 1).
 const SEL_SETTINGS: u8 = 10;
 
-/// `1.5 MB`-style size.
-fn human_bytes(b: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if b < 1000 {
+/// `1.5 MiB`-style size (binary units, as the cache's size is set).
+pub(super) fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if b < 1024 {
         return format!("{b} bytes");
     }
-    let mut v = b as f64 / 1000.0;
+    let mut v = b as f64 / 1024.0;
     let mut u = 0;
-    while v >= 1000.0 && u < UNITS.len() - 1 {
-        v /= 1000.0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
         u += 1;
     }
     format!("{v:.1} {}", UNITS[u])
+}
+
+/// A size cap: `512 MiB`, `1 GiB` (whole units when it is one).
+pub(super) fn cap_label(b: u64) -> String {
+    match b {
+        b if b >= 1 << 30 && b % (1 << 30) == 0 => format!("{} GiB", b >> 30),
+        b if b >= 1 << 20 && b % (1 << 20) == 0 => format!("{} MiB", b >> 20),
+        b => human_bytes(b),
+    }
 }
 
 /// The service's icon in the official proof list.
@@ -683,6 +692,58 @@ impl App {
             .into()
     }
 
+    /// The cache size presets (the current size selected; one that is not a preset is added).
+    fn cache_cap_control(&self, p: Pal, c: &CacheStatus, idle: bool) -> El<'_> {
+        let mut caps: Vec<u64> = CAP_PRESETS.to_vec();
+        if !caps.contains(&c.cap) {
+            caps.push(c.cap);
+            caps.sort_unstable();
+        }
+        let mut r = Row::new().spacing(6);
+        for cap in caps {
+            let sel = cap == c.cap;
+            let fg = if sel { Color::WHITE } else { p.blue_dark };
+            // The selected one stays pressable (a no-op), so it does not look disabled.
+            r = r.push(
+                button(t(cap_label(cap), 13.0, style::SEMIBOLD, fg))
+                    .padding([5, 12])
+                    .on_press_maybe(idle.then_some(Msg::Cache(CacheMsg::SetCap(cap))))
+                    .style(style::btn(p, if sel { Btn::Primary } else { Btn::Secondary })),
+            );
+        }
+        r.wrap().vertical_spacing(6).into()
+    }
+
+    /// Asking before a size below what the cache holds (that history is removed from it).
+    fn cache_cap_confirm_view(&self, p: Pal, c: &CacheStatus, cap: u64) -> El<'_> {
+        let msg = format!(
+            "Lower the cache to {}? It holds {} now: older history will be removed from the cache (it is downloaded and verified again when you scroll back to it or search it).",
+            cap_label(cap),
+            human_bytes(c.bytes)
+        );
+        container(
+            column![
+                t(msg, 13.0, style::REGULAR, p.black),
+                row![
+                    button(t(format!("Lower to {}", cap_label(cap)), 14.0, style::SEMIBOLD, Color::WHITE))
+                        .padding([6, 14])
+                        .on_press(Msg::Cache(CacheMsg::ConfirmCap(true)))
+                        .style(style::btn(p, Btn::Danger)),
+                    button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark))
+                        .padding([6, 14])
+                        .on_press(Msg::Cache(CacheMsg::ConfirmCap(false)))
+                        .style(style::btn(p, Btn::Secondary)),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10),
+        )
+        .padding(12)
+        .width(Fill)
+        .style(style::rounded(p.black_05, 8.0, Some(p.black_10)))
+        .into()
+    }
+
     fn settings_storage(&self, p: Pal) -> Column<'_, Msg> {
         let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
         let heading = |s: &'static str| t(s, 15.0, style::SEMIBOLD, p.black);
@@ -747,13 +808,27 @@ impl App {
             Some(c) if !c.enabled => col = col.push(small("Off: no messages are stored on this computer.".into())),
             Some(c) => {
                 col = col.push(small(format!(
-                    "{} used by {} message{} of {} conversation{} (at most 1 GiB; the oldest history of the least used conversations goes first).",
+                    "{} of {} used by {} message{} of {} conversation{}.",
                     human_bytes(c.bytes),
+                    cap_label(c.cap),
                     c.messages,
                     if c.messages == 1 { "" } else { "s" },
                     c.conversations,
                     if c.conversations == 1 { "" } else { "s" }
                 )));
+                if c.full {
+                    col = col.push(t(
+                        "Full: older history is no longer kept here, so searching or scrolling back into it downloads and verifies it again.",
+                        13.0,
+                        style::SEMIBOLD,
+                        self.warn_fg(p),
+                    ));
+                }
+                col = col.push(tight(heading("Cache size").into(), self.cache_cap_control(p, c, idle)));
+                if let Some(cap) = self.cache_cap_confirm {
+                    col = col.push(self.cache_cap_confirm_view(p, c, cap));
+                }
+                col = col.push(small("1 GiB by default. When the cache reaches this size, the oldest history of the least used conversations goes first; the newest messages of every conversation stay.".into()));
                 col = col.push(tight(
                     t("Messages are cached, encrypted, in:", 13.0, style::REGULAR, p.black_50).into(),
                     self.path_box(p, 1, &c.dir),
@@ -900,7 +975,7 @@ impl App {
         row![
             nav,
             vline(p.black_10),
-            thin_scroll(scrollable(container(content.max_width(560)).padding(24)), p)
+            thin_scroll(scrollable(container(content.max_width(560)).padding(24)).id(SETTINGS_ID), p)
                 .height(Fill)
                 .width(Fill)
         ]

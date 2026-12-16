@@ -284,7 +284,7 @@ impl App {
                 self.people.section = s;
                 self.confirm_logout = false;
                 if s == Section::Storage && !self.cache_busy {
-                    return self.load_cache_status();
+                    return self.load_cache_status(false);
                 }
             }
             PeopleMsg::ReloadDevices => return self.load_devices(),
@@ -492,7 +492,7 @@ mod tests {
         let _ = a.enter_main(Account { username: "me".into() });
         let st = |enabled| CacheStatus { enabled, ..Default::default() };
         // A status load is overtaken by turning the cache off: its (older) answer is dropped.
-        let _ = a.load_cache_status();
+        let _ = a.load_cache_status(false);
         let load = a.cache_gen;
         let _ = a.update(Msg::SetCache(false));
         assert!(a.cache_busy);

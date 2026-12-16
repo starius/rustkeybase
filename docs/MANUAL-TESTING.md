@@ -54,7 +54,8 @@ RUSTKEYBASE_MOCK=1 ./result/bin/rustkeybase
 You get the full UI against an in-memory fake account. Check the look and feel: inbox,
 threads, composer and markdown (`*bold*`, `_italic_`, `` `code` ``, code blocks, quotes),
 emoji, reactions, editing, replies, the exploding timer, search (Ctrl+F), the team panel,
-Devices, Settings, light/dark theme, and Lock.
+Devices, Settings, light/dark theme, and Lock. `RUSTKEYBASE_MOCK_CACHE_FULL=1` starts with a
+full message cache: the bar at the bottom, Settings → *This computer* → *Cache size*.
 
 ## Stage 2: the password vault, still no account
 
@@ -143,6 +144,14 @@ Then check the message cache (Settings → *This computer*, or `kbcli cache-stat
   cargo test -p kbcore --lib live_cache_plaintext -- --ignored` (it decrypts every chunk) does
   not find the word.
 - Turn *Keep an encrypted copy of messages on this computer* off: `vault.bin.cache/` is gone.
+- The size and the full bar, on a copy of the vault: with the app closed,
+  `RUSTKEYBASE_TEST_CACHE_MIN_KIB=16 KB_VAULT=… kbcli cache-size 24K`, then start the app with
+  `RUSTKEYBASE_TEST_CACHE_MIN_KIB=16` and open several conversations. Within a minute (or at
+  once in Settings → *This computer*) the cache is full: "24.0 KiB of 24.0 KiB…", a *Full* line,
+  and the bar at the bottom ("Message cache is full (24.0 KiB)…") under the composer, covering
+  nothing. × hides it until the next start. *Increase size* opens the size presets; pick
+  256 MiB: the *Full* line and the bar go. Picking a size below what the cache holds asks
+  first ("Lower the cache to …? … older history will be removed from the cache").
 
 Finally, log out in Settings: the vault is deleted, but the device is **not** revoked (same
 as the official client). Revoke it from the official client.

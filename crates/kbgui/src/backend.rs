@@ -221,6 +221,12 @@ pub struct CacheStatus {
     pub bytes: u64,
     pub conversations: usize,
     pub messages: u64,
+    /// The size cap (bytes).
+    pub cap: u64,
+    /// Full: history it would keep was evicted to stay under the cap, and it is still near
+    /// it (`docs/protocol/cache.md` §5); since this time (ms).
+    pub full: bool,
+    pub full_since: Option<i64>,
     /// The vault file and the message cache's directory.
     pub vault: std::path::PathBuf,
     pub dir: std::path::PathBuf,
@@ -585,6 +591,8 @@ pub trait Backend: Send + Sync + 'static {
     fn cache_status(&self) -> BoxFuture<CacheStatus>;
     /// Turn the message cache on or off (off deletes it at once).
     fn set_cache_enabled(&self, on: bool) -> BoxFuture<()>;
+    /// Set the message cache's size cap (bytes); a lower one evicts at once.
+    fn set_cache_cap(&self, cap: u64) -> BoxFuture<()>;
     /// Delete everything in the message cache.
     fn clear_cache(&self) -> BoxFuture<()>;
     /// Messages older than `before` (a message id or a cursor returned here), oldest first,

@@ -557,11 +557,59 @@ impl App {
             Tab::Devices => self.devices_page(),
             Tab::Settings => self.settings_page(),
         };
-        let main: El<'_> = row![self.tab_bar(), page].into();
+        // The page, and under it the full-cache bar's place (always there, empty without it,
+        // so the bar coming or going does not rebuild the page's widgets). It takes room: it
+        // covers no message and no composer.
+        let main: El<'_> = row![self.tab_bar(), column![container(page).height(Fill), self.cache_full_bar()]].into();
         // Always a stack of the page and a layer above it (a modal, or nothing): opening a
         // dialog must not change the page's place in the widget tree, or its widget state (the
         // thread's scroll offset, a text selection) would be lost.
         stack![main, self.modal_layer()].into()
+    }
+
+    /// Muted warning colours (text and background), light and dark.
+    pub(crate) fn warn_fg(&self, p: Pal) -> Color {
+        if self.dark { iced::color!(0xE8D9A0) } else { p.brown_75 }
+    }
+
+    fn warn_bg(&self, p: Pal) -> Color {
+        if self.dark { iced::color!(0x3A3420) } else { p.yellow_alt }
+    }
+
+    /// One slim line while the message cache is full (nothing otherwise).
+    fn cache_full_bar(&self) -> El<'_> {
+        let Some(c) = self.cache_full_notice() else { return space().into() };
+        let p = self.pal();
+        let fg = self.warn_fg(p);
+        let msg = format!(
+            "Message cache is full ({}): older history isn't kept, so searching it is slower.",
+            people::cap_label(c.cap)
+        );
+        let link = |label: &'static str, m: Msg| {
+            button(t(label, 12.0, style::BOLD, fg)).padding([2, 6]).on_press(m).style(style::plain(Some(Color { a: 0.12, ..fg })))
+        };
+        container(
+            row![
+                icon(Icon::Exclamation, 12.0, fg),
+                t(msg, 12.0, style::SEMIBOLD, fg).width(Fill).wrapping(Wrapping::None),
+                link("Increase size", Msg::Cache(CacheMsg::Increase)),
+                tip(
+                    p,
+                    button(icon(Icon::Close, 10.0, fg))
+                        .padding([4, 6])
+                        .on_press(Msg::Cache(CacheMsg::Dismiss))
+                        .style(style::plain(Some(Color { a: 0.12, ..fg })))
+                        .into(),
+                    "Hide until next time".into(),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 12])
+        .width(Fill)
+        .style(style::bg(self.warn_bg(p)))
+        .into()
     }
 
     /// Whether a dialog is open over the page (as [`App::modal_layer`] shows one).
