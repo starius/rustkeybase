@@ -5,7 +5,7 @@
 use super::*;
 use crate::kex2::provisionee::Provisionee;
 use crate::kex2::{self as k, ApiRouter, Channel, Secret, SecretType};
-use crate::vault::{Kex2Staged, StoredLks};
+use crate::vault::Kex2Staged;
 use tokio::time::Instant as TokioInstant;
 
 /// How long we wait for the other device to connect (Go waits up to an hour).
@@ -279,10 +279,8 @@ async fn run(
         seqno: acc.links[0].seqno,
         posted: None,
     });
-    stored.lks = acc.lks.as_ref().map(|l| StoredLks {
-        client_half: SecretString::new(hex::encode(l.client_half.as_ref())),
-        generation: l.generation,
-    });
+    stored.lks = acc.lks.as_ref().map(super::add_device::to_stored);
+    stored.lks_fetch_failed = stored.lks.is_none();
     let staged = store
         .update_holding(one.clone(), |d| {
             if !empty(d) {
@@ -363,6 +361,9 @@ async fn installed(
     }
     check_account(&store, &li.user)?;
     provisioned(&store, one, &li).await?;
+    // Go's provisionee posts its LKS server half and the client half sealed to its own
+    // encryption key (`pushLKSServerHalf`, before `key/multi`); we do it once on the chain.
+    super::add_device::post_stored_lks(&store, &li).await;
     open_session(events, store, li).await
 }
 
@@ -428,6 +429,7 @@ pub(super) async fn resume(
             let li = *li;
             check_account(&store, &li.user)?;
             provisioned(&store, one, &li).await?;
+            super::add_device::post_stored_lks(&store, &li).await;
             open_session(events, store, li).await
         }
         Settled::Discarded => Err(client_err(

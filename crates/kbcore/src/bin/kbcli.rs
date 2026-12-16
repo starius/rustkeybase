@@ -57,6 +57,10 @@
 //!                               (KB_CONFIRM=yes answers yes). Asks for the Keybase password
 //!                               (KB_PASSWORD, no-echo prompt) if the vault has no current
 //!                               key-storage secret; only that secret is kept.
+//!   kbcli lks-recover           give a device signed in by an older rustkeybase (no key-storage
+//!                               secret, so it cannot add devices) the secret: Keybase's copy for
+//!                               the device's own key, else with a paper key (KB_PAPERKEY or a
+//!                               no-echo prompt; used once, not stored). KB_VAULT.
 //!   kbcli revoke <device>       revoke one of our devices (name or id; KB_VAULT), rotating the
 //!                               per-user key; refuses the current device (log out and revoke it
 //!                               from another device) and the last one
@@ -1912,6 +1916,12 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("lks-recover") => {
+            let (c, _) = app_client().await?;
+            let r = lks_recover(&c).await;
+            c.lock().await;
+            r
+        }
         Some("add-device") => {
             let usage = "usage: kbcli add-device [computer|phone]";
             let other = match args.get(1).map(String::as_str) {
@@ -1967,10 +1977,33 @@ async fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: kbcli login | signup | paperkey | provision <name> | provision-device <name> [computer|phone] | add-device [computer|phone] | user <name> | id <name> | follow <name> | unfollow <name> | devices | revoke <device> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
+            "usage: kbcli login | signup | paperkey | provision <name> | provision-device <name> [computer|phone] | add-device [computer|phone] | lks-recover | user <name> | id <name> | follow <name> | unfollow <name> | devices | revoke <device> | team <name | a,b> | inbox | read <conv> [n] | send [--explode <30s..7d>] <conv> <text> | upload <conv> <path> [title] | download <conv> <id> <out> [preview] | reply|edit <conv> <id> <text> | delete <conv> <id> (with KB_VAULT: also exploding) | react <conv> <id> <:emoji:> | older <conv> <id> [n] | typing <conv> on|off | watch | search <query> | newconv <a,b,...> | raw <endpoint> [k=v ...]"
                 .into(),
         ),
     }
+}
+
+/// `kbcli lks-recover`: Keybase's copy of the key-storage secret for this device's own key,
+/// else a paper key's.
+async fn lks_recover(c: &kbcore::client::Client) -> Result<(), String> {
+    use kbcore::client::LksSource as S;
+    let e = |e: kbcore::Error| e.to_string();
+    let src = match c.recover_key_storage(None).await {
+        Ok(s) => s,
+        Err(_) => {
+            let phrase = read_input("KB_PAPERKEY", "paper key (used once, not stored)", true)?;
+            c.recover_key_storage(Some(&phrase)).await.map_err(e)?
+        }
+    };
+    println!(
+        "{}",
+        match src {
+            S::Vault => "the vault already has the current key-storage secret",
+            S::OwnKey => "key-storage secret recovered with this device's own key",
+            S::PaperKey => "key-storage secret recovered with the paper key (not stored)",
+        }
+    );
+    Ok(())
 }
 
 /// `kbcli add-device`: get the key-storage secret if needed, show our phrase, take the new

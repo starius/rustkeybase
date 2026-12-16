@@ -206,11 +206,31 @@ pub struct StoredDevice {
     /// that signed this one in sent it (kex2 `ppsEncrypted`). Kept for approving new devices
     /// later (`docs/protocol/kex2.md` §6).
     pub lks: Option<StoredLks>,
+    /// The login could not get the LKS client half (the paper key's copy could not be read, or
+    /// the other device's did not open): the device works but cannot add devices.
+    pub lks_fetch_failed: bool,
     /// Staged by a sign-up (`docs/protocol/signup.md` §2.2): what finishes the new account.
     pub signup: Option<SignupStaged>,
     /// Made by a sign-up, and the paper key step was neither confirmed ("I wrote it down") nor
     /// skipped: the app asks again (even after a restart).
     pub paper_prompt: bool,
+}
+
+#[cfg(test)]
+mod device_migration_tests {
+    use super::*;
+
+    #[test]
+    fn older_device_records_default_missing_key_storage_failure_state() {
+        let old = serde_json::json!({"id":"device", "name":"old computer", "pending":false});
+        let mut device: StoredDevice = serde_json::from_value(old).unwrap();
+        assert!(!device.lks_fetch_failed);
+        assert!(device.lks.is_none());
+        device.lks_fetch_failed = true;
+        let restored: StoredDevice = serde_json::from_value(serde_json::to_value(&device).unwrap()).unwrap();
+        assert!(restored.lks_fetch_failed);
+        assert_eq!(restored.id, "device");
+    }
 }
 
 /// How far a sign-up got. Each step is recorded before it is sent.
@@ -276,6 +296,7 @@ impl StoredDevice {
             pending: true,
             kex2: None,
             lks: None,
+            lks_fetch_failed: false,
             signup: None,
             paper_prompt: false,
         }

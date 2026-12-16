@@ -296,8 +296,10 @@ Other id formats: UID = 16 bytes hex, last byte `0x00` or `0x19`; DeviceID = 16 
   (`findPaperKeys`/`matchPaperKey`, `engine/common.go:16-106`), regenerates the keys with `PaperKeyGen{SkipPush:true}`,
   installs them as a "provisioning key active device" (`m.WithProvisioningKeyActiveDevice`), which authenticates
   through NIST (`libkb/active_device.go:69-86`: `nistFactory: NewNISTFactory(g, uv.Uid, d.deviceID, d.signingKey)`).
-  It then fetches the LKS client half (`fetchLKS`) to unlock local device keys. LKS is a Go-local storage detail,
-  irrelevant to us.
+  It then fetches the LKS client half (`fetchLKS`: `GET passphrase/recover?kid=<paper enc KID>` → `ctext` sealed
+  to the paper key's encryption key, `passphrase_generation`) to protect its local device keys. Our keys live in the
+  vault, but a device needs the LKS client half to approve new devices (kex2 `ppsEncrypted`) and make paper keys, so we
+  fetch and keep it too (kex2.md §6.2).
 - `LoginOneshot` (`engine/login_oneshot.go`): the cleanest model for v1. Steps: load user by username, regenerate
   keys (`PaperKeyGen{SkipPush:true, UID}`), look up the device by sig KID in the user's key info
   (`upak.FindDeviceKey(kid)`), fail if revoked, set device id + name, activate as the session device, then `sesscheck`.
@@ -365,6 +367,8 @@ Live-verified by rustkeybase F2 (Dec 2026, test account A; the official CLI then
 reads our messages as from the new device, and rotates our PUK on a later revoke):
 - `key/multi` with exactly the two sigs and the `per_user_key` section above is accepted under the paper key's NIST;
   `device/update` (LKS) is NOT needed: the device record comes from the sibkey link, and it works for API, chat and PUK fetch.
+  It is needed for `passphrase/recover` with the device's own key to work later, though, so since Dec 2026 we post it
+  after the device is on the chain, as Go's `pushLKS` does (kex2.md §6.2).
 - `merkle_root` was included (latest verified root: `ctime`, `hash` = 128-hex SHA-512 root, `hash_meta`, `seqno`), as Go does.
 - `sig_id_short` = base64url without padding of the first 27 bytes of the sig id base (`SigID.ToShortID`).
 - `client` = `{"name":"rustkeybase","version":"<crate version>"}` (the official client and the server accept it;
@@ -680,7 +684,7 @@ decompressed form (4.3) so you can skip the packet for reading them.
 5. `revoke.sig_ids` requires SigID computation (4.7) with the legacy-hash quirk; v1 should fail closed on unmappable sig_id revokes.
 6. Unknown link types and `ignore_if_unsupported`: Go treats unknown-but-ignorable types as no-ops (`libkb/chain_link_v2.go:516-585`); replicate to avoid breaking on new
    server features. Wallet/team/WoT link types need only hash-chain + signature checks.
-7. Provisioning (3.3): RESOLVED live (F2): `device/update` is not needed, `merkle_root` is sent, `sig_id_short` is base64url of
+7. Provisioning (3.3): RESOLVED live (F2): `device/update` is not needed for the device to work (we post it anyway, as Go), `merkle_root` is sent, `sig_id_short` is base64url of
    the first 27 bytes of the sig id; see the notes at the end of 3.3.
 8. `key/fetch_per_user_key_secrets` semantics of `generation` (whether prevs <= that generation are filtered) are inferred from the client code only.
 9. The user may be a "reset" account (eldest changed): the paper device may be on an older subchain; then it is not valid. The spec above follows Go and only trusts the
