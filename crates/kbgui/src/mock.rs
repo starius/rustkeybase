@@ -65,6 +65,9 @@ struct State {
     failed_once: HashSet<OutboxId>,
     next_id: MsgId,
     notify: NotifyLevel,
+    /// The message cache (on by default) and the conversations it holds.
+    cache_on: bool,
+    cached: HashSet<String>,
     teams: BTreeMap<String, MockTeam>,
     /// Users we follow (`bob` from the start; his twitter proof broke since).
     following: HashSet<String>,
@@ -152,7 +155,7 @@ fn fail<T>(msg: &str) -> Result<T, BackendError> {
 
 impl MockBackend {
     pub fn new() -> Self {
-        let mut st = State { next_id: 1000, ..Default::default() };
+        let mut st = State { next_id: 1000, cache_on: true, ..Default::default() };
         if std::env::var("RUSTKEYBASE_MOCK").as_deref() == Ok("locked") {
             st.password = Some("password123".into());
             st.account = Some(Account { username: "you".into() });
@@ -285,7 +288,7 @@ impl Backend for MockBackend {
 
     fn logout(&self) -> BoxFuture<()> {
         self.call(|st| {
-            *st = State { next_id: 1000, ..Default::default() };
+            *st = State { next_id: 1000, cache_on: true, ..Default::default() };
             Ok(())
         })
     }
@@ -468,12 +471,60 @@ impl Backend for MockBackend {
                 return fail("failed to load team keys: hidden chain verification failed (timeout)");
             }
             tokio::time::sleep(latency()).await;
-            let st = st.lock().unwrap();
+            let mut st = st.lock().unwrap();
+            if st.cache_on {
+                st.cached.insert(conv.0.clone());
+            }
             let c = st.convs.get(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
             let start = c.msgs.len().saturating_sub(FIRST_PAGE);
             let page = c.msgs[start..].to_vec();
             let cursor = page.first().map(|m| m.id).filter(|_| start > 0);
             Ok((page, cursor))
+        })
+    }
+
+    fn thread_cached(&self, conv: ConvId) -> BoxFuture<Option<(Vec<ChatMessage>, Option<MsgId>)>> {
+        // As if the conversations opened before were in the cache: no latency.
+        let st = self.st.clone();
+        Box::pin(async move {
+            let st = st.lock().unwrap();
+            if !st.cache_on || !st.cached.contains(&conv.0) {
+                return Ok(None);
+            }
+            let Some(c) = st.convs.get(&conv.0) else { return Ok(None) };
+            let start = c.msgs.len().saturating_sub(FIRST_PAGE);
+            let page = c.msgs[start..].to_vec();
+            let cursor = page.first().map(|m| m.id).filter(|_| start > 0);
+            Ok(Some((page, cursor)))
+        })
+    }
+
+    fn cache_status(&self) -> BoxFuture<CacheStatus> {
+        self.call(|st| {
+            let messages: u64 = st.cached.iter().filter_map(|c| st.convs.get(c)).map(|c| c.msgs.len() as u64).sum();
+            Ok(CacheStatus {
+                enabled: st.cache_on,
+                bytes: messages * 160,
+                conversations: st.cached.len(),
+                messages,
+            })
+        })
+    }
+
+    fn set_cache_enabled(&self, on: bool) -> BoxFuture<()> {
+        self.call(move |st| {
+            st.cache_on = on;
+            if !on {
+                st.cached.clear();
+            }
+            Ok(())
+        })
+    }
+
+    fn clear_cache(&self) -> BoxFuture<()> {
+        self.call(|st| {
+            st.cached.clear();
+            Ok(())
         })
     }
 

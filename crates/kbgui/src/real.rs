@@ -290,6 +290,27 @@ impl Backend for RealBackend {
         })
     }
 
+    fn thread_cached(&self, conv: ConvId) -> BoxFuture<Option<(Vec<ChatMessage>, Option<MsgId>)>> {
+        self.with(|c| async move {
+            Ok(c.thread_cached(&conv.0).await?.map(|(v, cursor)| (messages(v), cursor)))
+        })
+    }
+
+    fn cache_status(&self) -> BoxFuture<CacheStatus> {
+        self.with(|c| async move {
+            let s = c.cache_status().await?;
+            Ok(CacheStatus { enabled: s.enabled, bytes: s.bytes, conversations: s.conversations, messages: s.messages })
+        })
+    }
+
+    fn set_cache_enabled(&self, on: bool) -> BoxFuture<()> {
+        self.with(move |c| async move { c.set_cache_enabled(on).await })
+    }
+
+    fn clear_cache(&self) -> BoxFuture<()> {
+        self.with(|c| async move { c.clear_cache().await })
+    }
+
     fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {
         self.with(move |c| async move {
             let (v, next) = c.older(&conv.0, before).await?;

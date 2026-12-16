@@ -230,6 +230,25 @@ impl<T: Merge + Clone> Loadable<T> {
         self.version += 1;
     }
 
+    /// Show `v` for request `req` while it is still in flight, if nothing is shown (the pushes
+    /// kept for it stay kept); false otherwise.
+    fn preview(&mut self, req: u64, mut v: Vec<T>) -> bool {
+        if self.in_flight != Some(req) || self.data.is_some() {
+            return false;
+        }
+        for p in &self.pending {
+            T::merge(&mut v, p.clone());
+        }
+        self.version += 1;
+        self.data = Some(v);
+        true
+    }
+
+    /// Whether `req` is the request in flight.
+    fn is_current(&self, req: u64) -> bool {
+        self.in_flight == Some(req)
+    }
+
     /// Accept the result of request `req`; false if it is stale.
     fn finish(&mut self, req: u64, r: Res<Vec<T>>) -> bool {
         if self.in_flight != Some(req) {
@@ -301,6 +320,8 @@ pub struct Thread {
     cursor: Option<MsgId>,
     /// Older-page request id: a page for an earlier request (before a reload) is dropped.
     older_req: u64,
+    /// `msgs` holds the cached preview of the load in flight.
+    previewed: bool,
     /// Pushed changes of messages older than the loaded window: they win over the page that
     /// later brings those messages (which may have been fetched before the change).
     below: HashMap<MsgId, ChatMessage>,
@@ -401,6 +422,10 @@ pub struct App {
     pub confirm_logout: bool,
     /// The notification setting; `None` (nothing is notified) until loaded from the vault.
     pub notify: Option<NotifyLevel>,
+    /// The message cache's state (Settings), and a change or clear in progress.
+    pub cache: Option<CacheStatus>,
+    pub cache_busy: bool,
+    pub cache_error: Option<String>,
     /// Bumped on every setting change: a load or failed save of an older generation is stale.
     notify_gen: u64,
     /// Bumped whenever the policy changes or the session ends: a queued notification job only
@@ -472,6 +497,10 @@ pub struct App {
 pub enum Data {
     Inbox(u64, Res<Vec<ConvSummary>>),
     Thread(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
+    /// The newest cached messages for thread request `req`, shown until it finishes.
+    ThreadCached(ConvId, u64, Res<Option<(Vec<ChatMessage>, Option<MsgId>)>>),
+    /// The message cache's state (after a load or a change).
+    Cache(Res<CacheStatus>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
     Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     Newer(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
@@ -588,6 +617,9 @@ pub enum Msg {
     Logout,
     LoggedOut(Res<()>),
     SetNotify(NotifyLevel),
+    /// Settings: turn the message cache on or off, or clear it.
+    SetCache(bool),
+    ClearCache,
     Resend(ConvId, OutboxId),
     ToggleTheme,
     ToggleAbout,
@@ -661,6 +693,9 @@ impl App {
             provision_error: None,
             confirm_logout: false,
             notify: None,
+            cache: None,
+            cache_busy: false,
+            cache_error: None,
             notify_gen: 0,
             notifier: Notifier::new(),
             hovered: None,
@@ -923,7 +958,18 @@ impl App {
         t.newer_cursor = None;
         t.newer_req = req;
         t.around = None;
-        self.spawn(self.backend.thread(id.clone()), move |r| Data::Thread(id, req, r))
+        t.previewed = false;
+        let cached = self.spawn(self.backend.thread_cached(id.clone()), {
+            let id = id.clone();
+            move |r| Data::ThreadCached(id, req, r)
+        });
+        let fresh = self.spawn(self.backend.thread(id.clone()), move |r| Data::Thread(id, req, r));
+        Task::batch([cached, fresh])
+    }
+
+    /// Load the message cache's state (Settings).
+    pub(crate) fn load_cache_status(&mut self) -> Task<Msg> {
+        self.spawn(self.backend.cache_status(), Data::Cache)
     }
 
     /// Refetch after possibly missed pushes: the inbox and the open thread;
@@ -1555,6 +1601,38 @@ impl App {
                     return Task::batch([fence, save]);
                 }
             }
+            Msg::SetCache(on) => {
+                if self.cache_busy {
+                    return Task::none();
+                }
+                self.cache_busy = true;
+                self.cache_error = None;
+                let fut = self.backend.set_cache_enabled(on);
+                let backend = self.backend.clone();
+                return self.spawn(
+                    async move {
+                        fut.await?;
+                        backend.cache_status().await
+                    },
+                    Data::Cache,
+                );
+            }
+            Msg::ClearCache => {
+                if self.cache_busy {
+                    return Task::none();
+                }
+                self.cache_busy = true;
+                self.cache_error = None;
+                let fut = self.backend.clear_cache();
+                let backend = self.backend.clone();
+                return self.spawn(
+                    async move {
+                        fut.await?;
+                        backend.cache_status().await
+                    },
+                    Data::Cache,
+                );
+            }
             Msg::ToggleTheme => self.dark = !self.dark,
             Msg::ToggleAbout => self.about = !self.about,
             Msg::Lock => {
@@ -1645,10 +1723,27 @@ impl App {
                     return Task::batch([online, self.mark_read()]);
                 }
             }
+            Data::ThreadCached(id, req, r) => {
+                let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+                // Only while the thread's own load is still on its way, and nothing is shown.
+                if let Ok(Some((msgs, _))) = r
+                    && t.msgs.preview(req, msgs)
+                {
+                    t.previewed = true;
+                }
+            }
             Data::Thread(id, req, r) => {
                 let unread_from = self.conv(&id).filter(|c| c.unread).map(|c| c.read_upto);
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
-                let first = t.msgs.data.is_none();
+                // The cached preview is replaced (and wiped) by the synced page.
+                let previewed = std::mem::take(&mut t.previewed) && t.msgs.is_current(req);
+                if previewed && r.is_ok() {
+                    for m in t.msgs.data.iter_mut().flatten() {
+                        window::wipe(m);
+                    }
+                    t.msgs.data = None;
+                }
+                let first = t.msgs.data.is_none() || previewed;
                 let (r, cursor) = match r {
                     Ok((msgs, cursor)) => (Ok(msgs), cursor),
                     Err(e) => (Err(e), None),
@@ -1790,6 +1885,16 @@ impl App {
                 }
             },
             // A result for an older setting generation is stale (the user changed it since).
+            Data::Cache(r) => {
+                self.cache_busy = false;
+                match r {
+                    Ok(c) => {
+                        self.cache = Some(c);
+                        self.cache_error = None;
+                    }
+                    Err(e) => self.cache_error = Some(e.0),
+                }
+            }
             Data::Notify(g, _, _) if g != self.notify_gen => {}
             Data::Notify(_, Ok(l), _) => self.notify = Some(l),
             Data::Notify(_, Err(e), save) => {

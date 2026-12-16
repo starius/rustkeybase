@@ -212,6 +212,16 @@ pub struct ChatMessage {
 
 pub use kbcore::search::Query;
 
+/// The local encrypted message cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheStatus {
+    pub enabled: bool,
+    /// Bytes on disk.
+    pub bytes: u64,
+    pub conversations: usize,
+    pub messages: u64,
+}
+
 /// One page of a history search.
 #[derive(Debug, Clone)]
 pub struct SearchPage {
@@ -550,6 +560,15 @@ pub trait Backend: Send + Sync + 'static {
     /// The most recent messages, oldest first, and the cursor for `older` (`None`: nothing
     /// older). The cursor is there even if no message of the page is shown.
     fn thread(&self, conv: ConvId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)>;
+    /// The newest messages kept in the local encrypted message cache, without the network
+    /// (`None`: nothing cached): shown while `thread` syncs.
+    fn thread_cached(&self, conv: ConvId) -> BoxFuture<Option<(Vec<ChatMessage>, Option<MsgId>)>>;
+    /// Whether the encrypted message cache is on, and its size.
+    fn cache_status(&self) -> BoxFuture<CacheStatus>;
+    /// Turn the message cache on or off (off deletes it at once).
+    fn set_cache_enabled(&self, on: bool) -> BoxFuture<()>;
+    /// Delete everything in the message cache.
+    fn clear_cache(&self) -> BoxFuture<()>;
     /// Messages older than `before` (a message id or a cursor returned here), oldest first,
     /// and the cursor of the next page (`None`: the beginning was reached).
     fn older(&self, conv: ConvId, before: MsgId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)>;

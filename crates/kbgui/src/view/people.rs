@@ -2,7 +2,7 @@
 //! shared/tracker, shared/devices, shared/settings).
 
 use iced::widget::{
-    Column, button, column, container, mouse_area, radio, row, scrollable, space, text_input,
+    Column, button, checkbox, column, container, mouse_area, radio, row, scrollable, space, text_input,
 };
 use iced::{Alignment, Color, Fill, Length, Padding};
 
@@ -10,6 +10,21 @@ use super::{El, avatar, hline, local, t, thin_scroll, vline};
 use crate::app::*;
 use crate::backend::*;
 use crate::style::{self, Btn, Icon, Pal, icon};
+
+/// `1.5 MB`-style size.
+fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if b < 1000 {
+        return format!("{b} bytes");
+    }
+    let mut v = b as f64 / 1000.0;
+    let mut u = 0;
+    while v >= 1000.0 && u < UNITS.len() - 1 {
+        v /= 1000.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
 
 /// The service's icon in the official proof list.
 fn service_icon(service: &str) -> Icon {
@@ -631,6 +646,45 @@ impl App {
         )
     }
 
+    fn settings_storage(&self, p: Pal) -> Column<'_, Msg> {
+        let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
+        let idle = !self.cache_busy && self.cache.is_some();
+        let on = self.cache.is_some_and(|c| c.enabled);
+        let mut col = column![
+            t("Local storage", 17.0, style::BOLD, p.black),
+            checkbox(on)
+                .label("Keep an encrypted copy of messages on this computer")
+                .on_toggle_maybe(idle.then_some(Msg::SetCache))
+                .size(16)
+                .text_size(14),
+            small("Conversations you have read open at once and search their history without downloading and verifying it again. Messages are compressed and encrypted with a key kept in your password-protected vault; exploding messages are never stored. Someone with access to this computer's disk cannot read them, but can see how much is stored and when it changed. Turning this off deletes the copy.".into()),
+        ]
+        .spacing(12);
+        let size = match &self.cache {
+            None => "…".to_string(),
+            Some(c) if !c.enabled => "Off: no messages are stored on this computer.".into(),
+            Some(c) => format!(
+                "{} used by {} messages of {} conversations (at most 1 GiB; the oldest history of the least used conversations goes first).",
+                human_bytes(c.bytes),
+                c.messages,
+                c.conversations
+            ),
+        };
+        col = col.push(small(size));
+        if on {
+            col = col.push(
+                button(t("Clear cache", 14.0, style::SEMIBOLD, p.blue_dark))
+                    .padding([8, 16])
+                    .on_press_maybe(idle.then_some(Msg::ClearCache))
+                    .style(style::btn(p, Btn::Secondary)),
+            );
+        }
+        if let Some(e) = &self.cache_error {
+            col = col.push(t(e, 13.0, style::REGULAR, p.red_dark));
+        }
+        col
+    }
+
     pub(super) fn settings_page(&self) -> El<'_> {
         let p = self.pal();
         let sec = self.people.section;
@@ -673,6 +727,7 @@ impl App {
                 item("Your account", Section::Account),
                 item("Notifications", Section::Notifications),
                 item("Display", Section::Display),
+                item("Local storage", Section::Storage),
                 space::vertical(),
                 item("Sign out", Section::SignOut),
             ]
@@ -724,6 +779,7 @@ impl App {
                 .text_size(14),
             ]
             .spacing(12),
+            Section::Storage => self.settings_storage(p),
             Section::SignOut => {
                 let mut c = column![
                     t("Sign out", 17.0, style::BOLD, p.black),

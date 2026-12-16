@@ -30,6 +30,7 @@ pub enum Section {
     Account,
     Notifications,
     Display,
+    Storage,
     SignOut,
 }
 
@@ -282,6 +283,9 @@ impl App {
             PeopleMsg::Section(s) => {
                 self.people.section = s;
                 self.confirm_logout = false;
+                if s == Section::Storage && !self.cache_busy {
+                    return self.load_cache_status();
+                }
             }
             PeopleMsg::ReloadDevices => return self.load_devices(),
             PeopleMsg::AskRevoke(id) => {
