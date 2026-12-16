@@ -13,6 +13,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::*;
 use crate::teams::{Info, TeamData, TeamDialog, TeamMsg};
+use notify::Notifier;
 
 mod add_device;
 mod cache;
@@ -22,6 +23,7 @@ mod commands;
 mod device_login;
 mod signup;
 mod links;
+mod notify;
 mod secret_clip;
 mod people;
 mod picker;
@@ -1203,6 +1205,11 @@ impl App {
         }
     }
 
+    /// The desktop has no notification service (the last notification failed for that).
+    pub fn notifications_unavailable(&self) -> bool {
+        self.notifier.no_service()
+    }
+
     fn set_draft(&mut self, id: &ConvId, text: &str) {
         self.drafts.insert(id.clone(), text_editor::Content::with_text(text));
         if let Some(d) = self.drafts.get_mut(id) {
@@ -2299,66 +2306,6 @@ pub fn composer_keys(empty: bool, composing: bool, suggesting: bool) -> impl Fn(
             }
         }
         text_editor::Binding::from_key_press(kp)
-    }
-}
-
-/// Desktop notifications, delivered one at a time by a worker thread: the D-Bus call may block
-/// (e.g. a slow notification proxy), so the UI never waits on it. Each notification carries the
-/// policy generation it was queued under; the worker drops it unless that is still current.
-struct Notifier {
-    tx: std::sync::mpsc::Sender<NotifyJob>,
-    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
-}
-
-enum NotifyJob {
-    Show { generation: u64, summary: String, body: String },
-    /// Acknowledged once every job queued before it is done.
-    Fence(oneshot::Sender<()>),
-}
-
-impl Notifier {
-    fn new() -> Notifier {
-        use std::sync::atomic::Ordering::SeqCst;
-        let (tx, rx) = std::sync::mpsc::channel::<NotifyJob>();
-        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let current = generation.clone();
-        std::thread::Builder::new()
-            .name("notifications".into())
-            .spawn(move || {
-                for job in rx {
-                    match job {
-                        NotifyJob::Show { generation, summary, body } => {
-                            if generation == current.load(SeqCst)
-                                && notify_rust::Notification::new().appname(crate::APP_NAME).summary(&summary).body(&body).show().is_err()
-                            {
-                                // Not the error's text: D-Bus errors can echo what was sent.
-                                kbcore::log_warn!("desktop notification failed");
-                            }
-                        }
-                        NotifyJob::Fence(ack) => {
-                            let _ = ack.send(());
-                        }
-                    }
-                }
-            })
-            .expect("spawn the notification thread");
-        Notifier { tx, generation }
-    }
-
-    fn show(&self, summary: String, body: String) {
-        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
-        let _ = self.tx.send(NotifyJob::Show { generation, summary, body });
-    }
-
-    /// Invalidate everything queued so far (now, not when awaited); the future completes once
-    /// a delivery in progress, if any, has finished.
-    fn fence(&self) -> impl Future<Output = ()> + Send + 'static {
-        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (ack, done) = oneshot::channel();
-        let _ = self.tx.send(NotifyJob::Fence(ack));
-        async move {
-            let _ = done.await;
-        }
     }
 }
 

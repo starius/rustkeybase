@@ -922,6 +922,14 @@ impl App {
                     opt("Show only the sender", NotifyLevel::SenderOnly),
                     opt("No notifications", NotifyLevel::Off),
                 ]
+                .push(self.notifications_unavailable().then(|| {
+                    t(
+                        "Your desktop has no notification service, so notifications can't be shown. Install a notification daemon (e.g. one from your desktop environment).",
+                        13.0,
+                        style::REGULAR,
+                        p.red,
+                    )
+                }))
                 .spacing(12)
             }
             Section::Display => column![
