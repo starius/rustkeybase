@@ -98,7 +98,8 @@ impl PendingLink {
     }
 }
 
-/// Everything rustkeybase keeps on disk. Chat messages are never stored.
+/// Everything rustkeybase keeps in the vault. Chat messages are not stored here, only in the
+/// encrypted message cache next to it (see [`CacheState`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VaultState {
@@ -138,6 +139,21 @@ pub struct VaultState {
     pub team_conflicts: BTreeMap<String, Option<crate::team::ConflictInfo>>,
     /// Team id -> Merkle and box audit state (S4).
     pub team_audits: BTreeMap<String, crate::client::TeamAudits>,
+    /// The encrypted message cache's key and generation (`docs/protocol/cache.md`).
+    pub cache: CacheState,
+}
+
+/// The message cache's secrets, kept in the vault: a password change needs no cache rewrite,
+/// and the manifest generation here makes restored older cache files useless.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheState {
+    /// Turned off in Settings (it is on by default).
+    pub off: bool,
+    /// The cache key (hex; empty: not made yet).
+    pub key: SecretString,
+    /// The generation of the newest committed manifest.
+    pub generation: u64,
 }
 
 /// A device revocation about to be posted, or posted without a definitive answer.

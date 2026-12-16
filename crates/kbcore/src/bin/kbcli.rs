@@ -79,6 +79,12 @@
 //!                                          retention policy in effect)
 //!   kbcli search <conv> <query>            search a conversation's history (verified pages;
 //!                                          from:@user to:@user before:/after:YYYY-MM-DD text)
+//!   kbcli history <conv> [pages]           open a conversation as the app does (newest page,
+//!                                          then older pages; served from and stored in the
+//!                                          message cache) and print what it took
+//!   kbcli cache-status                     the encrypted message cache: on/off and its size
+//!   kbcli cache-clear                      delete the message cache (and its key)
+//!   kbcli cache-on | cache-off             turn the message cache on, or off (deleting it)
 //!   kbcli bot-commands <conv>              the bot commands advertised into a conversation
 //!   kbcli say <conv> <text>                send as the app does (keyed for restricted bots
 //!                                          when their settings ask for it; exploding if the
@@ -769,6 +775,56 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
                 print_conv(&s);
             }
         }
+        "history" => {
+            let u = "history <conv> [pages]";
+            let s = app_conv(&c, &arg(1, u)?).await?;
+            let pages: usize = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+            let t = std::time::Instant::now();
+            let cached = c.thread_cached(&s.id).await.map_err(e)?;
+            if let Some((m, _)) = &cached {
+                println!("from the cache: {} messages in {:?}", m.len(), t.elapsed());
+            }
+            let t = std::time::Instant::now();
+            let (msgs, mut cursor) = c.thread_page(&s.id).await.map_err(e)?;
+            println!("newest page: {} messages in {:?}", msgs.len(), t.elapsed());
+            let (mut n, t) = (msgs.len(), std::time::Instant::now());
+            for _ in 0..pages {
+                let Some(before) = cursor else { break };
+                let (m, next) = c.older(&s.id, before).await.map_err(e)?;
+                n += m.len();
+                cursor = next;
+            }
+            if pages > 0 {
+                println!(
+                    "older pages: {} messages shown in {:?}{}",
+                    n - msgs.len(),
+                    t.elapsed(),
+                    if cursor.is_none() { " (to the beginning)" } else { "" }
+                );
+            }
+            for m in msgs.iter().rev().take(5).rev() {
+                let text = kbcore::search::searchable_text(&m.body).unwrap_or_default();
+                println!("#{:<4} {} {}: {text}", m.id, fmt_time(m.ts), m.sender);
+            }
+        }
+        "cache-status" => {
+            let st = c.cache_status().await.map_err(e)?;
+            println!(
+                "message cache: {}, {} bytes, {} conversations, {} messages",
+                if st.enabled { "on" } else { "off" },
+                st.bytes,
+                st.conversations,
+                st.messages
+            );
+        }
+        "cache-clear" => {
+            c.clear_cache().await.map_err(e)?;
+            println!("message cache deleted");
+        }
+        "cache-on" | "cache-off" => {
+            c.set_cache_enabled(cmd == "cache-on").await.map_err(e)?;
+            println!("message cache {}", if cmd == "cache-on" { "on" } else { "off (deleted)" });
+        }
         "search" => {
             let u = "search <conv> <query>";
             let s = app_conv(&c, &arg(1, u)?).await?;
@@ -975,7 +1031,8 @@ async fn run(args: &[String]) -> Result<(), String> {
         Some(
             cmd @ ("team-info" | "team-audit" | "team-rotate" | "team-create" | "team-add" | "team-rm" | "team-role"
             | "team-leave" | "team-desc" | "team-dismiss" | "team-retry" | "channels" | "channel-create" | "channel-join"
-            | "channel-leave" | "headline" | "mute" | "hide" | "convs" | "search"
+            | "channel-leave" | "headline" | "mute" | "hide" | "convs" | "search" | "history"
+            | "cache-status" | "cache-clear" | "cache-on" | "cache-off"
             | "bot-commands" | "say"),
         ) => run_app(cmd, args).await,
         Some("provision") => {

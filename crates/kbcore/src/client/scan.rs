@@ -76,6 +76,28 @@ impl Online {
             return Ok(None);
         }
         let conv = self.conversation(&scan.conv).await?;
+        // The cached range first (synced with the newest messages when the scan starts there),
+        // then the server below it; what the server sends is stored.
+        if let Some(cache) = self.cache_for(&conv).await {
+            if scan.cursor.is_none() {
+                let _ = cache.with(|e| {
+                    e.touch(&conv.id, chat::now_ms());
+                    Ok(())
+                });
+                if self.sync_tail(&conv, &cache).await?
+                    && let Some((_, hi, _)) = cache.with(|e| Ok(e.range(&conv.id))).ok().flatten()
+                {
+                    scan.cursor = Some(hi + 1);
+                }
+            }
+            if let Some(c) = scan.cursor
+                && let Some(page) = self.cached_scan_page(&conv, &cache, c).await?
+            {
+                scan.cursor = page.next;
+                scan.done = page.next.is_none();
+                return Ok(Some(page));
+            }
+        }
         let rpc = self.rpc().await?;
         let ahead = scan.ahead.take();
         let (boxed, more) = match (scan.cursor, ahead) {
@@ -97,6 +119,18 @@ impl Online {
             scan.ahead = Some((n, AbortOnDrop(task)));
         }
         let page = self.unbox(&conv, &boxed).await?;
+        let covered = match scan.cursor {
+            Some(c) => cached::covered_below(&boxed, c, more),
+            None => {
+                let ids = boxed.iter().filter_map(msg_id);
+                match (ids.clone().min(), ids.max()) {
+                    (Some(lo), Some(hi)) if more => Some((lo, hi, false)),
+                    (Some(_), Some(hi)) => Some((1, hi, true)),
+                    _ => None,
+                }
+            }
+        };
+        self.cache_items(&conv, &page.team, &page.items, &boxed, covered).await;
         let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
         let oldest = page.items.iter().map(|i| i.ctime).filter(|&t| t > 0).min();
         let (team, mut users) = (page.team, page.users);

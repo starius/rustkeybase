@@ -1105,14 +1105,17 @@ struct Work<'a> {
 impl Work<'_> {
     fn apply(&mut self, c: Change) -> Result<()> {
         match c {
-            Change::Ingest(i) => {
+            Change::Ingest(mut i) => {
                 let key = hex::encode(&i.conv);
-                if let Err(e) = self.ingest(&key, &i) {
+                let mut r = self.ingest(&key, &i);
+                if let Err(e) = &r {
                     // A damaged chunk of this conversation: start it over with this page.
-                    crate::log::failed(module_path!(), "updating the message cache", &e);
+                    crate::log::failed(module_path!(), "updating the message cache", e);
                     self.drop_conv(&key);
-                    self.ingest(&key, &i)?;
+                    r = self.ingest(&key, &i);
                 }
+                i.items.iter_mut().for_each(Item::wipe);
+                r?;
             }
             Change::Purge { conv, upto, before_ms } => {
                 let key = hex::encode(&conv);

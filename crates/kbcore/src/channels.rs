@@ -277,6 +277,7 @@ pub async fn new_team_conversation(
             supersedes: vec![],
             superseded_by: vec![],
             retention: Default::default(),
+            expunge_upto: 0,
         };
         let root = chat::merkle_root(api, me.merkle).await?;
         let outbox_id = crate::crypto::random_bytes::<8>();
@@ -402,6 +403,7 @@ mod tests {
             supersedes: vec![],
             superseded_by: vec![],
             retention: Default::default(),
+            expunge_upto: 0,
             summaries: meta
                 .into_iter()
                 .map(|m| chat::Summary {

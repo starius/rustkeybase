@@ -271,6 +271,9 @@ pub struct Conversation {
     /// The conversation's and its team's retention policies (`convRetention`,
     /// `teamRetention`; server data, unsigned as in Go).
     pub retention: retention::Retention,
+    /// Messages below this id were deleted by the retention policy (`expunge.upto`; server
+    /// data: it only ever removes what the message cache holds).
+    pub expunge_upto: u64,
 }
 
 impl Conversation {
@@ -318,6 +321,7 @@ impl Conversation {
                 .map(|m| bytes(m, "conversationID"))
                 .collect(),
             retention: retention::Retention::from_conversation(c),
+            expunge_upto: field(c, "expunge").map_or(0, |x| uint(x, "upto")),
         };
         if !derivable(&conv.tlfid, conv.topic_type, &conv.topic_id, &conv.id) {
             return Err(chat_err(format!(
@@ -2568,6 +2572,7 @@ pub async fn new_conversation(
             supersedes: Vec::new(),
             superseded_by: Vec::new(),
             retention: Default::default(),
+            expunge_upto: 0,
         };
         let root = merkle_root(api, me.merkle).await?;
         let outbox_id = crate::crypto::random_bytes::<8>();
@@ -3611,6 +3616,7 @@ mod tests {
             supersedes: vec![],
             superseded_by: vec![],
             retention: Default::default(),
+            expunge_upto: 0,
         };
         let signer = SigningKey::from_seed(&[5; 32]);
         let mut u = User {

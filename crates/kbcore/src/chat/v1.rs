@@ -361,6 +361,7 @@ mod tests {
             supersedes: vec![],
             superseded_by: vec![],
             retention: Default::default(),
+            expunge_upto: 0,
         }
     }
 

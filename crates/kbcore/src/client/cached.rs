@@ -1,0 +1,775 @@
+//! The encrypted message cache on the client (`docs/protocol/cache.md` §3-4): syncing a
+//! conversation's cached range with the server, serving thread and search pages from it, and
+//! storing what is fetched, pushed or changed.
+
+use super::*;
+use crate::msgcache::{BLOCK, Change, Engine, Ingest, Kind, Record};
+use crate::team::Role;
+
+/// More pages than this since the cached top: the old range is dropped instead (its changes
+/// in the gap would have to be fetched anyway).
+const SYNC_PAGES: usize = 50;
+/// Ids per search page read from the cache.
+pub(super) const SCAN_SPAN: u64 = 1024;
+/// Blocking workers opening chunks for one search page.
+const READ_WORKERS: usize = 4;
+
+/// Which records a page holds.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Want {
+    /// The newest cached ones.
+    Newest,
+    /// The newest below this id (which must be at most one above the cached top).
+    Below(u64),
+    /// The oldest above this id (which must be at least one below the cached bottom).
+    Above(u64),
+}
+
+/// A page read from the cache.
+pub(super) struct CachedPage {
+    /// Its message ids (stubs included).
+    pub ids: BTreeSet<u64>,
+    /// Its messages and what renders them: superseders, their deletes, reply parents.
+    pub items: Vec<Item>,
+    /// Stubs to fetch from the server (exploding messages, failures).
+    pub fetch: Vec<u64>,
+    /// The cursor for the next older page (`None`: this is the beginning).
+    pub older: Option<u64>,
+    /// The newest id in the page, and the cached top.
+    pub top: u64,
+    pub hi: u64,
+}
+
+impl Drop for CachedPage {
+    fn drop(&mut self) {
+        self.items.iter_mut().for_each(Item::wipe);
+    }
+}
+
+/// Up to `n` records of `conv` as `want` says, with what renders them (blocking).
+pub(super) fn read_page(e: &mut Engine, conv: &[u8], want: Want, n: usize, now: i64) -> Option<CachedPage> {
+    let (lo, hi, _) = e.range(conv)?;
+    let mut recs: Vec<Record> = Vec::new();
+    match want {
+        Want::Newest | Want::Below(_) => {
+            let top = match want {
+                Want::Below(b) if b > hi.saturating_add(1) => return None,
+                Want::Below(b) => b.checked_sub(1)?,
+                _ => hi,
+            };
+            if top < lo {
+                return None;
+            }
+            let mut b = top / BLOCK;
+            loop {
+                let from = (b * BLOCK).max(lo);
+                let mut got = e.read(conv, from, top.min(b * BLOCK + BLOCK - 1));
+                got.append(&mut recs);
+                recs = got;
+                if recs.len() >= n || from <= lo {
+                    break;
+                }
+                b -= 1;
+            }
+            let extra = recs.len().saturating_sub(n);
+            recs.drain(..extra);
+        }
+        Want::Above(after) => {
+            if after.saturating_add(1) < lo || after >= hi {
+                return None;
+            }
+            let start = after + 1;
+            let mut b = start / BLOCK;
+            loop {
+                let to = (b * BLOCK + BLOCK - 1).min(hi);
+                recs.extend(e.read(conv, start.max(b * BLOCK), to));
+                if recs.len() >= n || to >= hi {
+                    break;
+                }
+                b += 1;
+            }
+            recs.truncate(n);
+        }
+    }
+    // A chunk that failed shrank the range: what was read must still be in it.
+    let (lo, hi, start) = e.range(conv)?;
+    let first = recs.first()?.id;
+    if first < lo {
+        return None;
+    }
+    let top = recs.last()?.id;
+    let ids: BTreeSet<u64> = recs.iter().map(|r| r.id).collect();
+    let older = if first > lo {
+        Some(first)
+    } else if start {
+        None
+    } else {
+        Some(lo)
+    };
+    // Reply parents and superseders, then the superseders' own superseders (deletes of
+    // reactions, edits of parents).
+    let mut have = ids.clone();
+    let mut extra: Vec<Record> = Vec::new();
+    let mut next = related_ids(&recs, &have);
+    for _ in 0..2 {
+        if next.is_empty() {
+            break;
+        }
+        have.extend(next.iter().copied());
+        let got = e.read_ids(conv, &next);
+        next = related_ids(&got, &have);
+        extra.extend(got);
+    }
+    let fetch = recs.iter().filter(|r| r.needs_fetch(now)).map(|r| r.id).collect();
+    let items = recs.into_iter().chain(extra).filter_map(Record::into_item).collect();
+    Some(CachedPage {
+        ids,
+        items,
+        fetch,
+        older,
+        top,
+        hi,
+    })
+}
+
+/// Ids the records refer to that are not in `have`: superseders and reply parents.
+fn related_ids(recs: &[Record], have: &BTreeSet<u64>) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    for r in recs {
+        out.extend(r.supers.iter().copied());
+        if let Kind::Msg(m) = &r.kind
+            && let Body::Text { reply_to: Some(p), .. } = m.body
+        {
+            out.insert(p);
+        }
+    }
+    out.retain(|id| !have.contains(id));
+    out
+}
+
+/// What is known now of the senders of cached messages, applied to them: a device revoked
+/// since the message was stored, or an account reset since, gives the warnings a fresh unbox
+/// gives (Go keeps what was known when it stored the message).
+pub(super) fn refresh_flags(items: &mut [Item], users: &HashMap<String, User>) {
+    for it in items {
+        let Ok(m) = &mut it.msg else { continue };
+        let Some(u) = users.get(&m.sender_uid) else { continue };
+        if m.sender_eldest_seqno != u.subchain_start {
+            if !m.past_incarnation && u.past.iter().any(|p| p.subchain_start == m.sender_eldest_seqno) {
+                m.past_incarnation = true;
+            }
+            continue;
+        }
+        let keys: Vec<&crate::user::KeyInfo> = u
+            .kid_to_device
+            .iter()
+            .filter(|(_, d)| **d == m.sender_device)
+            .filter_map(|(k, _)| u.keys.get(k))
+            .filter(|k| k.sibkey)
+            .collect();
+        let active = keys.iter().any(|k| k.status == crate::user::KeyStatus::Active);
+        if !active && keys.iter().any(|k| k.revoked_at.is_some()) {
+            m.revoked_later = true;
+        }
+    }
+}
+
+/// Deletes and history deletes among `items` by senders with the admin rights `render`
+/// requires to remove others' messages.
+fn admin_ids(items: &[Item], team: &Team) -> BTreeSet<u64> {
+    items
+        .iter()
+        .filter_map(|it| {
+            let m = it.msg.as_ref().ok()?;
+            let role = team.role(&format!("{}%{}", m.sender_uid, m.sender_eldest_seqno));
+            let ok = match m.body {
+                Body::Delete { .. } => !team.implicit && role >= Role::Admin,
+                Body::DeleteHistory { .. } => role >= Role::Admin,
+                _ => false,
+            };
+            ok.then_some(it.id)
+        })
+        .collect()
+}
+
+/// The superseders the server names for each boxed message.
+fn server_supers(boxed: &[Value]) -> BTreeMap<u64, Vec<u64>> {
+    boxed
+        .iter()
+        .filter_map(|b| {
+            let id = msg_id(b)?;
+            let s: Vec<u64> = chat::superseder_ids(std::slice::from_ref(b)).into_iter().collect();
+            (!s.is_empty()).then_some((id, s))
+        })
+        .collect()
+}
+
+/// The retention purge of a conversation: below its expunge mark, and (an expire-after
+/// policy) what is older than the policy allows.
+fn retention_change(conv: &Conversation) -> Option<Change> {
+    let before_ms = match conv.retention.effective() {
+        Some(chat::retention::Policy::Expire(age)) => {
+            Some(chat::now_ms().saturating_sub((age as i64).saturating_mul(1000)))
+        }
+        _ => None,
+    };
+    (conv.expunge_upto > 0 || before_ms.is_some()).then(|| Change::Purge {
+        conv: conv.id.clone(),
+        upto: conv.expunge_upto,
+        before_ms,
+    })
+}
+
+/// The range a page fetched below `before` covers (`more`: there is older history).
+pub(super) fn covered_below(boxed: &[Value], before: u64, more: bool) -> Option<(u64, u64, bool)> {
+    let top = before.checked_sub(1)?;
+    if !more {
+        return (top >= 1).then_some((1, top, true));
+    }
+    let min = boxed.iter().filter_map(msg_id).min()?;
+    (min <= top).then_some((min, top, false))
+}
+
+impl Online {
+    /// Whether a conversation may be cached: an active (or previewed) membership, and no
+    /// retention policy that makes its messages explode.
+    pub(super) fn cacheable(conv: &Conversation) -> bool {
+        conv.forced_lifetime().is_none() && matches!(conv.member_status, 0 | 3 | 4)
+    }
+
+    /// The cache, if `conv` may be cached; a conversation that may not is deleted from it.
+    pub(super) async fn cache_for(&self, conv: &Conversation) -> Option<Arc<msgcache::Cache>> {
+        let c = self.store.cache().await?;
+        if Self::cacheable(conv) {
+            return Some(c);
+        }
+        if c.with(|e| Ok(e.range(&conv.id).is_some())).unwrap_or(false) {
+            self.cache_commit(vec![Change::Drop(conv.id.clone())]).await;
+        }
+        None
+    }
+
+    /// Commit cache changes; a failure is logged (the cache is only an optimization).
+    pub(super) async fn cache_commit(&self, changes: Vec<Change>) {
+        if let Err(e) = self.store.cache_commit(changes).await
+            && !self.is_closed()
+        {
+            crate::log::failed(module_path!(), "updating the message cache", &e);
+        }
+    }
+
+    fn ingest(conv: &Conversation, team: &Team, items: &[Item], boxed: &[Value], covered: Option<(u64, u64, bool)>) -> Ingest {
+        Ingest {
+            conv: conv.id.clone(),
+            items: items.to_vec(),
+            covered,
+            server_supers: server_supers(boxed),
+            admin: admin_ids(items, team),
+        }
+    }
+
+    /// Store verified items of `conv` (a page covering `covered`, or pushes).
+    pub(super) async fn cache_items(
+        &self,
+        conv: &Conversation,
+        team: &Team,
+        items: &[Item],
+        boxed: &[Value],
+        covered: Option<(u64, u64, bool)>,
+    ) {
+        if self.cache_for(conv).await.is_none() {
+            return;
+        }
+        let mut changes = vec![Change::Ingest(Self::ingest(conv, team, items, boxed, covered))];
+        changes.extend(retention_change(conv));
+        self.cache_commit(changes).await;
+    }
+
+    /// A conversation changed (pushed): apply its retention, or forget it if it may no longer
+    /// be cached (left, removed, exploding by policy).
+    pub(super) async fn cache_conv_changed(&self, conv: &Conversation) {
+        let Some(c) = self.store.cache().await else { return };
+        if !c.with(|e| Ok(e.range(&conv.id).is_some())).unwrap_or(false) {
+            return;
+        }
+        if !Self::cacheable(conv) {
+            self.cache_commit(vec![Change::Drop(conv.id.clone())]).await;
+        } else if let Some(ch) = retention_change(conv) {
+            self.cache_commit(vec![ch]).await;
+        }
+    }
+
+    /// Bring the cached range up to the newest message: fetch pages from the newest back to the
+    /// cached top and verify only what is new. Returns whether the cache now reaches the newest
+    /// message (the page can be read from it).
+    pub(super) async fn sync_tail(&self, conv: &Conversation, cache: &Arc<msgcache::Cache>) -> Result<bool> {
+        let range = cache.with(|e| Ok(e.range(&conv.id))).ok().flatten();
+        let hi = range.map(|r| r.1);
+        let rpc = self.rpc().await?;
+        let (mut boxed, mut next, mut start) = (Vec::new(), None, false);
+        for pages in 1.. {
+            let (page, n) = chat::get_thread(&rpc, &conv.id, PAGE, next.as_deref()).await?;
+            let min = page.iter().filter_map(msg_id).min();
+            boxed.extend(page);
+            start = n.is_none();
+            let reached = match hi {
+                None => true,
+                Some(h) => min.is_none_or(|m| m <= h + 1),
+            };
+            if reached || start || pages >= SYNC_PAGES {
+                break;
+            }
+            next = n;
+        }
+        let ids: Vec<u64> = boxed.iter().filter_map(msg_id).collect();
+        let (Some(&lo), Some(&top)) = (ids.iter().min(), ids.iter().max()) else {
+            return Ok(false);
+        };
+        let covered = Some((if start { 1 } else { lo }, top, start));
+        let fresh: Vec<Value> = boxed
+            .into_iter()
+            .filter(|b| hi.is_none_or(|h| msg_id(b).is_some_and(|id| id > h)))
+            .collect();
+        let mut changes = Vec::new();
+        if fresh.is_empty() {
+            changes.push(Change::Ingest(Ingest {
+                conv: conv.id.clone(),
+                covered,
+                ..Default::default()
+            }));
+        } else {
+            let u = self.unbox(conv, &fresh).await?;
+            changes.push(Change::Ingest(Self::ingest(conv, &u.team, &u.items, &fresh, covered)));
+        }
+        changes.extend(retention_change(conv));
+        self.cache_commit(changes).await;
+        let now = cache.with(|e| Ok(e.range(&conv.id))).ok().flatten();
+        Ok(now.is_some_and(|(_, h, _)| h >= top))
+    }
+
+    /// A page from the cache, ready to render: its stubs fetched and unboxed again, the
+    /// senders' current state applied, checked against the thread index. `None` if the cache
+    /// does not hold it.
+    pub(super) async fn cached_page(
+        &self,
+        conv: &Conversation,
+        cache: &Arc<msgcache::Cache>,
+        want: Want,
+        n: usize,
+    ) -> Result<Option<(Unboxed, CachedPage)>> {
+        let (c, id) = (cache.clone(), conv.id.clone());
+        let page = blocking(move || c.with(|e| Ok(read_page(e, &id, want, n, chat::now_ms())))).await;
+        let Ok(Some(mut page)) = page else {
+            return Ok(None);
+        };
+        let team = self.conv_team(conv, 0).await?;
+        if !page.fetch.is_empty() {
+            match self.with_superseders(conv, &page.fetch).await {
+                Ok(boxed) => {
+                    let u = self.unbox(conv, &boxed).await?;
+                    // A failure that verifies now replaces its stub.
+                    self.cache_items(conv, &u.team, &u.items, &boxed, None).await;
+                    let got: BTreeSet<u64> = u.items.iter().map(|i| i.id).collect();
+                    page.items.retain(|i| !got.contains(&i.id));
+                    page.items.extend(u.items);
+                }
+                Err(e) => crate::log::failed(module_path!(), "fetching messages the cache does not hold", &e),
+            }
+        }
+        let users = self.senders(&page.items).await;
+        refresh_flags(&mut page.items, &users);
+        self.index
+            .lock()
+            .unwrap()
+            .entry(conv.id.clone())
+            .or_default()
+            .check(&mut page.items);
+        let items = std::mem::take(&mut page.items);
+        Ok(Some((Unboxed { items, team, users }, page)))
+    }
+
+    /// The verified users who sent (or were the restricted bots of) `items`, as far as they
+    /// load.
+    async fn senders(&self, items: &[Item]) -> HashMap<String, User> {
+        let me = self.me();
+        let mut users = HashMap::from([(me.user.uid.clone(), me.user.clone())]);
+        let uids: BTreeSet<String> = items
+            .iter()
+            .filter_map(|i| i.msg.as_ref().ok())
+            .flat_map(|m| std::iter::once(m.sender_uid.clone()).chain(m.bot_uid.clone()))
+            .filter(|u| !users.contains_key(u))
+            .collect();
+        let found = futures_util::future::join_all(uids.iter().map(|u| self.user(u))).await;
+        for (uid, u) in uids.into_iter().zip(found) {
+            if let Ok(u) = u {
+                users.insert(uid, u);
+            }
+        }
+        users
+    }
+
+    /// The cursor after a cached page that ends at `top` (`hi`: the cached top): the next
+    /// cached message, else whether the server has newer ones.
+    pub(super) async fn cached_newer(&self, conv: &Conversation, top: u64, hi: u64) -> Result<Option<u64>> {
+        if top < hi {
+            return Ok(Some(top));
+        }
+        let fresh = self.refresh_conversation(&conv.id).await?;
+        Ok((fresh.max_msgid > hi).then_some(hi))
+    }
+
+    /// A search page from the cache: up to [`SCAN_SPAN`] ids below `before`, the chunks opened
+    /// on up to [`READ_WORKERS`] blocking workers (stopped with the search), rendered as thread
+    /// pages are. `None` if the cache does not hold them.
+    pub(super) async fn cached_scan_page(
+        &self,
+        conv: &Conversation,
+        cache: &Arc<msgcache::Cache>,
+        before: u64,
+    ) -> Result<Option<ScanPage>> {
+        let Some((lo, hi, start)) = cache.with(|e| Ok(e.range(&conv.id))).ok().flatten() else {
+            return Ok(None);
+        };
+        if before <= lo || before > hi.saturating_add(1) {
+            return Ok(None);
+        }
+        let from = before.saturating_sub(SCAN_SPAN).max(lo);
+        let jobs = cache.with(|e| Ok(e.jobs(&conv.id, from, before - 1))).unwrap_or_default();
+        let sem = Arc::new(tokio::sync::Semaphore::new(READ_WORKERS));
+        let runs = jobs.into_iter().map(|job| {
+            let sem = sem.clone();
+            async move {
+                let _permit = sem.acquire_owned().await.map_err(client_err)?;
+                let block = job.block;
+                let r = tokio::task::spawn_blocking(move || job.run()).await.map_err(client_err)?;
+                Ok::<_, Error>((block, r))
+            }
+        });
+        let mut recs: Vec<Record> = Vec::new();
+        for r in futures_util::future::join_all(runs).await {
+            let (block, r) = r?;
+            match r {
+                Ok(v) => recs.extend(v.into_iter().filter(|r| (from..before).contains(&r.id))),
+                Err(e) => {
+                    crate::log::failed(module_path!(), "reading a message cache chunk", &e);
+                    let _ = cache.with(|eng| {
+                        eng.bad_block(&conv.id, block);
+                        Ok(())
+                    });
+                    return Ok(None);
+                }
+            }
+        }
+        recs.sort_by_key(|r| r.id);
+        let ids: BTreeSet<u64> = recs.iter().map(|r| r.id).collect();
+        // What renders them: superseders (and theirs) from the cache.
+        let mut have = ids.clone();
+        let mut next = related_ids(&recs, &have);
+        let c = cache.clone();
+        let id = conv.id.clone();
+        let extra = blocking(move || {
+            c.with(|e| {
+                let mut extra = Vec::new();
+                for _ in 0..2 {
+                    if next.is_empty() {
+                        break;
+                    }
+                    have.extend(next.iter().copied());
+                    let got = e.read_ids(&id, &next);
+                    next = related_ids(&got, &have);
+                    extra.extend(got);
+                }
+                Ok(extra)
+            })
+        })
+        .await
+        .unwrap_or_default();
+        let raw = recs.len();
+        let oldest = recs.iter().map(|r| r.ctime).filter(|&t| t > 0).min();
+        // Stubs (exploding messages, failures) never match a search: they are left out.
+        let mut items: Vec<Item> = recs.into_iter().chain(extra).filter_map(Record::into_item).collect();
+        let team = self.conv_team(conv, 0).await?;
+        let users = self.senders(&items).await;
+        refresh_flags(&mut items, &users);
+        let messages: Vec<ChatMessage> = chat::render(&items, Some(&team), &users)
+            .into_iter()
+            .filter(|m| ids.contains(&m.id))
+            .map(to_chat_message)
+            .collect();
+        items.iter_mut().for_each(Item::wipe);
+        let next = if from > lo {
+            Some(from)
+        } else if start {
+            None
+        } else {
+            Some(lo)
+        };
+        Ok(Some(ScanPage {
+            messages,
+            raw,
+            oldest,
+            next,
+        }))
+    }
+}
+
+/// What the cache holds (Settings, `kbcli cache-status`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheStatus {
+    pub enabled: bool,
+    pub bytes: u64,
+    pub conversations: usize,
+    pub messages: u64,
+}
+
+impl Client {
+    /// The newest cached messages of `conv`, without the network (shown while [`Self::thread`]
+    /// syncs): `None` if nothing is cached. Rendered without the team (no bot labels yet) and
+    /// with the warnings as stored.
+    pub async fn thread_cached(&self, conv: &str) -> Result<Option<(Vec<ChatMessage>, Option<u64>)>> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let (store, _, _) = self.current().await?;
+        let Some(cache) = store.cache().await else {
+            return Ok(None);
+        };
+        let page = blocking(move || {
+            cache.with(|e| Ok(read_page(e, &id, Want::Newest, THREAD_PAGE as usize, chat::now_ms())))
+        })
+        .await
+        .unwrap_or(None);
+        let Some(page) = page else { return Ok(None) };
+        let shown = chat::render(&page.items, None, &HashMap::new());
+        let parents: HashMap<u64, Option<Parent>> = shown.iter().map(|m| (m.id, quote(m))).collect();
+        let msgs = shown
+            .into_iter()
+            .filter(|m| page.ids.contains(&m.id))
+            .map(|s| {
+                let reply = s.reply_to.map(|id| {
+                    let p = parents.get(&id).cloned().flatten();
+                    ReplyRef {
+                        id,
+                        warnings: p.as_ref().map(|p| p.2.clone()).unwrap_or_default(),
+                        parent: p.map(|(who, text, _)| (who, text)),
+                    }
+                });
+                let mut m = to_chat_message(s);
+                m.reply_to = reply;
+                m
+            })
+            .collect();
+        Ok(Some((msgs, page.older)))
+    }
+
+    /// Whether the cache is on and what it holds.
+    pub async fn cache_status(&self) -> Result<CacheStatus> {
+        let (store, _, _) = self.current().await?;
+        let enabled = !store.read(|d| d.cache.off);
+        let s = match store.cache().await {
+            Some(c) => c.with(|e| Ok(e.status())).unwrap_or_default(),
+            None => Default::default(),
+        };
+        Ok(CacheStatus {
+            enabled,
+            bytes: s.bytes,
+            conversations: s.conversations,
+            messages: s.messages,
+        })
+    }
+
+    /// Turn the cache on or off. Off deletes its files and key at once.
+    pub async fn set_cache_enabled(&self, on: bool) -> Result<()> {
+        let (store, _, _) = self.current().await?;
+        if !on {
+            store.remove_cache(true).await?;
+        }
+        store
+            .update(|d| {
+                let change = d.cache.off == on;
+                d.cache.off = !on;
+                Ok(change)
+            })
+            .await
+    }
+
+    /// Delete everything cached (and the key: a new one is made).
+    pub async fn clear_cache(&self) -> Result<()> {
+        let (store, _, _) = self.current().await?;
+        store.remove_cache(true).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::msgcache::Ingest;
+
+    const ALICE: &str = "aa000000000000000000000000000019";
+    const DEV: &str = "dd000000000000000000000000000018";
+
+    fn item(id: u64, body: Body) -> Item {
+        let typ = match body {
+            Body::Text { .. } => chat::MT_TEXT,
+            Body::Edit { .. } => chat::MT_EDIT,
+            Body::Reaction { .. } => chat::MT_REACTION,
+            Body::Delete { .. } => chat::MT_DELETE,
+            _ => chat::MT_SYSTEM,
+        };
+        Item {
+            id,
+            ctime: 1_700_000_000_000 + id as i64,
+            msg: Ok(chat::Message {
+                id,
+                ctime: 1_700_000_000_000 + id as i64,
+                typ,
+                sender_uid: ALICE.into(),
+                sender_device: DEV.into(),
+                sender_name: "alice".into(),
+                device_name: "laptop".into(),
+                revoked_later: false,
+                past_incarnation: false,
+                sender_eldest_seqno: 1,
+                body,
+                header_hash: [id as u8; 32],
+                body_hash: Some([(id >> 8) as u8 ^ 0x55; 32]),
+                prev: vec![],
+                outbox_id: vec![],
+                bot_uid: None,
+            }),
+            explode: None,
+            sender: None,
+        }
+    }
+
+    fn text(id: u64, s: &str) -> Item {
+        item(id, Body::Text { body: s.into(), reply_to: None })
+    }
+
+    fn engine() -> (Engine, std::path::PathBuf) {
+        let dir = std::env::temp_dir()
+            .join(format!("kbcore-cached-{}", hex::encode(crate::crypto::random_bytes::<8>())))
+            .join("v.cache");
+        (Engine::open(&dir, &[3; 32], ALICE, 0).unwrap(), dir)
+    }
+
+    fn store(e: &mut Engine, items: Vec<Item>, covered: Option<(u64, u64, bool)>) {
+        let ing = Ingest {
+            conv: vec![1; 32],
+            items,
+            covered,
+            ..Default::default()
+        };
+        let p = e.prepare(vec![Change::Ingest(ing)]).unwrap().unwrap();
+        e.finish(p).unwrap();
+    }
+
+    #[test]
+    fn pages_come_with_what_renders_them() {
+        let (mut e, dir) = engine();
+        let conv = [1u8; 32];
+        // 1000 messages; 10 is quoted by 990; 20 was edited by 995, reacted to by 996, and the
+        // reaction deleted by 997. 30 is exploding, 31 failed.
+        let mut items: Vec<Item> = (1..=1000).map(|i| text(i, &format!("text {i}"))).collect();
+        items[989] = item(990, Body::Text { body: "a reply".into(), reply_to: Some(10) });
+        items[994] = item(995, Body::Edit { target: 20, body: "edited 20".into() });
+        items[995] = item(996, Body::Reaction { target: 20, emoji: ":+1:".into() });
+        items[996] = item(997, Body::Delete { targets: vec![996] });
+        items[29].explode = Some(chat::Explode { lifetime: 60, generation: 1, etime: i64::MAX });
+        items[30].msg = Err("bad".into());
+        store(&mut e, items, Some((1, 1000, true)));
+
+        let p = read_page(&mut e, &conv, Want::Newest, 50, 0).unwrap();
+        assert_eq!(p.ids.len(), 50);
+        assert_eq!((*p.ids.first().unwrap(), p.top, p.hi), (951, 1000, 1000));
+        assert_eq!(p.older, Some(951));
+        // The reply's parent is there to quote.
+        assert!(p.items.iter().any(|i| i.id == 10));
+
+        let p = read_page(&mut e, &conv, Want::Below(41), 50, 0).unwrap();
+        assert_eq!(p.ids.iter().copied().collect::<Vec<_>>(), (1..=40).collect::<Vec<_>>());
+        assert_eq!(p.older, None, "the beginning");
+        assert_eq!(p.fetch, vec![30, 31]);
+        // Rendered as the whole thread renders them: edited, reaction removed.
+        let shown = chat::render(&p.items, None, &HashMap::new());
+        let m20 = shown.iter().find(|m| m.id == 20).unwrap();
+        assert_eq!(m20.text.as_deref(), Ok("edited 20"));
+        assert!(m20.reactions.is_empty());
+        let all: Vec<Item> = {
+            let (lo, hi, _) = e.range(&conv).unwrap();
+            e.read(&conv, lo, hi).into_iter().filter_map(Record::into_item).collect()
+        };
+        let whole = chat::render(&all, None, &HashMap::new());
+        let w20 = whole.iter().find(|m| m.id == 20).unwrap();
+        assert_eq!((&w20.text, &w20.reactions), (&m20.text, &m20.reactions));
+
+        let p = read_page(&mut e, &conv, Want::Above(990), 50, 0).unwrap();
+        assert_eq!((*p.ids.first().unwrap(), p.top), (991, 1000));
+        // Pages outside the range are not served.
+        assert!(read_page(&mut e, &conv, Want::Below(1002), 50, 0).is_none());
+        assert!(read_page(&mut e, &conv, Want::Above(1000), 50, 0).is_none());
+        msgcache::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn cursor_below_the_range_goes_to_the_server() {
+        let (mut e, dir) = engine();
+        let conv = [1u8; 32];
+        store(&mut e, (500..=600).map(|i| text(i, "x")).collect(), Some((500, 600, false)));
+        let p = read_page(&mut e, &conv, Want::Below(520), 100, 0).unwrap();
+        assert_eq!(p.older, Some(500));
+        assert!(read_page(&mut e, &conv, Want::Below(500), 100, 0).is_none());
+        assert_eq!(covered_below(&[], 500, false), Some((1, 499, true)));
+        assert_eq!(covered_below(&[], 1, false), None);
+        msgcache::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn warnings_follow_what_is_known_now() {
+        use crate::user::{Device, KeyInfo, KeyStatus};
+        let mut items = vec![text(1, "hi"), text(2, "hi")];
+        if let Ok(m) = &mut items[1].msg {
+            m.sender_eldest_seqno = 5;
+        }
+        let kid = crate::crypto::SigningKey::from_seed(&[1; 32]).kid();
+        let mut u = User {
+            uid: ALICE.into(),
+            username: "alice".into(),
+            subchain_start: 1,
+            ..Default::default()
+        };
+        u.keys.insert(
+            kid.clone(),
+            KeyInfo {
+                kid: kid.clone(),
+                sibkey: true,
+                status: KeyStatus::Active,
+                parent: None,
+                delegated_ctime: 0,
+                revoked_at: None,
+            },
+        );
+        u.devices.insert(DEV.into(), Device { id: DEV.into(), ..Default::default() });
+        u.kid_to_device.insert(kid.clone(), DEV.into());
+        let mut users = HashMap::from([(ALICE.to_string(), u.clone())]);
+        refresh_flags(&mut items, &users);
+        let flags = |items: &[Item]| {
+            items
+                .iter()
+                .map(|i| {
+                    let m = i.msg.as_ref().unwrap();
+                    (m.revoked_later, m.past_incarnation)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flags(&items), vec![(false, false), (false, false)]);
+        // The device was revoked since, and the account reset after an incarnation at seqno 5.
+        let k = users.get_mut(ALICE).unwrap().keys.get_mut(&kid).unwrap();
+        k.status = KeyStatus::Revoked;
+        k.revoked_at = Some((9, 1_800_000_000));
+        users.get_mut(ALICE).unwrap().past.push(User {
+            subchain_start: 5,
+            ..Default::default()
+        });
+        refresh_flags(&mut items, &users);
+        assert_eq!(flags(&items), vec![(true, false), (false, true)]);
+    }
+}

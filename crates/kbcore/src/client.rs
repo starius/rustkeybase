@@ -4,6 +4,7 @@ use crate::api::{Api, Auth, SC_OK, Session};
 use crate::crypto::{DeviceKeys, PaperKeys, derive_paper_keys};
 use crate::error::{Error, Result};
 use crate::merkle::{Merkle, RootPin, RootStore};
+use crate::msgcache;
 use crate::provision;
 use crate::puk::{self, PukRing};
 use crate::user::{self, User, UserRef};
@@ -11,12 +12,14 @@ use std::sync::Arc;
 
 mod add_device;
 mod attach;
+mod cached;
 mod kex2;
 mod profile;
 mod scan;
 pub use add_device::{AddDevice, AddDeviceReadiness, NEED_PASSWORD, NO_PASSWORD, NewDeviceInfo};
 pub use scan::{Scan, ScanPage};
 pub use attach::SaveMode;
+pub use cached::CacheStatus;
 pub use kex2::{DeviceLogin, OtherDevice};
 pub use profile::IdentifyMode;
 
@@ -493,6 +496,10 @@ struct Store {
     /// Held while logging in, staging, posting or resuming a device provisioning: at most one
     /// per vault. Vault writes made under it keep it (see [`Store::update_holding`]).
     provisioning: Arc<tokio::sync::Mutex<()>>,
+    /// The encrypted message cache, opened on first use (`docs/protocol/cache.md`).
+    cache: tokio::sync::Mutex<Option<Arc<msgcache::Cache>>>,
+    /// Serializes cache commits (each saves a new generation in the vault).
+    cache_commit: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Store {
@@ -517,6 +524,8 @@ impl Store {
             cancel: watch::channel(false).0,
             merkle: OnceLock::new(),
             provisioning: Default::default(),
+            cache: Default::default(),
+            cache_commit: Default::default(),
         })
     }
 
@@ -588,8 +597,132 @@ impl Store {
     /// none can follow. Gives up the vault's process lock.
     async fn close(&self) {
         self.cancel.send_replace(true);
+        // A cache commit under way ends first (one past its vault write completes; others
+        // stop), then the cache's key and manifest go (before the writer: opening the cache may
+        // be waiting for a vault write, which fails once closed).
+        let _c = self.cache_commit.lock().await;
+        if let Some(c) = self.cache.lock().await.take() {
+            c.close();
+        }
         let _w = self.writer.lock().await;
         self.vault.lock().unwrap().release();
+    }
+
+    fn cache_dir(&self) -> PathBuf {
+        msgcache::dir_for(self.vault.lock().unwrap().path())
+    }
+
+    /// The open message cache, if it is on and an account is logged in (opened on first use,
+    /// with a new key if there is none). `None` also when it cannot be opened (logged).
+    async fn cache(self: &Arc<Self>) -> Option<Arc<msgcache::Cache>> {
+        let mut slot = self.cache.lock().await;
+        if let Some(c) = slot.as_ref() {
+            return c.is_open().then(|| c.clone());
+        }
+        if self.closed() {
+            return None;
+        }
+        let (off, uid, generation) = self.read(|d| (d.cache.off, d.uid.clone(), d.cache.generation));
+        let dir = self.cache_dir();
+        if off {
+            // Turned off: nothing may stay on disk (a deletion interrupted earlier).
+            if dir.exists() {
+                let _ = blocking(move || msgcache::remove_dir(&dir)).await;
+            }
+            return None;
+        }
+        if uid.is_empty() {
+            return None;
+        }
+        let stored = self.read(|d| {
+            Zeroizing::new(hex::decode(d.cache.key.expose()).unwrap_or_default())
+        });
+        let key: Zeroizing<[u8; 32]> = match <[u8; 32]>::try_from(stored.as_slice()) {
+            Ok(k) => Zeroizing::new(k),
+            Err(_) => {
+                let k = Zeroizing::new(crate::crypto::random_bytes::<32>());
+                let hexed = SecretString::new(hex::encode(*k));
+                if let Err(e) = self
+                    .update(move |d| {
+                        d.cache.key = hexed;
+                        Ok(true)
+                    })
+                    .await
+                {
+                    crate::log::failed(module_path!(), "creating the message cache key", &e);
+                    return None;
+                }
+                k
+            }
+        };
+        match blocking(move || msgcache::Engine::open(&dir, &key, &uid, generation)).await {
+            Ok(e) => {
+                let c = Arc::new(msgcache::Cache::new(e));
+                *slot = Some(c.clone());
+                Some(c)
+            }
+            Err(e) => {
+                crate::log::failed(module_path!(), "opening the message cache", &e);
+                None
+            }
+        }
+    }
+
+    /// Commit changes to the message cache: chunks first, then the new generation in the vault,
+    /// then the manifest. Runs to completion even if the caller is cancelled (an interrupted
+    /// commit would cost the whole cache). Does nothing if the cache is off.
+    async fn cache_commit(self: &Arc<Self>, changes: Vec<msgcache::Change>) -> Result<()> {
+        let Some(c) = self.cache().await else {
+            return Ok(());
+        };
+        let s = self.clone();
+        let lock = self.cache_commit.clone();
+        tokio::spawn(async move {
+            let _g = lock.lock_owned().await;
+            let c2 = c.clone();
+            let Some(p) = blocking(move || c2.with(|e| e.prepare(changes))).await? else {
+                return Ok(());
+            };
+            let generation = p.generation();
+            let saved = s
+                .update(move |d| {
+                    d.cache.generation = generation;
+                    Ok(true)
+                })
+                .await;
+            blocking(move || {
+                c.with(|e| match saved {
+                    Ok(()) => e.finish(p),
+                    Err(err) => {
+                        e.abort(p);
+                        Err(err)
+                    }
+                })
+            })
+            .await
+        })
+        .await
+        .map_err(client_err)?
+    }
+
+    /// Close the cache and delete its files (and, with `forget_key`, its key: a new one is made
+    /// when it is used again).
+    async fn remove_cache(self: &Arc<Self>, forget_key: bool) -> Result<()> {
+        let _g = self.cache_commit.lock().await;
+        if let Some(c) = self.cache.lock().await.take() {
+            c.close();
+        }
+        let dir = self.cache_dir();
+        blocking(move || msgcache::remove_dir(&dir)).await?;
+        if forget_key {
+            self.update(|d| {
+                let had = !d.cache.key.expose().is_empty();
+                d.cache.key = SecretString::default();
+                Ok(had)
+            })
+            .await?;
+        }
+        Ok(())
     }
 }
 
@@ -962,6 +1095,10 @@ impl Online {
             user::load_user(&self.api, &self.merkle, UserRef::Uid(&uid), pin.as_ref()).await?;
         self.store.update(|d| pin_user(d, &user)).await?;
         if !provision::device_is_active(&user, &self.device_id, &self.keys) {
+            // Nothing of the account stays readable here.
+            if let Err(e) = self.store.remove_cache(true).await {
+                crate::log::failed(module_path!(), "deleting the message cache", &e);
+            }
             return Err(client_err(
                 "this device has been revoked; log out and log in again",
             ));
@@ -1183,10 +1320,33 @@ impl Online {
         }
         let mut u = self.unbox(conv, &boxed).await?;
         u.items.sort_by_key(|i| i.id);
+        // Pages from the newest back: a contiguous range.
+        let ids = boxed.iter().filter_map(msg_id);
+        if let (Some(lo), Some(hi)) = (ids.clone().min(), ids.max()) {
+            self.cache_items(conv, &u.team, &u.items, &boxed, Some((lo, hi, lo == 1)))
+                .await;
+        }
         Ok(u)
     }
 
     async fn thread(&self, conv_id: &[u8]) -> Result<(Vec<ChatMessage>, Option<u64>)> {
+        let conv = self.conversation(conv_id).await?;
+        if let Some(cache) = self.cache_for(&conv).await {
+            let _ = cache.with(|e| {
+                e.touch(conv_id, chat::now_ms());
+                Ok(())
+            });
+            if self.sync_tail(&conv, &cache).await?
+                && let Some((u, page)) = self
+                    .cached_page(&conv, &cache, cached::Want::Newest, THREAD_PAGE as usize)
+                    .await?
+            {
+                self.remember(conv_id, &u, true);
+                let mut shown = self.shown(&conv, &u, &u.items).await?;
+                shown.retain(|m| page.ids.contains(&m.id));
+                return Ok((shown, page.older));
+            }
+        }
         let (conv, u, cursor) = self.recent_page(conv_id).await?;
         self.remember(conv_id, &u, true);
         Ok((self.shown(&conv, &u, &u.items).await?, cursor))
@@ -1222,6 +1382,15 @@ impl Online {
     /// fetched ahead.
     async fn older(&self, conv_id: &[u8], before: u64) -> Result<(Vec<ChatMessage>, Option<u64>)> {
         let conv = self.conversation(conv_id).await?;
+        if let Some(cache) = self.cache_for(&conv).await
+            && let Some((u, page)) = self
+                .cached_page(&conv, &cache, cached::Want::Below(before), PAGE as usize)
+                .await?
+        {
+            let ids = page.ids.clone();
+            let shown = self.show_ids(&conv, u, &[], ids).await?;
+            return Ok((shown, page.older));
+        }
         let rpc = self.rpc().await?;
         let (boxed, more) = self.raw_before(&rpc, conv_id, before).await?;
         let next = boxed.iter().filter_map(msg_id).min().filter(|_| more);
@@ -1229,6 +1398,8 @@ impl Online {
             self.prefetch_before(&rpc, conv_id, n);
         }
         let page = self.unbox(&conv, &boxed).await?;
+        let covered = cached::covered_below(&boxed, before, more);
+        self.cache_items(&conv, &page.team, &page.items, &boxed, covered).await;
         let shown = self.show_page(&conv, page, &boxed).await?;
         Ok((shown, next))
     }
@@ -1237,9 +1408,22 @@ impl Online {
     /// newer page (`None`: this page reaches the newest message).
     async fn newer(&self, conv_id: &[u8], after: u64) -> Result<(Vec<ChatMessage>, Option<u64>)> {
         let conv = self.conversation(conv_id).await?;
+        if let Some(cache) = self.cache_for(&conv).await
+            && let Some((u, page)) = self
+                .cached_page(&conv, &cache, cached::Want::Above(after), PAGE as usize)
+                .await?
+        {
+            let next = self.cached_newer(&conv, page.top, page.hi).await?;
+            let ids = page.ids.clone();
+            let shown = self.show_ids(&conv, u, &[], ids).await?;
+            return Ok((shown, next));
+        }
         let rpc = self.rpc().await?;
         let end = after.saturating_add(u64::from(PAGE));
         let (boxed, _) = chat::get_thread_before(&rpc, conv_id, PAGE, end.saturating_add(1)).await?;
+        // Everything above `after` is in the page if it reaches down to it.
+        let whole = boxed.len() < PAGE as usize
+            || boxed.iter().filter_map(msg_id).min().is_some_and(|m| m <= after + 1);
         let boxed: Vec<Value> = boxed
             .into_iter()
             .filter(|b| msg_id(b).is_some_and(|id| id > after))
@@ -1247,6 +1431,10 @@ impl Online {
         let top = boxed.iter().filter_map(msg_id).max().unwrap_or(after);
         let next = self.newer_cursor(&conv, top, end).await?;
         let page = self.unbox(&conv, &boxed).await?;
+        if whole && top > after {
+            self.cache_items(&conv, &page.team, &page.items, &boxed, Some((after + 1, top, false)))
+                .await;
+        }
         let shown = self.show_page(&conv, page, &boxed).await?;
         Ok((shown, next))
     }
@@ -1265,8 +1453,25 @@ impl Online {
     /// with the cursors for older (as [`Self::older`]) and newer (as [`Self::newer`]) pages.
     async fn around(&self, conv_id: &[u8], id: u64) -> Result<Around> {
         let conv = self.conversation(conv_id).await?;
-        let rpc = self.rpc().await?;
         let end = id.saturating_add(u64::from(PAGE) / 2);
+        if let Some(cache) = self.cache_for(&conv).await
+            && let Some((lo, hi, _)) = cache.with(|e| Ok(e.range(conv_id))).ok().flatten()
+            && (lo..=hi).contains(&id)
+        {
+            self.forget(conv_id);
+            self.loaded
+                .lock()
+                .unwrap()
+                .insert(conv_id.to_vec(), Loaded::default());
+            let want = cached::Want::Below(end.min(hi) + 1);
+            if let Some((u, page)) = self.cached_page(&conv, &cache, want, PAGE as usize).await? {
+                let newer = self.cached_newer(&conv, page.top, page.hi).await?;
+                let (ids, older) = (page.ids.clone(), page.older);
+                let shown = self.show_ids(&conv, u, &[], ids).await?;
+                return Ok((shown, older, newer));
+            }
+        }
+        let rpc = self.rpc().await?;
         let (boxed, more) =
             chat::get_thread_before(&rpc, conv_id, PAGE, end.saturating_add(1)).await?;
         let top = boxed.iter().filter_map(msg_id).max().unwrap_or(id);
@@ -1278,6 +1483,10 @@ impl Online {
             .unwrap()
             .insert(conv_id.to_vec(), Loaded::default());
         let page = self.unbox(&conv, &boxed).await?;
+        if let Some((lo, _, start)) = cached::covered_below(&boxed, top.saturating_add(1), more) {
+            self.cache_items(&conv, &page.team, &page.items, &boxed, Some((lo, top, start)))
+                .await;
+        }
         let shown = self.show_page(&conv, page, &boxed).await?;
         Ok((shown, older, newer))
     }
@@ -1319,6 +1528,18 @@ impl Online {
     /// returned.
     async fn show_page(&self, conv: &Conversation, page: Unboxed, boxed: &[Value]) -> Result<Vec<ChatMessage>> {
         let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
+        self.show_ids(conv, page, boxed, ids).await
+    }
+
+    /// [`Self::show_page`] for the messages `ids` of `page` (the rest of `page` are what they are
+    /// rendered with: superseders, reply parents).
+    async fn show_ids(
+        &self,
+        conv: &Conversation,
+        page: Unboxed,
+        boxed: &[Value],
+        ids: BTreeSet<u64>,
+    ) -> Result<Vec<ChatMessage>> {
         {
             let mut all = self.loaded.lock().unwrap();
             let l = all.entry(conv.id.clone()).or_default();
@@ -1414,17 +1635,7 @@ impl Online {
         u: &Unboxed,
         items: &[Item],
     ) -> Result<Vec<ChatMessage>> {
-        type Parent = (String, String, Vec<String>);
         let shown = chat::render(items, Some(&u.team), &u.users);
-        // Exploding parents are not quoted: the quote would outlive the explosion.
-        let quote = |m: &chat::Shown| -> Option<Parent> {
-            let text = match &m.explode {
-                Some(x) if x.exploded => return None,
-                Some(_) => "[exploding message]".to_string(),
-                None => m.text.clone().ok()?,
-            };
-            Some((m.sender.clone(), text, m.warnings.clone()))
-        };
         let mut parents: HashMap<u64, Option<Parent>> =
             shown.iter().map(|m| (m.id, quote(m))).collect();
         let missing: Vec<u64> = shown
@@ -2135,8 +2346,14 @@ impl Online {
     async fn on_activity(&self, conv_id: Vec<u8>, boxed: Option<Value>) -> Result<()> {
         let conv = self.refresh_conversation(&conv_id).await?;
         let id = conv.id_hex();
+        if boxed.is_none() {
+            // Membership, retention policy or expunge changes.
+            self.cache_conv_changed(&conv).await;
+        }
         if let Some(boxed) = boxed {
             let u = self.unbox(&conv, std::slice::from_ref(&boxed)).await?;
+            self.cache_items(&conv, &u.team, &u.items, std::slice::from_ref(&boxed), None)
+                .await;
             self.remember(&conv_id, &u, false);
             let targets = match u.items.first().map(|i| i.msg.as_ref().map(|m| &m.body)) {
                 Some(Ok(
@@ -2338,6 +2555,20 @@ fn shortest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
+}
+
+/// A reply's quoted parent: sender, text and verification warnings.
+type Parent = (String, String, Vec<String>);
+
+/// How a rendered message is quoted by its replies. Exploding parents are not quoted: the quote
+/// would outlive the explosion.
+fn quote(m: &chat::Shown) -> Option<Parent> {
+    let text = match &m.explode {
+        Some(x) if x.exploded => return None,
+        Some(_) => "[exploding message]".to_string(),
+        None => m.text.clone().ok()?,
+    };
+    Some((m.sender.clone(), text, m.warnings.clone()))
 }
 
 /// Unboxed messages with what is needed to render them.
@@ -3150,8 +3381,20 @@ impl Client {
                     }
                 })
             })
-            .await?
-            .clone();
+            .await;
+        let o = match o {
+            Ok(o) => o.clone(),
+            Err(e) => {
+                // Our device revoked, or our account reset: the cache of it goes.
+                let revoked = matches!(&e, Error::Login(m) if m.contains("has been revoked"));
+                if (revoked || matches!(e, Error::PinMismatch(_)))
+                    && let Err(e) = store.remove_cache(true).await
+                {
+                    crate::log::failed(module_path!(), "deleting the message cache", &e);
+                }
+                return Err(e);
+            }
+        };
         if self.epoch() != epoch || store.closed() {
             o.close();
             return Err(locked());
@@ -3211,7 +3454,9 @@ impl Client {
             None if Vault::exists(&self.path) => Vault::delete(&self.path)?,
             None => {}
         }
-        Ok(())
+        // The message cache goes with the vault (its key is gone already).
+        let dir = msgcache::dir_for(&self.path);
+        blocking(move || msgcache::remove_dir(&dir)).await
     }
 
     /// All conversations, most recent first. Each is verified independently with its own
@@ -3230,6 +3475,14 @@ impl Client {
                 .filter(|c| matches!(c.member_status, 0 | 3 | 4))
                 .collect();
             *o.convs.lock().unwrap() = convs.iter().map(|c| (c.id.clone(), c.clone())).collect();
+            // Conversations we left or may no longer cache leave the message cache.
+            let keep: BTreeSet<Vec<u8>> = convs
+                .iter()
+                .filter(|c| Online::cacheable(c))
+                .map(|c| c.id.clone())
+                .collect();
+            let bg = o.clone();
+            tokio::spawn(async move { bg.cache_commit(vec![msgcache::Change::Retain(keep)]).await });
             // Badge counts are best effort: without them only the unread flag shows.
             let session = o
                 .api
