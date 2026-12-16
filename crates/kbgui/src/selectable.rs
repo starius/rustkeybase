@@ -19,6 +19,7 @@ use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{Clipboard, Shell, Widget, clipboard, overlay, renderer};
 use iced::alignment::Vertical;
 use iced::keyboard::{self, Key};
+use iced::time::Instant;
 use iced::{Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Shadow, Size, Theme, Vector, mouse};
 
 type Renderer = iced::Renderer;
@@ -147,12 +148,68 @@ struct State {
     last_click: Option<iced::advanced::mouse::Click>,
     /// The context menu, at this point of the widget.
     menu: Option<Point>,
-    /// The left button went down as a single click, not on a link: a release without a
-    /// selection is then a click.
-    clicking: bool,
+    /// A plain click under way, for `on_click`.
+    click: PendingClick,
     /// This widget claimed the selection while the app's was this: until the app has taken
     /// the claim (or another one), the selection here stands.
     claim: Option<Option<SelKey>>,
+}
+
+/// How far the pointer may move between press and release for a click (not a drag).
+const CLICK_SLOP: f32 = 3.0;
+/// iced's double-click window: a click counts only once no second one can follow.
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// A plain click (for `on_click`): pressed, then released in place without a selection, and
+/// not followed by a second press within the double-click window. Any drag ends it for good.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum PendingClick {
+    #[default]
+    None,
+    Pressed(Point),
+    /// Released; it counts at this time unless another press comes first.
+    Due(Instant),
+}
+
+impl PendingClick {
+    /// A press: a single one (not on a link) may become a click; any press cancels one due.
+    fn press(&mut self, single_at: Option<Point>) {
+        *self = single_at.map_or(PendingClick::None, PendingClick::Pressed);
+    }
+
+    /// The pointer moved while the button is down: beyond the slop it is a drag.
+    fn moved(&mut self, to: Point) {
+        if let PendingClick::Pressed(at) = *self
+            && at.distance(to) > CLICK_SLOP
+        {
+            *self = PendingClick::None;
+        }
+    }
+
+    /// The button went up; returns when the click counts, if it may.
+    fn release(&mut self, at: Option<Point>, selected: bool, now: Instant) -> Option<Instant> {
+        *self = match (*self, at) {
+            (PendingClick::Pressed(p), Some(at)) if !selected && p.distance(at) <= CLICK_SLOP => {
+                PendingClick::Due(now + DOUBLE_CLICK)
+            }
+            _ => PendingClick::None,
+        };
+        match *self {
+            PendingClick::Due(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Whether the click counts now (once).
+    fn fire(&mut self, now: Instant) -> bool {
+        match *self {
+            PendingClick::Due(t) if now >= t => {
+                *self = PendingClick::None;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl State {
@@ -420,21 +477,20 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                     let click = iced::advanced::mouse::Click::new(p, mouse::Button::Left, state.last_click);
                     state.last_click = Some(click);
                     state.menu = None;
+                    let single = matches!(click.kind(), iced::advanced::mouse::click::Kind::Single);
+                    state.click.press((single && state.hovered_link.is_none() && self.on_click.is_some()).then_some(p));
                     let buffer = state.paragraph.buffer();
                     match click.kind() {
                         iced::advanced::mouse::click::Kind::Single => {
                             state.pressed_link = state.hovered_link;
-                            state.clicking = state.hovered_link.is_none();
                             state.sel = state.hit(p, bounds.size()).map(|c| (c, c));
                             state.dragging = true;
                         }
                         iced::advanced::mouse::click::Kind::Double => {
-                            state.clicking = false;
                             state.sel = state.hit(p, bounds.size()).map(|c| word_at(buffer, c));
                             state.dragging = false;
                         }
                         iced::advanced::mouse::click::Kind::Triple => {
-                            state.clicking = false;
                             state.sel = Some(whole(buffer));
                             state.dragging = false;
                         }
@@ -453,6 +509,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                 }
             },
             Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
+                if let Some(p) = cursor.position() {
+                    state.click.moved(p - (bounds.position() - Point::ORIGIN));
+                }
                 if let (Some((a, _)), Some(p)) = (state.sel, cursor.position()) {
                     let head = state.hit(p - (bounds.position() - Point::ORIGIN), bounds.size()).unwrap_or(a);
                     state.sel = Some((a, head));
@@ -470,18 +529,25 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                         state.sel = None;
                     }
                 }
-                if std::mem::take(&mut state.clicking)
-                    && state.range().is_none()
-                    && inside.is_some()
-                    && let Some(m) = &self.on_click
-                {
-                    shell.publish(m.clone());
+                if let Some(due) = state.click.release(inside, state.range().is_some(), Instant::now()) {
+                    shell.request_redraw_at(due);
                 }
                 if let (Some(i), Some(f)) = (state.pressed_link.take(), &self.on_link)
                     && state.hovered_link == Some(i)
                     && let Some(link) = self.spans.get(i).and_then(|s| s.link.clone())
                 {
                     shell.publish(f(link));
+                }
+            }
+            Event::Window(iced::window::Event::RedrawRequested(now)) => {
+                if let PendingClick::Due(due) = state.click {
+                    if state.click.fire(*now) {
+                        if let Some(m) = &self.on_click {
+                            shell.publish(m.clone());
+                        }
+                    } else {
+                        shell.request_redraw_at(due);
+                    }
                 }
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
@@ -646,6 +712,43 @@ mod tests {
         let mut b = Buffer::new(fs.raw(), Metrics::new(14.0, 18.0));
         b.set_text(fs.raw(), text, &Attrs::new(), Shaping::Advanced, None);
         b
+    }
+
+    /// A click counts only after the double-click window, never for a double click, and
+    /// never once the pointer dragged (even back to where it started).
+    #[test]
+    fn click_waits_for_double_click_and_drag_cancels_it() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + std::time::Duration::from_millis(n);
+        let at = Point::new(10.0, 5.0);
+        // A plain click: not at release, only once the window is over, and once.
+        let mut c = PendingClick::default();
+        c.press(Some(at));
+        let due = c.release(Some(at), false, t0).unwrap();
+        assert!(!c.fire(ms(100)));
+        assert!(c.fire(due));
+        assert!(!c.fire(ms(1000)));
+        // A double click: the second press cancels the first click.
+        c.press(Some(at));
+        c.release(Some(at), false, t0);
+        c.press(None);
+        assert!(c.release(Some(at), true, ms(100)).is_none());
+        assert!(!c.fire(ms(1000)));
+        // A drag away and back to the anchor is no click.
+        c.press(Some(at));
+        c.moved(Point::new(60.0, 5.0));
+        c.moved(at);
+        assert!(c.release(Some(at), false, t0).is_none());
+        assert!(!c.fire(ms(1000)));
+        // Nor is a release outside, or one that leaves a selection.
+        c.press(Some(at));
+        assert!(c.release(None, false, t0).is_none());
+        c.press(Some(at));
+        assert!(c.release(Some(at), true, t0).is_none());
+        // A small jitter is still a click.
+        c.press(Some(at));
+        c.moved(Point::new(11.5, 6.0));
+        assert!(c.release(Some(Point::new(11.5, 6.0)), false, t0).is_some());
     }
 
     /// A later row's selection is gone (not drawn, not copied) as soon as the app makes an
