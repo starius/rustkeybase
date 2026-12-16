@@ -1782,7 +1782,11 @@ impl App {
             }
             Msg::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
             Msg::Attach(m) => return self.on_attach(m),
-            Msg::Team(m) => return self.team_update(m),
+            Msg::Team(m) => {
+                // Opening the info panel shows its members.
+                let t = self.team_update(m);
+                return Task::batch([t, self.want_avatars()]);
+            }
             Msg::Search(m) => return self.search_update(m),
             Msg::Suggest(m) => return self.on_suggest(m),
             Msg::Ignore => {}
