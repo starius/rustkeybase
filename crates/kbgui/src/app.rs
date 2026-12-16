@@ -436,6 +436,9 @@ pub struct App {
     notifier: Notifier,
     /// The message under the mouse (shows its actions).
     pub hovered: Option<MsgId>,
+    /// A brief notice at the bottom of the window ("Copied"), and its number: only the latest
+    /// one's timer clears it.
+    pub toast: Option<(&'static str, u64)>,
     /// Editing or replying, per conversation.
     pub compose: HashMap<ConvId, Compose>,
     /// The composer's text (and reply target) put aside while editing a message; restored
@@ -595,6 +598,10 @@ pub enum Msg {
     PickerQuery(String),
     React(MsgId, String),
     OpenUrl(String),
+    /// Something was copied to the clipboard: say so briefly.
+    Copied,
+    /// The toast numbered so has been shown long enough.
+    ToastDone(u64),
     WindowFocus(bool),
     /// Expire typing indicators, explode messages.
     Tick,
@@ -703,6 +710,7 @@ impl App {
             notify_gen: 0,
             notifier: Notifier::new(),
             hovered: None,
+            toast: None,
             compose: HashMap::new(),
             stash: HashMap::new(),
             failed_edit: HashMap::new(),
@@ -781,6 +789,13 @@ impl App {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
         Subscription::batch(subs)
+    }
+
+    /// Show `text` briefly at the bottom of the window.
+    pub(crate) fn show_toast(&mut self, text: &'static str) -> Task<Msg> {
+        let n = self.toast.map_or(0, |(_, k)| k + 1);
+        self.toast = Some((text, n));
+        Task::perform(tokio::time::sleep(Duration::from_millis(1500)), move |_| Msg::ToastDone(n))
     }
 
     fn any_live_exploding(&self) -> bool {
@@ -1448,6 +1463,12 @@ impl App {
                         Ok(()) => Msg::Ignore,
                         Err(e) => Msg::Failed(format!("Couldn't open the link: {e}")),
                     });
+                }
+            }
+            Msg::Copied => return self.show_toast("Copied"),
+            Msg::ToastDone(n) => {
+                if self.toast.is_some_and(|(_, k)| k == n) {
+                    self.toast = None;
                 }
             }
             Msg::WindowFocus(f) => {

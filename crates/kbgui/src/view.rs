@@ -13,6 +13,7 @@ use iced::{Alignment, Color, Element, Fill, Length, Padding};
 use crate::app::*;
 use crate::backend::*;
 use crate::markdown::{self, Block, Inline};
+use crate::selectable::selectable;
 use crate::style::{self, Btn, Icon, Pal, icon};
 use crate::teams::{ADD_MEMBER_ID, Confirm, DIALOG_NAME_ID, DialogKind, Info, InfoTab, TeamDialog, TeamMsg};
 
@@ -239,7 +240,19 @@ impl App {
             Screen::Finishing { busy, error } => self.finishing_view(*busy, error.as_deref()),
             Screen::Main => self.main_view(),
         };
-        container(body).width(Fill).height(Fill).style(style::bg(p.white)).into()
+        let body = container(body).width(Fill).height(Fill).style(style::bg(p.white));
+        // Always a stack, so showing a toast does not rebuild the widget tree under it.
+        let toast: El<'_> = match self.toast {
+            Some((s, _)) => container(
+                container(t(s, 13.0, style::SEMIBOLD, Color::WHITE)).padding([6, 14]).style(style::rounded(p.black, 14.0, None)),
+            )
+            .align_bottom(Fill)
+            .center_x(Fill)
+            .padding(Padding { bottom: 72.0, ..Padding::ZERO })
+            .into(),
+            None => space().into(),
+        };
+        stack![body, toast].into()
     }
 
     // ---------- vault / login screens ----------
@@ -1262,13 +1275,14 @@ impl App {
                 })
                 .collect()
         };
+        let look = selection_look(p);
         let edited_span = || span("  EDITED".to_string()).font(style::SEMIBOLD).size(10.0).color(p.black_20);
         let para = |inl: &[Inline], suffix: bool| -> El<'a> {
             let mut sp = spans(inl);
             if suffix {
                 sp.push(edited_span());
             }
-            rich_text(sp).size(14).on_link_click(Msg::OpenUrl).width(Fill).into()
+            selectable(sp, look).size(14).on_link(Msg::OpenUrl).on_copy(Msg::Copied).width(Fill).into()
         };
         let suffix_inline = edited && matches!(blocks.last(), Some(Block::Para(_)));
         let mut col = Column::new().spacing(4);
@@ -1276,7 +1290,9 @@ impl App {
             let last = i + 1 == blocks.len();
             col = col.push(match b {
                 Block::Para(inl) => para(inl, last && suffix_inline),
-                Block::Code(code) => container(text(code.clone()).font(style::MONO).size(13).color(color))
+                Block::Code(code) => container(
+                    selectable(vec![span(code.clone())], look).font(style::MONO).size(13).color(color).on_copy(Msg::Copied).width(Fill),
+                )
                     .padding([6, 8])
                     .width(Fill)
                     .style(style::rounded(p.black_05, 4.0, Some(p.black_10)))
@@ -1682,6 +1698,17 @@ fn inline_span(p: Pal, me: &str, big: bool, color: Color, i: &Inline) -> Span<'s
         Inline::Channel(c) => span(format!("#{c}")).font(style::SEMIBOLD).color(p.blue_dark),
         Inline::Emoji(e) => span(e.clone()).font(style::EMOJI).size(if big { 32.0 } else { 15.0 }),
         Inline::LineBreak => span("\n"),
+    }
+}
+
+/// The look of selected message text and its "Copy" menu.
+fn selection_look(p: Pal) -> crate::selectable::Look {
+    crate::selectable::Look {
+        selection: Color { a: 0.3, ..p.blue },
+        menu_bg: p.white,
+        menu_hover: p.blue_grey,
+        menu_border: p.black_10,
+        menu_text: p.black,
     }
 }
 

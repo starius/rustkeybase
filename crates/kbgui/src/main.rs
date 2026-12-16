@@ -4,6 +4,7 @@ mod launch;
 mod markdown;
 mod mock;
 mod real;
+mod selectable;
 mod style;
 mod teams;
 mod view;
