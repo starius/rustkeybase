@@ -384,15 +384,12 @@ impl App {
     // ---------- main ----------
 
     /// A centered dialog over a dimmed background; clicking outside sends `close`.
-    fn modal<'a>(&self, under: El<'a>, dialog: El<'a>, close: Msg) -> El<'a> {
+    /// A dialog centered over a shade; a click on the shade sends `close`.
+    fn modal<'a>(&self, dialog: El<'a>, close: Msg) -> El<'a> {
         let p = self.pal();
         let dialog = container(dialog).max_width(560).padding(24).style(style::rounded(p.white, 8.0, Some(p.black_10)));
         let shade = Color { a: 0.5, ..Color::BLACK };
-        stack![
-            under,
-            iced::widget::opaque(mouse_area(container(iced::widget::opaque(dialog)).center(Fill).style(style::bg(shade))).on_press(close)),
-        ]
-        .into()
+        iced::widget::opaque(mouse_area(container(iced::widget::opaque(dialog)).center(Fill).style(style::bg(shade))).on_press(close))
     }
 
     /// "New chat": search Keybase users, pick one or more, Start (shared/team-building).
@@ -556,36 +553,45 @@ impl App {
             Tab::Settings => self.settings_page(),
         };
         let main: El<'_> = row![self.tab_bar(), page].into();
+        // Always a stack of the page and a layer above it (a modal, or nothing): opening a
+        // dialog must not change the page's place in the widget tree, or its widget state (the
+        // thread's scroll offset, a text selection) would be lost.
+        stack![main, self.modal_layer()].into()
+    }
+
+    /// The open dialog over the page, if any.
+    fn modal_layer(&self) -> El<'_> {
         if let Some(f) = &self.people.devices.add {
-            return self.modal(main, self.add_device_view(f), Msg::Add(AddMsg::Close));
+            return self.modal(self.add_device_view(f), Msg::Add(AddMsg::Close));
         }
         if let Some(d) = &self.people.devices.confirm {
-            return self.modal(main, self.revoke_view(d), Msg::People(PeopleMsg::AskRevoke(None)));
+            return self.modal(self.revoke_view(d), Msg::People(PeopleMsg::AskRevoke(None)));
         }
         if let Some(pp) = &self.people.profile {
-            return self.modal(main, self.profile_view(pp), Msg::People(PeopleMsg::CloseProfile));
+            return self.modal(self.profile_view(pp), Msg::People(PeopleMsg::CloseProfile));
         }
         if let Some(d) = &self.dialog {
-            return self.modal(main, self.dialog_view(d), Msg::Team(TeamMsg::Dialog(None)));
+            return self.modal(self.dialog_view(d), Msg::Team(TeamMsg::Dialog(None)));
         }
         if let Some((_, target)) = &self.picker {
-            return self.modal(main, self.picker_view(*target), Msg::ClosePicker);
+            return self.modal(self.picker_view(*target), Msg::ClosePicker);
         }
         if self.confirm_delete.is_some() {
-            return self.modal(main, self.delete_view(), Msg::CancelDelete);
+            return self.modal(self.delete_view(), Msg::CancelDelete);
         }
         if let Some(n) = &self.new_chat {
-            return self.modal(main, self.new_chat_view(n), Msg::NewChat(false));
+            return self.modal(self.new_chat_view(n), Msg::NewChat(false));
         }
         if let Some(f) = &self.files.picker {
-            return self.modal(main, self.file_picker(f), Msg::Attach(AttachMsg::Picker(PickerMsg::Cancel)));
+            return self.modal(self.file_picker(f), Msg::Attach(AttachMsg::Picker(PickerMsg::Cancel)));
         }
         if let Some(d) = &self.files.dialog {
-            return self.modal(main, self.attach_dialog(d), Msg::Attach(AttachMsg::Cancel));
+            return self.modal(self.attach_dialog(d), Msg::Attach(AttachMsg::Cancel));
         }
         if !self.about {
-            return main;
+            return space().into();
         }
+        let p = self.pal();
         let mut col = column![t("About security", 20.0, style::BOLD, p.black)].spacing(10);
         for line in ABOUT {
             col = col.push(
@@ -601,17 +607,7 @@ impl App {
                     .style(style::btn(p, Btn::Primary)),
             ],
         );
-        let dialog = container(col).max_width(560)
-            .padding(24)
-            .style(style::rounded(p.white, 8.0, Some(p.black_10)));
-        let shade = Color { a: 0.5, ..Color::BLACK };
-        iced::widget::stack![
-            main,
-            iced::widget::opaque(
-                iced::widget::mouse_area(container(dialog).center(Fill).style(style::bg(shade))).on_press(Msg::ToggleAbout)
-            ),
-        ]
-        .into()
+        self.modal(col.into(), Msg::ToggleAbout)
     }
 
     fn tab_bar(&self) -> El<'_> {
@@ -2248,5 +2244,42 @@ mod time_tests {
             .to_zoned(jiff::tz::TimeZone::UTC);
         assert_eq!(super::days_ago(&earlier, &d), 11);
         assert!(super::now_ms() > 1_700_000_000_000);
+    }
+}
+
+#[cfg(test)]
+mod modal_tests {
+    use super::*;
+    use iced::advanced::widget::Tree;
+
+    /// The widget tree's shape: every node's tag, depth first.
+    fn shape(t: &Tree, out: &mut Vec<(usize, iced::advanced::widget::tree::Tag)>, depth: usize) {
+        out.push((depth, t.tag));
+        t.children.iter().for_each(|c| shape(c, out, depth + 1));
+    }
+
+    fn page_shape(a: &App) -> Vec<(usize, iced::advanced::widget::tree::Tag)> {
+        let el = a.view();
+        let tree = Tree::new(el.as_widget());
+        let mut out = Vec::new();
+        // view(): stack![body, toast]; body: container(main_view); main_view: stack![page, layer].
+        let main = &tree.children[0].children[0];
+        assert_eq!(main.children.len(), 2, "the page and the layer above it");
+        shape(&main.children[0], &mut out, 0);
+        out
+    }
+
+    /// Opening and closing a dialog keeps the page's place and shape in the widget tree, so
+    /// its widget state (the thread's scroll offset, a selection) survives.
+    #[test]
+    fn dialogs_keep_the_page_tree() {
+        let (mut a, _) = App::new(crate::backend::Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        a.screen = Screen::Main;
+        let plain = page_shape(&a);
+        a.confirm_delete = Some((ConvId("c".into()), 1));
+        assert_eq!(page_shape(&a), plain);
+        a.confirm_delete = None;
+        a.about = true;
+        assert_eq!(page_shape(&a), plain);
     }
 }
