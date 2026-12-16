@@ -55,6 +55,8 @@ pub struct Selectable<'a, Message> {
     /// The app's active selection.
     current: Option<SelKey>,
     on_select: Box<dyn Fn(SelKey) -> Message + 'a>,
+    /// Behind a modal: the selection is kept (and drawn) but cannot be copied.
+    suspended: bool,
 }
 
 /// Selectable rich text of `spans`, known as `key`; `current` is the app's active selection
@@ -78,6 +80,7 @@ pub fn selectable<'a, Message>(
         key,
         current,
         on_select: Box::new(on_select),
+        suspended: false,
     }
 }
 
@@ -104,6 +107,12 @@ impl<'a, Message> Selectable<'a, Message> {
         self
     }
     /// Published after the selection was copied.
+    /// Behind a modal: keep the selection, but copy nothing (the modal has the keyboard).
+    pub fn suspended(mut self, suspended: bool) -> Self {
+        self.suspended = suspended;
+        self
+    }
+
     pub fn on_copy(mut self, m: Message) -> Self {
         self.on_copy = Some(m);
         self
@@ -215,6 +224,11 @@ impl<Message> Selectable<'_, Message> {
     /// Whether this widget's selection is the active one (or claimed and not yet overtaken).
     fn owns(&self, state: &State) -> bool {
         self.current == Some(self.key) || state.claim.is_some_and(|c| c == self.current)
+    }
+
+    /// Whether Ctrl+C or the menu may copy this widget's selection.
+    fn can_copy(&self, state: &State) -> bool {
+        !self.suspended && self.owns(state)
     }
 }
 
@@ -443,7 +457,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 state.menu = match inside {
-                    Some(p) if state.range().is_some() => {
+                    Some(p) if state.range().is_some() && !self.suspended => {
                         shell.capture_event();
                         Some(p)
                     }
@@ -458,7 +472,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                 shell.request_redraw();
             }
             _ if is_copy(event) => {
-                if let Some(t) = state.selected_text().filter(|_| self.owns(state)) {
+                if let Some(t) = state.selected_text().filter(|_| self.can_copy(state)) {
                     clipboard.write(clipboard::Kind::Standard, t);
                     shell.capture_event();
                 }
@@ -494,7 +508,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         let state = tree.state.downcast_mut::<State>();
-        if !self.owns(state) {
+        if !self.can_copy(state) {
             return None;
         }
         let at = state.menu?;
@@ -623,6 +637,10 @@ mod tests {
         // A claim overtaken by a third row's is void.
         assert!(!w(1, Some(key(3))).owns(&st));
         assert!(!w(1, None).owns(&fresh));
+        // Behind a modal: still its selection, but not copied.
+        assert!(w(1, Some(key(1))).can_copy(&fresh));
+        assert!(!w(1, Some(key(1))).suspended(true).can_copy(&fresh));
+        assert!(w(1, Some(key(1))).suspended(true).owns(&fresh));
     }
 
     #[test]

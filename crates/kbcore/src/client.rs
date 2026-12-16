@@ -507,8 +507,11 @@ struct Store {
     /// Held (shared) by every blocking worker that has the cache key or its plaintext;
     /// `close` takes it exclusively, so none outlives the unlocked state.
     cache_fence: Arc<tokio::sync::RwLock<()>>,
-    /// Bumped whenever "Show profile pictures" changes: picture work started before stops.
+    /// Bumped when a change of "Show profile pictures" starts and again once it is saved:
+    /// picture work started before either stops.
     avatars_epoch: watch::Sender<u64>,
+    /// Changes of that setting being saved: no picture work starts meanwhile.
+    avatars_changing: std::sync::atomic::AtomicUsize,
 }
 
 impl Store {
@@ -538,7 +541,44 @@ impl Store {
             cache_invalid: Default::default(),
             cache_fence: Default::default(),
             avatars_epoch: watch::channel(0).0,
+            avatars_changing: Default::default(),
         })
+    }
+
+    /// Permission to fetch profile pictures: the setting's epoch to watch (work must stop
+    /// once it moves), or `None` if pictures are off or the setting is being changed. Taken
+    /// in this order (epoch, then pending changes, then the setting), a batch either sees a
+    /// change under way, or sees the saved setting, or is cancelled by the change's bumps.
+    fn avatars_allowed(&self) -> Option<(watch::Receiver<u64>, u64)> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut rx = self.avatars_epoch.subscribe();
+        let start = *rx.borrow_and_update();
+        if self.avatars_changing.load(SeqCst) > 0 || self.read(|d| d.hide_avatars) {
+            return None;
+        }
+        Some((rx, start))
+    }
+
+    /// Save "Show profile pictures": picture work under way stops when the change starts, none
+    /// starts while it is saved, and work that slipped in stops once it is saved.
+    async fn set_avatars(self: &Arc<Self>, on: bool) -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        struct Changing<'a>(&'a Store);
+        impl Drop for Changing<'_> {
+            fn drop(&mut self) {
+                self.0.avatars_epoch.send_modify(|e| *e += 1);
+                self.0.avatars_changing.fetch_sub(1, SeqCst);
+            }
+        }
+        self.avatars_changing.fetch_add(1, SeqCst);
+        let _changing = Changing(self);
+        self.avatars_epoch.send_modify(|e| *e += 1);
+        self.update(|d| {
+            let changed = d.hide_avatars == on;
+            d.hide_avatars = !on;
+            Ok(changed)
+        })
+        .await
     }
 
     fn closed(&self) -> bool {
@@ -3831,15 +3871,7 @@ impl Client {
 
     pub async fn set_avatars_shown(&self, on: bool) -> Result<()> {
         let (store, _, _) = self.current().await?;
-        // Picture work under way stops at once (turning them off), or is superseded.
-        store.avatars_epoch.send_modify(|e| *e += 1);
-        store
-            .update(|d| {
-                let changed = d.hide_avatars == on;
-                d.hide_avatars = !on;
-                Ok(changed)
-            })
-            .await
+        store.set_avatars(on).await
     }
 
     /// The profile pictures of `names` (users, or teams if `teams`), decoded: one entry per
@@ -3851,11 +3883,9 @@ impl Client {
     pub async fn avatars(&self, teams: bool, names: Vec<String>) -> Result<Vec<(String, Option<(u32, u32, Vec<u8>)>)>> {
         use futures_util::StreamExt;
         let (store, _, _) = self.current().await?;
-        let mut epoch = store.avatars_epoch.subscribe();
-        let start = *epoch.borrow_and_update();
-        if store.read(|d| d.hide_avatars) {
+        let Some((mut epoch, start)) = store.avatars_allowed() else {
             return Ok(names.into_iter().map(|n| (n, None)).collect());
-        }
+        };
         let o = self.online().await?;
         let work = async {
             let mut urls = Vec::with_capacity(names.len());
@@ -4220,6 +4250,31 @@ mod tests {
         assert!(store.fenced(|| Ok(())).await.is_err(), "no worker after close");
         assert!(store.cache().await.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Turning pictures off: work started before the change is cancelled when it starts and
+    /// again once it is saved; none starts while it is saved, nor after.
+    #[tokio::test]
+    async fn avatar_work_follows_the_setting_change() {
+        let (store, dir) = cache_store("avatars");
+        let (before, start) = store.avatars_allowed().expect("on by default");
+        assert_eq!(*before.borrow(), start);
+        // A change under way (as while its vault write runs): nothing may start.
+        store.avatars_changing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        store.avatars_epoch.send_modify(|e| *e += 1);
+        assert!(before.has_changed().unwrap(), "work from before stops");
+        assert!(store.avatars_allowed().is_none(), "no launch while saving");
+        store.avatars_epoch.send_modify(|e| *e += 1);
+        store.avatars_changing.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        // The real change: off, saved; then nothing is allowed; on again, allowed.
+        let (slipped, _) = store.avatars_allowed().unwrap();
+        store.set_avatars(false).await.unwrap();
+        assert!(slipped.has_changed().unwrap(), "work that slipped in stops after the save");
+        assert!(store.avatars_allowed().is_none());
+        assert_eq!(store.avatars_changing.load(std::sync::atomic::Ordering::SeqCst), 0);
+        store.set_avatars(true).await.unwrap();
+        assert!(store.avatars_allowed().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

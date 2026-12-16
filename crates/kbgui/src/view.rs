@@ -559,7 +559,21 @@ impl App {
         stack![main, self.modal_layer()].into()
     }
 
-    /// The open dialog over the page, if any.
+    /// Whether a dialog is open over the page (as [`App::modal_layer`] shows one).
+    pub(crate) fn has_modal(&self) -> bool {
+        self.people.devices.add.is_some()
+            || self.people.devices.confirm.is_some()
+            || self.people.profile.is_some()
+            || self.dialog.is_some()
+            || self.picker.is_some()
+            || self.confirm_delete.is_some()
+            || self.new_chat.is_some()
+            || self.files.picker.is_some()
+            || self.files.dialog.is_some()
+            || self.about
+    }
+
+    /// The open dialog over the page, if any (keep [`App::has_modal`] in step).
     fn modal_layer(&self) -> El<'_> {
         if let Some(f) = &self.people.devices.add {
             return self.modal(self.add_device_view(f), Msg::Add(AddMsg::Close));
@@ -1297,6 +1311,8 @@ impl App {
         };
         let look = selection_look(p);
         let current = self.text_selection;
+        // Behind a dialog, the dialog has the keyboard: Ctrl+C must not copy from the page.
+        let suspended = self.has_modal();
         let key = |block: usize| crate::selectable::SelKey { kind: sel.0, id: sel.1, block: block as u32 };
         let edited_span = || span("  EDITED".to_string()).font(style::SEMIBOLD).size(10.0).color(p.black_20);
         let para = |inl: &[Inline], suffix: bool, i: usize| -> El<'a> {
@@ -1304,7 +1320,7 @@ impl App {
             if suffix {
                 sp.push(edited_span());
             }
-            selectable(sp, look, key(i), current, Msg::SelectText).size(14).on_link(Msg::OpenUrl).on_copy(Msg::Copied).width(Fill).into()
+            selectable(sp, look, key(i), current, Msg::SelectText).suspended(suspended).size(14).on_link(Msg::OpenUrl).on_copy(Msg::Copied).width(Fill).into()
         };
         let suffix_inline = edited && matches!(blocks.last(), Some(Block::Para(_)));
         let mut col = Column::new().spacing(4);
@@ -1313,7 +1329,7 @@ impl App {
             col = col.push(match b {
                 Block::Para(inl) => para(inl, last && suffix_inline, i),
                 Block::Code(code) => container(
-                    selectable(vec![span(code.clone())], look, key(i), current, Msg::SelectText).font(style::MONO).size(13).color(color).on_copy(Msg::Copied).width(Fill),
+                    selectable(vec![span(code.clone())], look, key(i), current, Msg::SelectText).suspended(suspended).font(style::MONO).size(13).color(color).on_copy(Msg::Copied).width(Fill),
                 )
                     .padding([6, 8])
                     .width(Fill)
@@ -2303,10 +2319,14 @@ mod modal_tests {
         let (mut a, _) = App::new(crate::backend::Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
         a.screen = Screen::Main;
         let plain = page_shape(&a);
+        assert!(!a.has_modal());
         a.confirm_delete = Some((ConvId("c".into()), 1));
         assert_eq!(page_shape(&a), plain);
+        // The page's text cannot be copied behind it.
+        assert!(a.has_modal());
         a.confirm_delete = None;
         a.about = true;
         assert_eq!(page_shape(&a), plain);
+        assert!(a.has_modal());
     }
 }
