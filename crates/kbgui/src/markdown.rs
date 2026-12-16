@@ -17,7 +17,7 @@ pub struct Style {
 pub enum Inline {
     Text(String, Style),
     Code(String),
-    /// An http(s) URL (display text and target are the same).
+    /// An http(s) or `keybase://` URL (display text and target are the same).
     Link(String, Style),
     /// `@name`, without the `@`.
     Mention(String),
@@ -181,12 +181,11 @@ pub fn shortcode_glyph(code: &str) -> Option<String> {
     emoji_at(code).filter(|(_, n)| *n == code.len()).map(|(e, _)| e)
 }
 
-/// URL at `s` (http/https), trailing punctuation excluded. Linear in the URL's length: the
+/// URL at `s` (http/https, or a `keybase://` link the app opens itself), trailing punctuation
+/// excluded. Linear in the URL's length: the
 /// parentheses are counted once, then trimming only updates the counts.
 fn url_at(s: &str) -> Option<usize> {
-    if !(s.starts_with("https://") || s.starts_with("http://")) {
-        return None;
-    }
+    let scheme = ["https://", "http://", "keybase://"].into_iter().find(|p| s.starts_with(p))?.len();
     let mut end = s.find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '`').unwrap_or(s.len());
     let (mut open, mut close) = s[..end].chars().fold((0usize, 0usize), |(o, c), ch| match ch {
         '(' => (o + 1, c),
@@ -206,7 +205,6 @@ fn url_at(s: &str) -> Option<usize> {
             break;
         }
     }
-    let scheme = if s.starts_with("https://") { 8 } else { 7 };
     (end > scheme).then_some(end)
 }
 
@@ -296,7 +294,7 @@ fn parse_inline(text: &str, st: Style, channels: bool, out: &mut Vec<Inline>) {
                 continue;
             }
         }
-        if (c == 'h' || c == 'H') && boundary_before(text, i)
+        if matches!(c, 'h' | 'H' | 'k') && boundary_before(text, i)
             && let Some(n) = url_at(rest)
         {
             emit(out, Some(Inline::Link(rest[..n].to_string(), st)), &mut plain, i, i + n);
@@ -417,6 +415,10 @@ mod tests {
         assert_eq!(
             inlines("see https://keybase.io/docs.", false),
             vec![t("see ", N), Inline::Link("https://keybase.io/docs".into(), N), t(".", N)]
+        );
+        assert_eq!(
+            inlines("at keybase://chat/team#general/12.", true),
+            vec![t("at ", N), Inline::Link("keybase://chat/team#general/12".into(), N), t(".", N)]
         );
         assert_eq!(
             inlines("(https://en.wikipedia.org/wiki/Foo_(bar))", false),

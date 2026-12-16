@@ -35,7 +35,7 @@ const INFO_WIDTH: f32 = 320.0;
 /// shortest message row (one 14 px line: 18.2 px plus 4 px of padding).
 const ACTION_PX: f32 = 20.0;
 /// Most actions a message can have.
-const MAX_ACTIONS: f32 = 5.0;
+const MAX_ACTIONS: f32 = 7.0;
 /// The column reserved at the right of every message row for the action bar.
 const ACTIONS_W: f32 = ACTION_PX * MAX_ACTIONS + 2.0 * (MAX_ACTIONS - 1.0) + 2.0 + 12.0;
 
@@ -1469,6 +1469,12 @@ impl App {
         if matches!(m.body, Body::Text(_) | Body::Placeholder(_) | Body::Attachment(_)) && !m.sender.is_empty() {
             acts.push((Icon::Reacji, "Add a reaction", Msg::OpenPicker(m.id)));
             acts.push((Icon::Reply, "Reply", Msg::StartReply(m.id)));
+        }
+        if matches!(m.body, Body::Text(_)) {
+            acts.push((Icon::Clipboard, "Copy text", Msg::CopyText(m.id)));
+        }
+        if !matches!(m.body, Body::Deleted) && !m.sender.is_empty() {
+            acts.push((Icon::Link, "Copy link", Msg::CopyLink(m.id)));
         }
         if own_text {
             acts.push((Icon::Edit, "Edit", Msg::StartEdit(m.id)));

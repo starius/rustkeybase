@@ -18,6 +18,7 @@ mod add_device;
 mod attach;
 mod commands;
 mod device_login;
+mod links;
 mod people;
 mod picker;
 mod read;
@@ -439,6 +440,8 @@ pub struct App {
     /// A brief notice at the bottom of the window ("Copied"), and its number: only the latest
     /// one's timer clears it.
     pub toast: Option<(&'static str, u64)>,
+    /// A message a chat link asked for, shown once its conversation has loaded.
+    pending_jump: Option<(ConvId, MsgId)>,
     /// Editing or replying, per conversation.
     pub compose: HashMap<ConvId, Compose>,
     /// The composer's text (and reply target) put aside while editing a message; restored
@@ -600,6 +603,9 @@ pub enum Msg {
     OpenUrl(String),
     /// Something was copied to the clipboard: say so briefly.
     Copied,
+    /// Copy a message's text (as sent) or a link to it.
+    CopyText(MsgId),
+    CopyLink(MsgId),
     /// The toast numbered so has been shown long enough.
     ToastDone(u64),
     WindowFocus(bool),
@@ -711,6 +717,7 @@ impl App {
             notifier: Notifier::new(),
             hovered: None,
             toast: None,
+            pending_jump: None,
             compose: HashMap::new(),
             stash: HashMap::new(),
             failed_edit: HashMap::new(),
@@ -1248,7 +1255,11 @@ impl App {
             }
             Msg::Data(g, d) => {
                 if self.session.as_ref().is_some_and(|s| s.generation == g) {
-                    return self.on_data(*d);
+                    let task = self.on_data(*d);
+                    if self.pending_jump.is_some() {
+                        return Task::batch([task, self.try_pending_jump()]);
+                    }
+                    return task;
                 }
             }
             Msg::Resync => return self.resync(),
@@ -1464,7 +1475,16 @@ impl App {
                         Err(e) => Msg::Failed(format!("Couldn't open the link: {e}")),
                     });
                 }
+                // Links to conversations and messages open here.
+                if url.starts_with("keybase://") {
+                    return self.open_chat_link(&url);
+                }
             }
+            Msg::CopyText(id) => {
+                let Some(conv) = self.selected.clone() else { return Task::none() };
+                return self.copy_text(conv, id);
+            }
+            Msg::CopyLink(id) => return self.copy_link(id),
             Msg::Copied => return self.show_toast("Copied"),
             Msg::ToastDone(n) => {
                 if self.toast.is_some_and(|(_, k)| k == n) {

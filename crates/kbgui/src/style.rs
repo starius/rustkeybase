@@ -38,6 +38,10 @@ pub enum Icon {
     Close = 0xe912,
     Reacji = 0xe951,
     Reply = 0xe995,
+    /// `iconfont-clipboard` (copy text).
+    Clipboard = 0xe910,
+    /// `iconfont-link` (copy a link to the message).
+    Link = 0xe939,
     Edit = 0xe919,
     Trash = 0xe964,
     /// `iconfont-envelope-solid` (mark as unread).
