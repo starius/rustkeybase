@@ -2445,6 +2445,7 @@ dependencies = [
  "iced",
  "jiff",
  "kbcore",
+ "libloading",
  "notify-rust",
  "rfd",
  "sha2",

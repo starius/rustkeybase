@@ -1400,12 +1400,15 @@ fn mock_avatar(team: bool, name: &str) -> Option<Image> {
             (((dx * dx + dy * dy) as f32).sqrt() as u32 / 8).is_multiple_of(2)
         },
         (false, "bob") => |x, y| ((x + y) / 12).is_multiple_of(2),
+        // Only found by "New chat" (not in the inbox).
+        (false, "erin") => |x, y| (x / 16).is_multiple_of(2) ^ (y / 16).is_multiple_of(2),
         (true, "keybasefriends") => |x, y| (x / 24 + y / 24).is_multiple_of(2),
         _ => return None,
     };
     let (a, b): ([u8; 3], [u8; 3]) = match (team, name) {
         (false, "alice") => ([0xe9, 0x1e, 0x63], [0xff, 0xc1, 0x07]),
         (false, "bob") => ([0x21, 0x96, 0xf3], [0xff, 0xff, 0xff]),
+        (false, "erin") => ([0x67, 0x3a, 0xb7], [0xff, 0xeb, 0x3b]),
         _ => ([0x4c, 0xaf, 0x50], [0x1b, 0x5e, 0x20]),
     };
     let mut rgba = Vec::with_capacity((S * S * 4) as usize);

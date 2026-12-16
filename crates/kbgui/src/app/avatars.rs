@@ -1,6 +1,7 @@
 //! Profile pictures of users and teams, in memory only: looked up in batches for the names
 //! on screen (the inbox rows in and near view, the thread rows laid out, the first members of
-//! the info panel, an open profile), at most [`MAX_IN_FLIGHT`] batches at a time, never
+//! the info panel, the bots of the open conversation, the people found and picked in
+//! "New chat", an open profile), at most [`MAX_IN_FLIGHT`] batches at a time, never
 //! blocking anything: the letter avatar shows until a picture arrives, and stays if there is
 //! none or it fails. A cache bounded by pixel bytes drops the pictures wanted least recently.
 //! With Settings → "Show profile pictures" off, nothing is requested at all; turning it on
@@ -153,7 +154,8 @@ impl App {
 
     /// The names whose pictures are on screen or about to be: us, the inbox rows in and
     /// within a screen of the view, the thread rows laid out (and their reply quotes), the
-    /// info panel's first members and an open profile.
+    /// info panel's first members (or a chat's participants), the open conversation's bots,
+    /// the people found and picked in "New chat", and an open profile.
     fn wanted_avatars(&self) -> HashSet<(bool, String)> {
         let mut out = HashSet::new();
         let mut add = |team: bool, n: &str| {
@@ -196,8 +198,26 @@ impl App {
                 }
             }
         }
-        if let Some(Ok(ti)) = self.info.as_ref().and_then(|i| i.team_info.as_ref()) {
-            ti.members.iter().take(MEMBERS).for_each(|m| add(false, &m.username));
+        if let Some(info) = &self.info {
+            match &info.team_info {
+                Some(Ok(ti)) => ti.members.iter().take(MEMBERS).for_each(|m| add(false, &m.username)),
+                // A 1:1 or group chat lists its participants.
+                _ if info.team.is_none() => {
+                    if let Some(c) = self.conv(&info.conv) {
+                        c.participants.iter().take(MEMBERS).for_each(|u| add(false, u));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The bots whose commands the composer suggests in the open conversation.
+        if let Some(b) = self.selected.as_ref().and_then(|s| self.bot_cmds.get(s)) {
+            b.commands.iter().for_each(|c| add(false, &c.bot));
+        }
+        // "New chat" (and new groups): the search results and the people picked.
+        if let Some(n) = &self.new_chat {
+            n.picked.iter().for_each(|u| add(false, u));
+            n.results.iter().flatten().for_each(|h| add(false, &h.username));
         }
         if let Some(p) = &self.people.profile {
             add(false, &p.username);
@@ -354,6 +374,56 @@ mod tests {
         a.avatars_loaded(g, false, vec!["u0".into()], Ok(vec![]));
         let _ = a.want_avatars();
         assert_eq!(a.avatars.in_flight, MAX_IN_FLIGHT, "the next batch follows");
+    }
+
+    /// The people found and picked in "New chat", a group chat's participants in the info
+    /// panel and the open conversation's bots are wanted; the search results' pictures are
+    /// requested as they arrive, under the same setting.
+    #[test]
+    fn people_search_participants_and_bots_are_wanted() {
+        use crate::backend::{BotCommand, BotCommands, UserHit};
+        let mut a = app();
+        let hit = |u: &str| UserHit { username: u.into(), full_name: None };
+        a.new_chat = Some(crate::app::NewChat::default());
+        a.new_chat.as_mut().unwrap().results = Some(vec![hit("Found1"), hit("found2")]);
+        a.new_chat.as_mut().unwrap().picked = vec!["picked".into()];
+        let w = a.wanted_avatars();
+        for n in ["found1", "found2", "picked"] {
+            assert!(w.contains(&(false, n.into())), "{n}");
+        }
+        // Off: nothing is requested.
+        a.avatars.shown = Some(false);
+        let _ = a.want_avatars();
+        assert_eq!(pending(&a), 0);
+        a.avatars.shown = Some(true);
+        let _ = a.want_avatars();
+        assert_eq!(pending(&a), 4, "the three and us");
+        a.new_chat = None;
+        let mut c = dm(1);
+        c.participants = vec!["me".into(), "gm1".into(), "gm2".into()];
+        let id = c.id.clone();
+        a.inbox.data = Some(vec![c]);
+        a.selected = Some(id.clone());
+        let _ = a.team_update(crate::teams::TeamMsg::ToggleInfo);
+        assert!(a.info.is_some());
+        a.bot_cmds.insert(
+            id,
+            BotCommands {
+                commands: vec![BotCommand {
+                    bot: "helperbot".into(),
+                    name: "help".into(),
+                    description: String::new(),
+                    usage: String::new(),
+                    help: None,
+                    listening: true,
+                }],
+                ..Default::default()
+            },
+        );
+        let w = a.wanted_avatars();
+        for n in ["gm1", "gm2", "helperbot"] {
+            assert!(w.contains(&(false, n.into())), "{n}");
+        }
     }
 
     /// Turning pictures on requests nothing until the setting is saved; a stale or failed save

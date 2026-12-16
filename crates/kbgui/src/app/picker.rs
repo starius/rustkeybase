@@ -346,6 +346,7 @@ impl App {
         let dir = if dir.is_dir() { dir } else { home_dir() };
         let save = matches!(mode, PickMode::Save(..));
         let mut p = FilePicker::new(mode, dir, name);
+        p.show_hidden = self.ui.show_hidden_files;
         let task = p.reload();
         self.files.picker = Some(p);
         Task::batch([
@@ -415,6 +416,8 @@ impl App {
             }
             PickerMsg::Hidden(on) => {
                 p.show_hidden = on;
+                self.ui.show_hidden_files = on;
+                crate::settings::save(self.ui);
                 return p.reload();
             }
             PickerMsg::Filename(s) => {
