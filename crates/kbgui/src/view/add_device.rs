@@ -4,6 +4,7 @@
 use iced::widget::{Column, button, checkbox, column, container, image, row, space, text_input};
 use iced::{Alignment, Color, Fill};
 
+use super::secret::SecretKind;
 use super::{El, t};
 use crate::app::*;
 use crate::style::{self, Btn, Icon, icon};
@@ -75,7 +76,7 @@ impl App {
                         "Here is your unique paper key, it will allow you to perform important Keybase tasks in the future. This is the only time you'll see this so be sure to write it down."
                             .into(),
                     ))
-                    .push(self.paper_phrase_box(phrase))
+                    .push(self.secret_phrase(phrase, SecretKind::PaperKey))
                     .push(body("The first two words are its public name in your devices. Keep it as safe as a wallet: it can sign in new devices and recover your data.".into()))
                     .push(
                         checkbox(*wrote)
@@ -127,12 +128,7 @@ impl App {
                         "On the new {other}, log in to Keybase and choose to authorize it with {me}. {} this secret phrase there:",
                         if *phone { "Scan this QR code, or type" } else { "Type" }
                     )))
-                    .push(
-                        container(t(handle.0.phrase(), 16.0, style::MONO, p.black).align_x(Alignment::Center))
-                            .padding([12, 16])
-                            .width(Fill)
-                            .style(style::rounded(p.blue_grey, 8.0, Some(p.black_10))),
-                    );
+                    .push(self.secret_phrase(handle.0.phrase(), SecretKind::LinkPhrase));
                 if *phone && let Some(h) = qr {
                     col = col.push(container(image(h.clone()).width(220).height(220)).center_x(Fill));
                 }

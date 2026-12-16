@@ -52,6 +52,8 @@ pub struct Selectable<'a, Message> {
     look: Look,
     on_link: Option<Box<dyn Fn(String) -> Message + 'a>>,
     on_copy: Option<Message>,
+    /// `on_copy` is also published for Ctrl+C (not only for the menu's "Copy").
+    on_copy_key: bool,
     on_click: Option<Message>,
     wrapping: Wrapping,
     key: SelKey,
@@ -80,6 +82,7 @@ pub fn selectable<'a, Message>(
         look,
         on_link: None,
         on_copy: None,
+        on_copy_key: false,
         on_click: None,
         wrapping: Wrapping::default(),
         key,
@@ -120,6 +123,13 @@ impl<'a, Message> Selectable<'a, Message> {
 
     pub fn on_copy(mut self, m: Message) -> Self {
         self.on_copy = Some(m);
+        self
+    }
+
+    /// Publish `on_copy` for a Ctrl+C copy as well (e.g. to watch what a secret's copy put on
+    /// the clipboard).
+    pub fn on_copy_key(mut self, on: bool) -> Self {
+        self.on_copy_key = on;
         self
     }
 
@@ -592,6 +602,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                 if let Some(t) = state.selected_text().filter(|_| self.can_copy(state)) {
                     clipboard.write(clipboard::Kind::Standard, t);
                     shell.capture_event();
+                    if let Some(m) = self.on_copy.clone().filter(|_| self.on_copy_key) {
+                        shell.publish(m);
+                    }
                 }
             }
             _ => {}

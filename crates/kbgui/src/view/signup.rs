@@ -4,6 +4,7 @@
 use iced::widget::{Column, button, checkbox, column, container, row, scrollable, space, text_input};
 use iced::{Alignment, Color, Fill};
 
+use super::secret::SecretKind;
 use super::{El, t};
 use crate::app::*;
 use crate::style::{self, Btn, Icon, icon};
@@ -170,7 +171,7 @@ impl App {
                         .into(),
                 ));
                 if let Some(ph) = &pg.phrase {
-                    col = col.push(self.paper_phrase_box(ph));
+                    col = col.push(self.secret_phrase(ph, SecretKind::PaperKey));
                 }
                 let mut points = Column::new().spacing(3);
                 for (i, s) in PAPER_POINTS.iter().enumerate() {
@@ -222,20 +223,6 @@ impl App {
             top,
             scrollable(container(col).center_x(Fill).padding(24)).height(Fill),
         ]
-        .into()
-    }
-
-    /// A paper key's phrase, large and selectable-looking, in the official blue box.
-    pub(super) fn paper_phrase_box<'a>(&self, phrase: &'a str) -> El<'a> {
-        let p = self.pal();
-        container(
-            t(phrase, 20.0, style::MONO, p.blue_dark)
-                .align_x(Alignment::Center)
-                .width(Fill),
-        )
-        .padding(18)
-        .width(Fill)
-        .style(style::rounded(p.white, 4.0, Some(p.blue_dark)))
         .into()
     }
 }

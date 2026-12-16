@@ -2446,6 +2446,8 @@ dependencies = [
  "kbcore",
  "notify-rust",
  "rfd",
+ "sha2",
+ "subtle",
  "tokio",
  "zbus",
  "zeroize",

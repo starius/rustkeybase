@@ -26,7 +26,9 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .theme(|app: &App| if app.dark { iced::Theme::Dark } else { iced::Theme::Light })
         .default_font(style::REGULAR)
-        .window_size((1100.0, 720.0));
+        .window_size((1100.0, 720.0))
+        // Closing goes through the app: a copied secret phrase is cleared from the clipboard first.
+        .exit_on_close_request(false);
     for f in style::FONTS {
         a = a.font(f);
     }
