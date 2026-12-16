@@ -6,6 +6,7 @@ mod markdown;
 mod mock;
 mod real;
 mod selectable;
+mod settings;
 mod style;
 mod teams;
 mod view;
@@ -39,7 +40,9 @@ fn main() -> iced::Result {
     for f in extra_fonts() {
         a = a.font(f);
     }
-    a.run()
+    let result = a.run();
+    settings::flush();
+    result
 }
 
 /// [`App::update`], timed at debug level (`RUSTKEYBASE_LOG=debug`): the kind of message and how

@@ -407,6 +407,8 @@ pub(crate) struct Session {
 pub struct App {
     pub backend: Handle,
     pub dark: bool,
+    /// The UI preferences kept outside the vault (`settings.toml`).
+    pub ui: crate::settings::UiSettings,
     pub screen: Screen,
     pub me: String,
     pub inbox: Loadable<ConvSummary>,
@@ -734,12 +736,21 @@ impl Msg {
 }
 
 impl App {
+    /// Save the UI preferences (in the background).
+    pub fn save_ui(&self) {
+        crate::settings::save(self.ui);
+    }
+
     pub fn new(backend: Handle) -> (Self, Task<Msg>) {
-        let dark = std::env::var("RUSTKEYBASE_THEME").is_ok_and(|t| t == "dark");
+        // Saved outside the vault (see `settings`), so the lock screen has it too;
+        // RUSTKEYBASE_THEME overrides it for this run.
+        let ui = crate::settings::load();
+        let dark = ui.dark_for(std::env::var("RUSTKEYBASE_THEME").ok().as_deref());
         let task = Task::perform(backend.vault_state(), Msg::Vault);
         let app = Self {
             backend,
             dark,
+            ui,
             screen: Screen::Loading,
             me: String::new(),
             inbox: Loadable::default(),
@@ -1738,7 +1749,11 @@ impl App {
                 return self.cache_change(fut);
             }
             Msg::Cache(m) => return self.on_cache(m),
-            Msg::ToggleTheme => self.dark = !self.dark,
+            Msg::ToggleTheme => {
+                self.dark = !self.dark;
+                self.ui.dark = self.dark;
+                self.save_ui();
+            }
             Msg::ToggleAbout => self.about = !self.about,
             Msg::Lock => {
                 self.end_session();

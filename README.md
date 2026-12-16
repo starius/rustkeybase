@@ -59,7 +59,11 @@ The result runs on x86_64 glibc distributions from 2018 on. It does not run on m
 
 Dev and test CLI (no GUI): `cargo run -p kbcore --bin kbcli -- <login|provision|provision-device|add-device|user|id|follow|unfollow|devices|revoke|team|inbox|read|send|reply|edit|delete|react|older|typing|mark-read|mark-unread|watch|users|newconv|upload|download>`. Credentials come from `KB_USER` / `KB_PAPERKEY`, or from a no-echo prompt. Team and channel commands (`team-info`, `team-create`, `team-add`, `team-rm`, `team-role`, `team-leave`, `team-desc`, `channels`, `channel-create`, `channel-join`, `channel-leave`, `headline`, `mute`, `hide`, `convs`, and `say <conv> <text>` (sends as the app does, keying bot commands for restricted bots), `search <conv> <query>`, `bot-commands <conv>`, `add-device`, `revoke`) run through the app's client and need `KB_VAULT`.
 
-`RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data (`RUSTKEYBASE_MOCK_CACHE_FULL=1`: with a full message cache). `RUSTKEYBASE_THEME=dark` starts the dark theme.
+`RUSTKEYBASE_MOCK=1` runs the GUI against in-memory fake data (`RUSTKEYBASE_MOCK_CACHE_FULL=1`: with a full message cache). `RUSTKEYBASE_THEME=dark` (or `=light`) overrides the saved theme for one run.
+
+### Outside the vault
+
+Everything about your account and your messages is in the encrypted vault (and the encrypted message cache). The only exception is a few UI preferences that are not secret and are needed before the vault is unlocked, so the lock and login screens look the way you chose: `$XDG_CONFIG_HOME/rustkeybase/settings.toml` (default `~/.config/rustkeybase/settings.toml`) holds the theme (light or dark) and whether the built-in file browser lists hidden files. Nothing else goes there: no username, paths or conversation data, and privacy choices (notification previews, profile pictures) stay in the vault. The file is written atomically with mode 0600 and read defensively: unknown keys and bad lines are ignored, a missing, unreadable or corrupt file means the defaults. One background writer keeps the newest pending choice; an orderly close waits up to two seconds for it before the process exits (a stalled filesystem is logged). The mock mode uses the same file.
 
 ### Files
 
