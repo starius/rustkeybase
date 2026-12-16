@@ -560,20 +560,22 @@ impl Store {
     }
 
     /// Save "Show profile pictures": picture work under way stops when the change starts, none
-    /// starts while it is saved, and work that slipped in stops once it is saved.
+    /// starts while it is saved, and work that slipped in stops once it is saved. The change
+    /// stays "being saved" until the vault write is committed, even if the caller is cancelled
+    /// meanwhile (the write itself runs on: the guard goes with it).
     async fn set_avatars(self: &Arc<Self>, on: bool) -> Result<()> {
         use std::sync::atomic::Ordering::SeqCst;
-        struct Changing<'a>(&'a Store);
-        impl Drop for Changing<'_> {
+        struct Changing(Arc<Store>);
+        impl Drop for Changing {
             fn drop(&mut self) {
                 self.0.avatars_epoch.send_modify(|e| *e += 1);
                 self.0.avatars_changing.fetch_sub(1, SeqCst);
             }
         }
         self.avatars_changing.fetch_add(1, SeqCst);
-        let _changing = Changing(self);
+        let changing = Changing(self.clone());
         self.avatars_epoch.send_modify(|e| *e += 1);
-        self.update(|d| {
+        self.update_holding(changing, |d| {
             let changed = d.hide_avatars == on;
             d.hide_avatars = !on;
             Ok(changed)
@@ -4274,6 +4276,43 @@ mod tests {
         assert_eq!(store.avatars_changing.load(std::sync::atomic::Ordering::SeqCst), 0);
         store.set_avatars(true).await.unwrap();
         assert!(store.avatars_allowed().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Turning pictures off, with the caller cancelled while the vault write runs: the change
+    /// counts as under way (nothing may start) until the write is committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn avatar_change_outlives_a_cancelled_caller() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (store, dir) = cache_store("avatars-cancel");
+        // Hold the vault so its write (on a blocking thread) waits.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (held, is_held) = std::sync::mpsc::channel::<()>();
+        let vault = store.vault.clone();
+        let holder = std::thread::spawn(move || {
+            let _v = vault.lock().unwrap();
+            held.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        is_held.recv().unwrap();
+        let s = store.clone();
+        let caller = tokio::spawn(async move { s.set_avatars(false).await });
+        // Wait until the write is detached (it holds the writer), then cancel the caller.
+        while store.writer.try_lock().is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert_eq!(store.avatars_changing.load(SeqCst), 1, "still being saved");
+        assert!(store.avatars_allowed().is_none(), "nothing starts before the commit");
+        // The write completes: committed, and only then no longer under way.
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        while store.avatars_changing.load(SeqCst) > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(store.read(|d| d.hide_avatars));
+        assert!(store.avatars_allowed().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
