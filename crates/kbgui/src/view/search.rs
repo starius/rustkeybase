@@ -67,14 +67,6 @@ impl App {
     }
 
     pub(super) fn all_search_options(&self) -> El<'_> {
-        let p = self.pal();
-        if !self.all_options_visible() {
-            let generation = self.search_options_generation();
-            return container(button(t("Message filters", 12.0, style::REGULAR, p.blue_dark))
-                .padding([2, 4]).on_press(Msg::SearchOptions(generation, Box::new(Msg::All(AllMsg::Start))))
-                .style(style::plain(Some(p.black_05))))
-                .padding(Padding { left: 8.0, right: 8.0, top: 0.0, bottom: 4.0 }).into();
-        }
         container(self.message_search_options(&self.all_from, None)).padding([4, 12]).into()
     }
 
@@ -296,6 +288,9 @@ impl App {
         )
         .padding([12, 12]);
         let mut col = column![head];
+        if self.all_options_visible() {
+            col = col.push(self.all_search_options());
+        }
         if let Some(error) = &self.all_error {
             col = col.push(container(t(error, 12.0, style::REGULAR, p.red_dark)).padding([4, 12]));
         }
