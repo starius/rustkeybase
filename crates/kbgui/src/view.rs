@@ -1095,21 +1095,21 @@ impl App {
             .on_press(Msg::Search(SearchMsg::Toggle))
             .style(style::plain(Some(p.black_05)))
             .into();
-        let header = container(
-            row![
-                column![
-                    title_row,
-                    container(subtitle).clip(true),
-                ]
+        let mut header = row![
+            column![title_row, container(subtitle).clip(true)]
                 .spacing(0)
                 .width(Fill),
-                self.small_btn("Scheduled", Btn::Secondary, Some(self.schedule_message(ScheduledMsg::Open(Some(id.clone()))))),
-                search_btn,
-                info_btn,
-            ]
-            .spacing(2)
-            .align_y(Alignment::Center),
-        )
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+        if self.schedules.messages.iter().any(|message| message.conv == id.0) {
+            header = header.push(self.small_btn(
+                "Scheduled",
+                Btn::Secondary,
+                Some(self.schedule_message(ScheduledMsg::Open(Some(id.clone())))),
+            ));
+        }
+        let header = container(header.push(search_btn).push(info_btn))
         .padding([8, 16])
         .height(52)
         .align_y(Alignment::Center)
