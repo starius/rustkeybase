@@ -309,7 +309,7 @@ impl App {
         // Always a stack, so showing a toast does not rebuild the widget tree under it.
         let toast: El<'_> = match self.toast {
             Some((s, _)) => container(
-                container(t(s, 13.0, style::SEMIBOLD, Color::WHITE)).padding([6, 14]).style(style::rounded(p.black, 14.0, None)),
+                container(t(s, 13.0, style::SEMIBOLD, p.white)).padding([6, 14]).style(style::rounded(p.black, 14.0, None)),
             )
             .align_bottom(Fill)
             .center_x(Fill)
