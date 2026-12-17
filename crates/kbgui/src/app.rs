@@ -1481,7 +1481,7 @@ impl App {
         }
         let Some(text) = notification_text(m) else { return Task::none() };
         let Some(c) = self.conv(conv) else { return Task::none() };
-        if c.muted || c.read_upto >= m.id {
+        if c.muted || c.read_upto >= m.id || !notify::desktop_allowed(c, m, &self.me) {
             return Task::none();
         }
         let place = match &c.channel {
@@ -2855,6 +2855,7 @@ pub(crate) mod tests {
             unread: false,
             unread_count: 0,
             muted: false,
+            notifications: Default::default(),
             hidden: false,
             left: false,
             read_upto: 0,
@@ -2902,6 +2903,7 @@ pub(crate) mod tests {
             unread: false,
             unread_count: 0,
             muted: false,
+            notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
             hidden: false,
             left: false,
             read_upto: 0,

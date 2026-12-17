@@ -64,6 +64,7 @@ fn summary(s: kc::ConvSummary) -> ConvSummary {
         unread: s.unread,
         unread_count: s.unread_count,
         muted: s.muted,
+        notifications: s.notifications,
         hidden: s.hidden,
         left: s.left,
         read_upto: s.read_upto,
@@ -689,6 +690,10 @@ impl Backend for RealBackend {
 
     fn set_muted(&self, conv: ConvId, muted: bool) -> BoxFuture<ConvSummary> {
         self.with(move |c| async move { Ok(summary(c.set_muted(&conv.0, muted).await?)) })
+    }
+
+    fn set_chat_notifications(&self, conv: ConvId, settings: ChatNotifications) -> BoxFuture<ConvSummary> {
+        self.with(move |c| async move { Ok(summary(c.set_chat_notifications(&conv.0, settings).await?)) })
     }
 
     fn set_hidden(&self, conv: ConvId, hidden: bool) -> BoxFuture<ConvSummary> {

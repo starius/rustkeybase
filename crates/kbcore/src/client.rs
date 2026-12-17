@@ -14,6 +14,7 @@ mod add_device;
 mod attach;
 mod cached;
 mod kex2;
+mod notifications;
 mod outbox;
 mod profile;
 mod scan;
@@ -291,6 +292,8 @@ pub struct ConvSummary {
     pub unread_count: u32,
     /// Muted by us: no notifications.
     pub muted: bool,
+    /// Per-device preferences synchronized by the chat server; mute takes precedence.
+    pub notifications: chat::notifications::ChatNotifications,
     /// Hidden by us: not shown in the inbox until there is new activity.
     pub hidden: bool,
     /// We left (or were removed from) this channel: drop it from the inbox.
@@ -2025,6 +2028,7 @@ impl Online {
                 .copied()
                 .unwrap_or(0),
             muted: conv.status == chat::CONV_STATUS_MUTED,
+            notifications: conv.notifications,
             hidden: conv.status == crate::channels::STATUS_IGNORED,
             left: !matches!(
                 conv.member_status,

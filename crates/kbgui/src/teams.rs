@@ -172,6 +172,9 @@ pub enum TeamMsg {
     /// Rebuild our unconfirmed membership change.
     Retry,
     Mute(bool),
+    NotifyDesktop(NotificationMode),
+    NotifyMobile(NotificationMode),
+    IgnoreChannelMentions(bool),
     Hide(bool),
     Dialog(Option<DialogKind>),
     DialogName(String),
@@ -188,12 +191,23 @@ pub enum TeamData {
     LeftTeam(PanelOperation, String, Res<()>),
     /// A conversation changed (joined, muted, hidden, new headline).
     Conv(PanelOperation, Res<ConvSummary>),
+    /// Notification settings read back from the server after an explicit change.
+    Notifications(PanelOperation, Res<ConvSummary>),
     LeftChannel(PanelOperation, ConvId, Res<()>),
     Created(u64, Res<ConvSummary>),
 }
 
 fn team_data(d: TeamData) -> Data {
     Data::Team(d)
+}
+
+/// A verified multi-user chat or team conversation. Personal chats retain their existing
+/// mute control; unreadable and closed conversations cannot offer an editable preference.
+pub(crate) fn notification_settings_available(c: &ConvSummary) -> bool {
+    (c.is_team || c.participants.len() > 2)
+        && !c.left
+        && c.error.is_none()
+        && c.finalized_by.is_none()
 }
 
 impl App {
@@ -416,6 +430,24 @@ impl App {
                 };
                 return self.spawn(fut, move |r| team_data(TeamData::Conv(operation, r)));
             }
+            TeamMsg::NotifyDesktop(_) | TeamMsg::NotifyMobile(_) | TeamMsg::IgnoreChannelMentions(_) => {
+                let Some(c) = self.info.as_ref().and_then(|i| self.conv(&i.conv))
+                    .filter(|c| notification_settings_available(c)) else { return Task::none() };
+                // Change only the selected field of the current server snapshot. A callback
+                // rendered before another-device update cannot overwrite the other options.
+                let mut settings = c.notifications;
+                match m {
+                    TeamMsg::NotifyDesktop(mode) => settings.desktop = mode,
+                    TeamMsg::NotifyMobile(mode) => settings.mobile = mode,
+                    TeamMsg::IgnoreChannelMentions(ignore) => settings.channel_wide = !ignore,
+                    _ => unreachable!(),
+                }
+                if settings == c.notifications { return Task::none(); }
+                let Some((i, operation)) = self.begin_panel() else { return Task::none() };
+                let conv = i.conv.clone();
+                let fut = self.backend.set_chat_notifications(conv, settings);
+                return self.spawn(fut, move |r| team_data(TeamData::Notifications(operation, r)));
+            }
             TeamMsg::Dialog(kind) => {
                 if kind.is_none() {
                     self.dialog.take_if(|d| !d.busy);
@@ -511,6 +543,14 @@ impl App {
                     Err(e) => self.panel_failed(&operation, current, e),
                 }
             }
+            TeamData::Notifications(operation, r) => {
+                let current = self.finish_panel(&operation);
+                match r {
+                    Ok(s) if s.id == operation.conv => self.apply_summary(s),
+                    Ok(_) => self.panel_failed(&operation, current, BackendError("The settings response belongs to another conversation.".into())),
+                    Err(e) => self.panel_failed(&operation, current, e),
+                }
+            }
             TeamData::LeftChannel(operation, conv, r) => {
                 let current = self.finish_panel(&operation);
                 match r {
@@ -555,6 +595,7 @@ impl App {
 
     /// A pushed or returned conversation summary: channels we left leave the inbox.
     pub fn apply_summary(&mut self, s: ConvSummary) {
+        self.chat_notification_policy_changed(&s);
         if s.left {
             self.inbox.remove(|c| c.id == s.id);
         } else {
@@ -579,6 +620,7 @@ mod tests {
             unread: false,
             unread_count: 0,
             muted: false,
+            notifications: Default::default(),
             hidden: false,
             left: false,
             read_upto: 0,
@@ -722,6 +764,69 @@ mod tests {
         assert!(a.conv(&ConvId("g".into())).unwrap().muted);
         assert!(a.info.as_ref().unwrap().busy);
         assert_eq!(a.info.as_ref().unwrap().conv, ConvId("x".into()));
+    }
+
+    #[test]
+    fn notification_controls_change_one_field_and_keep_mute_until_server_readback() {
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        let (mut a, _) = App::new(Handle(backend.clone()));
+        let mut original = summary("g", "t", "general");
+        original.muted = true;
+        original.notifications = ChatNotifications { desktop: NotificationMode::Never, mobile: NotificationMode::AnyActivity, channel_wide: true };
+        a.inbox.data = Some(vec![original.clone()]);
+        drop(a.open_info(original.id.clone(), InfoTab::Settings));
+        drop(a.team_update(TeamMsg::NotifyDesktop(NotificationMode::Mentions)));
+        let expected = ChatNotifications { desktop: NotificationMode::Mentions, ..original.notifications };
+        assert_eq!(backend.notification_requests(), vec![(original.id.clone(), expected)]);
+        assert_eq!(a.conv(&original.id).unwrap(), &original, "show the actual server state until readback");
+        drop(a.team_update(TeamMsg::NotifyMobile(NotificationMode::Never)));
+        assert_eq!(backend.notification_requests().len(), 1, "one operation at a time");
+        let operation = a.info.as_ref().unwrap().operation();
+        let mut accepted = original.clone();
+        accepted.notifications = expected;
+        drop(a.team_data(TeamData::Notifications(operation, Ok(accepted.clone()))));
+        assert_eq!(a.conv(&original.id).unwrap(), &accepted);
+        assert!(a.conv(&original.id).unwrap().muted);
+        assert!(!a.info.as_ref().unwrap().busy);
+        drop(a.team_update(TeamMsg::IgnoreChannelMentions(true)));
+        assert_eq!(backend.notification_requests().last().unwrap().1, ChatNotifications { channel_wide: false, ..expected });
+    }
+
+    #[test]
+    fn notification_results_cannot_release_another_panel_or_change_its_conversation() {
+        let mut a = app();
+        drop(a.open_info(ConvId("g".into()), InfoTab::Settings));
+        drop(a.team_update(TeamMsg::NotifyDesktop(NotificationMode::Mentions)));
+        let old = a.info.as_ref().unwrap().operation();
+        drop(a.open_info(ConvId("x".into()), InfoTab::Settings));
+        drop(a.team_update(TeamMsg::NotifyMobile(NotificationMode::AnyActivity)));
+        let current = a.info.as_ref().unwrap().operation();
+        let mut earlier = summary("g", "t", "general");
+        earlier.notifications.desktop = NotificationMode::Mentions;
+        drop(a.team_data(TeamData::Notifications(old, Ok(earlier))));
+        assert!(a.info.as_ref().unwrap().busy);
+        assert_eq!(a.conv(&ConvId("x".into())).unwrap().notifications, ChatNotifications::default());
+        drop(a.team_data(TeamData::Notifications(current, Err(BackendError("could not read settings back".into())))));
+        assert!(!a.info.as_ref().unwrap().busy);
+        assert_eq!(a.info.as_ref().unwrap().error.as_deref(), Some("could not read settings back"));
+        assert_eq!(a.conv(&ConvId("g".into())).unwrap().notifications.desktop, NotificationMode::Mentions);
+    }
+
+    #[test]
+    fn notification_controls_are_only_available_for_open_readable_group_chats() {
+        let mut c = summary("g", "t", "general");
+        assert!(notification_settings_available(&c));
+        c.is_team = false;
+        c.channel = None;
+        c.participants = vec!["me".into(), "alice".into()];
+        assert!(!notification_settings_available(&c));
+        c.participants.push("bob".into());
+        assert!(notification_settings_available(&c));
+        c.error = Some("unverified".into());
+        assert!(!notification_settings_available(&c));
+        c.error = None;
+        c.left = true;
+        assert!(!notification_settings_available(&c));
     }
 
     #[test]

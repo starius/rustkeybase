@@ -664,6 +664,7 @@ mod tests {
             unread: false,
             unread_count: 0,
             muted: false,
+            notifications: Default::default(),
             hidden: false,
             left: false,
             read_upto: 0,

@@ -276,6 +276,7 @@ pub async fn new_team_conversation(
             finalized_by: None,
             supersedes: vec![],
             superseded_by: vec![],
+            notifications: Default::default(),
             retention: Default::default(),
             expunge_upto: 0,
         };
@@ -402,6 +403,7 @@ mod tests {
             finalized_by: None,
             supersedes: vec![],
             superseded_by: vec![],
+            notifications: Default::default(),
             retention: Default::default(),
             expunge_upto: 0,
             summaries: meta

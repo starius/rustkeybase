@@ -8,6 +8,49 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use iced::futures::Future;
 use iced::futures::channel::oneshot;
 
+use super::App;
+use crate::backend::{Body, ChatMessage, ConvSummary, Verification};
+
+/// The per-chat part of desktop notification policy. The message and quoted parent must
+/// have passed the ordinary message authentication path; push mention hints are unused.
+/// Account privacy, session, focus, unread and self-sender checks belong to the caller.
+pub(super) fn desktop_allowed(c: &ConvSummary, m: &ChatMessage, me: &str) -> bool {
+    if c.muted || c.left || c.error.is_some() || !matches!(m.verification, Verification::Verified) {
+        return false;
+    }
+    let text = match &m.body {
+        Body::Text(text) => text.as_str(),
+        Body::Attachment(a) if !a.title.is_empty() => a.title.as_str(),
+        // Go's attachment mention parser uses the Unix basename when there is no title.
+        Body::Attachment(a) => a.filename.trim_end_matches('/').rsplit('/').next().unwrap_or(""),
+        _ => return false,
+    };
+    let reply_to_me = !me.is_empty() && m.reply_to.as_ref().is_some_and(|r| {
+        r.warnings.is_empty() && r.parent.as_ref().is_some_and(|(sender, _)| sender.eq_ignore_ascii_case(me))
+    });
+    c.notifications.allows_desktop(text, me, reply_to_me)
+}
+
+impl App {
+    /// Another-device updates and our readback both invalidate jobs queued under the old
+    /// policy. Popups of this conversation are wiped and closed by the normal update tail.
+    pub(crate) fn chat_notification_policy_changed(&mut self, summary: &ConvSummary) {
+        let changed = self.conv(&summary.id).is_some_and(|old| {
+            old.notifications != summary.notifications || old.muted != summary.muted || old.left != summary.left
+        });
+        if !changed { return; }
+        drop(self.notifier.fence());
+        let popups = std::mem::take(&mut self.popups);
+        for popup in popups {
+            if popup.conv == summary.id {
+                self.popups_closing.push(popup.window);
+            } else {
+                self.popups.push(popup);
+            }
+        }
+    }
+}
+
 /// Why a notification could not be shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
@@ -175,7 +218,84 @@ impl Notifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{Attachment, ConvId, NotificationMode, ReplyRef};
     use zbus::fdo;
+
+    fn message(body: Body) -> ChatMessage {
+        ChatMessage {
+            id: 5, outbox_id: None, sender: "alice".into(), sender_device: "phone".into(),
+            ts: 0, body, edited: false, verification: Verification::Verified,
+            reactions: vec![], reply_to: None, explode: None, sender_is_bot: false, bot: None,
+        }
+    }
+
+    #[test]
+    fn per_chat_desktop_policy_requires_verified_mentions_and_parent() {
+        let mut c = crate::app::tests::summary(&ConvId("c".into()));
+        c.notifications.desktop = NotificationMode::Mentions;
+        let mut m = message(Body::Text("Hi @ME".into()));
+        assert!(desktop_allowed(&c, &m, "me"));
+        m.verification = Verification::Warning("old device".into());
+        assert!(!desktop_allowed(&c, &m, "me"));
+        c.notifications.desktop = NotificationMode::AnyActivity;
+        assert!(!desktop_allowed(&c, &m, "me"));
+        c.notifications.desktop = NotificationMode::Mentions;
+        m.verification = Verification::Verified;
+        m.body = Body::Text("ordinary reply".into());
+        m.reply_to = Some(ReplyRef { id: 3, parent: Some(("ME".into(), "parent".into())), warnings: vec![] });
+        assert!(desktop_allowed(&c, &m, "me"));
+        m.reply_to.as_mut().unwrap().warnings.push("unverified parent".into());
+        assert!(!desktop_allowed(&c, &m, "me"));
+        m.reply_to.as_mut().unwrap().warnings.clear();
+        m.reply_to.as_mut().unwrap().parent = None;
+        assert!(!desktop_allowed(&c, &m, "me"));
+        m.body = Body::Text("@here".into());
+        c.notifications.channel_wide = false;
+        assert!(!desktop_allowed(&c, &m, "me"));
+        c.notifications.channel_wide = true;
+        assert!(desktop_allowed(&c, &m, "me"));
+        c.muted = true;
+        assert!(!desktop_allowed(&c, &m, "me"));
+        c.muted = false;
+        c.notifications.desktop = NotificationMode::Never;
+        assert!(!desktop_allowed(&c, &m, "me"));
+    }
+
+    #[test]
+    fn attachment_mentions_use_caption_or_basename() {
+        let mut c = crate::app::tests::summary(&ConvId("c".into()));
+        c.notifications.desktop = NotificationMode::Mentions;
+        let a = Attachment { filename: "folder/@me.png".into(), title: String::new(), size: 3, mime_type: "image/png".into(), dims: None, preview: None, ready: true };
+        let mut m = message(Body::Attachment(a.clone()));
+        // The whole token is @me.png, which is not the username me.
+        assert!(!desktop_allowed(&c, &m, "me"));
+        m.body = Body::Attachment(Attachment { title: "For @me".into(), ..a.clone() });
+        assert!(desktop_allowed(&c, &m, "me"));
+        m.body = Body::Attachment(Attachment { filename: "@me/private.txt".into(), ..a.clone() });
+        assert!(!desktop_allowed(&c, &m, "me"));
+        m.body = Body::Attachment(Attachment { filename: "nested/@me".into(), ..a });
+        assert!(desktop_allowed(&c, &m, "me"));
+    }
+
+    #[test]
+    fn server_preference_changes_fence_queued_jobs_and_remove_only_that_chats_popups() {
+        let mut a = crate::app::tests::app();
+        let (id, other) = (ConvId("c".into()), ConvId("d".into()));
+        let original = crate::app::tests::summary(&id);
+        a.inbox.data = Some(vec![original.clone(), crate::app::tests::summary(&other)]);
+        drop(a.popup(id.clone(), "one".into(), "private".into()));
+        drop(a.popup(other.clone(), "two".into(), "other".into()));
+        let generation = a.notifier.generation();
+        a.chat_notification_policy_changed(&original);
+        assert_eq!(a.notifier.generation(), generation, "unchanged snapshots do not invalidate jobs");
+        let mut changed = original;
+        changed.notifications.desktop = NotificationMode::Never;
+        a.apply_summary(changed);
+        assert_eq!(a.notifier.generation(), generation + 1);
+        assert_eq!(a.popups.len(), 1);
+        assert_eq!(a.popups[0].conv, other);
+        assert_eq!(a.popups_closing.len(), 1);
+    }
 
     fn of(e: zbus::Error) -> Failure {
         Failure::of(&notify_rust::error::Error::from(e))

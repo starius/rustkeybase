@@ -142,6 +142,7 @@ impl App {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::backend::{ChatNotifications, NotificationMode};
 
     pub(crate) fn conv(name: &str, team: bool, channel: Option<&str>, people: &[&str]) -> ConvSummary {
         ConvSummary {
@@ -152,6 +153,7 @@ pub(crate) mod tests {
             unread: false,
             unread_count: 0,
             muted: false,
+            notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
             hidden: false,
             left: false,
             read_upto: 0,

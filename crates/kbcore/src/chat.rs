@@ -35,6 +35,7 @@ pub(crate) const PACKET: usize = CHUNK + 16 + 64;
 pub(crate) const TEAM_APP_CHAT: u8 = 2;
 const INBOX_TIMEOUT: Duration = Duration::from_secs(120);
 
+pub mod notifications;
 pub mod retention;
 mod system;
 mod v1;
@@ -254,6 +255,8 @@ pub struct Conversation {
     pub members_type: i64,
     pub visibility: i64,
     pub status: i64,
+    /// Per-device notification preferences (server metadata, synchronized across devices).
+    pub notifications: notifications::ChatNotifications,
     /// Our membership status (0 active, 1 removed, 2 left, 3 preview, ...).
     pub member_status: i64,
     pub read_msgid: u64,
@@ -292,6 +295,9 @@ impl Conversation {
             members_type: int(md, "membersType"),
             visibility: int(md, "visibility"),
             status: int(md, "status"),
+            notifications: field(c, "notifications")
+                .map(notifications::ChatNotifications::from_value)
+                .unwrap_or_default(),
             member_status: int(&ri, "status"),
             read_msgid: uint(&ri, "readMsgid"),
             max_msgid: uint(&ri, "maxMsgid"),
@@ -2676,6 +2682,7 @@ pub async fn new_conversation(
             finalized_by: None,
             supersedes: Vec::new(),
             superseded_by: Vec::new(),
+            notifications: Default::default(),
             retention: Default::default(),
             expunge_upto: 0,
         };
@@ -3733,6 +3740,7 @@ mod tests {
             finalized_by: None,
             supersedes: vec![],
             superseded_by: vec![],
+            notifications: Default::default(),
             retention: Default::default(),
             expunge_upto: 0,
         };
@@ -3991,6 +3999,18 @@ mod tests {
         assert!(c.supersedes.is_empty());
         let plain = Conversation::from_value(&md(vec![])).unwrap();
         assert!(plain.finalized_by.is_none() && plain.reset_uids.is_empty());
+        assert_eq!(plain.notifications, notifications::ChatNotifications::default());
+        // Settings are top-level server metadata, independent of status and readerInfo.
+        let mut with_settings = md(vec![("status", CONV_STATUS_MUTED.into())]);
+        let Value::Map(fields) = &mut with_settings else { unreachable!() };
+        fields.push(("notifications".into(), msgpack::decode(&hex::decode(
+            "82ab6368616e6e656c57696465c3a873657474696e677382008200c201c3018200c301c2"
+        ).unwrap()).unwrap()));
+        let c = Conversation::from_value(&with_settings).unwrap();
+        assert_eq!(c.status, CONV_STATUS_MUTED);
+        assert_eq!(c.notifications.desktop, notifications::NotificationMode::Mentions);
+        assert_eq!(c.notifications.mobile, notifications::NotificationMode::AnyActivity);
+        assert!(c.notifications.channel_wide);
     }
 
     #[test]
@@ -5469,6 +5489,24 @@ mod tests {
             a => panic!("{a:?}"),
         }
         assert!(parse_oobm(&oobm("chat.teamretention", map([("x", Value::Nil)]))).is_empty());
+    }
+
+    #[test]
+    fn notification_settings_push_only_requests_fresh_conversation_metadata() {
+        use crate::msgpack::{bin, encode, map};
+        let body = map([
+            ("Action", "setAppNotificationSettings".into()),
+            ("convID", bin(vec![9; 32])),
+            ("settings", "untrusted push settings must not be applied directly".into()),
+        ]);
+        let oobm = map([("system", "chat.activity".into()), ("body", bin(encode(&body)))]);
+        match parse_oobm(&oobm).as_slice() {
+            [Activity::ConvChanged { conv_id, action }] => {
+                assert_eq!(conv_id, &vec![9; 32]);
+                assert_eq!(action, "setAppNotificationSettings");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

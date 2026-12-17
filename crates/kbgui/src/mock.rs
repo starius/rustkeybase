@@ -73,6 +73,8 @@ struct MockTeam {
 #[derive(Default)]
 struct State {
     #[cfg(test)]
+    notification_requests: Vec<(ConvId, ChatNotifications)>,
+    #[cfg(test)]
     team_join_requests: Vec<String>,
     terminal_revocation: Option<u64>,
     #[cfg(test)]
@@ -160,6 +162,7 @@ impl State {
             unread: false,
             unread_count: 0,
             muted: false,
+            notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
             hidden: false,
             left: false,
             read_upto: 0,
@@ -245,6 +248,11 @@ impl MockBackend {
     #[cfg(test)]
     pub(crate) fn delete_requests(&self) -> Vec<(ConvId, MsgId)> {
         self.st.lock().unwrap().delete_requests.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notification_requests(&self) -> Vec<(ConvId, ChatNotifications)> {
+        self.st.lock().unwrap().notification_requests.clone()
     }
 
     pub fn new() -> Self {
@@ -656,6 +664,16 @@ impl Backend for MockBackend {
         })
     }
 
+    fn set_chat_notifications(&self, conv: ConvId, settings: ChatNotifications) -> BoxFuture<ConvSummary> {
+        #[cfg(test)]
+        self.st.lock().unwrap().notification_requests.push((conv.clone(), settings));
+        self.call(move |st| {
+            let c = st.conv(&conv)?;
+            c.summary.notifications = settings;
+            Ok(c.summary())
+        })
+    }
+
     fn set_hidden(&self, conv: ConvId, hidden: bool) -> BoxFuture<ConvSummary> {
         self.call(move |st| {
             let c = st.conv(&conv)?;
@@ -1043,6 +1061,7 @@ impl Backend for MockBackend {
                 unread: false,
                 unread_count: 0,
                 muted: false,
+                notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
                 hidden: false,
                 left: false,
                 read_upto: 0,
@@ -1524,6 +1543,7 @@ fn seed(st: &mut State) {
             unread: unread > 0,
             unread_count: unread as u32,
             muted: false,
+            notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
             hidden: false,
             left: false,
             read_upto: msgs.len().checked_sub(unread + 1).map_or(0, |i| msgs[i].id),
@@ -1692,6 +1712,7 @@ fn seed_big(st: &mut State, n: u64) {
         unread: true,
         unread_count: 30,
         muted: false,
+        notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
         hidden: false,
         left: false,
         read_upto: n.saturating_sub(30),

@@ -235,7 +235,8 @@ mod tests {
             let conv = Conversation { id: vec![1; 32], tlfid: team_id.clone(), topic_type: 0, topic_id: vec![2; 16],
                 members_type: chat::MEMBERS_TEAM, visibility: 0, status: 0, member_status: 0, read_msgid: 0,
                 max_msgid: 1, mtime: 150_000, summaries: Vec::new(), reset_uids: Vec::new(), finalized_by: None,
-                supersedes: Vec::new(), superseded_by: Vec::new(), retention: Default::default(), expunge_upto: 0 };
+                supersedes: Vec::new(), superseded_by: Vec::new(), notifications: Default::default(),
+                retention: Default::default(), expunge_upto: 0 };
             let mut team = Team::default();
             team.id = hex::encode(&team_id);
             team.name = "offline-team".into();

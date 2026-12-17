@@ -6,7 +6,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::text::Span;
 use iced::widget::{
     Column, button, checkbox, column, container, mouse_area, pick_list, rich_text, row, scrollable, space,
-    span, stack, text, text_editor, text_input, tooltip,
+    radio, span, stack, text, text_editor, text_input, tooltip,
 };
 use iced::{Alignment, Color, Element, Fill, Length, Padding};
 
@@ -2196,6 +2196,41 @@ impl App {
                 .size(16)
                 .text_size(14),
         );
+        if crate::teams::notification_settings_available(c) {
+            let modes = [
+                ("On any activity", NotificationMode::AnyActivity),
+                ("Only when @mentioned", NotificationMode::Mentions),
+                ("Never", NotificationMode::Never),
+            ];
+            for (heading, selected, mobile) in [
+                ("Desktop notifications", c.notifications.desktop, false),
+                ("Mobile notifications", c.notifications.mobile, true),
+            ] {
+                col = col.push(t(heading, 14.0, style::SEMIBOLD, p.black));
+                for (label, mode) in modes {
+                    col = col.push(
+                        radio(label, mode, Some(selected), move |mode| {
+                            if !idle { Msg::Ignore }
+                            else if mobile { Msg::Team(TeamMsg::NotifyMobile(mode)) }
+                            else { Msg::Team(TeamMsg::NotifyDesktop(mode)) }
+                        })
+                        .size(16)
+                        .text_size(13),
+                    );
+                }
+            }
+            if c.notifications.desktop != NotificationMode::AnyActivity || c.notifications.mobile != NotificationMode::AnyActivity {
+                col = col.push(
+                    checkbox(!c.notifications.channel_wide)
+                        .label("Ignore @here and @channel mentions")
+                        .on_toggle_maybe(idle.then_some(|ignore| Msg::Team(TeamMsg::IgnoreChannelMentions(ignore))))
+                        .size(16)
+                        .text_size(13),
+                );
+            }
+            col = col.push(small("These settings sync with your other Keybase devices."));
+            col = col.push(hline(p.black_10));
+        }
         col = col.push(
             self.small_btn(
                 if c.hidden { "Unhide this conversation" } else { "Hide this conversation" },

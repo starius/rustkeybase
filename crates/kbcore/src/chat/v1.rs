@@ -360,6 +360,7 @@ mod tests {
             finalized_by: None,
             supersedes: vec![],
             superseded_by: vec![],
+            notifications: Default::default(),
             retention: Default::default(),
             expunge_upto: 0,
         }

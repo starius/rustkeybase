@@ -6,6 +6,7 @@
 //! data; the kbcore client will implement the same trait.
 
 pub use kbcore::attachments::SaveMode;
+pub use kbcore::chat::notifications::{ChatNotifications, NotificationMode};
 pub use kbcore::signup::Availability;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -108,6 +109,8 @@ pub struct ConvSummary {
     pub unread_count: u32,
     /// Muted: no notifications.
     pub muted: bool,
+    /// Per-device notification preferences synchronized by the Keybase chat server.
+    pub notifications: ChatNotifications,
     /// Hidden from the inbox (until there is new activity); still found by the filter.
     pub hidden: bool,
     /// We left (or were removed from) this channel: it leaves the inbox.
@@ -763,6 +766,8 @@ pub trait Backend: Send + Sync + 'static {
     fn leave_channel(&self, conv: ConvId) -> BoxFuture<()>;
     fn set_headline(&self, conv: ConvId, text: String) -> BoxFuture<ConvSummary>;
     fn set_muted(&self, conv: ConvId, muted: bool) -> BoxFuture<ConvSummary>;
+    /// Save desktop/mobile preferences without changing mute status.
+    fn set_chat_notifications(&self, conv: ConvId, settings: ChatNotifications) -> BoxFuture<ConvSummary>;
     fn set_hidden(&self, conv: ConvId, hidden: bool) -> BoxFuture<ConvSummary>;
     /// Identify `username` and load their profile. `background`: a recent result may be reused
     /// and self-hosted proofs are not fetched unless we follow them. Never blocks chat.

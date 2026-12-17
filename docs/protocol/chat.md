@@ -326,6 +326,20 @@ NewConversationRemoteRes { convID: bin, createdComplexTeam: bool, rateLimit? }
 - **Status**: `SetConversationStatus{conversationID, status}` (capital S; UNFILED 0, IGNORED 2 = hidden, MUTED 4). Hidden conversations come back when a new message arrives; the inbox hides them, and the inbox drops conversations whose member status is LEFT/REMOVED.
 - System messages (`MessageSystem`): all ten types (0–9) are rendered with the wording of Go's `MessageSystem.String()` (`chat1/extras.go`), including `humanizeDuration` for retention policies (`crates/kbcore/src/chat/system.rs`).
 
+### 3.9 Per-conversation notification settings
+
+Implemented in `crates/kbcore/src/chat/notifications.rs` and `client/notifications.rs`.
+Verified against keybase/client commit `c0489b55f880fc64bf59108a996a359071d57b8b`:
+[`ConversationNotificationInfo` and `Conversation`](https://github.com/keybase/client/blob/c0489b55f880fc64bf59108a996a359071d57b8b/go/protocol/chat1/common.go),
+[`setAppNotificationSettings`](https://github.com/keybase/client/blob/c0489b55f880fc64bf59108a996a359071d57b8b/go/protocol/chat1/remote.go),
+[`SetAppNotificationSettingsLocal`](https://github.com/keybase/client/blob/c0489b55f880fc64bf59108a996a359071d57b8b/go/chat/server.go),
+and the GUI's [`parseNotificationSettings`](https://github.com/keybase/client/blob/c0489b55f880fc64bf59108a996a359071d57b8b/shared/constants/chat/meta.tsx).
+
+- Read the inbox conversation's **top-level** `notifications` field, shaped as `{channelWide: bool, settings: {deviceType: {kind: bool}}}`. Map keys are numeric enums: device DESKTOP=0, MOBILE=1; kind GENERIC=0, ATMENTION=1. Each device has independent Any activity / Only when @mentioned / Never choices. GENERIC true takes precedence; otherwise ATMENTION true means mentions; otherwise Never. Missing fields mean Never and `channelWide=false`, matching the official GUI.
+- Write **`chat.1.remote.setAppNotificationSettings`** (lowercase s), arg `{convID: bin32, settings: {channelWide, settings}}`, including both true and false values for both kinds and devices. Any activity sends `(GENERIC=true, ATMENTION=false)`, mentions sends `(false,true)`, Never sends `(false,false)`. `channelWide=true` allows @here/@channel/@everyone in mentions mode; the GUI's “Ignore @here and @channel” checkbox reverses it.
+- Mute remains the separate MUTED conversation status and takes precedence. Saving these settings never changes mute. After one explicit settings write, re-fetch the conversation and publish its fresh summary. `chat.activity` action `setAppNotificationSettings` from another device triggers the same existing conversation refresh path; never apply settings or mention claims directly from an incoming push.
+- Local notification filtering uses authenticated text parsed by the existing `ParseAtMentionedItems` equivalent (excluding code and email addresses), or a reply whose verified parent is authored by us. Notification privacy, mute, verification and unread checks still apply separately.
+
 ---
 
 ## 4. Message boxing and unboxing (`chat/boxer.go`)
