@@ -913,7 +913,7 @@ impl Host {
 
     fn account_menu(&self) -> Element<'_, Msg> {
         let p = Pal::new(self.dark);
-        let mut choices = column![].spacing(4).width(280);
+        let mut choices = column![].spacing(4).width(320);
         for (index, entry) in self.entries.iter().filter(|entry| !entry.retired).enumerate() {
             let label = entry.app.account_label.as_deref().filter(|s| !s.is_empty())
                 .map(str::to_owned).unwrap_or_else(|| format!("Account {}", index + 1));
@@ -927,6 +927,10 @@ impl Host {
                 line = line.push(badge);
             } else if entry.activity { line = line.push(text("●").color(p.orange)); }
             let selected = self.active == Some(entry.id);
+            if selected {
+                line = line.push(style::icon(style::Icon::Checkbox, 16.0, p.blue_dark))
+                    .push(text("Current").size(12).font(style::SEMIBOLD).color(p.blue_dark));
+            }
             choices = choices.push(button(line).padding(10).width(Fill).on_press(Msg::Switch(self.epoch, entry.id))
                 .style(style::plain(if selected { Some(p.blue_grey) } else { None })));
         }
