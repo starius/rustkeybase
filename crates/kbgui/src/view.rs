@@ -1722,17 +1722,24 @@ impl App {
         let compose = self.compose.get(id).copied();
         let empty = content.text().trim().is_empty();
         let suggestions = self.suggestions(id);
+        let route_cancel = self.resolving_message(id);
         let editor = text_editor(content)
             .id(COMPOSER_ID)
             .placeholder(hint)
-            .on_action(Msg::Edit)
             .key_binding(composer_keys(empty, compose.is_some(), !suggestions.is_empty()))
             .font(style::REGULAR)
             .size(14)
             .padding(Padding { top: 6.0, bottom: 4.0, left: 6.0, right: 6.0 })
             .max_height(160)
             .style(style::editor(p));
+        let editor = if route_cancel.is_none() { editor.on_action(Msg::Edit) } else { editor };
         let mut col = Column::new();
+        if let Some(cancel) = route_cancel {
+            col = col.push(row![
+                t("Finding conversation…", 12.0, style::REGULAR, p.black_50).width(Fill),
+                self.small_btn("Cancel", Btn::Secondary, Some(cancel)),
+            ].spacing(8).align_y(Alignment::Center));
+        }
         let bar = |label: El<'a>| -> El<'a> {
             container(
                 row![

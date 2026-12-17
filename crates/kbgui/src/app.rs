@@ -38,7 +38,7 @@ pub use window::{Row, TAIL_ID};
 pub use popup::{Popup, PopupMsg};
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, FileContext, Files, Preview};
 pub use picker::{FILENAME_ID, FilePicker, Kind, LOCATION_ID, PickMode, PickerMsg};
-pub use commands::{CommandDone, SuggestMsg, Suggestion};
+pub use commands::{CommandDone, PendingMessageRoute, ResolvedMessage, SuggestMsg, Suggestion};
 pub use add_device::{ADD_PASSWORD_ID, ADD_PHRASE_ID, AddFlow, AddMsg, AddStage, kind as add_kind};
 pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, SignupPage, SignupStep};
@@ -448,6 +448,8 @@ pub struct App {
     pub threads: HashMap<ConvId, Thread>,
     /// Unacknowledged sends, independent of thread reloads.
     pub outboxes: HashMap<ConvId, Vec<Outgoing>>,
+    /// A /msg recipient lookup keeps its source draft until a normal outbox can own it.
+    message_routes: HashMap<ConvId, PendingMessageRoute>,
     pub drafts: HashMap<ConvId, text_editor::Content>,
     pub connection: Connection,
     /// Whether this session has been connected before (reconnects resync).
@@ -625,6 +627,7 @@ pub enum Data {
     BotCommands(ConvId, Res<BotCommands>),
     /// A built-in `/command` finished.
     Command(Res<CommandDone>),
+    MessageRoute(ConvId, u64, Res<ResolvedMessage>),
     People(PeopleData),
     /// "Add a device" results.
     Add(AddMsg),
@@ -752,6 +755,7 @@ pub enum Msg {
     /// The cache's size, and the full bar.
     Cache(CacheMsg),
     Resend(ConvId, OutboxId),
+    CancelMessageRoute(ConvId, u64),
     ToggleTheme,
     ToggleAbout,
     Lock,
@@ -881,6 +885,7 @@ impl App {
             selected: None,
             threads: HashMap::new(),
             outboxes: HashMap::new(),
+            message_routes: HashMap::new(),
             drafts: HashMap::new(),
             connection: Connection::Connecting,
             was_connected: false,
@@ -1315,12 +1320,18 @@ impl App {
 
     /// Queue `text` in the outbox of `conv` and send it (a reply if composing one).
     fn send_text(&mut self, id: ConvId, text: String, compose: Option<Compose>) -> Task<Msg> {
+        self.send_text_with_id(id, OutboxId::random(), text, compose, None)
+    }
+
+    fn send_text_with_id(&mut self, id: ConvId, out: OutboxId, text: String, compose: Option<Compose>, requested: Option<u64>) -> Task<Msg> {
         let reply_to = match compose {
             Some(Compose::Reply(p)) => Some(p),
             _ => None,
         };
-        let out = OutboxId::random();
-        let explode = self.composer_lifetime(&id);
+        let explode = match (self.composer_lifetime(&id), requested) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         self.outboxes.entry(id.clone()).or_default().push(Outgoing { id: out, text: text.clone(), reply_to, explode, error: None });
         let recent = self.go_recent(id.clone());
         Task::batch([self.send(id, out, text, reply_to, explode), recent])
@@ -1628,6 +1639,7 @@ impl App {
             Msg::Edit(action) => {
                 self.filter_active = false;
                 let Some(id) = self.selected.clone() else { return Task::none() };
+                if self.message_routes.contains_key(&id) { return Task::none(); }
                 let is_edit = action.is_edit();
                 let Some(c) = self.drafts.get_mut(&id) else { return Task::none() };
                 c.perform(action);
@@ -1643,6 +1655,7 @@ impl App {
             }
             Msg::Send => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
+                if self.message_routes.contains_key(&id) { return Task::none(); }
                 let Some(draft) = self.drafts.get(&id) else { return Task::none() };
                 let text = draft.text().trim().to_string();
                 let compose = self.compose.get(&id).copied();
@@ -1659,6 +1672,10 @@ impl App {
                     let fut = self.backend.edit(id.clone(), target, text.clone());
                     return self.spawn(fut, move |r| Data::Edited(id, target, text, deadline, r));
                 }
+                if let Some(task) = self.message_command(&id, &text, compose) {
+                    let stop = self.typing_update(&id, false);
+                    return Task::batch([stop, task]);
+                }
                 self.drafts.insert(id.clone(), text_editor::Content::new());
                 self.compose.remove(&id);
                 let stop = self.typing_update(&id, false);
@@ -1670,6 +1687,7 @@ impl App {
                 };
                 return Task::batch([stop, self.send_text(id, text, compose)]);
             }
+            Msg::CancelMessageRoute(id, request) => self.cancel_message_route(&id, request),
             Msg::Resend(id, out) => {
                 let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) else {
                     return Task::none();
@@ -1687,6 +1705,7 @@ impl App {
             Msg::StartEdit(target) => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 let Some(Body::Text(text)) = self.msg(&id, target).map(|m| m.body.clone()) else { return Task::none() };
+                self.cancel_composer_route(&id);
                 // Typing into the composer stops: what follows is an edit, not a message.
                 let stop = self.typing_update(&id, false);
                 self.enter_edit(&id, target, &text);
@@ -1703,6 +1722,7 @@ impl App {
             }
             Msg::StartReply(target) => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
+                self.cancel_composer_route(&id);
                 if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
                     self.end_edit(&id);
                 }
@@ -1737,6 +1757,7 @@ impl App {
                     return self.all_update(AllMsg::Close);
                 }
                 let Some(id) = self.selected.clone() else { return Task::none() };
+                if let Some(cancel) = self.resolving_message(&id) { return self.update_inner(cancel); }
                 if !self.suggestions(&id).is_empty() {
                     return self.on_suggest(SuggestMsg::Close);
                 }
@@ -1766,8 +1787,10 @@ impl App {
                 let c = self.confirm_delete.take().expect("checked above");
                 let (id, target) = (c.origin.conv, c.target);
                 if self.compose.get(&id) == Some(&Compose::Edit(target)) {
+                    self.cancel_composer_route(&id);
                     self.end_edit(&id);
                 } else if self.compose.get(&id) == Some(&Compose::Reply(target)) {
+                    self.cancel_composer_route(&id);
                     self.compose.remove(&id);
                 }
                 let fut = self.backend.delete(id.clone(), target);
@@ -2327,6 +2350,7 @@ impl App {
                 }
             },
             Data::Command(r) => return self.on_command_done(r),
+            Data::MessageRoute(source, request, r) => return self.message_route_ready(source, request, r),
             Data::People(d) => return self.on_people_data(d),
             Data::Add(m) => return self.add_update(m),
             Data::Done => {}
@@ -2409,6 +2433,7 @@ impl App {
         self.inbox = Loadable::default();
         self.threads.clear();
         self.outboxes.clear();
+        self.message_routes.clear();
         self.clear_files();
         self.drafts.clear();
         self.search = None;

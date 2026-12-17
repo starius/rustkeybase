@@ -87,7 +87,126 @@ fn builtins_for(c: Option<&ConvSummary>) -> impl Iterator<Item = Builtin> + '_ {
     })
 }
 
+/// A pending recipient lookup; the editor remains intact until it can enter an outbox.
+#[derive(Debug)]
+pub struct PendingMessageRoute {
+    request: u64,
+    out: OutboxId,
+    lifetime: Option<u64>,
+    draft: Secret,
+    compose: Option<Compose>,
+    _run: iced::task::Handle,
+}
+
+impl Drop for PendingMessageRoute {
+    fn drop(&mut self) {
+        self._run.abort();
+    }
+}
+
+/// The verified destination and body of /msg or /dm, before any message is posted.
+#[derive(Debug, Clone)]
+pub struct ResolvedMessage {
+    conv: ConvSummary,
+    body: Secret,
+}
+
 impl App {
+    /// /msg resolves the recipient before clearing its source or starting a normal send.
+    pub(crate) fn message_command(&mut self, source: &ConvId, text: &str, compose: Option<Compose>) -> Option<Task<Msg>> {
+        let rest = text.strip_prefix('/')?;
+        let (name, arg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if canonical(name) != "msg" { return None; }
+        if self.message_routes.contains_key(source) { return Some(Task::none()); }
+        let Some((to, body)) = arg.trim().split_once(char::is_whitespace).filter(|(_, b)| !b.trim().is_empty()) else {
+            return Some(self.command_error("Usage: /msg <conversation> <message>"));
+        };
+        let target = Target::parse(to);
+        let found = match &target {
+            Target::Users(_) => None,
+            Target::Team(..) | Target::Bare(_) => match self.find_conv(&target) {
+                Ok(id) => id,
+                Err(e) => return Some(self.command_error(&e)),
+            },
+        };
+        if matches!(target, Target::Bare(_)) && found.as_ref().and_then(|id| self.conv(id)).is_some_and(|c| c.is_team) {
+            return Some(self.command_error(&target.ambiguous()));
+        }
+        if self.session.is_none() || self.secret_clip.closing { return Some(Task::none()); }
+        let existing = found.as_ref().and_then(|id| self.conv(id)).cloned();
+        let body = Secret::new(body.trim().to_string());
+        let backend = self.backend.clone();
+        let request = self.req();
+        let out = OutboxId::random();
+        let lifetime = self.composer_lifetime(source);
+        let fut = async move {
+            let conv = match (target, existing) {
+                (Target::Team(..), Some(conv)) => conv,
+                (Target::Team(t, ch), None) => return Err(BackendError(format!("No conversation {t}#{ch}"))),
+                (Target::Users(people), _) => backend.new_conversation(people).await?,
+                (Target::Bare(name), _) => backend.new_conversation(vec![name]).await?,
+            };
+            if conv.error.is_some() || conv.left {
+                return Err(BackendError("The destination conversation could not be verified or is no longer joined.".into()));
+            }
+            Ok(ResolvedMessage { conv, body })
+        };
+        let origin = source.clone();
+        let (task, handle) = self.spawn(fut, move |r| Data::MessageRoute(origin, request, r)).abortable();
+        self.message_routes.insert(source.clone(), PendingMessageRoute {
+            request, out, lifetime, draft: Secret::new(text.to_string()), compose, _run: handle.abort_on_drop(),
+        });
+        Some(task)
+    }
+
+    /// The cancel button of this exact lookup (and the composer's read-only state).
+    pub(crate) fn resolving_message(&self, source: &ConvId) -> Option<Msg> {
+        Some(Msg::CancelMessageRoute(source.clone(), self.message_routes.get(source)?.request))
+    }
+
+    /// Starting another composer action cancels a recipient lookup before changing its draft.
+    pub(crate) fn cancel_composer_route(&mut self, source: &ConvId) {
+        self.message_routes.remove(source);
+    }
+
+    pub(crate) fn cancel_message_route(&mut self, source: &ConvId, request: u64) {
+        if self.message_routes.get(source).is_some_and(|p| p.request == request) {
+            self.message_routes.remove(source);
+        }
+    }
+
+    pub(crate) fn message_route_ready(&mut self, source: ConvId, request: u64, result: Res<ResolvedMessage>) -> Task<Msg> {
+        if self.message_routes.get(&source).is_none_or(|p| p.request != request) { return Task::none(); }
+        let pending = self.message_routes.remove(&source).expect("checked above");
+        if self.secret_clip.closing { return Task::none(); }
+        match result {
+            Err(e) => self.command_error(&format!("Couldn't send the message: {e}")),
+            Ok(mut resolved) => {
+                // An earlier failed edit may have reopened its editor while the lookup ran;
+                // clear only this submitted command, never an unrelated draft or edit.
+                let source_unchanged = self.drafts.get(&source).is_some_and(|d| d.text().trim() == pending.draft.as_str())
+                    && self.compose.get(&source).copied() == pending.compose;
+                if source_unchanged {
+                    self.drafts.insert(source.clone(), text_editor::Content::new());
+                    self.compose.remove(&source);
+                }
+                if let Some((text, compose)) = self.stash.get_mut(&source)
+                    && text.trim() == pending.draft.as_str() && *compose == pending.compose
+                {
+                    text.zeroize();
+                    *compose = None;
+                }
+                let target = resolved.conv.id.clone();
+                self.apply_summary(resolved.conv);
+                let select = if source_unchanged && self.selected.as_ref() == Some(&source) && self.people.tab == Tab::Chat {
+                    self.update(Msg::Select(target.clone()))
+                } else { Task::none() };
+                let send = self.send_text_with_id(target, pending.out, std::mem::take(&mut *resolved.body), None, pending.lifetime);
+                Task::batch([select, send])
+            }
+        }
+    }
+
     /// Suggestions for the composer of `conv`: its text starts with `/` or `!` and the cursor is
     /// still in the command name.
     pub fn suggestions(&self, conv: &ConvId) -> Vec<Suggestion> {
@@ -264,47 +383,7 @@ impl App {
                 };
                 (done(self, Box::pin(fut)), None)
             }
-            "msg" => {
-                let Some((to, body)) = arg
-                    .split_once(char::is_whitespace)
-                    .filter(|(_, b)| !b.trim().is_empty())
-                else {
-                    return Some((
-                        self.command_error("Usage: /msg <conversation> <message>"),
-                        None,
-                    ));
-                };
-                let body = body.trim().to_string();
-                // People are always resolved by the verified open-or-create path (never by an
-                // inbox name, which a same-named team could match); team channels only among our
-                // verified conversations; a bare name that is also a team must be disambiguated.
-                let target = Target::parse(to);
-                let found = match &target {
-                    Target::Users(_) => None,
-                    Target::Team(..) | Target::Bare(_) => match self.find_conv(&target) {
-                        Ok(id) => id,
-                        Err(e) => return Some((self.command_error(&e), None)),
-                    },
-                };
-                let bare_team = matches!(target, Target::Bare(_))
-                    && found.as_ref().and_then(|id| self.conv(id)).is_some_and(|c| c.is_team);
-                if bare_team {
-                    return Some((self.command_error(&target.ambiguous()), None));
-                }
-                let fut = async move {
-                    let id = match (target, found) {
-                        (Target::Team(..), Some(id)) => id,
-                        (Target::Team(t, ch), None) => {
-                            return Err(BackendError(format!("No conversation {t}#{ch}")));
-                        }
-                        (Target::Users(people), _) => backend.new_conversation(people).await?.id,
-                        (Target::Bare(n), _) => backend.new_conversation(vec![n]).await?.id,
-                    };
-                    backend.send(id, OutboxId::random(), body, None).await?;
-                    Ok(CommandDone::Sent)
-                };
-                (done(self, Box::pin(fut)), None)
-            }
+            "msg" => (self.message_command(conv, text, self.compose.get(conv).copied()).unwrap_or_else(Task::none), None),
             _ => return None,
         })
     }
@@ -367,7 +446,6 @@ impl App {
                     self.search = None;
                 }
             }
-            Ok(CommandDone::Sent) => {}
             Err(e) => self.banner = Some(format!("Command failed: {e}")),
         }
         Task::none()
@@ -417,8 +495,6 @@ pub enum CommandDone {
     /// Joined: open it.
     Open(ConvSummary),
     Left(ConvId),
-    /// `/msg` delivered (its conversation updates through the event stream).
-    Sent,
 }
 
 #[derive(Debug, Clone)]
@@ -635,4 +711,151 @@ mod tests {
         let _ = a.slash_command(&d, "/msg");
         assert!(a.banner.as_deref().is_some_and(|b| b.starts_with("Usage")));
     }
+
+    fn route_app(command: &str) -> (App, std::sync::Arc<crate::mock::MockBackend>, ConvId, ConvId) {
+        let mut a = app();
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        a.backend = Handle(backend.clone());
+        drop(a.enter_main(Account { username: "me".into() }));
+        type_in(&mut a, "g", command);
+        (a, backend, ConvId("g".into()), ConvId("d".into()))
+    }
+
+    fn resolved(a: &App, target: &ConvId, body: &str) -> ResolvedMessage {
+        ResolvedMessage { conv: a.conv(target).unwrap().clone(), body: Secret::new(body.into()) }
+    }
+
+    #[test]
+    fn msg_resolution_failure_keeps_the_exact_draft_and_a_single_pending_intent() {
+        let command = "/msg @bob secret message";
+        let (mut a, backend, source, _) = route_app(command);
+        drop(a.update(Msg::Send));
+        let pending = &a.message_routes[&source];
+        let (request, out) = (pending.request, pending.out);
+        drop(a.update(Msg::Send));
+        assert_eq!(a.message_routes.len(), 1);
+        assert_eq!((a.message_routes[&source].request, a.message_routes[&source].out), (request, out));
+        assert_eq!(a.drafts[&source].text().trim(), command);
+        drop(a.on_data(Data::MessageRoute(source.clone(), request, Err(BackendError("recipient unavailable".into())))));
+        assert!(a.message_routes.is_empty());
+        assert_eq!(a.drafts[&source].text().trim(), command);
+        assert!(a.outboxes.is_empty() && backend.send_requests().is_empty());
+        assert!(a.banner.as_deref().is_some_and(|s| s.contains("recipient unavailable")));
+    }
+
+    #[test]
+    fn cancelled_or_replaced_msg_lookup_cannot_send_or_clear_another_draft() {
+        let (mut a, backend, source, target) = route_app("/msg @bob first");
+        drop(a.update(Msg::Send));
+        let old = &a.message_routes[&source];
+        let (old_request, old_handle) = (old.request, old._run.clone());
+        drop(a.update(Msg::CancelMessageRoute(source.clone(), old_request)));
+        assert!(old_handle.is_aborted());
+        assert_eq!(a.drafts[&source].text().trim(), "/msg @bob first");
+        a.set_draft(&source, "/dm @bob second");
+        drop(a.update(Msg::Send));
+        let current = a.message_routes[&source].request;
+        drop(a.update(Msg::CancelMessageRoute(source.clone(), old_request)));
+        let result = resolved(&a, &target, "first");
+        assert_eq!(a.on_data(Data::MessageRoute(source.clone(), old_request, Ok(result))).units(), 0);
+        assert_eq!(a.message_routes[&source].request, current);
+        assert_eq!(a.drafts[&source].text().trim(), "/dm @bob second");
+        assert!(backend.send_requests().is_empty());
+        drop(a.update(Msg::CancelCompose));
+        assert!(a.message_routes.is_empty());
+        assert_eq!(a.drafts[&source].text().trim(), "/dm @bob second");
+    }
+
+    #[test]
+    fn dm_uses_normal_outbox_retry_identity_and_the_shortest_visible_timer() {
+        let (mut a, backend, source, target) = route_app("/dm @bob private message");
+        a.compose.insert(source.clone(), Compose::Reply(7));
+        a.explode.insert(source.clone(), 60);
+        a.explode.insert(target.clone(), 30);
+        drop(a.update(Msg::Send));
+        let pending = &a.message_routes[&source];
+        let (request, out) = (pending.request, pending.out);
+        let result = resolved(&a, &target, "private message");
+        drop(a.on_data(Data::MessageRoute(source.clone(), request, Ok(result))));
+        assert_eq!(a.selected.as_ref(), Some(&target));
+        assert!(a.drafts[&source].text().trim().is_empty());
+        assert!(!a.compose.contains_key(&source));
+        let queued = &a.outboxes[&target][0];
+        assert_eq!((queued.id, queued.text.as_str(), queued.reply_to, queued.explode), (out, "private message", None, Some(30)));
+        let calls = backend.send_requests();
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].conv.clone(), calls[0].out, calls[0].lifetime, calls[0].reply_to), (target.clone(), out, Some(30), None));
+        drop(a.on_data(Data::Sent(target.clone(), out, Err(BackendError("response lost".into())))));
+        assert!(a.outboxes[&target][0].error.is_some());
+        drop(a.update(Msg::Resend(target.clone(), out)));
+        let calls = backend.send_requests();
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[1].conv.clone(), calls[1].out, calls[1].text.as_str(), calls[1].lifetime), (target, out, "private message", Some(30)));
+    }
+
+    #[test]
+    fn resolved_msg_does_not_navigate_away_from_a_new_conversation_or_edit() {
+        let (mut a, backend, source, target) = route_app("/msg @bob private message");
+        drop(a.update(Msg::Send));
+        let request = a.message_routes[&source].request;
+        let result = resolved(&a, &target, "private message");
+        drop(a.update(Msg::Select(ConvId("r".into()))));
+        a.set_draft(&ConvId("r".into()), "new unrelated draft");
+        drop(a.on_data(Data::MessageRoute(source.clone(), request, Ok(result))));
+        assert_eq!(a.selected, Some(ConvId("r".into())));
+        assert_eq!(a.drafts[&ConvId("r".into())].text().trim(), "new unrelated draft");
+        assert!(a.drafts[&source].text().trim().is_empty());
+        assert_eq!(backend.send_requests()[0].conv, target);
+        // A failed earlier edit may reopen while a lookup is running. It stays intact,
+        // while the already submitted command is removed from the editor's saved draft.
+        let (mut a, _, source, target) = route_app("/msg @bob another message");
+        drop(a.update(Msg::Send));
+        let request = a.message_routes[&source].request;
+        a.enter_edit(&source, 3, "retry this earlier edit");
+        let result = resolved(&a, &target, "another message");
+        drop(a.on_data(Data::MessageRoute(source.clone(), request, Ok(result))));
+        assert_eq!(a.selected.as_ref(), Some(&source));
+        assert_eq!(a.drafts[&source].text().trim(), "retry this earlier edit");
+        assert_eq!(a.compose.get(&source), Some(&Compose::Edit(3)));
+        assert!(a.stash[&source].0.is_empty());
+    }
+
+    #[test]
+    fn late_msg_resolution_after_lock_or_quit_never_starts_a_send() {
+        let (mut a, backend, source, target) = route_app("/msg @bob private message");
+        drop(a.update(Msg::Send));
+        let request = a.message_routes[&source].request;
+        let result = resolved(&a, &target, "private message");
+        let handle = a.message_routes[&source]._run.clone();
+        let generation = a.session.as_ref().unwrap().generation;
+        a.end_session();
+        assert!(handle.is_aborted());
+        drop(a.enter_main(Account { username: "another_account".into() }));
+        drop(a.update(Msg::Data(generation, Box::new(Data::MessageRoute(source, request, Ok(result))))));
+        assert!(backend.send_requests().is_empty() && a.outboxes.is_empty());
+        let (mut a, backend, source, target) = route_app("/msg @bob private message");
+        drop(a.update(Msg::Send));
+        let request = a.message_routes[&source].request;
+        let result = resolved(&a, &target, "private message");
+        a.secret_clip.closing = true;
+        drop(a.on_data(Data::MessageRoute(source, request, Ok(result))));
+        assert!(backend.send_requests().is_empty() && a.outboxes.is_empty());
+        assert!(a.message_routes.is_empty());
+    }
+
+
+    #[test]
+    fn changing_the_composer_intent_cancels_the_old_lookup_before_a_late_result() {
+        let (mut a, backend, source, target) = route_app("/msg @bob private message");
+        drop(a.update(Msg::Send));
+        let request = a.message_routes[&source].request;
+        let result = resolved(&a, &target, "private message");
+        drop(a.update(Msg::StartReply(3)));
+        assert!(a.message_routes.is_empty());
+        assert_eq!(a.compose.get(&source), Some(&Compose::Reply(3)));
+        assert_eq!(a.drafts[&source].text().trim(), "/msg @bob private message");
+        assert_eq!(a.on_data(Data::MessageRoute(source, request, Ok(result))).units(), 0);
+        assert!(backend.send_requests().is_empty() && a.outboxes.is_empty());
+    }
+
 }

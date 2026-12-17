@@ -52,6 +52,17 @@ impl Conv {
     }
 }
 
+/// Captured before any send future is polled; only synthetic GUI tests use this.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SendRequest {
+    pub conv: ConvId,
+    pub out: OutboxId,
+    pub text: String,
+    pub reply_to: Option<MsgId>,
+    pub lifetime: Option<u64>,
+}
+
 #[derive(Default)]
 struct MockTeam {
     description: String,
@@ -69,6 +80,8 @@ struct State {
     team_role_requests: Vec<(String, String, String)>,
     #[cfg(test)]
     delete_requests: Vec<(ConvId, MsgId)>,
+    #[cfg(test)]
+    send_requests: Vec<SendRequest>,
     password: Option<String>,
     /// Settings → "Show profile pictures" turned off, and how many picture requests were made.
     hide_avatars: bool,
@@ -204,6 +217,11 @@ fn fail<T>(msg: &str) -> Result<T, BackendError> {
 impl MockBackend {
     #[cfg(test)]
     pub(crate) fn revoke_for_test(&self, token: u64) { self.st.lock().unwrap().terminal_revocation = Some(token); }
+
+    #[cfg(test)]
+    pub(crate) fn send_requests(&self) -> Vec<SendRequest> {
+        self.st.lock().unwrap().send_requests.clone()
+    }
 
     #[cfg(test)]
     pub(crate) fn reaction_requests(&self) -> Vec<(ConvId, MsgId, String)> {
@@ -872,6 +890,8 @@ impl Backend for MockBackend {
     }
 
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
+        #[cfg(test)]
+        self.st.lock().unwrap().send_requests.push(SendRequest { conv: conv.clone(), out: outbox_id, text: text.clone(), reply_to, lifetime: None });
         self.send_inner(conv, outbox_id, text, reply_to, None)
     }
 
@@ -883,6 +903,8 @@ impl Backend for MockBackend {
         reply_to: Option<MsgId>,
         lifetime: u64,
     ) -> BoxFuture<ChatMessage> {
+        #[cfg(test)]
+        self.st.lock().unwrap().send_requests.push(SendRequest { conv: conv.clone(), out: outbox_id, text: text.clone(), reply_to, lifetime: Some(lifetime) });
         self.send_inner(conv, outbox_id, text, reply_to, Some(lifetime))
     }
 
