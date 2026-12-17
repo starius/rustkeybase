@@ -16,6 +16,26 @@ use iced::futures::{Future, Stream};
 
 /// Passwords and paper keys: wiped from memory when dropped.
 pub type Secret = zeroize::Zeroizing<String>;
+pub use kbcore::client::TeamJoinState;
+
+/// Invitation metadata is advertised by Keybase; membership is verified separately.
+#[derive(Clone, Debug)]
+pub struct JoinPreview {
+    pub name: String,
+    pub inviter: Option<String>,
+    pub invitation: bool,
+    pub open: bool,
+    pub already_member: bool,
+    pub(crate) prepared: Option<kbcore::client::TeamJoinPreview>,
+}
+
+#[derive(Clone, Debug)]
+pub struct JoinOutcome {
+    pub name: String,
+    pub state: TeamJoinState,
+    pub conversation: Option<ConvSummary>,
+    pub verification_error: Option<String>,
+}
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send>>;
 pub type EventStream = Pin<Box<dyn Stream<Item = Event> + Send>>;
@@ -724,6 +744,8 @@ pub trait Backend: Send + Sync + 'static {
     fn team_info(&self, team: String) -> BoxFuture<TeamInfo>;
     /// Create team `name` (we own it); returns its #general.
     fn create_team(&self, name: String) -> BoxFuture<ConvSummary>;
+    fn prepare_team_join(&self, input: Secret) -> BoxFuture<JoinPreview>;
+    fn accept_team_join(&self, preview: JoinPreview) -> BoxFuture<JoinOutcome>;
     fn add_member(&self, team: String, username: String, role: String) -> BoxFuture<()>;
     /// Remove a member (the team key is rotated).
     fn remove_member(&self, team: String, username: String) -> BoxFuture<()>;

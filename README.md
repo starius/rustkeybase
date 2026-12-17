@@ -210,7 +210,12 @@ Known gaps, also shown in the app under *About security*:
   parent team (implicit admin). Not supported yet: creating, renaming or deleting subteams, and
   granting admin in a team that has subteams. Conflicted copies of implicit teams are shown with
   the official "(conflicted copy …)" name and can be read.
-- Not supported yet: deleting or resetting an account, changing the password or email, team invites (email/phone/seitan), and video/audio playback of attachments.
+- Joining teams: request access by team name, or accept a modern Keybase invitation link
+  (Seitan v3). Private teams need admin approval; open teams and accepted invitations may
+  still wait for an admin's device to provide keys. Membership stays pending until the app
+  verifies the team chain and chat access. Admins can also add a Keybase username directly.
+  Issuing invitations and accepting email, phone or legacy invitation tokens are not supported.
+- Not supported yet: deleting or resetting an account, changing the password or email, and video/audio playback of attachments.
 - Legacy and edge cases (S3): V1 messages are verified byte-exactly (Go's canned vectors);
   KBFS-upgraded conversations read their pre-upgrade messages with the team's stored KBFS keys;
   public chats can be read and posted to; messages signed by a user's earlier incarnation are

@@ -1,0 +1,14 @@
+{
+  "accept_payload": "85a56374696d65ce6553f100ac656c646573745f7365716e6f05a57374616765a6616363657074a3756964d9203031323334353637383961626364656630313233343536373839616263646566a776657273696f6e03",
+  "akey": "b9WhhcBPSpaxHxS8CCiaZelakmnz4XY56bxqG47J0vA=",
+  "eldest": 5,
+  "id_payload": "82a57374616765a9696e766974655f6964a776657273696f6e03",
+  "invite_id": "4f4ad236dff5bf1ed3797037d975e727",
+  "leading_zero_short": "aaaaaaaaaaaaaaabk",
+  "now": 1700000000,
+  "short_id": "pqfqqdb9mak7a5gqyrbw3scx8x",
+  "stretched": "fe16676b63fe0b5df63a7dcc2f44c8a70235d48a45788dbd5e30972d20186f97",
+  "token": "abcdefg+hjkmnpqrsuvwxyz23456",
+  "uid": "0123456789abcdef0123456789abcdef",
+  "upstream": "c0489b55f880fc64bf59108a996a359071d57b8b"
+}

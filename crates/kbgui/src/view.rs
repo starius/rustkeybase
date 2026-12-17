@@ -27,6 +27,7 @@ mod reacji;
 mod search;
 mod secret;
 mod signup;
+mod team_join;
 use people::to_profile;
 
 pub(crate) type El<'a> = Element<'a, Msg>;
@@ -122,7 +123,7 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-const ABOUT: [&str; 11] = [
+const ABOUT: [&str; 12] = [
     "At login this computer becomes a new device of your account, signed in by your paper key or by another of your devices after the two exchange a one-time secret phrase (its keys never leave the encrypted vault; the phrase is never kept, and the paper key only until this device is on your sigchain). A device signed in with a paper key is a normal device. The other device must be a current device of your account in Keybase's signed Merkle tree. This app can also approve a new device (Devices → Add a device): nothing is signed before you confirm its name. It never revokes the device you are using; do that from another device after logging out.",
     "Accounts created here (and on phones) have a random password that nobody knows: no password exists, so new devices sign in, and a lost account is recovered, only with a paper key or another of your devices. A paper key is a full key to your account (anyone who has it can add devices and read everything), so this app never keeps it; keep it offline. If you lose a computer, revoke just that device from another device or from a new one signed in with your paper key: the paper key was never on the lost computer, so it stays valid. Revoking a device stops its keys; messages it sent before stay readable, marked as sent from a revoked device.",
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Identity proofs are checked in the background as the official client does (PVL), and followed users whose proofs broke are flagged. Teams are audited in the background against the tree's history and for keys boxed to members' current keys, as the official client does; a failed audit is shown on the team, and keys are rotated when a box audit or the server asks for it. The hidden team chain's length is stated by the server, as in the official client.",
@@ -133,7 +134,8 @@ const ABOUT: [&str; 11] = [
     "Exploding messages use ephemeral keys as the official client: this device's key secrets are kept only in the vault and deleted on the official schedule (but may linger in old disk blocks until overwritten). Messages explode on time and their text is wiped from memory; they are never written to the message cache, and their content never appears in notifications. Not available in paper-key-only mode.",
     "Profile pictures of the people and teams on screen are looked up on Keybase and downloaded from Keybase's image store, so Keybase and Amazon see whose pictures this computer asks for. They are kept in memory only. Settings → This computer → Show profile pictures turns this off: then none are requested.",
     "A paper key or a device-linking phrase goes to the clipboard only when you click Copy (or copy a selection of it). The clipboard is cleared 60 seconds later, and sooner when the phrase leaves the screen, the app locks or you close it, but only if it still holds the phrase (checked against a salted hash, the app keeps no copy). A clipboard manager may keep its own history.",
-    "Not supported yet: team invites, creating, renaming or deleting subteams, sending exploding attachments, starting public chats, chats with users who have no per-user key or with social-network identities, and video/audio playback.",
+    "Join team accepts a team name or a modern Keybase invitation link. Private teams require an admin's approval; open teams and accepted invitations can still need an admin's device online to provide your keys. The app shows membership as pending until it verifies the team chain and chat access. A team admin can also add your Keybase username directly in the Members panel. Invitation details shown before joining are supplied by Keybase, not proof of membership.",
+    "Not supported yet: issuing team invitations, accepting email, phone or legacy invitation tokens, creating, renaming or deleting subteams, sending exploding attachments, starting public chats, chats with users who have no per-user key or with social-network identities, and video/audio playback.",
 ];
 
 /// Reactions arrive as shortcodes; show them as emoji when known (else as they are: a typed
@@ -633,10 +635,14 @@ impl App {
             || self.files.picker.is_some()
             || self.files.dialog.is_some()
             || self.about
+            || self.team_join.is_some()
     }
 
     /// The open dialog over the page, if any (keep [`App::has_modal`] in step).
     fn modal_layer(&self) -> El<'_> {
+        if let Some(d) = &self.team_join {
+            return self.modal(self.team_join_view(d), Msg::Join(JoinMsg::Close(d.context)));
+        }
         if let Some(f) = &self.people.devices.add {
             return self.modal(self.add_device_view(f), Msg::Add(AddMsg::Close));
         }
@@ -749,6 +755,7 @@ impl App {
             nav(Icon::Settings, "Settings", Tab::Settings, 0),
             space::vertical(),
             tab(Icon::Compose, "New team", false, Msg::Team(TeamMsg::Dialog(Some(DialogKind::Team))), 0),
+            tab(Icon::Person, "Join team", false, Msg::Join(JoinMsg::Open), 0),
             tab(Icon::Info, "About security", false, Msg::ToggleAbout, 0),
             tab(Icon::Lock, "Lock", false, Msg::Lock, 0),
             space().height(8),

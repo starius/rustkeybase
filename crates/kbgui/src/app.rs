@@ -22,6 +22,7 @@ mod avatars;
 mod commands;
 mod device_login;
 mod signup;
+mod team_join;
 mod links;
 mod notify;
 mod outbox;
@@ -47,6 +48,7 @@ pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, Sig
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use search_all::{AllHit, AllMsg, AllSearch, AllStatus};
 pub use read::ReadMarker;
+pub use team_join::{JOIN_INPUT_ID, JoinData, JoinDialog, JoinMsg};
 pub use revoked::{RevokedMsg, RevokedPage};
 pub use reacji::{COLS as REACJI_COLS, GridRow, REACJI_GRID_ID, ROW_H as REACJI_ROW_H, Reacji, ReacjiContext, ReacjiMsg};
 pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips, note_clipboard_write};
@@ -464,6 +466,7 @@ pub struct App {
     was_connected: bool,
     pub banner: Option<String>,
     pub about: bool,
+    pub team_join: Option<JoinDialog>,
     /// Tabs, profiles, devices and settings.
     pub people: People,
     /// The device we act as (loaded with the session).
@@ -640,6 +643,7 @@ pub enum Data {
     BotCommands(ConvId, Res<BotCommands>),
     /// A built-in `/command` finished.
     Command(Res<CommandDone>),
+    Join(JoinData),
     MessageRoute(ConvId, u64, Res<ResolvedMessage>),
     People(PeopleData),
     /// "Add a device" results.
@@ -771,6 +775,7 @@ pub enum Msg {
     CancelMessageRoute(ConvId, u64),
     ToggleTheme,
     ToggleAbout,
+    Join(JoinMsg),
     Lock,
     DismissBanner,
     /// Something done outside the app (a link, a file manager) failed: show it.
@@ -908,6 +913,7 @@ impl App {
             was_connected: false,
             banner: None,
             about: false,
+            team_join: None,
             people: People::default(),
             device: None,
             confirm_logout: false,
@@ -1775,6 +1781,7 @@ impl App {
                 return self.set_read_marker(id, ReadMarker::Unread(from));
             }
             Msg::CancelCompose => {
+                if let Some(d) = &self.team_join { return self.join_update(JoinMsg::Close(d.context)); }
                 if self.picker.take().is_some()
                     || self.close_file_picker()
                     || std::mem::take(&mut self.explode_menu)
@@ -2067,6 +2074,7 @@ impl App {
                 self.save_ui();
             }
             Msg::ToggleAbout => self.about = !self.about,
+            Msg::Join(m) => return self.join_update(m),
             Msg::Lock => {
                 self.end_session();
                 // Unlocking is allowed only once the backend has locked.
@@ -2381,6 +2389,7 @@ impl App {
                 }
             },
             Data::Command(r) => return self.on_command_done(r),
+            Data::Join(d) => return self.join_data(d),
             Data::MessageRoute(source, request, r) => return self.message_route_ready(source, request, r),
             Data::People(d) => return self.on_people_data(d),
             Data::Add(m) => return self.add_update(m),
@@ -2425,6 +2434,7 @@ impl App {
             banner.zeroize();
         }
         self.pending_jump = None;
+        self.team_join = None;
         self.avatars.clear();
         self.avatars.shown = None;
         self.avatars.saving = None;

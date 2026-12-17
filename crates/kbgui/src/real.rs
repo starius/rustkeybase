@@ -213,6 +213,21 @@ fn profile(id: &kbcore::identify::Identity) -> Profile {
 }
 
 impl Backend for RealBackend {
+    fn prepare_team_join(&self, input: Secret) -> BoxFuture<JoinPreview> {
+        self.with(move |c| async move {
+            let p = c.prepare_team_join(&input).await?;
+            Ok(JoinPreview { name: p.name().into(), inviter: p.inviter().map(str::to_string), invitation: p.is_invitation(), open: p.is_open(), already_member: p.already_member(), prepared: Some(p) })
+        })
+    }
+
+    fn accept_team_join(&self, preview: JoinPreview) -> BoxFuture<JoinOutcome> {
+        self.with(move |c| async move {
+            let prepared = preview.prepared.ok_or_else(|| kbcore::Error::Team("The invitation belongs to another backend. Open it again.".into()))?;
+            let o = c.accept_team_join(prepared).await?;
+            Ok(JoinOutcome { name: o.name, state: o.state, conversation: o.conversation.map(summary), verification_error: o.verification_error })
+        })
+    }
+
     fn vault_state(&self) -> BoxFuture<VaultState> {
         self.with(|c| async move {
             Ok(match c.vault_state() {

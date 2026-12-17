@@ -151,6 +151,33 @@ impl teamops::Loader for Retrying<'_> {
 }
 
 impl Online {
+    pub(super) async fn current_team_member(&self, name: &str) -> Result<bool> {
+        let t = self.named_team(name, true).await?;
+        Ok(join_member(&t, &self.me().user))
+    }
+
+    /// A join acknowledgement is not membership: require the current user version on a
+    /// freshly verified team chain and an authenticated, joined #general conversation.
+    pub(super) async fn joined_team_conversation(&self, name: &str, expected_id: Option<&str>) -> Result<Option<ConvSummary>> {
+        let t = self.named_team(name, true).await?;
+        if expected_id.is_some_and(|id| id != t.id) {
+            return Err(client_err("the verified team does not match the invitation"));
+        }
+        if !join_member(&t, &self.me().user) { return Ok(None); }
+        let tlfid = hex::decode(&t.id).map_err(client_err)?;
+        for (c, channel, _) in self.channel_list(&t).await? {
+            if channel == channels::DEFAULT_TOPIC && c.joined() && c.conv.tlfid == tlfid {
+                let summary = self.summary(&c.conv).await;
+                if summary.error.is_none() && !summary.left && summary.name == t.name && summary.is_team
+                    && summary.channel.as_deref() == Some(channels::DEFAULT_TOPIC)
+                {
+                    return Ok(Some(summary));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn record(
         &self,
         team_id: &str,
@@ -245,6 +272,11 @@ impl Online {
         Ok(())
     }
 }
+
+fn join_member(team: &Team, user: &User) -> bool {
+    team.role(&format!("{}%{}", user.uid, user.subchain_start)) >= Role::Reader
+}
+
 
 /// What to do about our pending team link before a new change, given the length of a fresh,
 /// Merkle-anchored chain (which already reconciled it).
@@ -1266,5 +1298,24 @@ mod tests {
         let i = teamops::Intent::of(&c);
         assert_eq!(i.change().unwrap().unwrap().set, c.set);
         assert!(teamops::Intent::Leave.change().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    #[test]
+    fn join_membership_requires_the_current_uid_and_incarnation() {
+        let mut team = Team::default();
+        let mut me = User { uid: "aa".repeat(16), subchain_start: 2, ..Default::default() };
+        team.members.insert(format!("{}%1", me.uid), Role::Writer);
+        assert!(!join_member(&team, &me));
+        for role in [Role::None, Role::RestrictedBot, Role::Bot, Role::Reader, Role::Writer, Role::Admin, Role::Owner] {
+            team.members.insert(format!("{}%2", me.uid), role);
+            assert_eq!(join_member(&team, &me), role >= Role::Reader, "{role:?}");
+        }
+        me.uid = "bb".repeat(16);
+        assert!(!join_member(&team, &me));
     }
 }

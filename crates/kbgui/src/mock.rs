@@ -72,6 +72,8 @@ struct MockTeam {
 
 #[derive(Default)]
 struct State {
+    #[cfg(test)]
+    team_join_requests: Vec<String>,
     terminal_revocation: Option<u64>,
     #[cfg(test)]
     lock_polls: u64,
@@ -218,6 +220,8 @@ fn fail<T>(msg: &str) -> Result<T, BackendError> {
 
 impl MockBackend {
     #[cfg(test)]
+    pub(crate) fn team_join_requests(&self) -> Vec<String> { self.st.lock().unwrap().team_join_requests.clone() }
+    #[cfg(test)]
     pub(crate) fn revoke_for_test(&self, token: u64) { self.st.lock().unwrap().terminal_revocation = Some(token); }
 
     #[cfg(test)]
@@ -298,6 +302,35 @@ impl MockBackend {
 }
 
 impl Backend for MockBackend {
+    fn prepare_team_join(&self, input: Secret) -> BoxFuture<JoinPreview> {
+        self.call(move |st| {
+            let (name, invitation) = match kbcore::client::team_join_input(&input).map_err(BackendError::from)? {
+                kbcore::client::TeamJoinInput::Name(n) => (n, false),
+                kbcore::client::TeamJoinInput::InviteLink => ("invited_demo_team".into(), true),
+            };
+            let me = st.me();
+            let already_member = st.teams.get(&name).is_some_and(|t| t.members.iter().any(|(u, _)| *u == me));
+            Ok(JoinPreview { already_member, open: name.starts_with("open_"), name, invitation, inviter: invitation.then(|| "alice".into()), prepared: None })
+        })
+    }
+
+    fn accept_team_join(&self, preview: JoinPreview) -> BoxFuture<JoinOutcome> {
+        #[cfg(test)]
+        self.st.lock().unwrap().team_join_requests.push(preview.name.clone());
+        self.call(move |st| {
+            let mut out = JoinOutcome { name: preview.name.clone(), state: TeamJoinState::Requested, conversation: None, verification_error: None };
+            if preview.invitation || preview.open || preview.already_member {
+                let me = st.me();
+                let team = st.teams.entry(preview.name.clone()).or_default();
+                if !team.members.iter().any(|(name, _)| *name == me) { team.members.push((me, "writer".into())); }
+                out.conversation = Some(st.convs.values().find(|c| c.summary.is_team && c.summary.name == preview.name && c.summary.channel.as_deref() == Some("general"))
+                    .map(Conv::summary).unwrap_or_else(|| st.add_channel(&preview.name, "general", "")));
+                out.state = TeamJoinState::Joined;
+            }
+            Ok(out)
+        })
+    }
+
     fn vault_state(&self) -> BoxFuture<VaultState> {
         let st = self.st.clone();
         Box::pin(async move {
