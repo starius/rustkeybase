@@ -1326,7 +1326,12 @@ impl App {
         self.send_text_with_id(id, OutboxId::random(), text, compose, None)
     }
 
-    fn send_text_with_id(&mut self, id: ConvId, out: OutboxId, text: String, compose: Option<Compose>, requested: Option<u64>) -> Task<Msg> {
+    fn send_text_with_id(&mut self, id: ConvId, out: OutboxId, mut text: String, compose: Option<Compose>, requested: Option<u64>) -> Task<Msg> {
+        // A nested GUI update can retire the session before its caller resumes.
+        if self.session.is_none() || !matches!(self.screen, Screen::Main) || self.secret_clip.closing {
+            text.zeroize();
+            return Task::none();
+        }
         let reply_to = match compose {
             Some(Compose::Reply(p)) => Some(p),
             _ => None,

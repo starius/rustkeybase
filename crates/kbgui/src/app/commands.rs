@@ -614,6 +614,7 @@ mod tests {
     #[test]
     fn suggestions_follow_the_prefix() {
         let mut a = app();
+        drop(a.enter_main(Account { username: "me".into() }));
         type_in(&mut a, "r", "/");
         let names: Vec<String> = a
             .suggestions(&ConvId("r".into()))
@@ -843,6 +844,24 @@ mod tests {
         assert!(a.message_routes.is_empty());
     }
 
+
+    #[test]
+    fn nested_selection_revocation_cannot_repopulate_the_outbox() {
+        let (mut a, backend, source, target) = route_app("/msg @bob private message");
+        drop(a.update(Msg::Send));
+        let request = a.message_routes[&source].request;
+        let result = resolved(&a, &target, "private message");
+        // Model the verified marker arriving after the outer update's initial
+        // check. Resolving /msg performs a real nested update to select its target,
+        // which observes the marker and clears the session before queueing resumes.
+        backend.revoke_for_test(7);
+        drop(a.on_data(Data::MessageRoute(source, request, Ok(result))));
+        assert!(matches!(&a.screen, Screen::Revoked(p) if p.token == 7));
+        assert!(a.session.is_none());
+        assert!(a.outboxes.is_empty(), "the resumed caller cannot retain new plaintext after terminal cleanup");
+        assert!(a.message_routes.is_empty() && a.drafts.is_empty());
+        assert!(backend.send_requests().is_empty(), "the resumed caller cannot enter the send backend");
+    }
 
     #[test]
     fn changing_the_composer_intent_cancels_the_old_lookup_before_a_late_result() {
