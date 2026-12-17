@@ -16,7 +16,7 @@ fn secret(value: &str) -> Secret {
 
 /// Mock accounts have real independent vault credentials and backend state, but no
 /// service is contacted. Constructing their App does not bypass the managed unlock path.
-async fn profiles(names: &[&str]) -> (Host, Vec<Arc<crate::mock::MockBackend>>) {
+pub(super) async fn profiles(names: &[&str]) -> (Host, Vec<Arc<crate::mock::MockBackend>>) {
     let mut host = Host::empty(window::Id::unique(), true);
     let mut store = AccountStore::in_memory();
     let mut records = Vec::new();
@@ -68,6 +68,7 @@ async fn profiles(names: &[&str]) -> (Host, Vec<Arc<crate::mock::MockBackend>>) 
             id: record.id,
             app,
             activity: false,
+            revocation_seen: false,
             retired: false,
             pending_username: None,
             collision: None,
@@ -79,7 +80,7 @@ async fn profiles(names: &[&str]) -> (Host, Vec<Arc<crate::mock::MockBackend>>) 
 
 /// Run backend completions and the resulting host state transitions. Desktop actions
 /// stay inert: tests cannot open windows, write the clipboard, or notify the desktop.
-async fn drive(host: &mut Host, task: Task<Msg>) {
+pub(super) async fn drive(host: &mut Host, task: Task<Msg>) {
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut pending = VecDeque::from([task]);
         let mut turns = 0;
@@ -107,7 +108,7 @@ fn submit_password(host: &mut Host, password: &str) -> Task<Msg> {
     host.update(Msg::Global(AuthMsg::Submit(nonce)))
 }
 
-async fn open_profiles(host: &mut Host) {
+pub(super) async fn open_profiles(host: &mut Host) {
     let task = host.lock_every_account();
     drive(host, task).await;
     assert!(matches!(host.auth.phase, auth::Phase::Locked));
@@ -387,19 +388,11 @@ async fn duplicate_cleanup_reopens_only_the_duplicate_and_retires_its_key_after_
 }
 
 #[tokio::test]
-async fn normal_signout_recreates_an_empty_login_with_a_fresh_wrapped_key() {
+async fn normal_signout_removes_its_slot_and_key_without_disturbing_other_accounts() {
     let (mut host, _) = profiles(&["authalice", "authbob"]).await;
     open_profiles(&mut host).await;
     let id = host.entries[0].id;
     let other = host.entries[1].id;
-    let old_key = host
-        .auth
-        .session
-        .as_ref()
-        .unwrap()
-        .get_account_key(id)
-        .unwrap()
-        .unwrap();
     let check = host.update(Msg::Ui(id, host.epoch, AppMsg::AskLogout(true)));
     drive(&mut host, check).await;
     assert!(app::logout_allowed(
@@ -411,10 +404,14 @@ async fn normal_signout_recreates_an_empty_login_with_a_fresh_wrapped_key() {
     ));
     let logout = host.update(Msg::Ui(id, host.epoch, AppMsg::Logout));
     drive(&mut host, logout).await;
-    assert!(matches!(
-        host.entries[host.index(id).unwrap()].app.screen,
-        Screen::Login(_)
-    ));
+    assert!(
+        host.store
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .all(|entry| entry.id != id)
+    );
     assert!(
         host.auth
             .session
@@ -422,9 +419,9 @@ async fn normal_signout_recreates_an_empty_login_with_a_fresh_wrapped_key() {
             .unwrap()
             .get_account_key(id)
             .unwrap()
-            .unwrap()
-            != old_key
+            .is_none()
     );
+    assert_eq!(host.active, Some(other));
     assert!(host.entries[host.index(other).unwrap()].app.is_signed_in());
     assert!(host.auth.ready());
 }

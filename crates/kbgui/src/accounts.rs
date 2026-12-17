@@ -20,6 +20,8 @@ const RETIRING: &str = "retiring";
 const RETIRING_CONTENT: &[u8] = b"rustkeybase-retiring-v1\n";
 const MAX_FILE: u64 = 64 * 1024;
 pub const MAX_ACCOUNTS: usize = 32;
+/// Includes preserved, dismissed revoked vaults; only 32 slots may remain active.
+pub const MAX_STORED_ACCOUNTS: usize = 256;
 
 /// A local slot identity. Usernames are never used as directory names or callback keys.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,6 +69,8 @@ pub struct AccountRecord {
     pub id: AccountId,
     /// Display metadata only: populated from the verified signed-in account.
     pub username: Option<String>,
+    /// A revoked account the user has seen and left. Keep its credentials, hide its row.
+    pub dismissed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,17 +110,24 @@ impl Registry {
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
         for line in lines {
-            if out.entries.len() >= MAX_ACCOUNTS { return Err(invalid("Too many account slots.")); }
-            let (id, name) = line.split_once('\t').ok_or_else(|| invalid("Invalid account registry entry."))?;
+            if out.entries.len() >= MAX_STORED_ACCOUNTS { return Err(invalid("Too many account slots.")); }
+            let mut fields = line.split('\t');
+            let id = fields.next().ok_or_else(|| invalid("Invalid account registry entry."))?;
+            let name = fields.next().ok_or_else(|| invalid("Invalid account registry entry."))?;
+            let dismissed = match fields.next() { None | Some("active") => false, Some("dismissed") => true, _ => return Err(invalid("Invalid account registry status.")) };
+            if fields.next().is_some() { return Err(invalid("Invalid account registry entry.")); }
             let id = AccountId::parse(id)?;
             let name = if name == "-" { None } else { Some(username(name)?) };
-            if !ids.insert(id) || name.as_ref().is_some_and(|n| !names.insert(n.clone())) {
+            if !ids.insert(id) || (!dismissed && name.as_ref().is_some_and(|n| !names.insert(n.clone()))) {
                 return Err(invalid("Duplicate account registry entry."));
             }
-            out.entries.push(AccountRecord { id, username: name });
+            out.entries.push(AccountRecord { id, username: name, dismissed });
         }
-        if active.is_some_and(|id| !ids.contains(&id)) || (active.is_none() && !out.entries.is_empty()) {
+        if active.is_some_and(|id| !ids.contains(&id)) || (active.is_none() && out.entries.iter().any(|entry| !entry.dismissed)) {
             return Err(invalid("The selected account slot is missing."));
+        }
+        if out.entries.iter().filter(|entry| !entry.dismissed).count() > MAX_ACCOUNTS {
+            return Err(invalid("Too many active account slots."));
         }
         Ok(out)
     }
@@ -124,7 +135,7 @@ impl Registry {
     fn render(&self) -> String {
         let mut text = format!("{HEADER}\nactive\t{}\n", self.active.map_or_else(|| "-".into(), |id| id.to_string()));
         for entry in &self.entries {
-            text.push_str(&format!("{}\t{}\n", entry.id, entry.username.as_deref().unwrap_or("-")));
+            text.push_str(&format!("{}\t{}\t{}\n", entry.id, entry.username.as_deref().unwrap_or("-"), if entry.dismissed { "dismissed" } else { "active" }));
         }
         text
     }
@@ -373,8 +384,37 @@ impl AccountStore {
         match &self.disk { Some(disk) => disk.retiring(id), None => Ok(self.retiring.contains(&id)) }
     }
 
-    /// Cancel only after a confirmed non-destructive refusal: the core preserved the
-    /// live session and all credentials. Uncertain/deletion errors keep the marker.
+    /// Recover an interrupted removal under the vault's exclusive process lock. A marker
+    /// is intent, not proof that the backend passed its fresh recovery check or deleted
+    /// credentials. Keep an existing readable vault; retire only a missing one.
+    pub fn reconcile_retirement(&mut self, id: AccountId) -> io::Result<()> {
+        if !self.is_retiring(id)? { return Ok(()); }
+        let path = match &self.disk {
+            Some(disk) => disk.paths(id)?.vault,
+            None => return self.remove(id),
+        };
+        let _lock = kbcore::vault::VaultLock::acquire(&path).map_err(|error| {
+            io::Error::new(if matches!(error, kbcore::Error::VaultInUse) { io::ErrorKind::WouldBlock } else { io::ErrorKind::Other },
+                "The account vault is busy or unavailable; its credentials were kept.")
+        })?;
+        let exists = match regular_file(&path)? {
+            Some(before) => {
+                let file = File::open(&path)?;
+                let opened = file.metadata()?;
+                if identity(&before) != identity(&opened)
+                    || regular_file(&path)?.is_none_or(|after| identity(&after) != identity(&opened)) {
+                    return Err(invalid("The account vault changed during recovery."));
+                }
+                true
+            }
+            None => false,
+        };
+        if exists { self.cancel_retirement(id) } else { self.remove(id) }
+    }
+
+    /// Cancel after a confirmed non-destructive refusal, or after restart has proved under
+    /// the exclusive vault lock that credentials remain intact. Uncertain live operations
+    /// keep the marker until their result or a later restart establishes what happened.
     pub fn cancel_retirement(&mut self, id: AccountId) -> io::Result<()> {
         if !self.registry.entries.iter().any(|entry| entry.id == id) { return Err(invalid("The account slot does not exist.")) }
         #[cfg(test)]
@@ -398,7 +438,7 @@ impl AccountStore {
     /// Persist an empty slot before its backend can create any account credentials.
     pub fn create_account(&mut self) -> io::Result<AccountRecord> {
         use std::os::unix::fs::DirBuilderExt;
-        if self.registry.entries.len() >= MAX_ACCOUNTS {
+        if self.registry.entries.len() >= MAX_STORED_ACCOUNTS || self.registry.entries.iter().filter(|entry| !entry.dismissed).count() >= MAX_ACCOUNTS {
             return Err(io::Error::other("The account limit has been reached."));
         }
         let (id, created) = loop {
@@ -415,7 +455,7 @@ impl AccountStore {
                 }
             } else { break (id, None); }
         };
-        let record = AccountRecord { id, username: None };
+        let record = AccountRecord { id, username: None, dismissed: false };
         let mut next = self.registry.clone();
         next.entries.push(record.clone());
         next.active = Some(id);
@@ -436,16 +476,27 @@ impl AccountStore {
         self.commit(next)
     }
 
+    /// Hide an acknowledged revoked row without deleting its vault, cache or wrapped key.
+    pub fn dismiss_revoked(&mut self, id: AccountId) -> io::Result<()> {
+        let mut next = self.registry.clone();
+        let entry = next.entries.iter_mut().find(|entry| entry.id == id)
+            .ok_or_else(|| invalid("The account slot does not exist."))?;
+        if entry.dismissed { return Ok(()); }
+        entry.dismissed = true;
+        self.commit(next)
+    }
+
     /// Called only with the username of a verified signed-in account. Duplicate accounts
     /// are rejected before metadata changes; the controller can switch to the existing slot.
     pub fn set_username(&mut self, id: AccountId, name: &str) -> io::Result<()> {
         let name = username(name)?;
-        if self.registry.entries.iter().any(|entry| entry.id != id && entry.username.as_deref() == Some(&name)) {
+        if self.registry.entries.iter().any(|entry| entry.id != id && !entry.dismissed && entry.username.as_deref() == Some(&name)) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "This account is already added."));
         }
         let mut next = self.registry.clone();
         let entry = next.entries.iter_mut().find(|entry| entry.id == id)
             .ok_or_else(|| invalid("The account slot does not exist."))?;
+        if entry.dismissed { return Err(invalid("The account slot was dismissed.")); }
         if entry.username.as_deref() == Some(&name) { return Ok(()); }
         entry.username = Some(name);
         self.commit(next)
@@ -459,7 +510,7 @@ impl AccountStore {
         }
         let mut next = self.registry.clone();
         next.entries.retain(|entry| entry.id != id);
-        if next.active == Some(id) { next.active = next.entries.first().map(|entry| entry.id); }
+        if next.active == Some(id) { next.active = next.entries.iter().find(|entry| !entry.dismissed).map(|entry| entry.id); }
         self.commit(next)?;
         self.retired.insert(id);
         self.retiring.remove(&id);
@@ -690,4 +741,60 @@ mod tests {
         assert!(!store.is_retiring(account.id).unwrap());
         assert_eq!(std::fs::read(&paths.vault).unwrap(), b"synthetic preserved credentials");
     }
+    #[test]
+    fn dismissed_revoked_slots_keep_their_files_and_survive_restart_without_blocking_a_new_login() {
+        let temp = Temp::new();
+        let mut store = AccountStore::open_at(temp.0.clone()).unwrap();
+        let old = store.create_account().unwrap();
+        store.set_username(old.id, "alice").unwrap();
+        let vault = store.paths(old.id).unwrap().vault;
+        std::fs::write(&vault, b"synthetic encrypted vault preserved").unwrap();
+        store.dismiss_revoked(old.id).unwrap();
+        let next = store.create_account().unwrap();
+        store.set_username(next.id, "alice").unwrap();
+        assert_eq!(std::fs::read(&vault).unwrap(), b"synthetic encrypted vault preserved");
+        drop(store);
+        let reopened = AccountStore::open_at(temp.0.clone()).unwrap();
+        assert!(reopened.entries().iter().find(|entry|entry.id == old.id).unwrap().dismissed);
+        assert!(!reopened.entries().iter().find(|entry|entry.id == next.id).unwrap().dismissed);
+        assert_eq!(reopened.active(), Some(next.id));
+        assert_eq!(std::fs::read(&vault).unwrap(), b"synthetic encrypted vault preserved");
+    }
+
+    #[test]
+    fn preserved_dismissed_slots_do_not_count_towards_the_live_account_limit() {
+        let mut store = AccountStore::in_memory();
+        for _ in 0..MAX_ACCOUNTS { store.create_account().unwrap(); }
+        assert!(store.create_account().is_err());
+        let old = store.entries()[0].id;
+        store.dismiss_revoked(old).unwrap();
+        let replacement = store.create_account().unwrap();
+        assert_ne!(replacement.id, old);
+        assert_eq!(store.entries().len(), MAX_ACCOUNTS + 1);
+        assert!(store.create_account().is_err());
+        assert_eq!(Registry::parse(&store.registry.render()).unwrap().entries, store.registry.entries);
+    }
+
+    #[test]
+    fn removal_intent_cannot_discard_an_existing_vault_or_race_an_admitted_delete() {
+        let temp = Temp::new();
+        let mut store = AccountStore::open_at(temp.0.clone()).unwrap();
+        let account = store.create_account().unwrap();
+        let path = store.paths(account.id).unwrap().vault;
+        std::fs::write(&path, b"synthetic existing credentials").unwrap();
+        store.begin_retirement(account.id).unwrap();
+        let lock = kbcore::vault::VaultLock::acquire(&path).unwrap();
+        assert_eq!(store.reconcile_retirement(account.id).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(store.is_retiring(account.id).unwrap());
+        drop(lock);
+        store.reconcile_retirement(account.id).unwrap();
+        assert!(!store.is_retiring(account.id).unwrap());
+        assert!(store.entries().iter().any(|entry|entry.id == account.id));
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic existing credentials");
+        store.begin_retirement(account.id).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        store.reconcile_retirement(account.id).unwrap();
+        assert!(store.entries().iter().all(|entry|entry.id != account.id));
+    }
+
 }

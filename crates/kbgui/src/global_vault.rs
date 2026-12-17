@@ -4,7 +4,7 @@
 //! remain separate. Changing the password rewraps one small file atomically, so a crash
 //! cannot leave different accounts requiring different human passwords.
 
-use crate::accounts::{AccountId, MAX_ACCOUNTS};
+use crate::accounts::{AccountId, MAX_STORED_ACCOUNTS};
 use crate::backend::Secret;
 use kbcore::vault::{KeyVault, KeyVaultState, MIN_PASSWORD_LEN, SecretString};
 pub use kbcore::vault::PasswordChange;
@@ -139,7 +139,7 @@ fn validate_password(password: &str) -> Result<(), String> {
 }
 
 fn validate_state(state: &KeyVaultState) -> Result<(), String> {
-    if state.keys.len() > MAX_ACCOUNTS {
+    if state.keys.len() > MAX_STORED_ACCOUNTS {
         return Err("The app vault contains too many account keys.".into());
     }
     for (id, key) in &state.keys {
@@ -410,18 +410,18 @@ mod tests {
         let temp = Temp::new();
         let global = temp.create();
         let live = global.account_key(id(1)).unwrap();
-        for value in 2..=MAX_ACCOUNTS { global.account_key(id(value)).unwrap(); }
-        assert!(global.account_key(id(MAX_ACCOUNTS + 1)).is_err());
+        for value in 2..=MAX_STORED_ACCOUNTS { global.account_key(id(value)).unwrap(); }
+        assert!(global.account_key(id(MAX_STORED_ACCOUNTS + 1)).is_err());
         global.retain_accounts(&[id(1)]).unwrap();
         assert_eq!(*global.account_key(id(1)).unwrap(), *live);
         assert!(global.get_account_key(id(2)).unwrap().is_none());
-        let fresh = global.account_key(id(MAX_ACCOUNTS + 1)).unwrap();
+        let fresh = global.account_key(id(MAX_STORED_ACCOUNTS + 1)).unwrap();
         let rotated = global.rotate_account_key(id(1)).unwrap();
         assert_ne!(*rotated, *live);
         global.close();
         let reopened = GlobalVault::open(&temp.path(), secret(PASSWORD)).unwrap();
         assert_eq!(*reopened.get_account_key(id(1)).unwrap().unwrap(), *rotated);
-        assert_eq!(*reopened.get_account_key(id(MAX_ACCOUNTS + 1)).unwrap().unwrap(), *fresh);
+        assert_eq!(*reopened.get_account_key(id(MAX_STORED_ACCOUNTS + 1)).unwrap().unwrap(), *fresh);
         assert!(reopened.get_account_key(id(2)).unwrap().is_none());
         reopened.remove_account(id(1)).unwrap();
         reopened.remove_account(id(1)).unwrap();

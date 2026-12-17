@@ -20,6 +20,9 @@ use crate::style::{self, Pal};
 
 mod auth;
 mod auth_view;
+mod roster;
+#[cfg(test)]
+mod roster_tests;
 #[cfg(test)]
 mod auth_tests;
 use auth::AuthMsg;
@@ -29,8 +32,9 @@ const MAX_POPUPS: usize = 3;
 struct Entry {
     id: AccountId,
     app: App,
-    /// Derived important unread activity, independently of total unread messages.
+    /// Derived attention, independently of the count of all unread messages.
     activity: bool,
+    revocation_seen: bool,
     /// An explicitly forgotten slot drains clipboard cleanup without retaining a selector
     /// entry, an authenticated event subscription, or a usable credential form.
     retired: bool,
@@ -84,6 +88,7 @@ pub enum Msg {
     ClipboardDone,
     ResolveExisting(u64, AccountId),
     ResolveDuplicate(u64, AccountId),
+    RevocationShown(AccountId, u64, u64, window::Id),
 }
 
 impl Msg {
@@ -180,23 +185,26 @@ impl Host {
     }
 
     fn load_store(&mut self, mut store: AccountStore) -> Task<Msg> {
-        // A confirmed removal was admitted only after this marker was synced. Retire
-        // its ID on restart even if the core deletion or registry update was interrupted.
-        // Existing encrypted files remain intact; startup never deletes credentials.
+        // A removal marker was synced before backend work was admitted. Reconcile
+        // actual files under the vault lock; intent alone must never discard its key.
         for record in store.entries().to_vec() {
-            let result = store.is_retiring(record.id).and_then(|retiring|
-                if retiring { store.remove(record.id) } else { Ok(()) });
-            if let Err(error) = result {
-                self.error = Some(format!("Could not finish retiring a removed account: {error}"));
+            if let Err(error) = store.reconcile_retirement(record.id) {
+                self.error = Some(format!("Could not recover an interrupted account removal: {error}"));
                 return Task::none();
             }
         }
-        if store.entries().is_empty() && let Err(error) = store.create_account() {
+        if !store.entries().iter().any(|entry| !entry.dismissed) && let Err(error) = store.create_account() {
             self.error = Some(format!("Could not create an account: {error}"));
             return Task::none();
         }
+        if store.active().is_none_or(|id| store.entries().iter().any(|entry| entry.id == id && entry.dismissed))
+            && let Some(next) = store.entries().iter().find(|entry| !entry.dismissed).map(|entry| entry.id)
+            && let Err(error) = store.set_active(next) {
+            self.error = Some(format!("Could not select an active account: {error}"));
+            return Task::none();
+        }
         self.active = store.active();
-        let records = store.entries().to_vec();
+        let records: Vec<_> = store.entries().iter().filter(|entry| !entry.dismissed).cloned().collect();
         self.store = Some(store);
         let mut tasks = Vec::new();
         for (index, record) in records.iter().enumerate() {
@@ -240,7 +248,7 @@ impl Host {
         app.ui.dark = self.dark;
         app.account_label = record.username.clone();
         app.foreground = Some(record.id) == self.active;
-        Ok((Entry { id: record.id, app, activity: false, retired: false, pending_username: None, collision: None }, Task::none()))
+        Ok((Entry { id: record.id, app, activity: false, revocation_seen: false, retired: false, pending_username: None, collision: None }, Task::none()))
     }
 
     fn index(&self, id: AccountId) -> Option<usize> { self.entries.iter().position(|entry| entry.id == id) }
@@ -252,6 +260,7 @@ impl Host {
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
         let task = match msg {
             Msg::Global(message) => self.global_auth(message),
+            Msg::RevocationShown(id, epoch, token, window) => { self.observe_revocation(id, epoch, token, window); Task::none() }
             Msg::ToggleTheme if !self.closing => {
                 self.dark = !self.dark;
                 for entry in &mut self.entries { entry.app.dark = self.dark; entry.app.ui.dark = self.dark; }
@@ -376,8 +385,7 @@ impl Host {
             AppMsg::Revoked(app::RevokedMsg::Forget(token, nonce)) if matches!(&app.screen, Screen::Revoked(page)
                 if page.token == *token && page.nonce == *nonce && page.confirm && !page.busy
                 && app.backend.device_revocation() == Some(*token)) => Some(false),
-            AppMsg::Logout if self.entries[index].collision.as_ref().is_some_and(|collision| collision.cleanup)
-                && !app.logout_busy && app::logout_allowed(app.logout_check.as_ref(), app.logout_paper_ok) => Some(true),
+            AppMsg::Logout if !app.logout_busy && app::logout_allowed(app.logout_check.as_ref(), app.logout_paper_ok) => Some(true),
             _ => None,
         };
         let recovery = if let Screen::Revoked(page) = &self.entries[index].app.screen {
@@ -385,8 +393,7 @@ impl Host {
         } else { None };
         let previous_screen = std::mem::discriminant(&self.entries[index].app.screen);
         let previous_secret = self.entries[index].app.shown_secret().map(app::Fingerprint::of);
-        let signing_out_collision = self.entries[index].collision.is_some();
-        let refusing_logout = signing_out_collision && self.entries[index].app.logout_busy
+        let refusing_logout = self.entries[index].app.logout_busy
             && matches!(unwrapped(&msg), AppMsg::LoggedOut(_, _, Err(_)));
         let opened = match unwrapped(&msg) { AppMsg::Popup(PopupMsg::Opened(window)) => Some(*window), _ => None };
         let completing_logout = matches!(unwrapped(&msg), AppMsg::LoggedOut(_, _, Ok(())));
@@ -436,7 +443,7 @@ impl Host {
             self.retire_pending.insert(id, context);
             return Task::batch([scoped(id, self.epoch, task), self.retire(id)]);
         }
-        if signing_out_collision && completing_logout && matches!(self.entries[index].app.screen, Screen::Setup(_)) {
+        if completing_logout && matches!(self.entries[index].app.screen, Screen::Setup(_)) {
             self.retire_pending.insert(id, (0, 0));
             return Task::batch([scoped(id, self.epoch, task), self.retire(id)]);
         }
@@ -483,8 +490,8 @@ impl Host {
         let broker = self.sync_popups_opened(opened);
         self.refresh_activity();
         let prepared = self.managed_account_finished(id);
-        let reset = if completing_logout && matches!(self.entries[index].app.screen, Screen::Setup(_)) { self.enqueue_account(id) } else { Task::none() };
-        Task::batch([scoped(id, self.epoch, task), scoped(id, self.epoch, identity), broker, cancellation, prepared, reset])
+        let dismissed = self.dismiss_seen_revocation(id, false);
+        Task::batch([scoped(id, self.epoch, task), scoped(id, self.epoch, identity), broker, cancellation, prepared, dismissed])
     }
 
     fn remember_identity(&mut self, index: usize) -> Task<AppMsg> {
@@ -555,6 +562,7 @@ impl Host {
             self.error = Some(format!("Could not select the account: {error}"));
             return Task::none();
         }
+        let previous = self.active;
         let previous_epoch = self.epoch;
         self.epoch = self.epoch.wrapping_add(1);
         self.active = Some(id);
@@ -565,6 +573,7 @@ impl Host {
             let task = entry.app.set_foreground(active, self.focused);
             tasks.push(scoped(entry.id, if active { self.epoch } else { previous_epoch }, task));
         }
+        if let Some(previous) = previous { tasks.push(self.dismiss_seen_revocation(previous, false)); }
         self.refresh_activity();
         tasks.push(self.sync_popups());
         Task::batch(tasks)
@@ -572,11 +581,15 @@ impl Host {
 
     fn add_account(&mut self) -> Task<Msg> {
         self.menu = false;
-        // Reuse a still empty setup/login page instead of accumulating unused slots.
-        if let Some(id) = self.entries.iter().find(|entry| !entry.retired && !entry.app.is_signed_in()
-            && entry.app.account_label.is_none()
-            && matches!(entry.app.screen, Screen::Setup(_) | Screen::Login(_))).map(|entry| entry.id) {
-            return self.switch(id);
+        let dismissed = self.active.map(|id|self.dismiss_seen_revocation(id, true)).unwrap_or_else(Task::none);
+        // Continue a pending login or signup without making a placeholder selector row.
+        let unfinished = self.active.filter(|id| self.index(*id).is_some_and(|i|self.unfinished(&self.entries[i])))
+            .or_else(||self.entries.iter().rev().find(|entry|self.unfinished(entry)).map(|entry|entry.id));
+        if let Some(id) = unfinished {
+            let prepare = if self.index(id).is_some_and(|i|matches!(self.entries[i].app.screen,Screen::Setup(_) | Screen::Unlock(_) | Screen::VaultError(_))) {
+                self.enqueue_account(id)
+            } else { Task::none() };
+            return Task::batch([dismissed, self.switch(id), prepare]);
         }
         let Some(store) = &mut self.store else { return Task::none() };
         let record = match store.create_account() {
@@ -591,7 +604,7 @@ impl Host {
                 self.entries.push(entry);
                 let switch = self.switch(record.id);
                 let prepare = self.enqueue_account(record.id);
-                Task::batch([scoped(record.id, self.epoch, init), switch, prepare])
+                Task::batch([dismissed, scoped(record.id, self.epoch, init), switch, prepare])
             }
             Err(error) => {
                 // The freshly allocated ID stays retired on disk. Existing accounts and
@@ -608,12 +621,16 @@ impl Host {
 
     fn refresh_activity(&mut self) {
         let active = self.active;
-        for entry in &mut self.entries { entry.activity = !entry.retired && entry.app.account_has_attention(); }
-        let other_activity = self.entries.iter().any(|entry| !entry.retired && Some(entry.id) != active && entry.activity);
+        for entry in &mut self.entries {
+            entry.activity = !entry.retired && (entry.app.account_has_attention()
+                || matches!(entry.app.screen, Screen::Revoked(_)) && !entry.revocation_seen);
+        }
+        let other_activity = self.entries.iter().any(|entry| self.selector_entry(entry)
+            && Some(entry.id) != active && entry.activity);
         for entry in &mut self.entries { entry.app.other_activity = other_activity; }
     }
 
-    fn live_count(&self) -> usize { self.entries.iter().filter(|entry| !entry.retired).count() }
+    fn live_count(&self) -> usize { self.entries.iter().filter(|entry| !entry.retired && !self.dismissed(entry.id)).count() }
 
     fn cancel_retirement(&mut self, id: AccountId) -> Task<Msg> {
         let result = self.store.as_mut().ok_or_else(|| std::io::Error::other("The account registry is unavailable."))
@@ -702,6 +719,7 @@ impl Host {
                     let Some(id) = self.active else { return Task::none() };
                     let Some(index) = self.index(id) else { return Task::none() };
                     let task = self.entries[index].app.update(AppMsg::WindowFocus(self.focused));
+                    self.refresh_activity();
                     let broker = self.sync_popups();
                     return Task::batch([scoped(id, self.epoch, task), broker]);
                 }
@@ -859,6 +877,17 @@ impl Host {
                 None => AuthMsg::Escape(nonce, window),
             })));
         }
+        if !self.closing && self.auth.ready() && self.auth.password.is_none() && self.focused
+            && let Some(id) = self.active && let Some(index) = self.index(id)
+            && !self.entries[index].revocation_seen && !self.cancel_pending.contains(&id)
+            && let Screen::Revoked(page) = &self.entries[index].app.screen {
+            let token = page.token;
+            // Wait for this screen's frame, not merely a background revocation result.
+            subs.push(iced::event::listen_raw(|event, _, window| match event {
+                iced::Event::Window(window::Event::RedrawRequested(_)) => Some(window),
+                _ => None,
+            }).with((id, self.epoch, token)).map(|((id, epoch, token), window)|Msg::RevocationShown(id, epoch, token, window)));
+        }
         // This subscription is independent of the selected account and display epoch.
         subs.push(window::events().map(|(window, event)| Msg::Window(window, event)));
         Subscription::batch(subs)
@@ -914,9 +943,9 @@ impl Host {
     fn account_menu(&self) -> Element<'_, Msg> {
         let p = Pal::new(self.dark);
         let mut choices = column![].spacing(4).width(320);
-        for (index, entry) in self.entries.iter().filter(|entry| !entry.retired).enumerate() {
-            let label = entry.app.account_label.as_deref().filter(|s| !s.is_empty())
-                .map(str::to_owned).unwrap_or_else(|| format!("Account {}", index + 1));
+        for entry in self.entries.iter().filter(|entry| self.selector_entry(entry)) {
+            let label = entry.app.account_label.as_deref().or(entry.pending_username.as_deref()).filter(|s| !s.is_empty())
+                .unwrap_or("Revoked account").to_owned();
             let epoch = self.epoch;
             let avatar = entry.app.avatar(&label, 28.0, false).map(move |_| Msg::DismissMenu(epoch));
             let mut line = row![avatar, text(label).font(style::SEMIBOLD).size(15).color(p.black).width(Fill)].spacing(10).align_y(Alignment::Center);
@@ -926,6 +955,7 @@ impl Host {
                     .padding([3, 7]).style(style::rounded(if entry.activity { p.orange } else { p.blue_grey }, 20.0, (!entry.activity).then_some(p.black_20)));
                 line = line.push(badge);
             } else if entry.activity { line = line.push(text("●").color(p.orange)); }
+            if matches!(entry.app.screen, Screen::Revoked(_)) { line = line.push(text("Revoked").size(12).color(p.red_dark)); }
             let selected = self.active == Some(entry.id);
             if selected {
                 line = line.push(style::icon(style::Icon::Checkbox, 16.0, p.blue_dark))
