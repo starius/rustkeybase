@@ -2,8 +2,8 @@
 //! composer's command suggestions (official chat/conversation/input-area/suggestors/commands).
 
 use iced::widget::text::Wrapping;
-use iced::widget::{Column, button, checkbox, column, container, pick_list, row, scrollable, span, text_input};
-use iced::{Alignment, Fill, Padding};
+use iced::widget::{Column, button, checkbox, column, container, mouse_area, row, scrollable, space, span, text_input};
+use iced::{Alignment, Fill, Length, Padding};
 
 use super::{El, clock, day_label, display_name, hline, inbox_time, t, thin_scroll, truncate};
 use crate::app::*;
@@ -15,10 +15,31 @@ use super::highlight::paint_matches;
 /// At most this many result rows are visible at once (the list scrolls).
 const RESULTS_HEIGHT: f32 = 180.0;
 const SUGGESTIONS_HEIGHT: f32 = 260.0;
+/// Fixed row geometry shared by the virtual menu and avatar demand collection.
+const SENDER_ROW_HEIGHT: f32 = 32.0;
+const SENDER_MENU_HEIGHT: f32 = 192.0;
+
+mod sender_menu;
+
+fn sender_window(scroll: f32, count: usize) -> std::ops::Range<usize> {
+    let scroll = if scroll.is_finite() { scroll.max(0.0) } else { 0.0 };
+    let scroll = scroll.min((count as f32 * SENDER_ROW_HEIGHT - SENDER_MENU_HEIGHT).max(0.0));
+    let first = (scroll / SENDER_ROW_HEIGHT) as usize;
+    let end = ((scroll + SENDER_MENU_HEIGHT) / SENDER_ROW_HEIGHT).ceil() as usize;
+    first.saturating_sub(1)..end.saturating_add(1).min(count)
+}
 
 impl App {
-    /// Only locally known names are offered; typing another name never starts a lookup.
-    fn search_senders(&self, conv: Option<&ConvId>, selected: &str) -> Vec<String> {
+    /// The noneditable chips display canonical names, including the legacy `me` alias.
+    pub(crate) fn search_selected_senders(&self, selected: &str) -> Vec<String> {
+        selected.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty())
+            .map(|s| s.trim_start_matches('@').to_ascii_lowercase())
+            .map(|s| if s == "me" { self.me.clone() } else { s })
+            .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// Only locally known names are offered; opening the selector starts no user lookup.
+    pub(crate) fn search_sender_names(&self, conv: Option<&ConvId>, selected: &str) -> Vec<String> {
         let mut users = std::collections::BTreeSet::new();
         users.insert(self.me.clone());
         for conversation in self.inbox.data.iter().flatten().filter(|c| conv.is_none_or(|id| &c.id == id)) {
@@ -32,33 +53,93 @@ impl App {
         if let Some(search) = self.search.as_ref().filter(|s| conv.is_none_or(|id| &s.conv == id)) {
             users.extend(search.hits.iter().map(|message| message.sender.clone()));
         }
+        if let Some(info) = self.info.as_ref().filter(|info| conv.is_none_or(|id| &info.conv == id))
+            && let Some(Ok(team)) = &info.team_info {
+            users.extend(team.members.iter().map(|member| member.username.clone()));
+        }
         if conv.is_none() {
             users.extend(self.people.ids.keys().cloned());
             if let Some(search) = &self.all {
                 users.extend(search.groups.iter().flat_map(|group| group.hits.iter().map(|hit| hit.sender.clone())));
             }
         }
-        users.into_iter().filter(|u| !u.is_empty() && !selected.split(|c: char| c == ',' || c.is_whitespace())
-            .map(|s| s.trim_start_matches('@'))
-            .any(|s| s.eq_ignore_ascii_case(u)
-                || (s.eq_ignore_ascii_case("me") && u == &self.me))).collect()
+        let selected = self.search_selected_senders(selected);
+        users.into_iter().map(|u| u.to_ascii_lowercase()).filter(|u| !u.is_empty())
+            .collect::<std::collections::BTreeSet<_>>().into_iter()
+            .filter(|u| selected.binary_search(u).is_err()).collect()
     }
 
-    fn message_search_options<'a>(&'a self, from: &'a str, conv: Option<&ConvId>) -> El<'a> {
+    /// Exactly the menu's visible rows and one row of overscan at each end.
+    pub(crate) fn search_sender_window(&self, conv: Option<&ConvId>, selected: &str, scroll: f32) -> Vec<String> {
+        let names = self.search_sender_names(conv, selected);
+        names[sender_window(scroll, names.len())].to_vec()
+    }
+
+    fn sender_selector<'a>(&'a self, from: &str, conv: Option<&ConvId>) -> El<'a> {
         let p = self.pal();
         let local = conv.is_some();
-        let from_input = text_input("alice, bob", from)
-            .on_input(move |value| if local { Msg::Search(SearchMsg::From(value)) } else { Msg::All(AllMsg::From(value)) })
-            .on_submit(if local { Msg::Search(SearchMsg::Submit) } else { Msg::All(AllMsg::Start) })
-            .font(style::REGULAR).size(12).padding([5, 6]).style(style::input(p));
-        let add = pick_list(self.search_senders(conv, from), None::<String>, move |user| {
-            if local { Msg::Search(SearchMsg::AddFrom(user)) } else { Msg::All(AllMsg::AddFrom(user)) }
-        }).placeholder("Add…").text_size(12).padding([5, 6]).width(118.0);
+        let (open, scroll) = if local {
+            self.search.as_ref().map_or((false, 0.0), |s| (s.from_open, s.from_scroll))
+        } else { (self.all_from_open, self.all_from_scroll) };
+        let open = open && !self.has_modal();
+        let toggle = if local { Msg::Search(SearchMsg::ToggleFrom) } else { Msg::All(AllMsg::ToggleFrom) };
+        let close = if local { Msg::Search(SearchMsg::CloseFrom) } else { Msg::All(AllMsg::CloseFrom) };
+        let selected = self.search_selected_senders(from);
+        let content: El<'a> = if selected.is_empty() {
+            container(t("Select users…", 12.0, style::REGULAR, p.black_35)).height(24).align_y(Alignment::Center).width(Fill).into()
+        } else {
+            let chips = selected.into_iter().map(|user| {
+                let remove = if local { Msg::Search(SearchMsg::RemoveFrom(user.clone())) }
+                    else { Msg::All(AllMsg::RemoveFrom(user.clone())) };
+                container(row![
+                    self.avatar(&user, 16.0, false),
+                    t(truncate(&user, 16), 12.0, style::SEMIBOLD, p.black).wrapping(Wrapping::None),
+                    button(icon(Icon::Close, 9.0, p.black_50)).padding(3).on_press(remove).style(style::plain(Some(p.black_10))),
+                ].spacing(3).align_y(Alignment::Center))
+                    .padding([2, 5]).style(style::rounded(p.blue_lighter2, 12.0, None)).into()
+            });
+            container(thin_scroll(scrollable(iced::widget::Row::with_children(chips).spacing(4).wrap().vertical_spacing(4))
+                .height(Length::Shrink).width(Fill), p)).max_height(88).width(Fill).into()
+        };
+        let field = mouse_area(container(row![content, icon(Icon::ArrowDown, 10.0, p.black_50)]
+            .spacing(4).align_y(Alignment::Center))
+            .padding([4, 6]).width(Fill)
+            .style(style::rounded(p.white, 4.0, Some(if open { p.blue } else { p.black_20 }))))
+            .on_press(toggle).interaction(iced::mouse::Interaction::Pointer);
+
+        let mut rows = Column::new().width(Fill);
+        let names = if open { self.search_sender_names(conv, from) } else { Vec::new() };
+        let range = sender_window(scroll, names.len());
+        rows = rows.push(space().height(range.start as f32 * SENDER_ROW_HEIGHT));
+        for user in &names[range.clone()] {
+            let add = if local { Msg::Search(SearchMsg::AddFrom(user.clone())) } else { Msg::All(AllMsg::AddFrom(user.clone())) };
+            let option: El<'a> = button(row![self.avatar(user, 22.0, false), t(user.clone(), 13.0, style::REGULAR, p.black)]
+                .spacing(8).align_y(Alignment::Center))
+                .padding([4, 8]).height(SENDER_ROW_HEIGHT).width(Fill).on_press(add)
+                .style(style::plain(Some(p.blue_grey))).into();
+            rows = rows.push(sender_menu::identified(option, user.clone()));
+        }
+        rows = rows.push(space().height(names.len().saturating_sub(range.end) as f32 * SENDER_ROW_HEIGHT));
+        if names.is_empty() {
+            rows = rows.push(container(t("No more users", 12.0, style::REGULAR, p.black_35)).padding([10, 8]));
+        }
+        let expected = from.to_string();
+        let menu = container(thin_scroll(scrollable(rows).height(Fill).width(Fill)
+            .on_scroll(move |vp| if local { Msg::Search(SearchMsg::FromScrolled(expected.clone(), vp.absolute_offset().y)) }
+                else { Msg::All(AllMsg::FromScrolled(expected.clone(), vp.absolute_offset().y)) }), p))
+            .padding(1).width(Fill).height(Fill).style(style::rounded(p.white, 4.0, Some(p.black_20)));
+        let identity = format!("{}:{conv:?}:{from}", self.search_options_generation());
+        sender_menu::sender_menu(field.into(), menu.into(), open, identity, close)
+    }
+
+    fn message_search_options<'a>(&'a self, from: &str, conv: Option<&ConvId>) -> El<'a> {
+        let p = self.pal();
+        let local = conv.is_some();
         let regex = checkbox(if local { self.ui.search_regex } else { self.ui.all_search_regex }).label("Regular expressions")
             .on_toggle(move |on| if local { Msg::SearchRegex(on) } else { Msg::AllRegex(on) }).size(14).text_size(12);
         let options = column![
             regex,
-            row![t("From:", 12.0, style::SEMIBOLD, p.black_50), from_input, add]
+            row![t("From:", 12.0, style::SEMIBOLD, p.black_50), self.sender_selector(from, conv)]
                 .spacing(6).align_y(Alignment::Center),
         ].spacing(5);
         let generation = self.search_options_generation();
@@ -295,7 +376,9 @@ impl App {
             col = col.push(container(t(error, 12.0, style::REGULAR, p.red_dark)).padding([4, 12]));
         }
         let Some(a) = self.all.as_ref().filter(|a| self.all_input_current(a)) else {
-            let label = if text.is_empty() { "Search messages from selected users".to_string() }
+            let empty = text.is_empty() && self.all_from.trim().is_empty();
+            let label = if empty && self.all_options_visible() { "Enter text or choose senders".to_string() }
+                else if text.is_empty() { "Search messages from selected users".to_string() }
                 else { format!("Search messages for “{}”", truncate(text, 40)) };
             let b = button(
                 row![
@@ -308,7 +391,7 @@ impl App {
             )
             .padding([8, 12])
             .width(Fill)
-            .on_press(Msg::All(AllMsg::Start))
+            .on_press_maybe((!empty || !self.all_options_visible()).then_some(Msg::All(AllMsg::Start)))
             .style(style::plain(Some(p.blue_grey_dark)));
             return col.push(b).into();
         };
@@ -499,4 +582,47 @@ impl App {
 
 fn space_v<'a>(h: f32) -> El<'a> {
     iced::widget::space().height(h).into()
+}
+
+#[cfg(test)]
+mod sender_tests {
+    use super::*;
+
+    #[test]
+    fn menu_window_bounds_work_for_long_lists_and_invalid_offsets() {
+        for count in [0, 1, 6, 8, 100, 5_000] {
+            for scroll in [-1.0, 0.0, 1.0, 32.0 * 1000.0, f32::NAN, f32::INFINITY, f32::MAX] {
+                let range = sender_window(scroll, count);
+                assert!(range.start <= range.end && range.end <= count);
+                assert!(range.len() <= 9);
+                if count > 0 { assert!(!range.is_empty()); }
+            }
+        }
+        assert_eq!(sender_window(0.0, 5_000), 0..7);
+        assert_eq!(sender_window(32_000.0, 5_000), 999..1007);
+        assert_eq!(sender_window(f32::MAX, 5_000), 4993..5000);
+    }
+
+    #[test]
+    fn sender_candidates_include_loaded_team_members_and_deduplicate_chips() {
+        let (mut app, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        app.me = "you".into();
+        assert_eq!(app.search_selected_senders("@Alice, me ALICE you"), ["alice", "you"]);
+        let conv = ConvId("team".into());
+        let mut conversation = crate::app::tests::summary(&conv);
+        conversation.is_team = true;
+        conversation.name = "example".into();
+        conversation.channel = Some("general".into());
+        conversation.participants.clear();
+        app.inbox.data = Some(vec![conversation]);
+        drop(app.open_info(conv.clone(), crate::teams::InfoTab::Members));
+        app.info.as_mut().unwrap().team_info = Some(Ok(TeamInfo {
+            members: vec![TeamMember { username: "older_sender".into(), role: "writer".into() }],
+            ..Default::default()
+        }));
+        assert!(app.search_sender_names(Some(&conv), "").contains(&"older_sender".into()));
+        assert!(app.search_sender_names(None, "").contains(&"older_sender".into()));
+        assert!(!app.search_sender_names(Some(&ConvId("other".into())), "").contains(&"older_sender".into()));
+        assert!(!app.search_sender_names(Some(&conv), "older_sender").contains(&"older_sender".into()));
+    }
 }

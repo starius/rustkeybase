@@ -43,6 +43,8 @@ pub struct Search {
     pub input: String,
     /// Dedicated sender selection; comma or whitespace separated usernames.
     pub from: String,
+    pub from_open: bool,
+    pub from_scroll: f32,
     pub validation_error: Option<String>,
     /// The submitted query (its text is highlighted).
     pub query: Option<Query>,
@@ -167,8 +169,13 @@ pub enum SearchMsg {
     Toggle,
     Close,
     Input(String),
+    #[cfg(test)]
     From(String),
+    ToggleFrom,
+    CloseFrom,
+    FromScrolled(String, f32),
     AddFrom(String),
+    RemoveFrom(String),
     /// Enter / the Search button: search, or (same text) move to the next older hit.
     Submit,
     /// Stop scanning.
@@ -189,9 +196,14 @@ impl App {
         self.ui.search_regex = on;
         self.save_ui();
         if let Some(search) = &mut self.search { search.invalidate(); }
+        self.all_from_open = false;
+        self.all_from_scroll = 0.0;
+        if let Some(search) = &mut self.search { search.from_open = false; search.from_scroll = 0.0; }
     }
 
     pub fn search_update(&mut self, m: SearchMsg) -> Task<Msg> {
+        self.all_from_open = false;
+        self.all_from_scroll = 0.0;
         match m {
             SearchMsg::Toggle => {
                 let Some(conv) = self.selected.clone() else {
@@ -207,6 +219,8 @@ impl App {
                     conv,
                     input: String::new(),
                     from: String::new(),
+                    from_open: false,
+                    from_scroll: 0.0,
                     validation_error: None,
                     query: None,
                     submitted: String::new(),
@@ -234,25 +248,62 @@ impl App {
                 if let Some(x) = &mut self.search {
                     x.invalidate();
                     x.input = s;
+                    x.from_open = false;
+                    x.from_scroll = 0.0;
                 }
             }
+            #[cfg(test)]
             SearchMsg::From(from) => {
                 if let Some(x) = &mut self.search {
                     x.invalidate();
                     x.from = from;
+                    x.from_open = false;
+                    x.from_scroll = 0.0;
+                }
+            }
+            SearchMsg::ToggleFrom => {
+                if let Some(search) = &mut self.search {
+                    search.from_open = !search.from_open;
+                    search.from_scroll = 0.0;
+                }
+            }
+            SearchMsg::CloseFrom => {
+                if let Some(search) = &mut self.search {
+                    search.from_open = false;
+                    search.from_scroll = 0.0;
+                }
+            }
+            SearchMsg::FromScrolled(from, y) => {
+                if let Some(search) = self.search.as_mut().filter(|s| s.from_open && s.from == from) {
+                    search.from_scroll = if y.is_finite() { y.max(0.0) } else { 0.0 };
                 }
             }
             SearchMsg::AddFrom(user) => {
                 if let Some(x) = &mut self.search {
                     let from = append_sender(&x.from, &user);
-                    x.invalidate();
-                    x.from = from;
+                    if from != x.from {
+                        x.invalidate();
+                        x.from = from;
+                        x.from_scroll = 0.0;
+                    }
+                }
+            }
+            SearchMsg::RemoveFrom(user) => {
+                if let Some(search) = &mut self.search {
+                    let from = remove_sender(&search.from, &user, &self.me);
+                    if from != search.from {
+                        search.invalidate();
+                        search.from = from;
+                        search.from_scroll = 0.0;
+                    }
                 }
             }
             SearchMsg::Submit => {
                 let Some(s) = &mut self.search else {
                     return Task::none();
                 };
+                s.from_open = false;
+                s.from_scroll = 0.0;
                 if s.is_current_input(self.ui.search_regex) && !s.hits.is_empty() {
                     return self.search_update(SearchMsg::Step(true));
                 }
@@ -470,6 +521,17 @@ pub(super) fn append_sender(from: &str, username: &str) -> String {
     users.join(", ")
 }
 
+pub(super) fn remove_sender(from: &str, username: &str, me: &str) -> String {
+    let canonical = |name: &str| {
+        let name = name.trim_start_matches('@');
+        if name.eq_ignore_ascii_case("me") { me.to_ascii_lowercase() } else { name.to_ascii_lowercase() }
+    };
+    let selected = canonical(username);
+    from.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty() && canonical(s) != selected)
+        .collect::<Vec<_>>().join(", ")
+}
+
 /// Whether `m` is a hit of `q` (deleted and exploded messages never are).
 fn shows(q: &Query, m: &ChatMessage) -> bool {
     !matches!(m.body, Body::Deleted | Body::Exploded { .. }) && search_matches(q, m)
@@ -647,7 +709,7 @@ mod tests {
             let current = a.search.as_ref().unwrap().context();
             assert_ne!(old, current);
             let callbacks = [Msg::Search(SearchMsg::Input("stale".into())),
-                Msg::Search(SearchMsg::From("old_sender".into())), Msg::SearchRegex(true),
+                Msg::Search(SearchMsg::AddFrom("old_sender".into())), Msg::SearchRegex(true),
                 Msg::Search(SearchMsg::Close)];
             for callback in callbacks { drop(a.update(Msg::InSearch(old, Box::new(callback)))); }
             let local = a.search.as_ref().unwrap();
@@ -668,6 +730,49 @@ mod tests {
         drop(a.search_update(SearchMsg::AddFrom("alice".into())));
         drop(a.search_update(SearchMsg::AddFrom("bob".into())));
         assert_eq!(a.search.as_ref().unwrap().from, "@Alice, bob");
+    }
+
+    #[test]
+    fn sender_chip_actions_keep_the_menu_open_reset_scroll_and_remove_aliases() {
+        let (mut a, _) = app_with_thread(false);
+        drop(a.search_update(SearchMsg::Toggle));
+        drop(a.search_update(SearchMsg::From("@Alice, @me, bob".into())));
+        drop(a.search_update(SearchMsg::ToggleFrom));
+        drop(a.search_update(SearchMsg::FromScrolled("@Alice, @me, bob".into(), 96.0)));
+        assert_eq!(a.search.as_ref().unwrap().from_scroll, 96.0);
+        drop(a.search_update(SearchMsg::RemoveFrom("alice".into())));
+        let local = a.search.as_ref().unwrap();
+        assert!(local.from_open && local.from_scroll == 0.0);
+        assert_eq!(local.from, "@me, bob");
+        drop(a.search_update(SearchMsg::FromScrolled("@Alice, @me, bob".into(), 96.0)));
+        assert_eq!(a.search.as_ref().unwrap().from_scroll, 0.0, "old selection's queued scroll is ignored");
+        drop(a.search_update(SearchMsg::RemoveFrom(a.me.clone())));
+        drop(a.search_update(SearchMsg::AddFrom("carol".into())));
+        assert_eq!(a.search.as_ref().unwrap().from, "bob, carol");
+        assert!(a.search.as_ref().unwrap().from_open);
+        drop(a.update(Msg::CancelCompose));
+        assert!(a.search.is_some() && !a.search.as_ref().unwrap().from_open);
+        drop(a.search_update(SearchMsg::FromScrolled("bob, carol".into(), 320.0)));
+        assert_eq!(a.search.as_ref().unwrap().from_scroll, 0.0);
+        drop(a.search_update(SearchMsg::ToggleFrom));
+        drop(a.search_update(SearchMsg::FromScrolled("bob, carol".into(), f32::NAN)));
+        assert_eq!(a.search.as_ref().unwrap().from_scroll, 0.0);
+        drop(a.search_update(SearchMsg::Input("changed".into())));
+        assert!(!a.search.as_ref().unwrap().from_open);
+    }
+
+    #[test]
+    fn opening_a_modal_closes_the_local_sender_menu_without_changing_its_query() {
+        let (mut a, _) = app_with_thread(false);
+        search(&mut a, "hello");
+        drop(a.search_update(SearchMsg::ToggleFrom));
+        let query = a.search.as_ref().unwrap().query.clone();
+        assert!(a.search.as_ref().unwrap().from_open);
+        drop(a.update(Msg::NewChat(true)));
+        assert!(a.has_modal());
+        let local = a.search.as_ref().unwrap();
+        assert!(!local.from_open && local.from_scroll == 0.0);
+        assert_eq!(local.query, query);
     }
 
     #[test]

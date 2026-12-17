@@ -582,6 +582,8 @@ pub struct App {
     pub all: Option<AllSearch>,
     /// Unsubmitted global sender filter; never saved outside this account session.
     pub all_from: String,
+    pub all_from_open: bool,
+    pub all_from_scroll: f32,
     pub all_error: Option<String>,
     pub all_options_open: bool,
     /// The inbox search box was used last (Esc clears it).
@@ -971,6 +973,8 @@ impl App {
             search: None,
             all: None,
             all_from: String::new(),
+            all_from_open: false,
+            all_from_scroll: 0.0,
             all_error: None,
             all_options_open: false,
             filter_active: false,
@@ -1505,6 +1509,12 @@ impl App {
         // message/notification or credential completion. The event stream is only a wakeup.
         let terminal = self.backend.device_revocation().map(|token| self.on_revoked(RevokedMsg::Detected(token))).unwrap_or_else(Task::none);
         let updated = self.update_inner(msg);
+        // A modal opened by a keyboard shortcut replaces a sender popup too.
+        if self.has_modal() {
+            self.all_from_open = false;
+            self.all_from_scroll = 0.0;
+            if let Some(search) = &mut self.search { search.from_open = false; search.from_scroll = 0.0; }
+        }
         let epoch = self.auth_epoch;
         let task = Task::batch([terminal, updated.map(move |m| m.auth_scoped(epoch))]);
         // The open thread's rows follow its messages.
@@ -1615,6 +1625,7 @@ impl App {
             Msg::Filter(s) => {
                 self.filter = s;
                 self.all_filter_changed();
+                return self.want_avatars();
             }
             Msg::Select(id) => {
                 if self.selected.as_ref() == Some(&id) {
@@ -1784,6 +1795,10 @@ impl App {
                 return self.set_read_marker(id, ReadMarker::Unread(from));
             }
             Msg::CancelCompose => {
+                if !self.has_modal() {
+                    if self.all_from_open { return self.all_update(AllMsg::CloseFrom); }
+                    if self.search.as_ref().is_some_and(|s| s.from_open) { return self.search_update(SearchMsg::CloseFrom); }
+                }
                 if let Some(d) = &self.team_join { return self.join_update(JoinMsg::Close(d.context)); }
                 if self.picker.take().is_some()
                     || self.close_file_picker()
@@ -2099,19 +2114,23 @@ impl App {
                 let t = self.team_update(m);
                 return Task::batch([t, self.want_avatars()]);
             }
-            Msg::SearchOptions(generation, m) if !self.secret_clip.closing && matches!(self.screen, Screen::Main)
+            Msg::SearchOptions(generation, m) if !self.secret_clip.closing && !self.has_modal() && matches!(self.screen, Screen::Main)
                 && self.session.as_ref().is_some_and(|s| s.generation == generation) => return self.update_inner(*m),
             Msg::SearchOptions(..) => {},
-            Msg::InSearch(context, message) if !self.secret_clip.closing && matches!(self.screen, Screen::Main)
+            Msg::InSearch(context, message) if !self.secret_clip.closing && !self.has_modal() && matches!(self.screen, Screen::Main)
                 && self.session.is_some() && self.search.as_ref().is_some_and(|s| s.context() == context) => return self.update_inner(*message),
             Msg::InSearch(..) => {},
             Msg::SearchRegex(on) => self.set_search_regex(on),
             Msg::AllRegex(on) => self.set_all_search_regex(on),
             Msg::Search(m) => {
                 self.filter_active = false;
-                return self.search_update(m);
+                let task = self.search_update(m);
+                return Task::batch([task, self.want_avatars()]);
             }
-            Msg::All(m) => return self.all_update(m),
+            Msg::All(m) => {
+                let task = self.all_update(m);
+                return Task::batch([task, self.want_avatars()]);
+            }
             Msg::Suggest(m) => return self.on_suggest(m),
             Msg::Popup(m) => return self.on_popup(m),
             Msg::OnWindow(id, m) if id == self.main_window => return self.update_inner(*m),
@@ -2488,6 +2507,8 @@ impl App {
         self.search = None;
         self.all = None;
         self.all_from.zeroize();
+        self.all_from_open = false;
+        self.all_from_scroll = 0.0;
         self.all_error = None;
         self.all_options_open = false;
         self.filter_active = false;

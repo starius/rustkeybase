@@ -251,7 +251,11 @@ pub enum AllMsg {
     /// Enter in the inbox search box, or "Search messages for …".
     Start,
     From(String),
+    ToggleFrom,
+    CloseFrom,
+    FromScrolled(String, f32),
     AddFrom(String),
+    RemoveFrom(String),
     Stop,
     Continue,
     /// Open a hit: its conversation, at the message.
@@ -318,20 +322,50 @@ impl App {
         self.save_ui();
         self.all = None;
         self.all_error = None;
+        self.all_from_open = false;
+        self.all_from_scroll = 0.0;
+    }
+
+    fn change_all_senders(&mut self, from: String) -> Task<Msg> {
+        if from == self.all_from { return Task::none(); }
+        let open = self.all_from_open;
+        let task = self.all_update(AllMsg::From(from));
+        self.all_from_open = open;
+        self.all_from_scroll = 0.0;
+        task
     }
 
     pub fn all_update(&mut self, m: AllMsg) -> Task<Msg> {
         match m {
             AllMsg::From(from) => {
                 self.close_local_for_global();
+                self.all_from_open = false;
+                self.all_from_scroll = 0.0;
                 self.all = None;
                 self.all_error = None;
                 self.all_from = from;
                 self.filter_active = true;
             }
+            AllMsg::ToggleFrom => {
+                self.filter_active = true;
+                self.close_local_for_global();
+                self.all_from_open = !self.all_from_open;
+                self.all_from_scroll = 0.0;
+            }
+            AllMsg::CloseFrom => {
+                self.all_from_open = false;
+                self.all_from_scroll = 0.0;
+            }
+            AllMsg::FromScrolled(from, y) => {
+                if self.all_from_open && self.all_from == from { self.all_from_scroll = if y.is_finite() { y.max(0.0) } else { 0.0 }; }
+            }
             AllMsg::AddFrom(user) => {
                 let from = super::search::append_sender(&self.all_from, &user);
-                return self.all_update(AllMsg::From(from));
+                return self.change_all_senders(from);
+            }
+            AllMsg::RemoveFrom(user) => {
+                let from = super::search::remove_sender(&self.all_from, &user, &self.me);
+                return self.change_all_senders(from);
             }
             AllMsg::ForSearch(context, message)
                 if !self.secret_clip.closing && matches!(self.screen, Screen::Main)
@@ -341,6 +375,8 @@ impl App {
             AllMsg::ForSearch(..) => {},
             AllMsg::Start => {
                 self.close_local_for_global();
+                self.all_from_open = false;
+                self.all_from_scroll = 0.0;
                 self.all_options_open = true;
                 self.filter_active = true;
                 let text = super::search::search_input(&self.filter, self.ui.all_search_regex).to_string();
@@ -445,6 +481,8 @@ impl App {
                 self.close_local_for_global();
                 self.filter.clear();
                 self.all_from.zeroize();
+                self.all_from_open = false;
+                self.all_from_scroll = 0.0;
                 self.all_error = None;
                 self.all_options_open = false;
                 self.all = None;
@@ -470,6 +508,8 @@ impl App {
     /// The inbox search box changed: a message search for another text goes.
     pub(super) fn all_filter_changed(&mut self) {
         self.close_local_for_global();
+        self.all_from_open = false;
+        self.all_from_scroll = 0.0;
         self.filter_active = true;
         self.all_error = None;
         if self.all.as_ref().is_some_and(|a| !self.all_input_current(a)) {
@@ -881,6 +921,76 @@ mod tests {
         a.changed(&x, &msg(7, "other"));
         a.all_event(id, Some(AllEvent::End { paused: false }));
         assert!(a.all.as_ref().unwrap().changed.is_empty());
+    }
+
+    #[test]
+    fn global_sender_menu_is_exclusive_ephemeral_and_esc_closes_only_the_menu() {
+        let mut a = app();
+        drop(a.all_update(AllMsg::Start));
+        drop(a.all_update(AllMsg::ToggleFrom));
+        assert!(a.all_from_open && a.all_options_visible());
+        drop(a.all_update(AllMsg::FromScrolled(String::new(), 128.0)));
+        assert_eq!(a.all_from_scroll, 128.0);
+        drop(a.all_update(AllMsg::AddFrom("alice".into())));
+        assert!(a.all_from_open && a.all_from_scroll == 0.0);
+        assert_eq!(a.all_from, "alice");
+        drop(a.all_update(AllMsg::FromScrolled(String::new(), 128.0)));
+        assert_eq!(a.all_from_scroll, 0.0, "old selection's queued scroll is ignored");
+        drop(a.all_update(AllMsg::RemoveFrom("@ALICE".into())));
+        assert!(a.all_from.is_empty() && a.all_from_open);
+        drop(a.update(Msg::CancelCompose));
+        assert!(!a.all_from_open && a.all_options_visible());
+        drop(a.all_update(AllMsg::FromScrolled(String::new(), 128.0)));
+        assert_eq!(a.all_from_scroll, 0.0);
+        drop(a.all_update(AllMsg::ToggleFrom));
+        a.selected = Some(ConvId("x".into()));
+        drop(a.search_update(SearchMsg::Toggle));
+        assert!(!a.all_from_open && a.search.is_some());
+        drop(a.search_update(SearchMsg::ToggleFrom));
+        assert!(a.search.as_ref().unwrap().from_open);
+        drop(a.all_update(AllMsg::ToggleFrom));
+        assert!(a.all_from_open && a.search.is_none());
+        a.end_session();
+        assert!(!a.all_from_open && a.all_from_scroll == 0.0 && a.search.is_none());
+    }
+
+    #[test]
+    fn opening_a_modal_closes_the_global_sender_menu_but_keeps_global_settings() {
+        let mut a = app();
+        let id = start(&mut a, "hello");
+        drop(a.all_update(AllMsg::ToggleFrom));
+        let query = a.all.as_ref().unwrap().query.clone();
+        assert!(a.all_from_open);
+        drop(a.update(Msg::NewChat(true)));
+        assert!(a.has_modal() && !a.all_from_open && a.all_from_scroll == 0.0);
+        assert!(a.all_options_visible());
+        assert_eq!(a.all.as_ref().unwrap().id, id);
+        assert_eq!(a.all.as_ref().unwrap().query, query);
+    }
+
+    #[test]
+    fn captured_search_controls_are_ignored_while_a_modal_is_open() {
+        let mut a = app();
+        let id = start(&mut a, "global");
+        let generation = a.search_options_generation();
+        let conv = ConvId("x".into());
+        a.selected = Some(conv.clone());
+        a.threads.insert(conv, Thread::default());
+        drop(a.search_update(SearchMsg::Toggle));
+        drop(a.search_update(SearchMsg::Input("local".into())));
+        let context = a.search.as_ref().unwrap().context();
+        let header = [Msg::All(AllMsg::ToggleFrom), Msg::All(AllMsg::From("bob".into())), Msg::AllRegex(true)];
+        let panel = [Msg::Search(SearchMsg::ToggleFrom), Msg::Search(SearchMsg::Input("stale".into())), Msg::SearchRegex(true)];
+        drop(a.update(Msg::NewChat(true)));
+        assert!(a.has_modal());
+        for callback in header { drop(a.update(Msg::SearchOptions(generation, Box::new(callback)))); }
+        for callback in panel { drop(a.update(Msg::InSearch(context, Box::new(callback)))); }
+        assert!(!a.all_from_open && a.all_from.is_empty() && !a.ui.all_search_regex);
+        assert_eq!(a.all.as_ref().unwrap().id, id);
+        assert_eq!(a.filter, "global");
+        let local = a.search.as_ref().unwrap();
+        assert!(!local.from_open && !a.ui.search_regex);
+        assert_eq!(local.input, "local");
     }
 
     #[test]

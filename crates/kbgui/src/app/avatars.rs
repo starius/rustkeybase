@@ -1,7 +1,8 @@
 //! Profile pictures of users and teams, in memory only: looked up in batches for the names
 //! on screen (the inbox rows in and near view, the thread rows laid out, the first members of
 //! the info panel, the bots of the open conversation, the people found and picked in
-//! "New chat", an open profile), at most [`MAX_IN_FLIGHT`] batches at a time, never
+//! "New chat", the selected From chips and visible sender menu, an open profile), at most
+//! [`MAX_IN_FLIGHT`] batches at a time, never
 //! blocking anything: the letter avatar shows until a picture arrives, and stays if there is
 //! none or it fails. A cache bounded by pixel bytes drops the pictures wanted least recently.
 //! With Settings → "Show profile pictures" off, nothing is requested at all; turning it on
@@ -155,7 +156,8 @@ impl App {
     /// The names whose pictures are on screen or about to be: us, the inbox rows in and
     /// within a screen of the view, the thread rows laid out (and their reply quotes), the
     /// info panel's first members (or a chat's participants), the open conversation's bots,
-    /// the people found and picked in "New chat", and an open profile.
+    /// the people found and picked in "New chat", the search sender chips and visible menu
+    /// rows, and an open profile.
     fn wanted_avatars(&self) -> HashSet<(bool, String)> {
         let mut out = HashSet::new();
         let mut add = |team: bool, n: &str| {
@@ -218,6 +220,28 @@ impl App {
         if let Some(n) = &self.new_chat {
             n.picked.iter().for_each(|u| add(false, u));
             n.results.iter().flatten().for_each(|h| add(false, &h.username));
+        }
+        // Search selectors use the same visible window as their virtualized dropdown.
+        // Opening a menu must not request every locally known person's picture.
+        if let Some(search) = self.search.as_ref().filter(|s| self.selected.as_ref() == Some(&s.conv)) {
+            for name in self.search_selected_senders(&search.from) {
+                add(false, &name);
+            }
+            if search.from_open {
+                for name in self.search_sender_window(Some(&search.conv), &search.from, search.from_scroll) {
+                    add(false, &name);
+                }
+            }
+        }
+        if self.all_options_visible() {
+            for name in self.search_selected_senders(&self.all_from) {
+                add(false, &name);
+            }
+            if self.all_from_open {
+                for name in self.search_sender_window(None, &self.all_from, self.all_from_scroll) {
+                    add(false, &name);
+                }
+            }
         }
         if let Some(p) = &self.people.profile {
             add(false, &p.username);
@@ -424,6 +448,89 @@ mod tests {
         for n in ["gm1", "gm2", "helperbot"] {
             assert!(w.contains(&(false, n.into())), "{n}");
         }
+    }
+
+    fn sender_picker_app() -> (App, ConvId) {
+        let mut a = app();
+        let mut conversation = dm(0);
+        conversation.participants = std::iter::once("me".into())
+            .chain((0..5000).map(|i| format!("u{i:05}")))
+            .collect();
+        let id = conversation.id.clone();
+        a.inbox.data = Some(vec![conversation]);
+        (a, id)
+    }
+
+    #[test]
+    fn sender_menu_requests_only_selected_chips_and_its_visible_window() {
+        let (mut a, id) = sender_picker_app();
+        a.selected = Some(id.clone());
+        drop(a.search_update(crate::app::SearchMsg::Toggle));
+        let search = a.search.as_mut().unwrap();
+        search.from = "u00001".into();
+        search.from_open = true;
+        search.from_scroll = 32.0 * 1000.0;
+        let window = a.search_sender_window(Some(&id), "u00001", 32.0 * 1000.0);
+        assert!(!window.is_empty() && window.len() <= 10);
+        let wanted = a.wanted_avatars();
+        assert!(wanted.contains(&(false, "u00001".into())));
+        for name in &window {
+            assert!(wanted.contains(&(false, name.clone())), "{name}");
+        }
+        assert!(!wanted.contains(&(false, "u04000".into())));
+        // The menu window, selected chip, ourselves and the one visible inbox row.
+        assert!(wanted.len() <= window.len() + 3, "{}", wanted.len());
+        a.avatars.shown = Some(true);
+        drop(a.want_avatars());
+        assert_eq!(pending(&a), wanted.len());
+
+        a.search.as_mut().unwrap().from_open = false;
+        let wanted = a.wanted_avatars();
+        assert!(wanted.contains(&(false, "u00001".into())));
+        assert!(window.iter().all(|n| !wanted.contains(&(false, n.clone()))));
+        a.selected = None;
+        assert!(!a.wanted_avatars().contains(&(false, "u00001".into())));
+    }
+
+    #[test]
+    fn global_sender_pictures_follow_full_text_controls_visibility_and_scroll() {
+        let (mut a, _) = sender_picker_app();
+        a.all_from = "u00001".into();
+        a.all_from_open = true;
+        a.all_from_scroll = 32.0 * 1000.0;
+        assert!(!a.wanted_avatars().contains(&(false, "u00001".into())),
+            "conversation-name search does not show message filters");
+        a.all_options_open = true;
+        let first = a.search_sender_window(None, &a.all_from, a.all_from_scroll);
+        let wanted = a.wanted_avatars();
+        assert!(wanted.contains(&(false, "u00001".into())));
+        assert!(first.iter().all(|n| wanted.contains(&(false, n.clone()))));
+        a.all_from_scroll = 32.0 * 2000.0;
+        let next = a.search_sender_window(None, &a.all_from, a.all_from_scroll);
+        let wanted = a.wanted_avatars();
+        assert!(next.iter().all(|n| wanted.contains(&(false, n.clone()))));
+        assert!(first.iter().all(|n| !wanted.contains(&(false, n.clone()))));
+        assert!(!wanted.contains(&(false, "u04000".into())));
+        a.all_options_open = false;
+        assert!(!a.wanted_avatars().contains(&(false, "u00001".into())));
+    }
+
+    #[test]
+    fn sender_picture_requests_respect_privacy_and_retired_sessions() {
+        let (mut a, _) = sender_picker_app();
+        a.all_options_open = true;
+        a.all_from_open = true;
+        a.avatars.shown = Some(false);
+        assert_eq!(a.want_avatars().units(), 0);
+        assert_eq!(pending(&a), 0);
+        a.avatars.shown = Some(true);
+        drop(a.want_avatars());
+        assert!(pending(&a) > 0);
+        let generation = a.avatars.generation;
+        a.end_session();
+        assert_eq!(a.want_avatars().units(), 0);
+        a.avatars_loaded(generation, false, vec!["u00001".into()], Ok(vec![("u00001".into(), img(24))]));
+        assert!(a.avatars.entries.is_empty(), "late menu pictures stay out of the next session");
     }
 
     /// Turning pictures on requests nothing until the setting is saved; a stale or failed save
