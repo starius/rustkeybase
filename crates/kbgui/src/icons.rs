@@ -255,7 +255,20 @@ fn shapes(i: Icon) -> Vec<Shape> {
             s.push(Line((9., 12.), (16., 12.)));
             s.push(Line((9., 16.), (14., 16.)));
         }
-        Link | Attachment => {
+        Attachment => {
+            // An open paperclip, with nested bends rather than the copy-link chain.
+            line(
+                &mut s,
+                &[
+                    (18., 8.), (18., 16.), (17., 19.), (15., 21.), (10., 21.),
+                    (7., 19.), (6., 16.), (6., 6.), (7., 4.), (9., 3.),
+                    (13., 3.), (15., 5.), (15., 15.), (14., 17.), (12., 18.),
+                    (10., 17.), (9., 15.), (9., 7.), (10., 6.), (11., 6.),
+                    (12., 7.), (12., 14.),
+                ],
+            );
+        }
+        Link => {
             line(
                 &mut s,
                 &[
