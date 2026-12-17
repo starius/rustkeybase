@@ -226,6 +226,25 @@ fn snippets_center_on_the_match() {
     assert_eq!(snippet("ünïcödé ünïcödé x", "x", 6), "… x");
 }
 
+#[tokio::test]
+async fn regex_and_sender_selection_apply_in_both_cached_and_online_phases() {
+    let mut f = Fake::default();
+    for (name, cache, chosen) in [("cached", Some((1, 80)), "bob"), ("online", None, "carol")] {
+        f.add(name, 80, cache, 1.0, |id| if id % 2 == 0 { format!("ITEM-{id:02}") } else { "no match".into() });
+        for m in &mut f.convs.get_mut(name).unwrap().msgs {
+            if m.id % 4 == 0 { m.sender = chosen.into(); }
+        }
+    }
+    let q = Query::parse_with_options(r"\Aitem-\d{2}\z", "me", true, "@bob, carol").unwrap();
+    let evs = search(&f, &q, None, TOTAL).await;
+    let hits = hits(&evs);
+    let expected: Vec<u64> = (1..=20).rev().map(|id| id * 4).collect();
+    assert_eq!(hits["cached"], expected);
+    assert_eq!(hits["online"], expected);
+    assert!(matches!(evs.last(), Some(Event::End { paused: false })));
+    assert!(plan_of(&evs, Plan::default()).complete());
+}
+
 /// The cached phase reads each cached range from its top to its bottom, then the server goes
 /// on below it: every message once, none skipped, cached ones never fetched.
 #[tokio::test]

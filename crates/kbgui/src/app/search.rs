@@ -72,7 +72,7 @@ impl Search {
     /// Lowercase text to highlight in hit `id`, if it is a hit.
     pub fn highlight(&self, id: MsgId) -> Option<&str> {
         let q = self.query.as_ref()?;
-        self.hit_ids.contains(&id).then_some(q.text.as_str())
+        self.hit_ids.contains(&id).then_some(q.text())
     }
 
     /// The text the current query came from.

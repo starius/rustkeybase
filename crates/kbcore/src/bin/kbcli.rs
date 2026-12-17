@@ -1125,7 +1125,7 @@ async fn search_all(c: &kbcore::client::Client, me: &str, args: &[String]) -> Re
             println!("{}", names.get(*conv).map_or("?", |s| s.as_str()));
             for m in hits.iter() {
                 let text = kbcore::search::searchable_text(&m.body).unwrap_or_default();
-                println!("  #{:<4} {} {}: {}", m.id, fmt_time(m.ts), m.sender, all::snippet(&text, &q.text, 80));
+                println!("  #{:<4} {} {}: {}", m.id, fmt_time(m.ts), m.sender, all::snippet(&text, q.text(), 80));
             }
         }
         println!(

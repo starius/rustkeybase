@@ -266,7 +266,7 @@ impl App {
         if hits == 0 && !a.running() && !matches!(a.status, AllStatus::Failed(_)) {
             col = col.push(container(t("No messages found.", 13.0, style::REGULAR, p.black_50)).padding([8, 12]));
         }
-        let needle = a.query.text.as_str();
+        let needle = a.query.text();
         for g in &a.groups {
             let name = self.conv(&g.conv).map_or_else(|| "(conversation not in the inbox)".to_string(), display_name);
             let (team, pic) = match self.conv(&g.conv) {

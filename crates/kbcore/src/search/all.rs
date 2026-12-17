@@ -403,21 +403,7 @@ fn failed<M>(mut st: ConvState, e: crate::Error, tx: &Sender<M>) -> ConvState {
 /// (so the match is near its start, in view even where only its first lines show), on one
 /// line: at most `width` characters, with `…` where it was cut.
 pub fn snippet(text: &str, needle: &str, width: usize) -> String {
-    let at = super::find_ranges(text, needle).first().map_or(0, |r| r.0);
-    let lead = width / 4;
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let pos = chars.partition_point(|(i, _)| *i < at);
-    let start = pos.saturating_sub(lead);
-    let end = (start + width).min(chars.len());
-    let mut out = String::new();
-    if start > 0 {
-        out.push('…');
-    }
-    out.extend(chars[start..end].iter().map(|(_, c)| if c.is_whitespace() { ' ' } else { *c }));
-    if end < chars.len() {
-        out.push('…');
-    }
-    out
+    super::excerpt(text, &super::find_ranges(text, needle), width).text
 }
 
 #[cfg(test)]

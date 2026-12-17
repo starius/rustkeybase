@@ -207,7 +207,7 @@ fn hit(q: &Query, m: &ChatMessage) -> AllHit {
         id: m.id,
         sender: m.sender.clone(),
         ts: m.ts,
-        snippet: Zeroizing::new(snippet(text, &q.text, SNIPPET)),
+        snippet: Zeroizing::new(snippet(text, q.text(), SNIPPET)),
         warning: match &m.verification {
             Verification::Warning(w) => Some(w.clone()),
             Verification::Verified => None,
