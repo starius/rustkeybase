@@ -49,6 +49,34 @@ pub struct Info {
     pub confirm: Option<Confirm>,
     /// Loads of an older request are dropped.
     req: u64,
+    /// A rendered panel's callback generation (separate from its load request).
+    actions: u64,
+}
+
+/// A rendered info panel, including its session and confirmation/tab generation.
+#[derive(Debug, Clone)]
+pub struct PanelContext {
+    generation: u64,
+    conv: ConvId,
+    actions: u64,
+}
+
+impl PanelContext {
+    pub(crate) fn new(generation: u64, info: &Info) -> Self {
+        Self { generation, conv: info.conv.clone(), actions: info.actions }
+    }
+
+    pub(crate) fn in_session(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+
+    pub(crate) fn matches(&self, info: &Info) -> bool {
+        self.conv == info.conv && self.actions == info.actions
+    }
+
+    pub(crate) fn wrap(&self, msg: Msg) -> Msg {
+        Msg::InTeamPanel(self.clone(), Box::new(msg))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +167,7 @@ impl App {
             error: None,
             confirm: None,
             req,
+            actions: req,
         });
         self.load_team()
     }
@@ -149,6 +178,7 @@ impl App {
         let Some(info) = &mut self.info else { return Task::none() };
         let Some(team) = info.team.clone() else { return Task::none() };
         info.req = req;
+        info.actions = req;
         let a = self.spawn(self.backend.team_info(team.clone()), move |r| team_data(TeamData::Info(req, r)));
         let b = self.spawn(self.backend.channels(team), move |r| team_data(TeamData::Channels(req, r)));
         Task::batch([a, b])
@@ -175,9 +205,11 @@ impl App {
                 }
             }
             TeamMsg::Tab(tab) => {
+                let actions = self.req();
                 if let Some(i) = &mut self.info {
                     i.tab = tab;
                     i.confirm = None;
+                    i.actions = actions;
                 }
             }
             TeamMsg::OpenTeam(team) => {
@@ -216,8 +248,10 @@ impl App {
                 return self.spawn(fut, |r| team_data(TeamData::Changed(r)));
             }
             TeamMsg::Ask(c) => {
+                let actions = self.req();
                 if let Some(i) = &mut self.info {
                     i.confirm = c;
+                    i.actions = actions;
                 }
             }
             TeamMsg::Confirmed => {

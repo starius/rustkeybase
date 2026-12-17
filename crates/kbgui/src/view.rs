@@ -519,15 +519,15 @@ impl App {
         .into()
     }
 
-    fn delete_view<'a>(&self) -> El<'a> {
+    fn delete_view<'a>(&self, request: u64) -> El<'a> {
         let p = self.pal();
         column![
             t("Delete this message?", 18.0, style::BOLD, p.black),
             t("It will be deleted for everyone in the conversation.", 14.0, style::REGULAR, p.black_50),
             row![
                 space::horizontal(),
-                button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark)).padding([8, 24]).on_press(Msg::CancelDelete).style(style::btn(p, Btn::Secondary)),
-                button(t("Delete", 14.0, style::SEMIBOLD, Color::WHITE)).padding([8, 24]).on_press(Msg::ConfirmDelete).style(style::btn(p, Btn::Danger)),
+                button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark)).padding([8, 24]).on_press(Msg::CancelDelete(request)).style(style::btn(p, Btn::Secondary)),
+                button(t("Delete", 14.0, style::SEMIBOLD, Color::WHITE)).padding([8, 24]).on_press(Msg::ConfirmDelete(request)).style(style::btn(p, Btn::Danger)),
             ]
             .spacing(8),
         ]
@@ -539,7 +539,8 @@ impl App {
         let p = self.pal();
         let mut chat = row![self.inbox_view(), vline(p.black_10), self.conversation_view()];
         if let Some(info) = &self.info {
-            chat = chat.push(vline(p.black_10)).push(self.info_panel(info));
+            let origin = self.panel_context(info);
+            chat = chat.push(vline(p.black_10)).push(self.info_panel(info).map(move |msg| origin.wrap(msg)));
         }
         let page: El<'_> = match self.people.tab {
             Tab::Chat => chat.into(),
@@ -632,8 +633,8 @@ impl App {
         if let Some(context) = &self.picker {
             return self.modal(self.reacji_picker(context.clone()), Msg::Reacji(context.clone(), ReacjiMsg::Close));
         }
-        if self.confirm_delete.is_some() {
-            return self.modal(self.delete_view(), Msg::CancelDelete);
+        if let Some(c) = &self.confirm_delete {
+            return self.modal(self.delete_view(c.request), Msg::CancelDelete(c.request));
         }
         if let Some(n) = &self.new_chat {
             return self.modal(self.new_chat_view(n), Msg::NewChat(false));
@@ -1101,7 +1102,9 @@ impl App {
         // Always a (same-typed) child, so the thread and composer below keep their widget state.
         let search = Column::new().push(self.search.as_ref().filter(|s| &s.conv == id).map(|s| self.search_bar(s, thread)));
         let ids: Option<El<'_>> = conv.map(|c| self.identity_banners(c));
-        column![header, hline(p.black_10), search].push(banners).push(ids).push(body).into()
+        let origin = self.conversation_context(id);
+        let view: El<'_> = column![header, hline(p.black_10), search].push(banners).push(ids).push(body).into();
+        view.map(move |msg| origin.wrap(msg))
     }
 
     fn thread_view<'a>(&'a self, id: &'a ConvId, outbox: &'a [Outgoing]) -> El<'a> {
@@ -2375,7 +2378,9 @@ mod modal_tests {
         a.screen = Screen::Main;
         let plain = page_shape(&a);
         assert!(!a.has_modal());
-        a.confirm_delete = Some((ConvId("c".into()), 1));
+        a.selected = Some(ConvId("c".into()));
+        drop(a.update(Msg::AskDelete(1)));
+        a.selected = None;
         assert_eq!(page_shape(&a), plain);
         // The page's text cannot be copied behind it.
         assert!(a.has_modal());

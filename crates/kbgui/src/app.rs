@@ -12,7 +12,7 @@ use iced::{Subscription, Task};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::*;
-use crate::teams::{Info, TeamData, TeamDialog, TeamMsg};
+use crate::teams::{Info, PanelContext, TeamData, TeamDialog, TeamMsg};
 use notify::Notifier;
 
 mod add_device;
@@ -138,6 +138,27 @@ pub struct Outgoing {
 pub enum Compose {
     Edit(MsgId),
     Reply(MsgId),
+}
+
+/// The session and conversation that produced a rendered chat action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationContext {
+    generation: u64,
+    conv: ConvId,
+}
+
+impl ConversationContext {
+    pub(crate) fn wrap(&self, msg: Msg) -> Msg {
+        Msg::InConversation(self.clone(), Box::new(msg))
+    }
+}
+
+/// One particular deletion confirmation, never reused by a replacement dialog.
+#[derive(Debug)]
+pub struct DeleteConfirm {
+    pub request: u64,
+    origin: ConversationContext,
+    pub target: MsgId,
 }
 
 /// The "New chat" dialog (the official team-building screen, Keybase users only).
@@ -514,7 +535,7 @@ pub struct App {
     pub picker_query: String,
     /// The emoji picker's grid, skin tone and recently used emoji.
     pub reacji: Reacji,
-    pub confirm_delete: Option<(ConvId, MsgId)>,
+    pub confirm_delete: Option<DeleteConfirm>,
     /// Marked unread while open, with the newest message then loaded: not marked read again
     /// until the user selects it anew or a newer message arrives in it (the official client
     /// marks read on navigation and new messages, not while it just stays open).
@@ -664,8 +685,8 @@ pub enum Msg {
     /// Esc in the composer: stop editing/replying.
     CancelCompose,
     AskDelete(MsgId),
-    ConfirmDelete,
-    CancelDelete,
+    ConfirmDelete(u64),
+    CancelDelete(u64),
     OpenPicker(ConvId, MsgId),
     /// The emoji picker's grid, tabs and skin tone.
     Reacji(ReacjiContext, ReacjiMsg),
@@ -745,6 +766,9 @@ pub enum Msg {
     SetNotifyVia(NotifyVia),
     /// An event of one of the app's windows (only the main window's count).
     OnWindow(iced::window::Id, Box<Msg>),
+    /// Rendered chat and panel callbacks retain their origin until handled.
+    InConversation(ConversationContext, Box<Msg>),
+    InTeamPanel(PanelContext, Box<Msg>),
     /// The window manager asks to close a window: the main one quits through
     /// [`Msg::CloseRequested`], a popup just goes.
     CloseRequestedOf(iced::window::Id),
@@ -772,13 +796,35 @@ impl Msg {
                 Data::Attach(_) => "data attach",
                 _ => "data",
             },
-            Msg::OnWindow(_, m) => m.kind(),
+            Msg::OnWindow(_, m) | Msg::InConversation(_, m) | Msg::InTeamPanel(_, m) => m.kind(),
             _ => "other",
         }
     }
 }
 
 impl App {
+    pub(crate) fn conversation_context(&self, conv: &ConvId) -> ConversationContext {
+        ConversationContext { generation: self.generation, conv: conv.clone() }
+    }
+
+    fn conversation_current(&self, origin: &ConversationContext) -> bool {
+        matches!(self.screen, Screen::Main)
+            && self.people.tab == Tab::Chat
+            && self.session.as_ref().is_some_and(|s| s.generation == origin.generation)
+            && self.selected.as_ref() == Some(&origin.conv)
+    }
+
+    pub(crate) fn panel_context(&self, info: &Info) -> PanelContext {
+        PanelContext::new(self.generation, info)
+    }
+
+    fn panel_current(&self, origin: &PanelContext) -> bool {
+        matches!(self.screen, Screen::Main)
+            && self.people.tab == Tab::Chat
+            && self.session.as_ref().is_some_and(|s| origin.in_session(s.generation))
+            && self.info.as_ref().is_some_and(|info| origin.matches(info))
+    }
+
     /// Save the UI preferences (in the background).
     pub fn save_ui(&self) {
         crate::settings::save(self.ui);
@@ -1445,6 +1491,7 @@ impl App {
                 }
                 // The thread left keeps only its newest messages.
                 let left = self.selected.replace(id.clone()).map(|old| self.background(old)).unwrap_or_else(Task::none);
+                self.confirm_delete = None;
                 self.kept_unread = None;
                 self.drafts.entry(id.clone()).or_default();
                 self.search.take_if(|s| s.conv != id);
@@ -1626,12 +1673,20 @@ impl App {
             }
             Msg::AskDelete(target) => {
                 if let Some(id) = self.selected.clone() {
-                    self.confirm_delete = Some((id, target));
+                    let request = self.req();
+                    self.confirm_delete = Some(DeleteConfirm { request, origin: self.conversation_context(&id), target });
                 }
             }
-            Msg::CancelDelete => self.confirm_delete = None,
-            Msg::ConfirmDelete => {
-                let Some((id, target)) = self.confirm_delete.take() else { return Task::none() };
+            Msg::CancelDelete(request) => {
+                self.confirm_delete.take_if(|c| c.request == request);
+            }
+            Msg::ConfirmDelete(request) => {
+                let Some(c) = &self.confirm_delete else { return Task::none() };
+                if c.request != request || !self.conversation_current(&c.origin) {
+                    return Task::none();
+                }
+                let c = self.confirm_delete.take().expect("checked above");
+                let (id, target) = (c.origin.conv, c.target);
                 if self.compose.get(&id) == Some(&Compose::Edit(target)) {
                     self.end_edit(&id);
                 } else if self.compose.get(&id) == Some(&Compose::Reply(target)) {
@@ -1915,6 +1970,9 @@ impl App {
             Msg::Popup(m) => return self.on_popup(m),
             Msg::OnWindow(id, m) if id == self.main_window => return self.update_inner(*m),
             Msg::OnWindow(..) => {}
+            Msg::InConversation(origin, m) if self.conversation_current(&origin) => return self.update_inner(*m),
+            Msg::InTeamPanel(origin, m) if self.panel_current(&origin) => return self.update_inner(*m),
+            Msg::InConversation(..) | Msg::InTeamPanel(..) => {}
             Msg::CloseRequestedOf(id) if id == self.main_window => return self.update_inner(Msg::CloseRequested),
             Msg::CloseRequestedOf(id) => return self.close_popup(id),
             Msg::WindowClosed(id) => return self.window_closed(id),
@@ -2947,5 +3005,104 @@ pub(crate) mod tests {
         let _ = a.on_data(Data::SearchDue(pending));
         let n = a.new_chat.as_ref().unwrap();
         assert!(n.results.is_none() && !n.searching);
+    }
+
+    fn action_app() -> (App, std::sync::Arc<crate::mock::MockBackend>, ConvId, ConvId) {
+        let (mut a, first, second) = opened();
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        a.backend = Handle(backend.clone());
+        drop(a.enter_main(Account { username: "me".into() }));
+        a.new_chat = None;
+        let mut t = Thread::default();
+        t.msgs.data = Some(vec![text(3, "me")]);
+        a.threads.insert(second.clone(), t);
+        (a, backend, first, second)
+    }
+
+    #[test]
+    fn rendered_chat_actions_reject_another_conversation_and_session() {
+        let (mut a, backend, first, second) = action_app();
+        let old = a.conversation_context(&first);
+        drop(a.on_command_done(Ok(CommandDone::Open(summary(&second)))));
+        a.set_draft(&second, "a different conversation's draft");
+        for event in [
+            Msg::AskDelete(3), Msg::StartEdit(3), Msg::StartReply(3), Msg::MarkUnread(3),
+            Msg::CopyText(3), Msg::CopyLink(3), Msg::JumpTo(3), Msg::Send,
+            Msg::OpenPicker(first.clone(), 3), Msg::React(first.clone(), 3, ":tada:".into()),
+        ] {
+            assert_eq!(a.update(old.wrap(event)).units(), 0);
+        }
+        assert!(a.confirm_delete.is_none());
+        assert!(a.compose.is_empty());
+        assert!(a.outboxes.is_empty());
+        assert!(backend.delete_requests().is_empty());
+        assert!(backend.reaction_requests().is_empty());
+        assert_eq!(a.drafts[&second].text().trim_end(), "a different conversation's draft");
+        a.end_session();
+        drop(a.enter_main(Account { username: "another_account".into() }));
+        a.selected = Some(first.clone());
+        assert_eq!(a.update(old.wrap(Msg::AskDelete(3))).units(), 0);
+        assert!(a.confirm_delete.is_none());
+        let current = a.conversation_context(&first);
+        drop(a.update(current.wrap(Msg::StartReply(3))));
+        assert_eq!(a.compose.get(&first), Some(&Compose::Reply(3)));
+    }
+
+    #[test]
+    fn deletion_confirmation_belongs_to_one_request_and_conversation() {
+        let (mut a, backend, first, second) = action_app();
+        let origin = a.conversation_context(&first);
+        drop(a.update(origin.wrap(Msg::AskDelete(3))));
+        let old = a.confirm_delete.as_ref().unwrap().request;
+        drop(a.update(origin.wrap(Msg::AskDelete(5))));
+        let current = a.confirm_delete.as_ref().unwrap().request;
+        assert_ne!(old, current);
+        assert_eq!(a.update(Msg::ConfirmDelete(old)).units(), 0);
+        drop(a.update(Msg::CancelDelete(old)));
+        assert_eq!(a.confirm_delete.as_ref().unwrap().request, current);
+        assert!(backend.delete_requests().is_empty());
+        drop(a.update(Msg::ConfirmDelete(current)));
+        assert_eq!(backend.delete_requests(), [(first.clone(), 5)]);
+        drop(a.update(origin.wrap(Msg::AskDelete(3))));
+        let pending = a.confirm_delete.as_ref().unwrap().request;
+        drop(a.update(Msg::Select(second)));
+        assert!(a.confirm_delete.is_none());
+        assert_eq!(a.update(Msg::ConfirmDelete(pending)).units(), 0);
+        assert_eq!(backend.delete_requests(), [(first, 5)]);
+    }
+
+    #[test]
+    fn rendered_team_permissions_reject_retargeted_panels_and_confirmations() {
+        let (mut a, backend, first, second) = action_app();
+        for (c, name) in a.inbox.data.iter_mut().flatten().zip(["alpha", "beta"]) {
+            c.name = name.into();
+            c.is_team = true;
+            c.channel = Some("general".into());
+        }
+        drop(a.open_info(first, crate::teams::InfoTab::Members));
+        let old = a.panel_context(a.info.as_ref().unwrap());
+        let beta = a.conv(&second).unwrap().clone();
+        drop(a.on_command_done(Ok(CommandDone::Open(beta))));
+        assert_eq!(a.update(old.wrap(Msg::Team(TeamMsg::SetRole("alice".into(), "admin".into())))).units(), 0);
+        assert!(backend.team_role_requests().is_empty());
+        let current = a.panel_context(a.info.as_ref().unwrap());
+        drop(a.update(current.wrap(Msg::Team(TeamMsg::SetRole("alice".into(), "admin".into())))));
+        assert_eq!(backend.team_role_requests(), [("beta".into(), "alice".into(), "admin".into())]);
+        a.info.as_mut().unwrap().busy = false;
+        drop(a.update(current.wrap(Msg::Team(TeamMsg::Ask(Some(crate::teams::Confirm::Remove("alice".into())))))));
+        let first_confirmation = a.panel_context(a.info.as_ref().unwrap());
+        drop(a.update(first_confirmation.wrap(Msg::Team(TeamMsg::Ask(Some(crate::teams::Confirm::Remove("bob".into())))))));
+        assert_eq!(a.update(first_confirmation.wrap(Msg::Team(TeamMsg::Confirmed))).units(), 0);
+        assert!(!a.info.as_ref().unwrap().busy);
+        assert_eq!(a.info.as_ref().unwrap().confirm, Some(crate::teams::Confirm::Remove("bob".into())));
+        let before_tab = a.panel_context(a.info.as_ref().unwrap());
+        drop(a.update(before_tab.wrap(Msg::Team(TeamMsg::Tab(crate::teams::InfoTab::Settings)))));
+        assert_eq!(a.update(before_tab.wrap(Msg::Team(TeamMsg::SetRole("alice".into(), "reader".into())))).units(), 0);
+        assert_eq!(backend.team_role_requests().len(), 1);
+        let old_session = a.panel_context(a.info.as_ref().unwrap());
+        a.end_session();
+        drop(a.enter_main(Account { username: "another_account".into() }));
+        assert_eq!(a.update(old_session.wrap(Msg::Team(TeamMsg::SetRole("alice".into(), "owner".into())))).units(), 0);
+        assert_eq!(backend.team_role_requests().len(), 1);
     }
 }

@@ -64,6 +64,10 @@ struct State {
     /// Calls initiated by GUI actions, before polling their futures.
     #[cfg(test)]
     reaction_requests: Vec<(ConvId, MsgId, String)>,
+    #[cfg(test)]
+    team_role_requests: Vec<(String, String, String)>,
+    #[cfg(test)]
+    delete_requests: Vec<(ConvId, MsgId)>,
     password: Option<String>,
     /// Settings → "Show profile pictures" turned off, and how many picture requests were made.
     hide_avatars: bool,
@@ -200,6 +204,16 @@ impl MockBackend {
     #[cfg(test)]
     pub(crate) fn reaction_requests(&self) -> Vec<(ConvId, MsgId, String)> {
         self.st.lock().unwrap().reaction_requests.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn team_role_requests(&self) -> Vec<(String, String, String)> {
+        self.st.lock().unwrap().team_role_requests.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_requests(&self) -> Vec<(ConvId, MsgId)> {
+        self.st.lock().unwrap().delete_requests.clone()
     }
 
     pub fn new() -> Self {
@@ -471,6 +485,8 @@ impl Backend for MockBackend {
     }
 
     fn set_role(&self, team: String, username: String, role: String) -> BoxFuture<()> {
+        #[cfg(test)]
+        self.st.lock().unwrap().team_role_requests.push((team.clone(), username.clone(), role.clone()));
         self.call(move |st| {
             let t = st.admin_team(&team)?;
             if let Some(m) = t.members.iter_mut().find(|m| m.0 == username) {
@@ -760,6 +776,8 @@ impl Backend for MockBackend {
     }
 
     fn delete(&self, conv: ConvId, id: MsgId) -> BoxFuture<Vec<ChatMessage>> {
+        #[cfg(test)]
+        self.st.lock().unwrap().delete_requests.push((conv.clone(), id));
         self.change(conv, id, true, |m| m.body = Body::Deleted)
     }
 
