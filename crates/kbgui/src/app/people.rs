@@ -297,7 +297,7 @@ impl App {
                     return self.load_devices();
                 }
                 if t == Tab::Chat {
-                    return operation::focus(COMPOSER_ID);
+                    return Task::batch([operation::focus(COMPOSER_ID), self.mark_read()]);
                 }
             }
             PeopleMsg::Section(s) => {

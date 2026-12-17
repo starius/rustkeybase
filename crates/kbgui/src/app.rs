@@ -1415,7 +1415,7 @@ impl App {
             return Task::none();
         };
         match self.conv(&id) {
-            Some(c) if c.unread || c.unread_count > 0 => self.set_read_marker(id, ReadMarker::Read(last)),
+            Some(c) if c.unread || c.unread_count > 0 || c.unread_total.is_some_and(|n| n > 0) => self.set_read_marker(id, ReadMarker::Read(last)),
             _ => Task::none(),
         }
     }
@@ -2826,9 +2826,9 @@ pub(crate) mod tests {
         a.people.tab = Tab::Settings;
         assert_eq!(a.mark_read().units(), 0);
         assert!(a.reads.is_empty());
-        a.people.tab = Tab::Chat;
+        let task = a.update(Msg::People(PeopleMsg::SetTab(Tab::Chat)));
         assert!(a.viewing_chat(&id));
-        assert!(a.mark_read().units() > 0);
+        assert!(task.units() > 0 && !a.reads.is_empty());
     }
 
     #[test]
