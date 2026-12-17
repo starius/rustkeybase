@@ -36,7 +36,7 @@
           done
         '';
         checkNotices = ''
-          python3 packaging/collect-notices.py --check
+          python3 packaging/collect-notices.py --check --nix-vendor-dir "$cargoDeps"
         '';
         rustTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
       in rec {
