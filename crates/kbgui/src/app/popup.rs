@@ -399,4 +399,22 @@ mod tests {
         let _ = a.update(Msg::Popup(PopupMsg::Open(w)));
         assert!(a.popups.is_empty());
     }
+
+    #[test]
+    fn session_end_forgets_prior_account_query_banner_and_navigation() {
+        let mut a = app(NotifyLevel::Off, NotifyVia::Popups);
+        let _ = a.update(Msg::Filter("private medical search".into()));
+        a.banner = Some("old-account operation failed".into());
+        a.pending_jump = Some((ConvId("alice".into()), 7));
+        let _ = a.update(Msg::Lock);
+        assert_eq!((a.filter.as_str(), a.banner.as_deref()), ("", None));
+        assert!(a.pending_jump.is_none());
+        let _ = a.enter_main(Account { username: "different_account".into() });
+        assert_eq!((a.filter.as_str(), a.banner.as_deref()), ("", None));
+        assert!(a.pending_jump.is_none());
+        // A new account can still use the inbox search normally.
+        let _ = a.update(Msg::Filter("new account query".into()));
+        assert_eq!(a.filter, "new account query");
+    }
+
 }

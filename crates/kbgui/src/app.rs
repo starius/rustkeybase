@@ -2224,6 +2224,11 @@ impl App {
     /// generation) and forget everything in memory.
     fn end_session(&mut self) {
         self.session = None;
+        self.filter.zeroize();
+        if let Some(mut banner) = self.banner.take() {
+            banner.zeroize();
+        }
+        self.pending_jump = None;
         self.avatars.clear();
         self.avatars.shown = None;
         self.avatars.saving = None;
