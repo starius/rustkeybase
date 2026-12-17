@@ -435,6 +435,21 @@ pub(crate) struct Session {
     cancelled: Shared<oneshot::Receiver<()>>,
 }
 
+/// Admit the backend future only while its originating session is still live.
+/// Cancellation must win before the backend is first polled: it may share an
+/// account client that has already been unlocked into a replacement session.
+async fn session_call<T>(
+    generation: u64,
+    cancelled: Shared<oneshot::Receiver<()>>,
+    fut: impl Future<Output = T> + Send + 'static,
+    wrap: impl FnOnce(T) -> Data + Send + 'static,
+) -> Msg {
+    match future::select(cancelled, Box::pin(fut)).await {
+        Either::Left(_) => Msg::Ignore,
+        Either::Right((value, _)) => Msg::Data(generation, Box::new(wrap(value))),
+    }
+}
+
 pub struct App {
     pub backend: Handle,
     pub dark: bool,
@@ -1161,12 +1176,7 @@ impl App {
     ) -> Task<Msg> {
         let Some(s) = &self.session else { return Task::none() };
         let (g, cancelled) = (s.generation, s.cancelled.clone());
-        Task::future(async move {
-            match future::select(Box::pin(fut), cancelled).await {
-                Either::Left((v, _)) => Msg::Data(g, Box::new(wrap(v))),
-                Either::Right(_) => Msg::Ignore,
-            }
-        })
+        Task::future(session_call(g, cancelled, fut, wrap))
     }
 
     pub(crate) fn req(&mut self) -> u64 {
@@ -2665,6 +2675,34 @@ fn notification_text(m: &ChatMessage) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_session_never_first_polls_its_backend_call() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let mut a = app();
+        let (cancel, cancelled) = oneshot::channel();
+        a.session = Some(Session { generation: 7, _cancel: cancel, cancelled: cancelled.shared() });
+        let polled = Arc::new(AtomicUsize::new(0));
+        let count = polled.clone();
+        let session = a.session.as_ref().unwrap();
+        let pending = session_call(session.generation, session.cancelled.clone(), async move {
+            count.fetch_add(1, Ordering::SeqCst);
+        }, |_| Data::Device(Err(BackendError("old call should never run".into()))));
+        a.end_session();
+        // The shared client may already hold a new account before iced first
+        // polls the old task. The cancelled call must not enter that client.
+        let (cancel, cancelled) = oneshot::channel();
+        a.session = Some(Session { generation: 8, _cancel: cancel, cancelled: cancelled.shared() });
+        assert!(matches!(pending.now_or_never(), Some(Msg::Ignore)));
+        assert_eq!(polled.load(Ordering::SeqCst), 0);
+        let session = a.session.as_ref().unwrap();
+        let count = polled.clone();
+        let current = session_call(session.generation, session.cancelled.clone(), async move {
+            count.fetch_add(1, Ordering::SeqCst);
+        }, |_| Data::Device(Err(BackendError("live call completed".into()))));
+        assert!(matches!(current.now_or_never(), Some(Msg::Data(8, _))));
+        assert_eq!(polled.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn logout_failure_classification_does_not_trust_embedded_remote_text() {
