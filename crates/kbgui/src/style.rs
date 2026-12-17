@@ -54,6 +54,9 @@ pub struct Pal {
     pub yellow: Color,
     pub blue_lighter2: Color,
     pub yellow_alt: Color,
+    /// Search matches and the selected message, keeping the normal text colors.
+    pub search_match: Color,
+    pub search_selected: Color,
     pub brown_75: Color,
     pub green_dark: Color,
     pub tab_bg: Color,
@@ -87,6 +90,8 @@ impl Pal {
             yellow: color!(0xFFF75A),
             blue_lighter2: if dark { Color::from_rgba8(24, 45, 110, 0.5) } else { color!(0xEBF2FC) },
             yellow_alt: if dark { color!(0xC3C390) } else { color!(0xFFFFC0) },
+            search_match: if dark { color!(0x66520F) } else { color!(0xFFF75A) },
+            search_selected: if dark { color!(0x343027) } else { color!(0xFFFFC0) },
             brown_75: Color::from_rgba8(71, 31, 17, 0.75),
             green_dark: color!(0x189E7A),
             // tab-bar.css

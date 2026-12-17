@@ -1375,7 +1375,7 @@ impl App {
                         if a > at {
                             out.push(plain(&t[at..a]));
                         }
-                        out.push(plain(&t[a..b]).color(p.black).background(p.yellow));
+                        out.push(plain(&t[a..b]).color(p.black).background(p.search_match));
                         at = b;
                     }
                     if at < t.len() || out.is_empty() {
@@ -1548,7 +1548,7 @@ impl App {
         // by the row alone), so hovering never changes the row's layout or measured height.
         let line = row![container(main).width(Fill), self.explode_badge(m), bot, space().width(ACTIONS_W)].align_y(Alignment::Start);
         let found = self.search.as_ref().and_then(Search::selected_id) == Some(m.id);
-        let bgc = if found { p.yellow_alt } else if hovered { p.blue_grey } else { Color::TRANSPARENT };
+        let bgc = if found { p.search_selected } else if hovered { p.blue_grey } else { Color::TRANSPARENT };
         mouse_area(container(stack![line, actions]).width(Fill).style(style::bg(bgc)))
             .on_enter(Msg::Hover(m.id))
             .on_exit(Msg::Unhover(m.id))
