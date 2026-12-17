@@ -189,7 +189,7 @@ impl App {
                 p.check_seq = CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 p.check = NameCheck::None;
                 let seq = p.check_seq;
-                return Task::perform(async { tokio::time::sleep(CHECK_DEBOUNCE).await }, move |_| Msg::Signup(SignupMsg::CheckNow(seq)));
+                return self.credential(async { tokio::time::sleep(CHECK_DEBOUNCE).await }, move |_| Msg::Signup(SignupMsg::CheckNow(seq)));
             }
             SignupMsg::CheckNow(seq) => {
                 let Some(p) = self.signup_page() else { return Task::none() };
@@ -207,7 +207,7 @@ impl App {
                 }
                 p.check = NameCheck::Checking;
                 let fut = b.username_availability(name.clone());
-                return Task::perform(fut, move |r| Msg::Signup(SignupMsg::Checked(seq, name.clone(), r)));
+                return self.credential(fut, move |r| Msg::Signup(SignupMsg::Checked(seq, name.clone(), r)));
             }
             SignupMsg::Checked(seq, name, r) => {
                 let Some(p) = self.signup_page() else { return Task::none() };
@@ -256,7 +256,7 @@ impl App {
                         p.busy = true;
                         p.error = None;
                         let fut = b.username_availability(name.clone());
-                        return Task::perform(fut, move |r| Msg::Signup(SignupMsg::Confirmed(name.clone(), r)));
+                        return self.credential(fut, move |r| Msg::Signup(SignupMsg::Confirmed(name.clone(), r)));
                     }
                     SignupStep::Device if !p.busy => {
                         let name = match kbcore::provision::check_device_name(p.device.trim()) {
@@ -269,7 +269,7 @@ impl App {
                         p.busy = true;
                         p.error = None;
                         let fut = b.signup(p.username.trim().to_string(), name);
-                        return Task::perform(fut, |r| Msg::Signup(SignupMsg::Created(r)));
+                        return self.credential(fut, |r| Msg::Signup(SignupMsg::Created(r)));
                     }
                     _ => {}
                 }
@@ -311,7 +311,7 @@ impl App {
                         // Was the account (possibly) made? Then it is finished from the vault.
                         let e = clean(e);
                         let fut = b.device();
-                        return Task::perform(fut, move |r| Msg::Signup(SignupMsg::AfterFailure(e.clone(), r)));
+                        return self.credential(fut, move |r| Msg::Signup(SignupMsg::AfterFailure(e.clone(), r)));
                     }
                 }
             }
@@ -331,7 +331,7 @@ impl App {
                 }
                 p.busy = true;
                 p.error = None;
-                return Task::perform(b.create_paper_key(), |r| Msg::Signup(SignupMsg::PaperKey(r)));
+                return self.credential(b.create_paper_key(), |r| Msg::Signup(SignupMsg::PaperKey(r)));
             }
             SignupMsg::PaperKey(r) => {
                 let Some(p) = self.signup_page() else { return Task::none() };
@@ -376,7 +376,7 @@ impl App {
                 // Recorded in the vault first, so a restart before this does not skip the step.
                 p.busy = true;
                 p.error = None;
-                return Task::perform(b.paper_key_prompt_done(), |r| Msg::Signup(SignupMsg::PromptDone(r)));
+                return self.credential(b.paper_key_prompt_done(), |r| Msg::Signup(SignupMsg::PromptDone(r)));
             }
             SignupMsg::PromptDone(r) => {
                 let Some(p) = self.signup_page() else { return Task::none() };

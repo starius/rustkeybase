@@ -19,6 +19,8 @@ pub type Secret = zeroize::Zeroizing<String>;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send>>;
 pub type EventStream = Pin<Box<dyn Stream<Item = Event> + Send>>;
+/// Replayed terminal identities, independent of the currently displayed account session.
+pub type RevocationStream = Pin<Box<dyn Stream<Item = u64> + Send>>;
 
 /// Opaque conversation id (hex conv id for the real backend).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -510,6 +512,7 @@ pub enum Event {
     Resync,
     /// A team audit failed: a warning to show.
     TeamWarning(String),
+    DeviceRevoked(u64),
 }
 
 /// A device-to-device login in progress (kex2): this computer shows its secret phrase (and QR
@@ -618,6 +621,15 @@ pub trait Backend: Send + Sync + 'static {
     /// Drop all secrets from memory and stop pushing events; `unlock` is needed
     /// again. The GUI waits for this before allowing a new unlock.
     fn lock(&self) -> BoxFuture<()>;
+    /// A known-revoked local vault, if any. Used to reject stale terminal UI messages.
+    fn device_revocation(&self) -> Option<u64> { None }
+    fn revocations(&self) -> RevocationStream { Box::pin(iced::futures::stream::empty()) }
+    /// Wait for the core's exact terminal state; a late call must never lock a successor.
+    fn wait_revoked_device(&self, _token: u64) -> BoxFuture<()> { Box::pin(async { Ok(()) }) }
+    /// Remove only the confirmed revoked local vault, after an explicit UI confirmation.
+    fn forget_revoked_device(&self, _token: u64) -> BoxFuture<()> {
+        Box::pin(async { Err(BackendError("there is no revoked local vault to remove".into())) })
+    }
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>>;
     /// The most recent messages, oldest first, and the cursor for `older` (`None`: nothing
     /// older). The cursor is there even if no message of the page is shown.

@@ -33,6 +33,12 @@ pub struct ChatConn {
 }
 
 impl ChatConn {
+    /// An inert connection for offline lifecycle tests; no task, DNS or socket is started.
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_test() -> ChatConn {
+        ChatConn { rpc: watch::channel(None).1, stop: std::sync::Mutex::new(None) }
+    }
+
     /// Start the connection task for the session's device.
     pub fn spawn(session: Arc<Session>) -> (ChatConn, mpsc::UnboundedReceiver<ConnEvent>) {
         let (rpc_tx, rpc_rx) = watch::channel(None);

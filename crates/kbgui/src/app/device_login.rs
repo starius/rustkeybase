@@ -123,7 +123,7 @@ impl App {
                         busy: false,
                         entered: false,
                     });
-                    return Task::perform(finish, move |r| Msg::Link(LinkMsg::Done(n, r)));
+                    return self.credential(finish, move |r| Msg::Link(LinkMsg::Done(n, r)));
                 }
                 login.0.cancel();
             }
@@ -154,7 +154,7 @@ impl App {
                     p.busy = true;
                     let n = p.attempt;
                     let fut = p.login.0.enter_phrase(Zeroizing::new(p.input.clone()));
-                    return Task::perform(fut, move |r| Msg::Link(LinkMsg::Entered(n, r)));
+                    return self.credential(fut, move |r| Msg::Link(LinkMsg::Entered(n, r)));
                 }
             }
             LinkMsg::Entered(n, r) => {
@@ -182,7 +182,7 @@ impl App {
                 if !matches!(self.screen, Screen::Finishing { busy: true, .. }) {
                     self.screen = Screen::Finishing { busy: true, error: None };
                     let fut = self.backend.finish_login();
-                    return Task::perform(fut, |r| Msg::Link(LinkMsg::Finished(r)));
+                    return self.credential(fut, |r| Msg::Link(LinkMsg::Finished(r)));
                 }
             }
             LinkMsg::Finished(r) => return self.finished(r),
@@ -217,7 +217,7 @@ impl App {
             // app opens.
             Ok(Some(acct)) => {
                 let fut = self.backend.paper_key_prompt();
-                Task::perform(fut, move |r| Msg::Signup(SignupMsg::Prompt(acct.clone(), r)))
+                self.credential(fut, move |r| Msg::Signup(SignupMsg::Prompt(acct.clone(), r)))
             }
             Ok(None) => {
                 let mut f = Form::login();
@@ -257,7 +257,7 @@ impl App {
         let n = next_attempt();
         f.link_attempt = n;
         let fut = b.device_login(f.a.trim().to_string(), f.c.trim().to_string(), f.phone);
-        Task::perform(fut, move |r| Msg::Link(LinkMsg::Started(n, r)))
+        self.credential(fut, move |r| Msg::Link(LinkMsg::Started(n, r)))
     }
 }
 

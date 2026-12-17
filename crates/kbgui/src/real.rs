@@ -302,6 +302,34 @@ impl Backend for RealBackend {
         })
     }
 
+    fn device_revocation(&self) -> Option<u64> {
+        self.client.as_ref().ok().and_then(kc::Client::device_revocation)
+    }
+
+    fn wait_revoked_device(&self, token: u64) -> BoxFuture<()> {
+        self.with(move |c| async move { c.wait_revoked_device(token).await })
+    }
+
+    fn forget_revoked_device(&self, token: u64) -> BoxFuture<()> {
+        self.with(move |c| async move { c.forget_revoked_device(token).await })
+    }
+
+    fn revocations(&self) -> RevocationStream {
+        let Ok(c) = &self.client else { return Box::pin(stream::empty()) };
+        let (c, rx) = (c.clone(), c.subscribe());
+        Box::pin(stream::unfold((c, rx, None), |(c, mut rx, last)| async move {
+            loop {
+                if let Some(token) = c.device_revocation() && last != Some(token) {
+                    return Some((token, (c, rx, Some(token))));
+                }
+                match rx.recv().await {
+                    Ok(_) | Err(RecvError::Lagged(_)) => {},
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        }))
+    }
+
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>> {
         self.with(|c| async move { Ok(c.inbox().await?.into_iter().map(summary).collect()) })
     }
@@ -720,6 +748,7 @@ impl Backend for RealBackend {
                 Ok(kc::Event::ConvUpdated(s)) => Event::ConvUpdated(summary(s)),
                 Ok(kc::Event::Connection(s)) => Event::Connection(conn(s)),
                 Ok(kc::Event::TeamWarning { team, message }) => Event::TeamWarning(format!("{team}: {message}")),
+                Ok(kc::Event::DeviceRevoked { store_id }) => Event::DeviceRevoked(store_id),
                 Err(RecvError::Lagged(_)) => Event::Resync,
                 Err(RecvError::Closed) => return None,
             };

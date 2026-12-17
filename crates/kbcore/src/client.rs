@@ -81,7 +81,7 @@ pub(crate) fn paper_device<'a>(user: &'a User, paper: &PaperKeys) -> Result<&'a 
         .device_of(&sig_kid)
         .ok_or_else(|| Error::Login("this paper key is not a device of this user".into()))?;
     if !user.is_active_sibkey(&sig_kid) {
-        return Err(Error::Login("this paper key has been revoked".into()));
+        return Err(Error::DeviceRevoked);
     }
     if device.typ != "backup" {
         return Err(Error::Login(format!(
@@ -110,10 +110,7 @@ pub async fn login_device_with(
     let api = Api::new()?;
     let user = user::load_user(&api, &merkle, UserRef::Uid(uid), pinned_eldest).await?;
     if !provision::device_is_active(&user, device_id, &keys) {
-        return Err(Error::Login(
-            "this device has been revoked (or is not on the sigchain); log out and log in again"
-                .into(),
-        ));
+        return Err(Error::DeviceRevoked);
     }
     let name = user
         .devices
@@ -411,6 +408,8 @@ pub enum Event {
     },
     /// A team audit failed (S4): the message to show (team name, message).
     TeamWarning { team: String, message: String },
+    /// This exact local vault state lost authorization. Replayed separately by the GUI.
+    DeviceRevoked { store_id: u64 },
 }
 
 fn client_err(m: impl std::fmt::Display) -> Error {
@@ -507,6 +506,12 @@ impl<T: Clone> Cache<T> {
 /// only after they are on disk. `cancel` belongs to this unlocked state: closing it cancels
 /// everything started under it (including session start-up) and fences all writes.
 struct Store {
+    id: u64,
+    owner: OnceLock<std::sync::Weak<Shared>>,
+    revoked: std::sync::atomic::AtomicBool,
+    closed_once: OnceCell<()>,
+    /// A cheap separately retained handle; only close releases it (terminal state keeps a clone).
+    process_lock: Mutex<Option<VaultLock>>,
     vault: Arc<Mutex<Vault>>,
     data: Mutex<VaultState>,
     /// Serializes updates and password changes. Owned by the task doing the write (not by the
@@ -554,7 +559,13 @@ impl Store {
     }
 
     fn new(vault: Vault, data: VaultState) -> Arc<Store> {
+        let process_lock = Mutex::new(vault.lock_handle());
         Arc::new(Store {
+            id: revoked::next_store_id(),
+            owner: OnceLock::new(),
+            revoked: Default::default(),
+            closed_once: OnceCell::new(),
+            process_lock,
             vault: Arc::new(Mutex::new(vault)),
             data: Mutex::new(data),
             writer: Default::default(),
@@ -687,25 +698,30 @@ impl Store {
         let mut cancel = self.cancel.subscribe();
         tokio::select! {
             biased;
-            _ = cancel.wait_for(|c| *c) => Err(locked()),
+            _ = cancel.wait_for(|c| *c) => Err(self.closed_error()),
             r = f => r,
         }
     }
 
     /// Cancel everything started under this state; returns once no write is in progress, and
     /// none can follow. Gives up the vault's process lock.
-    async fn close(&self) {
+    async fn close(self: &Arc<Self>) {
         self.cancel.send_replace(true);
-        // A cache operation under way ends first (one that started completes, including its
-        // vault write; none can start), then the cache's key and manifest go, then every worker
-        // holding the key or plaintext is waited for, then the writer.
-        let _op = self.cache_op.lock().await;
-        if let Some(c) = self.cache.lock().unwrap().take() {
-            c.close();
-        }
-        let _fence = self.cache_fence.write().await;
-        let _w = self.writer.lock().await;
-        self.vault.lock().unwrap().release();
+        // A terminal cleanup and a user lock may race. Run the destructive cleanup once,
+        // before releasing this vault's process lock, never against a later vault's cache.
+        self.closed_once.get_or_init(|| async {
+            let _op = self.cache_op.lock().await;
+            if self.revoked.load(SeqCst) && let Err(e) = self.wipe_cache().await {
+                crate::log::failed(module_path!(), "deleting a revoked device's cache", &e);
+            }
+            if let Some(c) = self.cache.lock().unwrap().take() {
+                c.close();
+            }
+            let _fence = self.cache_fence.write().await;
+            let _w = self.writer.lock().await;
+            self.vault.lock().unwrap().release();
+            self.process_lock.lock().unwrap().take();
+        }).await;
     }
 
     fn cache_dir(&self) -> PathBuf {
@@ -765,11 +781,11 @@ impl Store {
     /// The open message cache, if it is on and an account is logged in (opened on first use,
     /// with a new key if there is none). `None` also when it cannot be opened (logged).
     async fn cache(self: &Arc<Self>) -> Option<Arc<msgcache::Cache>> {
-        if let Some(c) = self.open_cache() {
-            return Some(c);
-        }
         if self.closed() {
             return None;
+        }
+        if let Some(c) = self.open_cache() {
+            return Some(c);
         }
         self.cache_op(|s| async move { Ok(s.open_cache_op().await) }).await.ok().flatten()
     }
@@ -1211,6 +1227,7 @@ use crate::user::LinkId;
 mod audits;
 mod ephemeral;
 mod reload;
+mod revoked;
 mod rotate;
 pub use audits::TeamAudits;
 pub use ephemeral::PAPER_ONLY as EXPLODING_PAPER_ONLY;
@@ -1357,7 +1374,7 @@ impl Online {
         let mut closed = self.closed.subscribe();
         tokio::select! {
             biased;
-            _ = closed.wait_for(|c| *c) => Err(locked()),
+            _ = closed.wait_for(|c| *c) => Err(self.store.closed_error()),
             r = self.store.guard(f) => r,
         }
     }
@@ -1375,16 +1392,10 @@ impl Online {
         let pin = pin.map(|k| Kid::from_hex(&k)).transpose()?;
         let user =
             user::load_user(&self.api, &self.merkle, UserRef::Uid(&uid), pin.as_ref()).await?;
+        // Verification already establishes the loss of authorization: do not wait for a
+        // disk writer, pin update, key fetch or cache operation before closing the session.
+        self.require_own_device(&user)?;
         self.store.update(|d| pin_user(d, &user)).await?;
-        if !provision::device_is_active(&user, &self.device_id, &self.keys) {
-            // Nothing of the account stays readable here.
-            if let Err(e) = self.store.remove_cache().await {
-                crate::log::failed(module_path!(), "deleting the message cache", &e);
-            }
-            return Err(client_err(
-                "this device has been revoked; log out and log in again",
-            ));
-        }
         let puks = puk::fetch(&self.api, &user, &self.device_id, &self.keys.dh).await?;
         // Not over a later state of our account taken meanwhile (a profile load of ourselves
         // that knows of a revocation or reset): that one is loaded again instead.
@@ -3392,6 +3403,7 @@ struct Shared {
     /// Bumped by every lifecycle change; results of operations started under an older epoch
     /// are discarded.
     epoch: AtomicU64,
+    lifecycle: Mutex<revoked::Lifecycle>,
 }
 
 /// The GUI-facing client: a password vault holding one device (ours, or a paper key), a self-reconnecting
@@ -3411,6 +3423,7 @@ impl Client {
             shared: Arc::new(Shared {
                 state: Arc::new(tokio::sync::Mutex::new(Lock::Locked)),
                 epoch: AtomicU64::new(0),
+                lifecycle: Default::default(),
             }),
             events: broadcast::channel(1024).0,
         }
@@ -3442,6 +3455,7 @@ impl Client {
 
     /// Replace the state (caller holds the state lock), retiring the old one.
     async fn replace(&self, st: &mut Lock, new: Lock) {
+        revoked::replacing(&self.shared, &new);
         self.shared.epoch.fetch_add(1, SeqCst);
         retire(std::mem::replace(st, new)).await;
     }
@@ -3450,6 +3464,7 @@ impl Client {
     /// Holds the state lock, so a concurrent lock/logout happens strictly before or after.
     pub async fn create_vault(&self, password: &str) -> Result<()> {
         let mut st = self.shared.state.lock().await;
+        if self.device_revocation().is_some() { return Err(Error::DeviceRevoked) }
         let (path, pw) = (self.path.clone(), Zeroizing::new(password.to_string()));
         let vault = blocking(move || Vault::create_new(&path, &pw, &VaultState::default())).await?;
         let new = Lock::Unlocked {
@@ -3464,6 +3479,9 @@ impl Client {
     /// Refused while already unlocked (lock first): a snapshot taken while the current state
     /// can still write would lose its later writes.
     pub async fn unlock(&self, password: &str) -> Result<Option<Account>> {
+        if self.device_revocation().is_some() {
+            return Err(Error::DeviceRevoked);
+        }
         let already = || client_err("the vault is already unlocked; lock it first");
         let epoch = {
             let st = self.shared.state.lock().await;
@@ -3503,7 +3521,9 @@ impl Client {
     /// The current store and session cell, and the epoch they belong to.
     async fn current(&self) -> Result<(Arc<Store>, SessionCell, u64)> {
         match &*self.shared.state.lock().await {
-            Lock::Unlocked { store, session } => Ok((store.clone(), session.clone(), self.epoch())),
+            Lock::Unlocked { store, session } if !store.closed() => Ok((store.clone(), session.clone(), self.epoch())),
+            Lock::Unlocked { store, .. } => Err(store.closed_error()),
+            Lock::Locked if self.device_revocation().is_some() => Err(Error::DeviceRevoked),
             Lock::Locked => Err(locked()),
         }
     }
@@ -3684,6 +3704,7 @@ impl Client {
     async fn online(&self) -> Result<Arc<Online>> {
         let (store, cell, epoch) = self.current().await?;
         if let Some(o) = cell.get() {
+            if o.is_closed() { return Err(o.store.closed_error()); }
             return Ok(o.clone());
         }
         let (username, phrase, device) = store.read(|d| {
@@ -3717,8 +3738,10 @@ impl Client {
             Ok(o) => o.clone(),
             Err(e) => {
                 // Our device revoked, or our account reset: the cache of it goes.
-                let revoked = matches!(&e, Error::Login(m) if m.contains("has been revoked"));
-                if (revoked || matches!(e, Error::PinMismatch(_)))
+                if matches!(e, Error::DeviceRevoked) {
+                    store.own_device_revoked(&self.events);
+                }
+                if matches!(e, Error::PinMismatch(_))
                     && let Err(e) = store.remove_cache().await
                 {
                     crate::log::failed(module_path!(), "deleting the message cache", &e);

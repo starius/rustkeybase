@@ -267,6 +267,25 @@ impl App {
             )
             .center(Fill)
             .into(),
+            Screen::Revoked(pg) => {
+                let mut content = column![
+                    icon(Icon::Exclamation, 32.0, p.red),
+                    t("This computer's device was revoked", 21.0, style::BOLD, p.black),
+                    t("The account session is locked and its messages and previews have been closed. A copied secret phrase is cleared when the clipboard can still be read and matches it; clipboard managers may keep history. This device cannot be used to access the account again.", 14.0, style::REGULAR, p.black_50),
+                    t("Your encrypted local vault is retained. To sign in as a new device with a paper key or another device, you can explicitly remove this revoked local vault. This does not revoke or remove anything on Keybase.", 14.0, style::REGULAR, p.black_50),
+                ].spacing(14).max_width(500);
+                if pg.confirm {
+                    content = content.push(t("Remove this encrypted vault and its cached history from this computer? You will need a paper key or another active device to sign in again.", 14.0, style::BOLD, p.red));
+                    content = content.push(row![
+                        self.small_btn("Cancel", Btn::Secondary, (!pg.busy).then_some(Msg::Revoked(RevokedMsg::AskForget(pg.token, pg.nonce, false)))),
+                        self.small_btn(if pg.busy { "Removing…" } else { "Remove local vault" }, Btn::Danger, (!pg.busy).then_some(Msg::Revoked(RevokedMsg::Forget(pg.token, pg.nonce)))),
+                    ].spacing(10));
+                } else {
+                    content = content.push(self.small_btn("Remove revoked local vault…", Btn::Secondary, Some(Msg::Revoked(RevokedMsg::AskForget(pg.token, pg.nonce, true)))));
+                }
+                if let Some(e) = &pg.error { content = content.push(t(e, 13.0, style::REGULAR, p.red)); }
+                container(content).center(Fill).into()
+            }
             Screen::Setup(f) => self.setup_view(f),
             Screen::Unlock(f) => self.unlock_view(f),
             Screen::Login(f) => self.login_view(f),

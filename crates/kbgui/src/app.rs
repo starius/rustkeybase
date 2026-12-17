@@ -29,6 +29,7 @@ mod people;
 mod picker;
 mod popup;
 mod reacji;
+mod revoked;
 mod read;
 mod search;
 mod search_all;
@@ -44,6 +45,7 @@ pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, Sig
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use search_all::{AllHit, AllMsg, AllSearch, AllStatus};
 pub use read::ReadMarker;
+pub use revoked::{RevokedMsg, RevokedPage};
 pub use reacji::{COLS as REACJI_COLS, GridRow, REACJI_GRID_ID, ROW_H as REACJI_ROW_H, Reacji, ReacjiContext, ReacjiMsg};
 pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips, note_clipboard_write};
 pub use cache::{CAP_PRESETS, CacheMsg, SETTINGS_ID};
@@ -109,6 +111,8 @@ pub enum Screen {
     Loading,
     /// The vault state could not be read.
     VaultError(String),
+    /// Terminal until this exact revoked local vault is explicitly removed.
+    Revoked(RevokedPage),
     /// First run: choose a password (a) and confirm it (b).
     Setup(Form),
     Unlock(Form),
@@ -575,6 +579,10 @@ pub struct App {
     suggest_closed: Option<ConvId>,
     pub(crate) session: Option<Session>,
     generation: u64,
+    /// Never reset: credential completions from a retired local account are discarded.
+    auth_epoch: u64,
+    /// Retiring an epoch cancels credential requests too, even before their first poll.
+    auth_changed: tokio::sync::watch::Sender<u64>,
     next_req: u64,
 }
 
@@ -640,6 +648,8 @@ pub enum Data {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Vault(Res<VaultState>),
+    /// Authentication/lifecycle completions, retained even after a terminal page is forgotten.
+    Auth(u64, Box<Msg>),
     RetryVault,
     FieldA(String),
     FieldB(String),
@@ -655,6 +665,7 @@ pub enum Msg {
     Unlocked(Res<Option<Account>>),
     LoggedIn(Res<Account>),
     LockDone(Res<()>),
+    Revoked(RevokedMsg),
     /// A session-scoped result, tagged with its session generation.
     Data(u64, Box<Data>),
     Resync,
@@ -778,6 +789,14 @@ pub enum Msg {
 }
 
 impl Msg {
+    /// Scope every asynchronous credential-flow callback, including nested signup/link steps.
+    fn auth_scoped(self, epoch: u64) -> Self {
+        if matches!(&self, Msg::Vault(_) | Msg::SetupDone(_) | Msg::Unlocked(_) | Msg::LoggedIn(_)
+            | Msg::LockDone(_) | Msg::Link(_) | Msg::Signup(_)) {
+            Msg::Auth(epoch, Box::new(self))
+        } else { self }
+    }
+
     /// What kind of message this is (for timing logs; no content).
     pub fn kind(&self) -> &'static str {
         match self {
@@ -797,7 +816,7 @@ impl Msg {
                 Data::Attach(_) => "data attach",
                 _ => "data",
             },
-            Msg::OnWindow(_, m) | Msg::InConversation(_, m) | Msg::InTeamPanel(_, m) | Msg::InTeamDialog(_, m) => m.kind(),
+            Msg::OnWindow(_, m) | Msg::Auth(_, m) | Msg::InConversation(_, m) | Msg::InTeamPanel(_, m) | Msg::InTeamDialog(_, m) => m.kind(),
             _ => "other",
         }
     }
@@ -851,7 +870,6 @@ impl App {
             },
             ..Default::default()
         });
-        let task = Task::batch([open.discard(), Task::perform(backend.vault_state(), Msg::Vault)]);
         let app = Self {
             backend,
             dark,
@@ -928,8 +946,11 @@ impl App {
             suggest_closed: None,
             session: None,
             generation: 0,
+            auth_epoch: 0,
+            auth_changed: tokio::sync::watch::channel(0).0,
             next_req: 0,
         };
+        let task = Task::batch([open.discard(), app.credential(app.backend.vault_state(), Msg::Vault)]);
         (app, task)
     }
 
@@ -974,6 +995,10 @@ impl App {
             tab,
             iced::window::close_requests().map(Msg::CloseRequestedOf),
             iced::window::close_events().map(Msg::WindowClosed),
+            // Active while unlocking/finishing too: the account session may never open.
+            Subscription::run_with(self.backend.clone(), |b: &Handle| {
+                b.revocations().map(|token| Msg::Revoked(RevokedMsg::Detected(token)))
+            }),
         ];
         if let Some(s) = &self.session {
             subs.push(Subscription::run_with((self.backend.clone(), s.generation), |(b, g): &(Handle, u64)| {
@@ -1144,7 +1169,39 @@ impl App {
         self.next_req
     }
 
+    fn retire_auth(&mut self) {
+        self.auth_epoch += 1;
+        self.auth_changed.send_replace(self.auth_epoch);
+    }
+
+    /// Check cancellation before polling a credential request. Its result keeps the epoch
+    /// too, since an already queued completion can outlive cancellation of the future.
+    fn credential<T: Send + 'static>(
+        &self,
+        request: impl Future<Output = T> + Send + 'static,
+        wrap: impl FnOnce(T) -> Msg + Send + 'static,
+    ) -> Task<Msg> {
+        Task::future(self.credential_future(request, wrap))
+    }
+
+    fn credential_future<T: Send + 'static>(
+        &self,
+        request: impl Future<Output = T> + Send + 'static,
+        wrap: impl FnOnce(T) -> Msg + Send + 'static,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Msg> + Send>> {
+        let epoch = self.auth_epoch;
+        let mut changed = self.auth_changed.subscribe();
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = changed.wait_for(|current| *current != epoch) => Msg::Ignore,
+                result = request => wrap(result).auth_scoped(epoch),
+            }
+        })
+    }
+
     fn enter_main(&mut self, acct: Account) -> Task<Msg> {
+        self.retire_auth();
         self.generation += 1;
         let (tx, rx) = oneshot::channel();
         self.session = Some(Session { generation: self.generation, _cancel: tx, cancelled: rx.shared() });
@@ -1391,7 +1448,12 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
-        let task = self.update_inner(msg);
+        // Observe the synchronous core marker before processing even a previously queued
+        // message/notification or credential completion. The event stream is only a wakeup.
+        let terminal = self.backend.device_revocation().map(|token| self.on_revoked(RevokedMsg::Detected(token))).unwrap_or_else(Task::none);
+        let updated = self.update_inner(msg);
+        let epoch = self.auth_epoch;
+        let task = Task::batch([terminal, updated.map(move |m| m.auth_scoped(epoch))]);
         // The open thread's rows follow its messages.
         let me = self.me.clone();
         if let Some(t) = self.selected.as_ref().and_then(|id| self.threads.get_mut(id)) {
@@ -1408,7 +1470,17 @@ impl App {
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
+        // A terminal screen must not be replaced by a late login/unlock/setup completion.
+        if matches!(self.screen, Screen::Revoked(_)) && !matches!(&msg,
+            Msg::Revoked(_) | Msg::SecretClip(_) | Msg::CloseRequested | Msg::CloseRequestedOf(_)
+            | Msg::WindowClosed(_) | Msg::OnWindow(_, _) | Msg::WindowFocus(_) | Msg::Popup(_)
+        ) {
+            return Task::none();
+        }
         match msg {
+            Msg::Auth(epoch, m) if epoch == self.auth_epoch => return self.update_inner(*m),
+            Msg::Auth(..) => {},
+            Msg::Revoked(m) => return self.on_revoked(m),
             Msg::Vault(Ok(state)) => {
                 self.screen = match state {
                     VaultState::Missing => Screen::Setup(Form::default()),
@@ -1419,7 +1491,7 @@ impl App {
             Msg::Vault(Err(e)) => self.screen = Screen::VaultError(e.0),
             Msg::RetryVault => {
                 self.screen = Screen::Loading;
-                return Task::perform(self.backend.vault_state(), Msg::Vault);
+                return self.credential(self.backend.vault_state(), Msg::Vault);
             }
             Msg::FieldA(s) => {
                 if let Some(f) = self.form() {
@@ -2291,6 +2363,7 @@ impl App {
     /// End the session (cancels in-flight work, stale results are dropped by
     /// generation) and forget everything in memory.
     fn end_session(&mut self) {
+        self.retire_auth();
         self.session = None;
         self.filter.zeroize();
         if let Some(mut banner) = self.banner.take() {
@@ -2380,13 +2453,15 @@ impl App {
                     f.error = Some("Passwords don't match.".into());
                 } else {
                     f.busy = true;
-                    return Task::perform(b.create_vault(Zeroizing::new(f.a.clone())), Msg::SetupDone);
+                    let request = b.create_vault(Zeroizing::new(f.a.clone()));
+                    return self.credential(request, Msg::SetupDone);
                 }
             }
             Screen::Unlock(f) if f.lock_failed && !f.busy => return Task::done(Msg::Lock),
             Screen::Unlock(f) if !f.busy && !f.a.is_empty() => {
                 f.busy = true;
-                return Task::perform(b.unlock(Zeroizing::new(std::mem::take(&mut f.a))), Msg::Unlocked);
+                let request = b.unlock(Zeroizing::new(std::mem::take(&mut f.a)));
+                return self.credential(request, Msg::Unlocked);
             }
             Screen::Login(f) if !f.busy && f.device => return self.submit_device_login(),
             Screen::Login(f) if !f.busy => {
@@ -2399,7 +2474,8 @@ impl App {
                 };
                 f.busy = true;
                 let paper = Zeroizing::new(f.b.split_whitespace().collect::<Vec<_>>().join(" "));
-                return Task::perform(b.login(f.a.clone(), paper, device), Msg::LoggedIn);
+                let request = b.login(f.a.clone(), paper, device);
+                return self.credential(request, Msg::LoggedIn);
             }
             _ => {}
         }
@@ -2471,6 +2547,7 @@ impl App {
             // Events were lost: refetch.
             Event::Resync => return self.resync(),
             Event::TeamWarning(w) => self.banner = Some(w),
+            Event::DeviceRevoked(token) => return self.on_revoked(RevokedMsg::Detected(token)),
         }
         self.mark_read()
     }

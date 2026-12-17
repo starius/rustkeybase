@@ -61,6 +61,7 @@ struct MockTeam {
 
 #[derive(Default)]
 struct State {
+    terminal_revocation: Option<u64>,
     /// Calls initiated by GUI actions, before polling their futures.
     #[cfg(test)]
     reaction_requests: Vec<(ConvId, MsgId, String)>,
@@ -201,6 +202,9 @@ fn fail<T>(msg: &str) -> Result<T, BackendError> {
 }
 
 impl MockBackend {
+    #[cfg(test)]
+    pub(crate) fn revoke_for_test(&self, token: u64) { self.st.lock().unwrap().terminal_revocation = Some(token); }
+
     #[cfg(test)]
     pub(crate) fn reaction_requests(&self) -> Vec<(ConvId, MsgId, String)> {
         self.st.lock().unwrap().reaction_requests.clone()
@@ -595,6 +599,21 @@ impl Backend for MockBackend {
             let c = st.conv(&conv)?;
             c.summary.hidden = hidden;
             Ok(c.summary())
+        })
+    }
+
+    fn device_revocation(&self) -> Option<u64> { self.st.lock().unwrap().terminal_revocation }
+
+    fn revocations(&self) -> RevocationStream { Box::pin(stream::iter(self.device_revocation())) }
+
+    fn forget_revoked_device(&self, token: u64) -> BoxFuture<()> {
+        self.call(move |s| {
+            if s.terminal_revocation != Some(token) { return Err(BackendError("the revoked vault changed".into())); }
+            s.terminal_revocation = None;
+            s.password = None;
+            s.account = None;
+            s.device = None;
+            Ok(())
         })
     }
 
