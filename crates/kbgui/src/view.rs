@@ -1816,9 +1816,9 @@ fn selection_look(p: Pal) -> crate::selectable::Look {
     }
 }
 
-/// A small dark tooltip.
+/// A small tooltip with contrasting text in either theme.
 fn tip<'a>(p: Pal, content: El<'a>, label: String) -> El<'a> {
-    tooltip(content, container(t(label, 12.0, style::REGULAR, Color::WHITE)).padding([4, 8]).style(style::rounded(p.black, 4.0, None)), tooltip::Position::Top)
+    tooltip(content, container(t(label, 12.0, style::REGULAR, p.white)).padding([4, 8]).style(style::rounded(p.black, 4.0, None)), tooltip::Position::Top)
         .into()
 }
 
