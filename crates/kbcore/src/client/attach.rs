@@ -250,7 +250,7 @@ mod tests {
                 convs: Default::default(), send_lifetimes: Default::default(), pending_sends: Default::default(), subteam_ids: Default::default(),
                 auditor: Default::default(), rotations: Default::default(), tlf_teams: Default::default(),
                 index: Default::default(), loaded: Default::default(), prefetch: Default::default(),
-                unread: Default::default(), team_locks: Default::default(), bot_commands: Default::default(),
+                unread: Default::default(), unread_total: Default::default(), team_locks: Default::default(), bot_commands: Default::default(),
                 teambot_keys: Default::default(), events: broadcast::channel(16).0, closed: watch::channel(false).0,
                 paper_only: false, ephemeral: Default::default(), ident: Default::default(), reloads: Default::default(),
             };

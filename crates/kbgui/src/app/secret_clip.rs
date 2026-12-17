@@ -49,6 +49,9 @@ pub fn note_clipboard_write() {
     WRITES.fetch_add(1, Ordering::SeqCst);
 }
 
+/// Shared across account instances and checked again by the host at effect dispatch.
+pub fn clipboard_generation() -> u64 { WRITES.load(Ordering::SeqCst) }
+
 /// The clearing step of a check that started when `writes` had counted `start`: clear only if
 /// the clipboard (read back as `current`) still holds `fp`'s text and nothing was written
 /// since. Counts the clearing write itself.
@@ -158,6 +161,7 @@ fn next_seq() -> u64 {
 impl App {
     /// The secret phrase on screen, if any: a paper key, or a device-linking phrase.
     pub(crate) fn shown_secret(&self) -> Option<&str> {
+        if !self.foreground { return None; }
         match &self.screen {
             Screen::Signup(p) if p.step == SignupStep::PaperShown => p.phrase.as_ref().map(|s| s.as_str()),
             Screen::DeviceLink(p) => Some(p.login.0.phrase()),
@@ -238,11 +242,15 @@ impl App {
             }
             SecretClipMsg::ExitIfIdle => {
                 if self.secret_clip.checking == 0 {
-                    return iced::exit();
+                    self.close_ready = true;
+                    return if self.embedded { Task::none() } else { iced::exit() };
                 }
                 Task::none()
             }
-            SecretClipMsg::QuitNow => iced::exit(),
+            SecretClipMsg::QuitNow => {
+                self.close_ready = true;
+                if self.embedded { Task::none() } else { iced::exit() }
+            },
         }
     }
 
@@ -420,6 +428,33 @@ mod tests {
         a.screen = Screen::Loading;
         let _ = a.secret_clip_check();
         assert!(a.secret_clip.shown.is_none() && a.secret_clip.checking == 1);
+    }
+
+    #[test]
+    fn switching_accounts_hides_the_phrase_and_starts_its_clipboard_cleanup() {
+        let rt = runtime();
+        let _rt = rt.enter();
+        let mut a = app();
+        a.screen = page(PHRASE);
+        drop(a.secret_clip_update(SecretClipMsg::Copy));
+        assert!(a.shown_secret().is_some());
+        drop(a.set_foreground(false, true));
+        assert!(a.shown_secret().is_none());
+        assert!(a.secret_clip.shown.is_none());
+        assert_eq!(a.secret_clip.checking, 1);
+        assert_eq!(a.secret_clip_update(SecretClipMsg::Copy).units(), 0);
+        drop(a.set_foreground(true, true));
+        assert_eq!(a.shown_secret(), Some(PHRASE));
+    }
+
+    #[test]
+    fn embedded_clipboard_completion_only_releases_its_own_exit_guard() {
+        let mut a = app();
+        a.embedded = true;
+        assert!(!a.close_ready);
+        let task = a.secret_clip_update(SecretClipMsg::ExitIfIdle);
+        assert!(a.close_ready);
+        assert_eq!(task.units(), 0, "only the host may exit the shared process");
     }
 
     #[test]

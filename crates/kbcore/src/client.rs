@@ -15,6 +15,7 @@ mod attach;
 mod cached;
 mod kex2;
 mod notifications;
+mod unread;
 mod outbox;
 mod profile;
 mod scan;
@@ -208,7 +209,7 @@ use crate::rpc::Rpc;
 use crate::team::Team;
 use crate::user::UserSource;
 use crate::vault::{
-    ChainTail, NotifyLevel, NotifyVia, SecretString, StoredDevice, Vault, VaultLock, VaultState,
+    ChainTail, NotifyLevel, SecretString, StoredDevice, Vault, VaultLock, VaultState,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -290,6 +291,9 @@ pub struct ConvSummary {
     pub unread: bool,
     /// Server-counted unread messages (the badge), 0 if unknown.
     pub unread_count: u32,
+    /// Total unread visible messages, independent of notification preferences; unknown
+    /// until a full server count is received. Never derived from message-id subtraction.
+    pub unread_total: Option<u32>,
     /// Muted by us: no notifications.
     pub muted: bool,
     /// Per-device preferences synchronized by the chat server; mute takes precedence.
@@ -409,6 +413,8 @@ pub enum Event {
     Connection(ConnState),
     /// The server's unread badge count of a conversation.
     Unread(String, u32),
+    /// All unread visible messages, including messages that do not notify on desktop.
+    UnreadTotal(String, Option<u32>),
     /// `username` (verified sigchain name of the claimed uid) started/stopped typing.
     Typing {
         conv: String,
@@ -1292,6 +1298,7 @@ struct Online {
     prefetch: Mutex<Option<Prefetch>>,
     /// Server badge counts per conversation.
     unread: Mutex<HashMap<Vec<u8>, u32>>,
+    unread_total: Mutex<unread::Totals>,
     /// Per team: sends hold it shared while boxing and posting, membership changes exclusively
     /// while recording and posting their link (so no send straddles a key rotation).
     team_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
@@ -2028,6 +2035,7 @@ impl Online {
                 .copied()
                 .unwrap_or(0),
             muted: conv.status == chat::CONV_STATUS_MUTED,
+            unread_total: self.unread_total.lock().unwrap().get(&conv.id),
             notifications: conv.notifications,
             hidden: conv.status == crate::channels::STATUS_IGNORED,
             left: !matches!(
@@ -2818,16 +2826,21 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                 ConnEvent::Activity(Activity::Unread {
                     conv_id,
                     count,
+                    total,
+                    inbox_version,
                     diff,
                 }) => {
                     let count = {
                         let mut m = o.unread.lock().unwrap();
                         let c = m.entry(conv_id.clone()).or_default();
-                        let n = if diff { *c as i64 + count } else { count };
+                        let n = if diff { i64::from(*c).saturating_add(count) } else { count };
                         *c = n.clamp(0, u32::MAX as i64) as u32;
                         *c
                     };
-                    o.emit(Event::Unread(hex::encode(conv_id), count));
+                    let total = o.unread_total.lock().unwrap().update(&conv_id, total, diff, inbox_version);
+                    let conv_id = hex::encode(conv_id);
+                    o.emit(Event::Unread(conv_id.clone(), count));
+                    o.emit(Event::UnreadTotal(conv_id, total));
                     continue;
                 }
                 ConnEvent::Activity(Activity::Typing {
@@ -3375,6 +3388,7 @@ async fn open_session(
         loaded: Default::default(),
         prefetch: Default::default(),
         unread: Default::default(),
+        unread_total: Default::default(),
         events,
         closed: watch::channel(false).0,
         paper_only: store.read(|d| d.device.is_none()),
@@ -3864,8 +3878,11 @@ impl Client {
                 .session()
                 .ok_or_else(|| client_err("no session"))?
                 .clone();
-            match chat::unread_counts(&o.rpc().await?, &session).await {
-                Ok(counts) => *o.unread.lock().unwrap() = counts,
+            match chat::unread_counts_all(&o.rpc().await?, &session).await {
+                Ok(counts) => {
+                    *o.unread.lock().unwrap() = counts.desktop;
+                    o.unread_total.lock().unwrap().snapshot(counts.total);
+                }
                 Err(e) => crate::log::failed(module_path!(), "badge counts", &e),
             }
             // Pull only a small window of summaries at once: large inboxes must not start
@@ -4051,23 +4068,6 @@ impl Client {
             .update(|d| {
                 let changed = d.notify != level;
                 d.notify = level;
-                Ok(changed)
-            })
-            .await
-    }
-
-    /// Where notifications are shown (requires an unlocked vault).
-    pub async fn notify_via(&self) -> Result<NotifyVia> {
-        let (store, _, _) = self.current().await?;
-        Ok(store.read(|d| d.notify_via))
-    }
-
-    pub async fn set_notify_via(&self, via: NotifyVia) -> Result<()> {
-        let (store, _, _) = self.current().await?;
-        store
-            .update(|d| {
-                let changed = d.notify_via != via;
-                d.notify_via = via;
                 Ok(changed)
             })
             .await

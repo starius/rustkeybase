@@ -16,12 +16,10 @@ pub struct RealBackend {
 }
 
 impl RealBackend {
-    pub fn new() -> Self {
-        let client = kc::Client::with_default_vault().map_err(|e| {
-            kbcore::log::failed(module_path!(), "opening the data directory", &e);
-            e.to_string()
-        });
-        Self { client }
+    /// An independent client for one account slot. Its encrypted cache is a sibling of
+    /// this vault, so account slots never share credentials or message-cache state.
+    pub fn for_vault(path: std::path::PathBuf) -> Self {
+        Self { client: Ok(kc::Client::new(path)) }
     }
 
     /// Run `f` with a clone of the client, converting (and logging) errors.
@@ -63,6 +61,7 @@ fn summary(s: kc::ConvSummary) -> ConvSummary {
         snippet_warning: s.snippet_warning,
         unread: s.unread,
         unread_count: s.unread_count,
+        unread_total: s.unread_total,
         muted: s.muted,
         notifications: s.notifications,
         hidden: s.hidden,
@@ -531,25 +530,6 @@ impl Backend for RealBackend {
         self.with(move |c| async move { c.set_notify_level(l).await })
     }
 
-    fn notify_via(&self) -> BoxFuture<NotifyVia> {
-        self.with(|c| async move {
-            Ok(match c.notify_via().await? {
-                kv::NotifyVia::Auto => NotifyVia::Auto,
-                kv::NotifyVia::Desktop => NotifyVia::Desktop,
-                kv::NotifyVia::Popups => NotifyVia::Popups,
-            })
-        })
-    }
-
-    fn set_notify_via(&self, via: NotifyVia) -> BoxFuture<()> {
-        let v = match via {
-            NotifyVia::Auto => kv::NotifyVia::Auto,
-            NotifyVia::Desktop => kv::NotifyVia::Desktop,
-            NotifyVia::Popups => kv::NotifyVia::Popups,
-        };
-        self.with(move |c| async move { c.set_notify_via(v).await })
-    }
-
     fn bot_commands(&self, conv: ConvId) -> BoxFuture<BotCommands> {
         self.with(move |c| async move {
             let b = c.bot_commands(&conv.0).await?;
@@ -775,6 +755,7 @@ impl Backend for RealBackend {
                 Ok(kc::Event::NewMessage(id, m)) => Event::NewMessage(ConvId(id), message(m)),
                 Ok(kc::Event::Changed(id, m)) => Event::Changed(ConvId(id), message(m)),
                 Ok(kc::Event::Unread(id, n)) => Event::Unread(ConvId(id), n),
+                Ok(kc::Event::UnreadTotal(id, n)) => Event::UnreadTotal(ConvId(id), n),
                 Ok(kc::Event::Typing { conv, username, typing }) => Event::Typing(ConvId(conv), username, typing),
                 Ok(kc::Event::ConvUpdated(s)) => Event::ConvUpdated(summary(s)),
                 Ok(kc::Event::Connection(s)) => Event::Connection(conn(s)),

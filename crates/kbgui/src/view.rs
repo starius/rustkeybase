@@ -124,11 +124,12 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-const ABOUT: [&str; 12] = [
+const ABOUT: [&str; 13] = [
     "At login this computer becomes a new device of your account, signed in by your paper key or by another of your devices after the two exchange a one-time secret phrase (its keys never leave the encrypted vault; the phrase is never kept, and the paper key only until this device is on your sigchain). A device signed in with a paper key is a normal device. The other device must be a current device of your account in Keybase's signed Merkle tree. This app can also approve a new device (Devices → Add a device): nothing is signed before you confirm its name. It never revokes the device you are using; do that from another device after logging out.",
     "Accounts created here (and on phones) have a random password that nobody knows: no password exists, so new devices sign in, and a lost account is recovered, only with a paper key or another of your devices. A paper key is a full key to your account (anyone who has it can add devices and read everything), so this app never keeps it; keep it offline. If you lose a computer, revoke just that device from another device or from a new one signed in with your paper key: the paper key was never on the lost computer, so it stays valid. Revoking a device stops its keys; messages it sent before stay readable, marked as sent from a revoked device.",
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Identity proofs are checked in the background as the official client does (PVL), and followed users whose proofs broke are flagged. Teams are audited in the background against the tree's history and for keys boxed to members' current keys, as the official client does; a failed audit is shown on the team, and keys are rotated when a box audit or the server asks for it. The hidden team chain's length is stated by the server, as in the official client.",
-    "The vault and the message cache are encrypted; the only plaintext the app writes is an attachment you save, to the file you choose. The vault, encrypted with your password, holds your account, device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root, settings and the key of the message cache.",
+    "Each account has its own encrypted vault and message cache. The account selector keeps usernames and random storage identifiers outside the vault; appearance and search preferences are also plaintext. Saved attachments are written to the files you choose. The vault, encrypted with your password, holds your account, device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root, settings and the key of the message cache.",
+    "Click your name at the top left to switch accounts or add one. Unlocked accounts stay connected together and deliver notifications; an orange dot and unread badges show activity in other accounts. Locking and signing out affect only that account. The theme is shared; notification privacy, cache and avatar fetching are per account. Group-chat notification settings synchronize desktop/mobile choices with Keybase.",
     "Messages of the conversations you open are kept in an encrypted message cache next to the vault (on by default, at most 1 GiB), so they reopen at once and can be searched without downloading them again. Exploding messages are never stored. Deleted and edited-away text is removed from it, and text past the conversation's retention is removed at the next sync. Someone who reads the disk learns no message content, only roughly how much is cached per conversation and when it changed. Settings → This computer shows where the vault and the cache are, and turns the cache off (deleting it at once); then messages are kept in memory only.",
     "Every message is authenticated when it is downloaded (signed by the sender's device key, or for exploding messages a MAC between the sender's device and this one); cached messages keep that result. Messages from later-revoked keys are flagged.",
     "Attachments are verified and decrypted like the official client (signed, hash-checked chunks); previews are kept in memory only, and plaintext is written only to the file you choose.",
@@ -302,7 +303,9 @@ impl App {
         } else {
             column![
                 container(column![
-                    t(crate::APP_NAME, 18.0, style::BOLD, p.black),
+                    row![t(crate::APP_NAME, 18.0, style::BOLD, p.black), space::horizontal(),
+                        button(t(self.account_label.as_deref().unwrap_or("Accounts"), 14.0, style::SEMIBOLD, p.black)).on_press(Msg::AccountMenu).style(style::plain(Some(p.blue_grey)))
+                    ].align_y(Alignment::Center),
                     t(crate::CLIENT_NOTICE, 12.0, style::REGULAR, p.black_50),
                 ].spacing(4)).padding([12, 24]).width(Fill),
                 body,
@@ -739,16 +742,16 @@ impl App {
             let el = tab(ic, label, selected, msg, badge);
             if selected { container(el).style(style::bg(p.tab_selected)).width(Fill).into() } else { el }
         };
-        let header = to_profile(
-            row![
-                self.avatar(&self.me, 32.0, false),
-                t(&self.me, 14.0, style::BOLD, if self.dark { p.black } else { Color::WHITE }),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .padding(Padding { top: 24.0, bottom: 20.0, left: 14.0, right: 8.0 }),
-            &self.me,
-        );
+        let mut identity = row![
+            self.avatar(&self.me, 32.0, false),
+            container(t(&self.me, 14.0, style::BOLD, if self.dark { p.black } else { Color::WHITE }).wrapping(Wrapping::None)).width(Fill).clip(true),
+        ].spacing(8).align_y(Alignment::Center);
+        if self.other_activity {
+            identity = identity.push(container(space().width(8).height(8)).style(style::rounded(p.orange, 4.0, None)));
+        }
+        let header = button(identity)
+            .padding(Padding { top: 24.0, bottom: 20.0, left: 14.0, right: 8.0 })
+            .width(Fill).on_press(Msg::AccountMenu).style(style::plain(Some(p.tab_selected)));
         container(column![
             header,
             nav(Icon::Chat, "Chat", Tab::Chat, unread),

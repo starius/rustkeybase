@@ -139,7 +139,7 @@ impl Notifier {
         let (tx, rx) = std::sync::mpsc::channel::<NotifyJob>();
         let generation = Arc::new(AtomicU64::new(0));
         let no_service = Arc::new(AtomicBool::new(false));
-        let unavailable = Arc::new(AtomicBool::new(false));
+        let unavailable = Arc::new(AtomicBool::new(cfg!(test)));
         let (current, missing, absent) = (generation.clone(), no_service.clone(), unavailable.clone());
         std::thread::Builder::new()
             .name("notifications".into())

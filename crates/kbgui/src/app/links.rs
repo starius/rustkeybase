@@ -152,6 +152,7 @@ pub(crate) mod tests {
             snippet_warning: None,
             unread: false,
             unread_count: 0,
+            unread_total: Some(0),
             muted: false,
             notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
             hidden: false,

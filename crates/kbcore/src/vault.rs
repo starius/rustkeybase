@@ -124,8 +124,6 @@ pub struct VaultState {
     pub hints: BTreeMap<String, String>,
     /// What desktop notifications may reveal (they leave the vault boundary).
     pub notify: NotifyLevel,
-    /// How notifications are shown: the desktop's notification service or the app's popups.
-    pub notify_via: NotifyVia,
     /// Settings → "Show profile pictures" turned off: no picture is looked up or fetched.
     pub hide_avatars: bool,
     /// The newest verified Merkle root: later roots must link back to it (rollback protection).
@@ -328,18 +326,6 @@ pub enum NotifyLevel {
     SenderOnly,
     /// No notifications.
     Off,
-}
-
-/// Where notifications are shown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NotifyVia {
-    /// The desktop's notification service if there is one, else the app's own popups.
-    #[default]
-    Auto,
-    /// Only the desktop's notification service.
-    Desktop,
-    /// Only the app's own popups.
-    Popups,
 }
 
 /// A string wiped from memory on drop and redacted in `Debug`.

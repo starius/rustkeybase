@@ -51,7 +51,7 @@ pub use read::ReadMarker;
 pub use team_join::{JOIN_INPUT_ID, JoinData, JoinDialog, JoinMsg};
 pub use revoked::{RevokedMsg, RevokedPage};
 pub use reacji::{COLS as REACJI_COLS, GridRow, REACJI_GRID_ID, ROW_H as REACJI_ROW_H, Reacji, ReacjiContext, ReacjiMsg};
-pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips, note_clipboard_write};
+pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips, note_clipboard_write, clipboard_generation};
 pub use cache::{CAP_PRESETS, CacheMsg, SETTINGS_ID};
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
 
@@ -445,6 +445,15 @@ async fn session_call<T>(
 }
 
 pub struct App {
+    /// Account-local UI state hosted in the shared application window.
+    pub embedded: bool,
+    pub foreground: bool,
+    /// A duplicate account is restricted to safe credential cleanup.
+    pub suspended: bool,
+    pub close_ready: bool,
+    pub other_activity: bool,
+    pub account_label: Option<String>,
+    ui_dir: Option<std::path::PathBuf>,
     pub backend: Handle,
     pub dark: bool,
     /// The UI preferences kept outside the vault (`settings.toml`).
@@ -483,12 +492,6 @@ pub struct App {
     pub logout_error: Option<String>,
     /// The notification setting; `None` (nothing is notified) until loaded from the vault.
     pub notify: Option<NotifyLevel>,
-    /// Where notifications are shown (Settings → "Show notifications"); `None` (nothing is
-    /// notified) until loaded from the vault.
-    pub notify_via: Option<NotifyVia>,
-    /// Bumped on every change of `notify_via` (and at session end): a load or failed save of
-    /// an older one is stale.
-    via_gen: u64,
     /// The app's window (the others are notification popups).
     pub main_window: iced::window::Id,
     /// Notification popups on screen, oldest first.
@@ -656,9 +659,6 @@ pub enum Data {
     Avatars(u64, bool, Vec<String>, Res<Vec<(String, Option<Image>)>>),
     /// The "Show profile pictures" setting, loaded.
     AvatarsShown(Res<bool>),
-    /// The "Show notifications" setting loaded (`false`) or its save failed (`true`), for
-    /// generation `via_gen`.
-    NotifyVia(u64, Res<NotifyVia>, bool),
     /// The setting change numbered so, to this value, was saved (or not).
     AvatarsSaved(u64, bool, Res<()>),
     /// A page of the running thread search (of scan generation `scan`), or its end.
@@ -779,6 +779,8 @@ pub enum Msg {
     CancelMessageRoute(ConvId, u64),
     ToggleTheme,
     ToggleAbout,
+    /// Handled by the multi-account host.
+    AccountMenu,
     Join(JoinMsg),
     Lock,
     DismissBanner,
@@ -806,7 +808,6 @@ pub enum Msg {
     Add(AddMsg),
     /// Notification popups.
     Popup(PopupMsg),
-    SetNotifyVia(NotifyVia),
     /// An event of one of the app's windows (only the main window's count).
     OnWindow(iced::window::Id, Box<Msg>),
     /// Rendered chat and panel callbacks retain their origin until handled.
@@ -883,14 +884,17 @@ impl App {
 
     /// Save the UI preferences (in the background).
     pub fn save_ui(&self) {
-        crate::settings::save(self.ui);
+        if self.embedded {
+            if let Some(dir) = &self.ui_dir {
+                crate::settings::save_in(self.ui, dir.clone());
+            }
+        } else {
+            crate::settings::save(self.ui);
+        }
     }
 
+    #[cfg(test)]
     pub fn new(backend: Handle) -> (Self, Task<Msg>) {
-        // Saved outside the vault (see `settings`), so the lock screen has it too;
-        // RUSTKEYBASE_THEME overrides it for this run.
-        let ui = crate::settings::load();
-        let dark = ui.dark_for(std::env::var("RUSTKEYBASE_THEME").ok().as_deref());
         let (main_window, open) = iced::window::open(iced::window::Settings {
             size: iced::Size::new(1100.0, 720.0),
             // Closing goes through the app: a copied secret phrase is cleared from the
@@ -902,7 +906,29 @@ impl App {
             },
             ..Default::default()
         });
+        let (app, task) = Self::new_for_window(backend, main_window, None, false);
+        (app, Task::batch([open.discard(), task]))
+    }
+
+    pub fn new_embedded(backend: Handle, main_window: iced::window::Id, ui_dir: Option<std::path::PathBuf>) -> (Self, Task<Msg>) {
+        Self::new_for_window(backend, main_window, ui_dir, true)
+    }
+
+    fn new_for_window(backend: Handle, main_window: iced::window::Id, ui_dir: Option<std::path::PathBuf>, embedded: bool) -> (Self, Task<Msg>) {
+        let ui = match &ui_dir {
+            Some(dir) => crate::settings::UiSettings::load_from(dir),
+            None if embedded => crate::settings::UiSettings::default(),
+            None => crate::settings::load(),
+        };
+        let dark = ui.dark_for(std::env::var("RUSTKEYBASE_THEME").ok().as_deref());
         let app = Self {
+            embedded,
+            foreground: true,
+            suspended: false,
+            close_ready: false,
+            other_activity: false,
+            account_label: None,
+            ui_dir,
             backend,
             dark,
             ui,
@@ -930,8 +956,6 @@ impl App {
             logout_busy: false,
             logout_error: None,
             notify: None,
-            notify_via: None,
-            via_gen: 0,
             main_window,
             popups: Vec::new(),
             popups_closing: Vec::new(),
@@ -990,13 +1014,44 @@ impl App {
             auth_changed: tokio::sync::watch::channel(0).0,
             next_req: 0,
         };
-        let task = Task::batch([open.discard(), app.credential(app.backend.vault_state(), Msg::Vault)]);
+        let task = app.credential(app.backend.vault_state(), Msg::Vault);
         (app, task)
     }
 
-    pub fn subscription(&self) -> Subscription<Msg> {
+    pub fn subscription_for(&self, active: bool) -> Subscription<Msg> {
+        let mut subs = vec![
+            // Active while unlocking/finishing too: the account session may never open.
+            Subscription::run_with(self.backend.clone(), |b: &Handle| {
+                b.revocations().map(|token| Msg::Revoked(RevokedMsg::Detected(token)))
+            }),
+        ];
+        if active { subs.push(self.ui_subscription()); }
+        if !self.embedded {
+            subs.push(iced::window::close_requests().map(Msg::CloseRequestedOf));
+            subs.push(iced::window::close_events().map(Msg::WindowClosed));
+        }
+        if let Some(s) = &self.session && !self.suspended {
+            subs.push(Subscription::run_with((self.backend.clone(), s.generation), |(b, g): &(Handle, u64)| {
+                let g = *g;
+                b.events().map(move |e| Msg::Data(g, Box::new(Data::Event(e))))
+            }));
+        }
+        // The cache's status (the full bar).
+        if self.session.is_some() && matches!(self.screen, Screen::Main) && !self.suspended {
+            subs.push(iced::time::every(cache::REFRESH).map(|_| Msg::Cache(CacheMsg::Refresh)));
+        }
+        // Typing indicators expire; exploding messages count down and explode.
+        if !self.suspended && (!self.typing.is_empty() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing()) {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
+        }
+        Subscription::batch(subs)
+    }
+
+    /// Window input has a separate subscription identity so account switching cannot
+    /// restart authenticated backend streams or admit an old keyboard event.
+    pub fn ui_subscription(&self) -> Subscription<Msg> {
         // Tab / Shift+Tab move focus between fields.
-        let tab = iced::event::listen_with(|ev, status, window| {
+        iced::event::listen_with(|ev, status, window| {
             let m = match ev {
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Named(Named::Tab), modifiers, .. })
                 if status == iced::event::Status::Ignored =>
@@ -1024,37 +1079,43 @@ impl App {
             {
                 Some(Msg::Search(SearchMsg::Step(!modifiers.shift())))
             }
-            iced::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocus(true)),
-            iced::Event::Window(iced::window::Event::Unfocused) => Some(Msg::WindowFocus(false)),
             iced::Event::Window(iced::window::Event::FileDropped(p)) => Some(Msg::Attach(AttachMsg::Dropped(p))),
             _ => None,
             };
             m.map(|m| Msg::OnWindow(window, Box::new(m)))
-        });
-        let mut subs = vec![
-            tab,
-            iced::window::close_requests().map(Msg::CloseRequestedOf),
-            iced::window::close_events().map(Msg::WindowClosed),
-            // Active while unlocking/finishing too: the account session may never open.
-            Subscription::run_with(self.backend.clone(), |b: &Handle| {
-                b.revocations().map(|token| Msg::Revoked(RevokedMsg::Detected(token)))
-            }),
-        ];
-        if let Some(s) = &self.session {
-            subs.push(Subscription::run_with((self.backend.clone(), s.generation), |(b, g): &(Handle, u64)| {
-                let g = *g;
-                b.events().map(move |e| Msg::Data(g, Box::new(Data::Event(e))))
-            }));
-        }
-        // The cache's status (the full bar).
-        if self.session.is_some() && matches!(self.screen, Screen::Main) {
-            subs.push(iced::time::every(cache::REFRESH).map(|_| Msg::Cache(CacheMsg::Refresh)));
-        }
-        // Typing indicators expire; exploding messages count down and explode.
-        if !self.typing.is_empty() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing() {
-            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
-        }
-        Subscription::batch(subs)
+        })
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.session.is_some() && matches!(self.screen, Screen::Main)
+    }
+
+    pub fn viewing_chat(&self, conv: &ConvId) -> bool {
+        self.foreground && self.focused && self.is_signed_in()
+            && self.people.tab == Tab::Chat && self.selected.as_ref() == Some(conv)
+            && !self.has_modal()
+    }
+
+    pub fn account_unread_count(&self) -> u32 {
+        self.inbox.data.iter().flatten().map(|c| c.unread_total.unwrap_or_else(|| c.unread_count.max(u32::from(c.unread)))).fold(0u32, u32::saturating_add)
+    }
+
+    pub fn set_foreground(&mut self, active: bool, window_focused: bool) -> Task<Msg> {
+        self.foreground = active;
+        self.focused = active && window_focused;
+        let typing = if !active {
+            self.close_attachment_dialogs();
+            self.all_from_open = false;
+            if let Some(search) = &mut self.search { search.from_open = false; }
+            self.typing_sent.as_ref().map(|(conv, _)| conv.clone())
+                .map_or_else(Task::none, |conv| self.typing_update(&conv, false))
+        } else { Task::none() };
+        let clipboard = self.secret_clip_check();
+        let read = if self.focused { self.mark_read() } else { Task::none() };
+        let popups = self.drop_seen_popups();
+        let pictures = self.want_avatars();
+        let previews = self.fetch_previews();
+        Task::batch([typing, clipboard, read, popups, pictures, previews])
     }
 
     /// Show `text` briefly at the bottom of the window.
@@ -1269,7 +1330,6 @@ impl App {
         let notify = self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false));
         let notify = Task::batch([
             notify,
-            self.load_notify_via(),
             self.spawn(self.backend.avatars_shown(), Data::AvatarsShown),
         ]);
         let device = self.spawn(self.backend.device(), Data::Device);
@@ -1348,7 +1408,7 @@ impl App {
     /// window has focus: reading happens on screen).
     fn mark_read(&mut self) -> Task<Msg> {
         let Some(id) = self.selected.clone() else { return Task::none() };
-        if !self.focused || self.kept_unread.as_ref().is_some_and(|(k, _)| *k == id) {
+        if !self.viewing_chat(&id) || self.kept_unread.as_ref().is_some_and(|(k, _)| *k == id) {
             return Task::none();
         }
         let Some(last) = self.threads.get(&id).and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
@@ -1412,12 +1472,6 @@ impl App {
         self.spawn(self.backend.typing(conv.clone(), typing), |_| Data::Done)
     }
 
-    /// Invalidate queued notifications (policy changed). The UI does not wait for it.
-    fn load_notify_via(&self) -> Task<Msg> {
-        let g = self.via_gen;
-        self.spawn(self.backend.notify_via(), move |r| Data::NotifyVia(g, r, false))
-    }
-
     /// The notification policy changed (what they show or where): queued desktop notifications
     /// are dropped and the popups shown so far close (their text wiped).
     fn notify_policy_changed(&mut self) -> Task<Msg> {
@@ -1471,12 +1525,11 @@ impl App {
     /// desktop's notification service (off the UI thread: D-Bus on Linux) or as the app's own
     /// popup, as set in Settings.
     fn notify(&mut self, conv: &ConvId, m: &ChatMessage) -> Task<Msg> {
-        // Both settings known (until then nothing is notified).
-        let (level, via) = match (self.notify, self.notify_via) {
-            (None | Some(NotifyLevel::Off), _) | (_, None) => return Task::none(),
-            (Some(l), Some(v)) => (l, v),
+        let level = match self.notify {
+            None | Some(NotifyLevel::Off) => return Task::none(),
+            Some(level) => level,
         };
-        if self.secret_clip.closing || self.logout_busy || self.session.is_none() || m.sender == self.me || (self.focused && self.selected.as_ref() == Some(conv)) {
+        if self.suspended || self.secret_clip.closing || self.logout_busy || self.session.is_none() || m.sender == self.me || self.viewing_chat(conv) {
             return Task::none();
         }
         let Some(text) = notification_text(m) else { return Task::none() };
@@ -1494,11 +1547,8 @@ impl App {
             _ if place == m.sender => (crate::APP_NAME.to_string(), format!("New message from {}", m.sender)),
             _ => (place, format!("New message from {}", m.sender)),
         };
-        let popup = match via {
-            NotifyVia::Popups => true,
-            NotifyVia::Desktop => false,
-            NotifyVia::Auto => self.notifier.unavailable(),
-        };
+        let summary = if self.embedded { format!("{summary} · {}", self.me) } else { summary };
+        let popup = self.notifier.unavailable();
         if popup {
             return self.popup(conv.clone(), summary, body);
         }
@@ -1908,8 +1958,8 @@ impl App {
                 }
             }
             Msg::WindowFocus(f) => {
-                self.focused = f;
-                if f {
+                self.focused = f && self.foreground;
+                if self.focused {
                     return self.mark_read();
                 }
             }
@@ -2097,6 +2147,7 @@ impl App {
                 self.save_ui();
             }
             Msg::ToggleAbout => self.about = !self.about,
+            Msg::AccountMenu => {},
             Msg::Join(m) => return self.join_update(m),
             Msg::Lock => {
                 self.end_session();
@@ -2150,18 +2201,6 @@ impl App {
             Msg::CloseRequestedOf(id) if id == self.main_window => return self.update_inner(Msg::CloseRequested),
             Msg::CloseRequestedOf(id) => return self.close_popup(id),
             Msg::WindowClosed(id) => return self.window_closed(id),
-            Msg::SetNotifyVia(v) => {
-                if self.notify_via != Some(v) {
-                    self.notify_via = Some(v);
-                    self.via_gen += 1;
-                    let g = self.via_gen;
-                    let save = self.spawn(self.backend.set_notify_via(v), move |r| match r {
-                        Ok(()) => Data::Done,
-                        Err(e) => Data::NotifyVia(g, Err(BackendError(format!("Couldn't save the setting: {e}"))), true),
-                    });
-                    return Task::batch([save, self.notify_policy_changed()]);
-                }
-            }
             Msg::Ignore => {}
         }
         Task::none()
@@ -2433,18 +2472,6 @@ impl App {
             Data::ReadMarker(id, op, r) => return self.read_marker_done(id, op, r),
             Data::Avatars(g, team, names, r) => self.avatars_loaded(g, team, names, r),
             Data::AvatarsShown(r) => return self.avatars_setting(r),
-            Data::NotifyVia(g, _, _) if g != self.via_gen => {}
-            Data::NotifyVia(_, Ok(v), _) => self.notify_via = Some(v),
-            Data::NotifyVia(_, Err(e), save) => {
-                self.banner = Some(e.0);
-                if save {
-                    // The save failed: nothing is notified until the durable setting is reloaded.
-                    self.via_gen += 1;
-                    self.notify_via = None;
-                    let changed = self.notify_policy_changed();
-                    return Task::batch([changed, self.load_notify_via()]);
-                }
-            }
             Data::AvatarsSaved(n, on, r) => return self.avatars_saved(n, on, r),
         }
         Task::none()
@@ -2476,8 +2503,6 @@ impl App {
         self.avatars.saving = None;
         self.text_selection = None;
         self.notify = None;
-        self.notify_via = None;
-        self.via_gen += 1;
         // Nothing is shown while locked: the popups close (and their text is wiped).
         self.popups_closing.extend(self.popups.drain(..).map(|p| p.window));
         // A cache request of this session will not answer (its task is dropped).
@@ -2603,6 +2628,7 @@ impl App {
                     self.purge_exploded(&id, m);
                 }
             }
+            Event::UnreadTotal(id, total) => self.unread_total_update(&id, total),
             Event::Unread(id, n) => {
                 if let Some(c) = self.conv_mut(&id) {
                     c.unread_count = n;
@@ -2778,6 +2804,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn hidden_accounts_and_other_tabs_never_mark_the_selected_chat_read() {
+        let mut a = app();
+        drop(a.enter_main(Account { username: "me".into() }));
+        a.new_chat = None;
+        let id = ConvId("c".into());
+        a.selected = Some(id.clone());
+        let mut conv = summary(&id);
+        conv.max_id = 5;
+        conv.unread = true;
+        a.inbox.data = Some(vec![conv]);
+        let mut thread = Thread::default();
+        thread.msgs.data = Some(vec![text(5, "alice")]);
+        a.threads.insert(id.clone(), thread);
+        a.foreground = false;
+        a.focused = true;
+        assert!(!a.viewing_chat(&id));
+        assert_eq!(a.mark_read().units(), 0);
+        assert!(a.reads.is_empty());
+        a.foreground = true;
+        a.people.tab = Tab::Settings;
+        assert_eq!(a.mark_read().units(), 0);
+        assert!(a.reads.is_empty());
+        a.people.tab = Tab::Chat;
+        assert!(a.viewing_chat(&id));
+        assert!(a.mark_read().units() > 0);
+    }
+
+    #[test]
+    fn account_badges_include_unread_chats_without_desktop_notification_counts() {
+        let mut a = app();
+        let mut conv = summary(&ConvId("silent".into()));
+        conv.unread = true;
+        conv.unread_count = 0;
+        conv.unread_total = None;
+        a.inbox.data = Some(vec![conv]);
+        assert_eq!(a.account_unread_count(), 1);
+        a.inbox.data.as_mut().unwrap()[0].unread_count = 4;
+        assert_eq!(a.account_unread_count(), 4);
+        let conv = &mut a.inbox.data.as_mut().unwrap()[0];
+        conv.unread_count = 0;
+        conv.unread_total = Some(17);
+        assert_eq!(a.account_unread_count(), 17);
+        a.inbox.data.as_mut().unwrap()[0].unread_total = Some(0);
+        assert_eq!(a.account_unread_count(), 0, "an authoritative zero overrides an older unread flag");
+    }
+
+    #[test]
     fn logout_failure_classification_does_not_trust_embedded_remote_text() {
         assert!(logout_deletion_failed("login: Logging out failed: io: permission denied"));
         assert!(!logout_deletion_failed("login: Couldn't check that you can sign in again, so nothing was deleted (api: Logging out failed: remote text)"));
@@ -2811,7 +2884,6 @@ pub(crate) mod tests {
         a.inbox.data = Some(vec![summary(&id)]);
         a.notify = Some(NotifyLevel::SenderOnly);
         a.focused = false;
-        a.notify_via = Some(NotifyVia::Popups);
         a.logout_busy = true;
         drop(a.notify(&id, &text(5, "alice")));
         assert!(a.popups.is_empty(), "a pending sign-out must suppress popup delivery too");
@@ -2854,6 +2926,7 @@ pub(crate) mod tests {
             snippet_warning: None,
             unread: false,
             unread_count: 0,
+            unread_total: Some(0),
             muted: false,
             notifications: Default::default(),
             hidden: false,
@@ -2902,6 +2975,7 @@ pub(crate) mod tests {
             snippet_warning: None,
             unread: false,
             unread_count: 0,
+            unread_total: Some(0),
             muted: false,
             notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
             hidden: false,
@@ -2944,7 +3018,8 @@ pub(crate) mod tests {
     /// An app with conversations `c` (open, messages 2..=5, all read) and `d`.
     fn opened() -> (App, ConvId, ConvId) {
         let mut a = app();
-        a.me = "me".into();
+        drop(a.enter_main(Account { username: "me".into() }));
+        a.new_chat = None;
         let (id, other) = (ConvId("c".into()), ConvId("d".into()));
         let mut c = summary(&id);
         (c.read_upto, c.max_id) = (5, 5);
@@ -3169,7 +3244,7 @@ pub(crate) mod tests {
         use ReadMarker::*;
         // Loaded messages 2..=6.
         let loaded = |lo: MsgId, hi: MsgId| (2..=6).filter(|m| *m > lo && *m <= hi).count() as u32;
-        let s = |read_upto, max_id, unread, count| ServerRead { read_upto, max_id, unread, count };
+        let s = |read_upto, max_id, unread, count| ServerRead { read_upto, max_id, unread, count, total: Some(count) };
         let cases = [
             (None, s(5, 6, true, 1), (5, true, 1)),
             (Some(Read(5)), s(5, 6, true, 1), (5, true, 1)),

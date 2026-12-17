@@ -103,7 +103,6 @@ struct State {
     failed_once: HashSet<OutboxId>,
     next_id: MsgId,
     notify: NotifyLevel,
-    notify_via: NotifyVia,
     /// The message cache (on by default) and the conversations it holds.
     cache_on: bool,
     cached: HashSet<String>,
@@ -161,6 +160,7 @@ impl State {
             snippet_warning: None,
             unread: false,
             unread_count: 0,
+            unread_total: Some(0),
             muted: false,
             notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
             hidden: false,
@@ -273,6 +273,12 @@ impl MockBackend {
                 seed_big(&mut st, n);
             }
         }
+        Self { st: Arc::new(Mutex::new(st)) }
+    }
+
+    /// A newly added account starts empty even when the mock's first slot is locked.
+    pub fn new_account() -> Self {
+        let st = State { next_id: 1000, cache_on: true, cache_cap: kbcore::msgcache::DEFAULT_CAP, ..Default::default() };
         Self { st: Arc::new(Mutex::new(st)) }
     }
 
@@ -944,17 +950,6 @@ impl Backend for MockBackend {
         })
     }
 
-    fn notify_via(&self) -> BoxFuture<NotifyVia> {
-        self.call(|st| Ok(st.notify_via))
-    }
-
-    fn set_notify_via(&self, via: NotifyVia) -> BoxFuture<()> {
-        self.call(move |st| {
-            st.notify_via = via;
-            Ok(())
-        })
-    }
-
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
         #[cfg(test)]
         self.st.lock().unwrap().send_requests.push(SendRequest { conv: conv.clone(), out: outbox_id, text: text.clone(), reply_to, lifetime: None });
@@ -1005,6 +1000,7 @@ impl Backend for MockBackend {
             if let Some(c) = st.convs.get_mut(&conv.0) {
                 c.summary.unread = false;
                 c.summary.unread_count = 0;
+                c.summary.unread_total = Some(0);
                 c.summary.read_upto = upto;
             }
             Ok(())
@@ -1017,6 +1013,7 @@ impl Backend for MockBackend {
                 let n = c.msgs.iter().filter(|m| m.id >= from).count();
                 c.summary.unread = true;
                 c.summary.unread_count = n as u32;
+                c.summary.unread_total = Some(n as u32);
                 c.summary.read_upto = from.saturating_sub(1);
             }
             Ok(())
@@ -1060,6 +1057,7 @@ impl Backend for MockBackend {
                 snippet_warning: None,
                 unread: false,
                 unread_count: 0,
+                unread_total: Some(0),
                 muted: false,
                 notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
                 hidden: false,
@@ -1325,6 +1323,7 @@ impl Backend for MockBackend {
                 }
                 c.summary.unread = true;
                 c.summary.unread_count += 1;
+                c.summary.unread_total = c.summary.unread_total.map(|n| n.saturating_add(1));
                 vec![
                     Event::Typing(ConvId(conv.into()), "alice".into(), false),
                     Event::NewMessage(ConvId(conv.into()), msg),
@@ -1542,6 +1541,7 @@ fn seed(st: &mut State) {
             snippet_warning,
             unread: unread > 0,
             unread_count: unread as u32,
+            unread_total: Some(unread as u32),
             muted: false,
             notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
             hidden: false,
@@ -1711,6 +1711,7 @@ fn seed_big(st: &mut State, n: u64) {
         snippet_warning: None,
         unread: true,
         unread_count: 30,
+        unread_total: Some(30),
         muted: false,
         notifications: ChatNotifications { desktop: NotificationMode::AnyActivity, mobile: NotificationMode::AnyActivity, channel_wide: true },
         hidden: false,

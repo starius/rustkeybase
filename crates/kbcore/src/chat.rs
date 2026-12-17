@@ -591,6 +591,38 @@ pub async fn update_typing(
 /// client fetches on connect. Server-counted unread messages of visible types (no edits,
 /// reactions, ...). With inbox version 0 the chat part of the reply is only a "clear".
 pub async fn unread_counts(rpc: &Rpc, session: &Session) -> Result<HashMap<Vec<u8>, u32>> {
+    Ok(unread_counts_all(rpc, session).await?.desktop)
+}
+
+/// Separate desktop-notifying badges and total unread visible messages. Notification
+/// preferences can suppress the former while the latter remains nonzero.
+#[derive(Clone, Debug, Default)]
+pub struct UnreadCounts {
+    pub desktop: HashMap<Vec<u8>, u32>,
+    pub(crate) total: UnreadTotalSnapshot,
+}
+
+/// Inbox ordering follows Go badges/badgestate.go at client commit
+/// c0489b55f880fc64bf59108a996a359071d57b8b. Only CLEAR makes absent totals zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnreadSync { Current, Incremental, Clear }
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UnreadTotalSnapshot {
+    pub version: Option<u64>,
+    pub sync: Option<UnreadSync>,
+    pub ignore: Option<bool>,
+    pub updates: Vec<UnreadTotalUpdate>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UnreadTotalUpdate {
+    pub conv: Vec<u8>,
+    pub total: Option<i64>,
+    pub diff: bool,
+}
+
+pub async fn unread_counts_all(rpc: &Rpc, session: &Session) -> Result<UnreadCounts> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
@@ -616,11 +648,38 @@ pub async fn unread_counts(rpc: &Rpc, session: &Session) -> Result<HashMap<Vec<u
         .call("chat.1.remote.syncAll", arg, INBOX_TIMEOUT)
         .await?;
     let badge = field(&res, "badge").ok_or_else(|| chat_err("syncAll without badge"))?;
-    Ok(list(badge, "updates")
-        .iter()
-        .filter_map(unread_update)
-        .map(|(id, n, _)| (id, n.clamp(0, u32::MAX as i64) as u32))
-        .collect())
+    Ok(unread_snapshot(badge))
+}
+
+fn unread_snapshot(badge: &Value) -> UnreadCounts {
+    let updates_valid = matches!(field(badge, "updates"), Some(Value::Array(_) | Value::Nil));
+    let mut counts = UnreadCounts {
+        total: UnreadTotalSnapshot {
+            version: field(badge, "inboxVers").and_then(Value::as_u64),
+            sync: match field(badge, "inboxSyncStatus").and_then(Value::as_i64) {
+                Some(0) if updates_valid => Some(UnreadSync::Current),
+                Some(1) if updates_valid => Some(UnreadSync::Incremental),
+                Some(2) if updates_valid => Some(UnreadSync::Clear),
+                _ => None,
+            },
+            ignore: field(badge, "ignore").and_then(Value::as_bool),
+            updates: Vec::new(),
+        },
+        ..UnreadCounts::default()
+    };
+    for update in list(badge, "updates") {
+        if let Some((id, n, diff)) = unread_update(update) {
+            counts.desktop.insert(id.clone(), n.clamp(0, u32::MAX as i64) as u32);
+            counts.total.updates.push(UnreadTotalUpdate { conv: id, total: unread_total(update), diff });
+        }
+    }
+    counts
+}
+
+fn unread_total(u: &Value) -> Option<i64> {
+    field(u, "unreadMessages")
+        .or_else(|| field(u, "UnreadMessages"))
+        .and_then(Value::as_i64)
 }
 
 /// `(convID, badge count, diff)` of an `UnreadUpdate`. The badge counts the messages that notify
@@ -637,11 +696,7 @@ fn unread_update(u: &Value) -> Option<(Vec<u8>, i64, bool)> {
             .or(Some(0)),
         _ => None,
     };
-    let n = notifying.or_else(|| {
-        field(u, "unreadMessages")
-            .or_else(|| field(u, "UnreadMessages"))
-            .and_then(Value::as_i64)
-    })?;
+    let n = notifying.or_else(|| unread_total(u))?;
     let diff = field(u, "diff").and_then(Value::as_bool).unwrap_or(false);
     (!id.is_empty()).then_some((id, n, diff))
 }
@@ -3088,6 +3143,10 @@ pub enum Activity {
     Unread {
         conv_id: Vec<u8>,
         count: i64,
+        /// Total unread visible messages, independent of desktop notification settings.
+        total: Option<i64>,
+        /// The enclosing chat activity inbox version; absent means the total is unordered.
+        inbox_version: Option<u64>,
         /// `count` is a signed delta.
         diff: bool,
     },
@@ -3206,6 +3265,8 @@ fn parse_oobm(oobm: &Value) -> Vec<Activity> {
                 out.push(Activity::Unread {
                     conv_id,
                     count,
+                    total: field(&body, "unreadUpdate").and_then(unread_total),
+                    inbox_version: field(&body, "inboxVers").and_then(Value::as_u64),
                     diff,
                 });
             }
@@ -3585,6 +3646,45 @@ mod tests {
             ("diff", Value::from(true)),
         ]);
         assert_eq!(unread_update(&u), Some((vec![1], -2, true)));
+    }
+
+    #[test]
+    fn total_unread_is_independent_of_notification_preferences() {
+        let update = msgpack::map([
+            ("convID", msgpack::bin(vec![1; 32])),
+            ("unreadMessages", 17.into()),
+            ("unreadNotifyingMessages", Value::Map(vec![(0.into(), 0.into())])),
+        ]);
+        let badge = msgpack::map([
+            ("updates", Value::Array(vec![update.clone()])),
+            ("ignore", false.into()), ("inboxVers", 4.into()), ("inboxSyncStatus", 2.into()),
+        ]);
+        let counts = unread_snapshot(&badge);
+        assert_eq!(counts.desktop.get(&vec![1; 32]), Some(&0));
+        assert_eq!(counts.total.updates[0].total, Some(17));
+        assert_eq!(counts.total.version, Some(4));
+        assert_eq!(counts.total.sync, Some(UnreadSync::Clear));
+        assert_eq!(counts.total.ignore, Some(false));
+        let body = msgpack::map([
+            ("Action", "readMessage".into()), ("convID", msgpack::bin(vec![1; 32])),
+            ("inboxVers", 5.into()),
+            ("unreadUpdate", update),
+        ]);
+        let oobm = msgpack::map([("system", "chat.activity".into()), ("body", msgpack::bin(msgpack::encode(&body)))]);
+        assert!(parse_oobm(&oobm).iter().any(|a| matches!(a,
+            Activity::Unread { count: 0, total: Some(17), inbox_version: Some(5), diff: false, .. }
+        )));
+        let delta = msgpack::map([
+            ("convID", msgpack::bin(vec![1; 32])), ("unreadMessages", (-3).into()),
+            ("unreadNotifyingMessages", Value::Map(vec![(0.into(), (-1).into())])),
+            ("diff", true.into()),
+        ]);
+        assert_eq!(unread_update(&delta), Some((vec![1; 32], -1, true)));
+        assert_eq!(unread_total(&delta), Some(-3));
+        let damaged = unread_snapshot(&msgpack::map([
+            ("ignore", false.into()), ("inboxVers", 6.into()), ("inboxSyncStatus", 2.into()),
+        ]));
+        assert_eq!(damaged.total.sync, None, "a missing updates field is not an empty full snapshot");
     }
 
     #[test]

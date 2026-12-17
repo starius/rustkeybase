@@ -252,7 +252,7 @@ impl App {
     /// Request the pictures wanted and not known yet, in batches, at most [`MAX_IN_FLIGHT`]
     /// at a time (the rest when one finishes), if pictures are shown.
     pub(super) fn want_avatars(&mut self) -> Task<Msg> {
-        if self.avatars.shown != Some(true) || self.avatars.saving.is_some() || self.session.is_none() {
+        if !self.foreground || self.suspended || self.avatars.shown != Some(true) || self.avatars.saving.is_some() || self.session.is_none() {
             return Task::none();
         }
         let wanted = self.wanted_avatars();
@@ -374,6 +374,19 @@ mod tests {
 
     fn pending(a: &App) -> usize {
         a.avatars.entries.values().filter(|e| matches!(e, Entry::Pending)).count()
+    }
+
+    #[test]
+    fn hidden_accounts_wait_until_selected_before_fetching_pictures() {
+        let mut a = app();
+        a.avatars.shown = Some(true);
+        a.inbox.data = Some(vec![dm(1)]);
+        a.inbox_view = (0.0, 560.0);
+        a.foreground = false;
+        assert_eq!(a.want_avatars().units(), 0);
+        assert_eq!(a.avatars.in_flight, 0);
+        drop(a.set_foreground(true, false));
+        assert!(a.avatars.in_flight > 0);
     }
 
     /// Only the inbox rows near the view are wanted, and at most `MAX_IN_FLIGHT` requests run;

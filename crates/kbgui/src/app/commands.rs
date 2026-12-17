@@ -540,6 +540,7 @@ mod tests {
                 snippet_warning: None,
                 unread: false,
                 unread_count: 0,
+                unread_total: Some(0),
                 muted: false,
                 notifications: Default::default(),
                 hidden: false,

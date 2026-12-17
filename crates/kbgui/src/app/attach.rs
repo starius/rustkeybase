@@ -339,6 +339,7 @@ impl App {
 
     /// Fetch the previews of the open conversation's image attachments not fetched yet.
     pub(super) fn fetch_previews(&mut self) -> Task<Msg> {
+        if !self.foreground || self.suspended { return Task::none(); }
         let Some(conv) = self.selected.clone() else {
             return Task::none();
         };
@@ -861,6 +862,29 @@ mod tests {
         let _ = a.enter_main(Account { username: account.into() });
         a.selected = Some(ConvId(conv.into()));
         a
+    }
+
+    #[test]
+    fn hidden_account_attachment_previews_wait_until_the_account_is_selected() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        let mut thread = Thread::default();
+        thread.view_w = 600.0;
+        thread.view_h = 720.0;
+        thread.msgs.data = Some(vec![ChatMessage {
+            id: 5, sender: "alice".into(), sender_device: String::new(), outbox_id: None, ts: 1,
+            body: Body::Attachment(Attachment { filename: "photo.png".into(), title: String::new(), size: 10,
+                mime_type: "image/png".into(), dims: Some((1,1)), preview: Some(Some((1,1))), ready: true }),
+            edited: false, verification: Verification::Verified, reactions: vec![], reply_to: None,
+            explode: None, sender_is_bot: false, bot: None,
+        }]);
+        thread.sync_rows("me");
+        a.threads.insert(conv.clone(), thread);
+        a.foreground = false;
+        assert_eq!(a.fetch_previews().units(), 0);
+        assert!(a.files.previews.is_empty());
+        drop(a.set_foreground(true, false));
+        assert!(matches!(a.files.previews.get(&(conv,5)), Some(Preview::Loading)));
     }
 
     fn open(a: &mut App) -> FileContext {

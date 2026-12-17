@@ -83,7 +83,7 @@ fn expire(window: window::Id, timer: u64, after: Duration) -> Task<Msg> {
 
 impl App {
     /// Show a popup for a new message in `conv`.
-    pub(super) fn popup(&mut self, conv: ConvId, title: String, body: String) -> Task<Msg> {
+    pub(crate) fn popup(&mut self, conv: ConvId, title: String, body: String) -> Task<Msg> {
         let mut tasks = Vec::new();
         if self.popups.len() >= MAX {
             let old = self.popups.remove(0);
@@ -142,14 +142,14 @@ impl App {
 
     /// Close the popups of the conversation open in the focused main window.
     pub(super) fn drop_seen_popups(&mut self) -> Task<Msg> {
-        let Some(open) = self.selected.as_ref().filter(|_| self.focused && self.session.is_some()) else {
+        let Some(open) = self.selected.as_ref().filter(|conv| self.viewing_chat(conv)) else {
             return Task::none();
         };
         let seen: Vec<window::Id> = self.popups.iter().filter(|p| &p.conv == open).map(|p| p.window).collect();
         Task::batch(seen.into_iter().map(|w| self.close_popup(w)).collect::<Vec<_>>())
     }
 
-    pub(super) fn close_popup(&mut self, id: window::Id) -> Task<Msg> {
+    pub(crate) fn close_popup(&mut self, id: window::Id) -> Task<Msg> {
         self.popups.retain(|p| p.window != id);
         window::close(id)
     }
@@ -175,8 +175,27 @@ impl App {
     }
 
     /// Close every popup (lock, logout): their text goes with them.
-    pub(super) fn close_popups(&mut self) -> Task<Msg> {
+    pub(crate) fn close_popups(&mut self) -> Task<Msg> {
         Task::batch(self.popups.drain(..).map(|p| window::close(p.window)).collect::<Vec<_>>())
+    }
+
+    pub fn popup_windows(&self) -> Vec<window::Id> {
+        self.popups.iter().map(|p| p.window).collect()
+    }
+
+    /// The host assigns stack positions across all accounts.
+    pub fn position_popup(&mut self, id: window::Id, slot: usize) -> Task<Msg> {
+        let Some(popup) = self.popups.iter_mut().find(|p| p.window == id) else { return Task::none() };
+        popup.slot = slot.min(MAX - 1);
+        window::monitor_size(id).then(move |screen| {
+            screen.map_or_else(Task::none, |screen| window::move_to(id, position(slot.min(MAX - 1), SIZE, screen)))
+        })
+    }
+
+    pub fn popup_move_current(&self, id: window::Id, point: Point) -> bool {
+        self.popup_of(id).is_some_and(|popup| {
+            (point.y - position(popup.slot, SIZE, Size::ZERO).y).abs() < 0.1
+        })
     }
 
     pub fn popup_of(&self, id: window::Id) -> Option<&Popup> {
@@ -191,12 +210,11 @@ mod tests {
     use crate::app::links::tests::conv;
     use crate::backend::*;
 
-    fn app(level: NotifyLevel, via: NotifyVia) -> App {
+    fn app(level: NotifyLevel) -> App {
         let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
         let _ = a.enter_main(Account { username: "me".into() });
         a.inbox.data = Some(vec![conv("alice", false, None, &["alice", "me"]), conv("team", true, Some("general"), &[])]);
         a.notify = Some(level);
-        a.notify_via = Some(via);
         a
     }
 
@@ -230,25 +248,21 @@ mod tests {
 
     #[test]
     fn popups_show_what_the_privacy_setting_allows() {
-        let mut a = app(NotifyLevel::Full, NotifyVia::Popups);
+        let mut a = app(NotifyLevel::Full);
         says(&mut a, "alice", 1, "the plan");
         says(&mut a, "team", 2, "hi all");
         assert_eq!(
             shown(&a),
             [("alice".into(), "the plan".into()), ("alice in team#general".into(), "hi all".into())]
         );
-        let mut a = app(NotifyLevel::SenderOnly, NotifyVia::Popups);
+        let mut a = app(NotifyLevel::SenderOnly);
         says(&mut a, "alice", 1, "the plan");
         says(&mut a, "team", 2, "hi all");
         assert_eq!(
             shown(&a),
             [(crate::APP_NAME.into(), "New message from alice".into()), ("team#general".into(), "New message from alice".into())]
         );
-        let mut a = app(NotifyLevel::Off, NotifyVia::Popups);
-        says(&mut a, "alice", 1, "the plan");
-        assert!(a.popups.is_empty());
-        // The desktop's service chosen: no popup.
-        let mut a = app(NotifyLevel::Full, NotifyVia::Desktop);
+        let mut a = app(NotifyLevel::Off);
         says(&mut a, "alice", 1, "the plan");
         assert!(a.popups.is_empty());
     }
@@ -258,7 +272,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let _rt = rt.enter();
         for already_closed in [false, true] {
-            let mut a = app(NotifyLevel::Full, NotifyVia::Popups);
+            let mut a = app(NotifyLevel::Full);
             says(&mut a, "alice", 1, "private preview");
             assert_eq!(a.popups.len(), 1);
             let before = a.notifier.generation();
@@ -273,7 +287,7 @@ mod tests {
 
     #[test]
     fn a_few_popups_stack_and_go_by_themselves_unless_hovered() {
-        let mut a = app(NotifyLevel::SenderOnly, NotifyVia::Popups);
+        let mut a = app(NotifyLevel::SenderOnly);
         for id in 1..=4 {
             says(&mut a, "alice", id, "x");
         }
@@ -295,7 +309,7 @@ mod tests {
 
     #[test]
     fn a_click_opens_the_conversation_and_locking_closes_them_all() {
-        let mut a = app(NotifyLevel::Full, NotifyVia::Popups);
+        let mut a = app(NotifyLevel::Full);
         says(&mut a, "team", 1, "x");
         says(&mut a, "alice", 2, "y");
         says(&mut a, "alice", 3, "z");
@@ -307,7 +321,7 @@ mod tests {
         let _ = a.update(Msg::Lock);
         assert!(a.popups.is_empty());
         // Nothing is shown while locked.
-        (a.notify, a.notify_via) = (Some(NotifyLevel::Full), Some(NotifyVia::Popups));
+        a.notify = Some(NotifyLevel::Full);
         let _ = a.notify(&ConvId("alice".into()), &msg(9, "w"));
         assert!(a.popups.is_empty());
     }
@@ -324,28 +338,19 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_notified_until_both_settings_are_known_and_stale_loads_lose() {
-        let mut a = app(NotifyLevel::Full, NotifyVia::Popups);
-        a.notify_via = None;
+    fn nothing_is_notified_until_the_account_privacy_setting_is_known() {
+        let mut a = app(NotifyLevel::Full);
+        a.notify = None;
         says(&mut a, "alice", 1, "x");
-        assert!(a.popups.is_empty(), "no delivery before the mode is known");
-        let before = a.via_gen;
-        let _ = a.update(Msg::SetNotifyVia(NotifyVia::Popups));
-        // The load asked before the choice answers late: the choice stays.
-        let _ = a.on_data(Data::NotifyVia(before, Ok(NotifyVia::Desktop), false));
-        assert_eq!(a.notify_via, Some(NotifyVia::Popups));
+        assert!(a.popups.is_empty());
+        a.notify = Some(NotifyLevel::SenderOnly);
         says(&mut a, "alice", 2, "y");
         assert_eq!(a.popups.len(), 1);
-        // A failed save: nothing is notified until the setting is loaded again.
-        let g = a.via_gen;
-        let _ = a.on_data(Data::NotifyVia(g, Err(BackendError("down".into())), true));
-        assert_eq!(a.notify_via, None);
-        assert!(a.popups.is_empty());
     }
 
     #[test]
     fn policy_changes_close_popups_and_drop_queued_desktop_notifications() {
-        let mut a = app(NotifyLevel::Full, NotifyVia::Popups);
+        let mut a = app(NotifyLevel::Full);
         says(&mut a, "alice", 1, "the full text");
         let w = a.popups[0].window;
         let _ = a.on_popup(PopupMsg::Hover(w, true));
@@ -353,16 +358,6 @@ mod tests {
         // Less shown: the full-text popup goes, hovered or not.
         let _ = a.update(Msg::SetNotify(NotifyLevel::SenderOnly));
         assert!(a.popups.is_empty());
-        assert!(a.notifier.generation() > fence);
-        // Another delivery mode: queued desktop jobs are dropped (fenced) and popups go.
-        says(&mut a, "alice", 2, "x");
-        assert_eq!(a.popups.len(), 1);
-        let fence = a.notifier.generation();
-        let _ = a.update(Msg::SetNotifyVia(NotifyVia::Desktop));
-        assert!(a.popups.is_empty());
-        assert!(a.notifier.generation() > fence);
-        let fence = a.notifier.generation();
-        let _ = a.update(Msg::SetNotifyVia(NotifyVia::Popups));
         assert!(a.notifier.generation() > fence);
         // Back to full text: the sender-only popup goes as well.
         says(&mut a, "alice", 3, "x");
@@ -372,7 +367,7 @@ mod tests {
 
     #[test]
     fn a_window_closed_before_it_opened_goes_once_it_exists() {
-        let mut a = app(NotifyLevel::Full, NotifyVia::Popups);
+        let mut a = app(NotifyLevel::Full);
         says(&mut a, "alice", 1, "x");
         says(&mut a, "alice", 2, "y");
         let (gone, kept) = (a.popups[0].window, a.popups[1].window);
@@ -385,7 +380,7 @@ mod tests {
 
     #[test]
     fn popups_of_the_conversation_opened_in_the_focused_window_go() {
-        let mut a = app(NotifyLevel::Full, NotifyVia::Popups);
+        let mut a = app(NotifyLevel::Full);
         let _ = a.update(Msg::OnWindow(a.main_window, Box::new(Msg::WindowFocus(false))));
         says(&mut a, "alice", 1, "x");
         says(&mut a, "team", 2, "y");
@@ -403,7 +398,7 @@ mod tests {
 
     #[test]
     fn session_end_forgets_prior_account_query_banner_and_navigation() {
-        let mut a = app(NotifyLevel::Off, NotifyVia::Popups);
+        let mut a = app(NotifyLevel::Off);
         let _ = a.update(Msg::Filter("private medical search".into()));
         a.banner = Some("old-account operation failed".into());
         a.pending_jump = Some((ConvId("alice".into()), 7));

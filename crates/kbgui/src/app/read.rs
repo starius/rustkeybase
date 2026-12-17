@@ -37,11 +37,12 @@ pub struct ServerRead {
     pub max_id: MsgId,
     pub unread: bool,
     pub count: u32,
+    pub total: Option<u32>,
 }
 
 impl ServerRead {
     fn of(c: &ConvSummary) -> Self {
-        ServerRead { read_upto: c.read_upto, max_id: c.max_id, unread: c.unread, count: c.unread_count }
+        ServerRead { read_upto: c.read_upto, max_id: c.max_id, unread: c.unread, count: c.unread_count, total: c.unread_total }
     }
 }
 
@@ -90,6 +91,16 @@ pub fn shown(intent: Option<ReadMarker>, s: ServerRead, loaded: impl Fn(MsgId, M
 }
 
 impl App {
+    /// A total-only push has no corresponding read marker. While an optimistic read intent
+    /// is active, wait for a complete summary instead of mixing observations.
+    pub(super) fn unread_total_update(&mut self, id: &ConvId, total: Option<u32>) {
+        if self.reads.contains_key(id) {
+            if let Some(st) = self.reads.get_mut(id) { st.server.total = None; }
+            self.show_read(id);
+        } else if let Some(c) = self.conv_mut(id) {
+            c.unread_total = total;
+        }
+    }
     /// Make `op` the conversation's intent and send it (after the update under way).
     pub(super) fn set_read_marker(&mut self, id: ConvId, op: ReadMarker) -> Task<Msg> {
         let Some(server) = self.conv(&id).map(ServerRead::of) else { return Task::none() };
@@ -211,6 +222,7 @@ impl App {
         let Some(st) = self.reads.remove(id) else { return };
         if let Some(c) = self.conv_mut(id) {
             (c.read_upto, c.unread, c.unread_count, c.max_id) = (st.server.read_upto, st.server.unread, st.server.count, st.server.max_id);
+            c.unread_total = st.server.total;
         }
     }
 
@@ -220,8 +232,40 @@ impl App {
         let loaded = |lo: MsgId, hi: MsgId| msgs.iter().filter(|m| m.id > lo && m.id <= hi && m.body != Body::Deleted).count() as u32;
         let (read, unread, count) = shown(st.intent.map(|i| i.op), st.server, loaded);
         let max_id = st.server.max_id;
+        let total = match st.intent {
+            None => st.server.total,
+            Some(_) if !unread => Some(0),
+            Some(_) => None,
+        };
         if let Some(c) = self.conv_mut(id) {
             (c.read_upto, c.unread, c.unread_count, c.max_id) = (read, unread, count, max_id);
+            c.unread_total = total;
         }
+    }
+}
+
+#[cfg(test)]
+mod total_tests {
+    use super::*;
+
+    #[test]
+    fn total_count_never_overrides_an_optimistic_read_with_an_unrelated_push() {
+        let mut a = crate::app::tests::app();
+        let id = ConvId("total".into());
+        let mut c = crate::app::tests::summary(&id);
+        c.max_id = 10;
+        c.unread = true;
+        c.unread_total = Some(10);
+        a.inbox.data = Some(vec![c]);
+        drop(a.set_read_marker(id.clone(), ReadMarker::Read(10)));
+        assert_eq!(a.conv(&id).unwrap().unread_total, Some(0));
+        a.unread_total_update(&id, Some(10));
+        assert_eq!(a.conv(&id).unwrap().unread_total, Some(0));
+        // A failed optimistic read returns to an unknown total until fresh metadata
+        // associates the server's total with its current read marker.
+        drop(a.read_marker_done(id.clone(), ReadMarker::Read(10), Err(BackendError("synthetic refusal".into()))));
+        assert_eq!(a.conv(&id).unwrap().unread_total, None);
+        a.unread_total_update(&id, Some(10));
+        assert_eq!(a.conv(&id).unwrap().unread_total, Some(10));
     }
 }

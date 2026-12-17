@@ -1,8 +1,6 @@
-//! Non-secret UI preferences kept outside the vault, in `$XDG_CONFIG_HOME/rustkeybase/settings.toml`
-//! (`~/.config/rustkeybase/settings.toml` by default), so they apply before the vault is
-//! unlocked (the lock and login screens). Only appearance and search preferences belong here;
-//! everything about the account, its messages and privacy choices (notification previews,
-//! profile pictures) stays in the vault.
+//! Non-secret UI preferences: the host keeps the shared theme in the config directory;
+//! each account keeps its search and file-browser preferences beside its own vault.
+//! Notification privacy, avatar fetching and cache choices stay encrypted in that vault.
 //!
 //! The file is a tiny subset of TOML (`key = true|false` lines, `#` comments), written
 //! atomically (a temporary file in the same folder, synced, then renamed) with mode 0600. It
@@ -220,29 +218,39 @@ impl Writer {
     }
 }
 
-static WRITER: OnceLock<Option<Writer>> = OnceLock::new();
+static WRITERS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Writer>>> = OnceLock::new();
 
-/// Save the settings off the UI thread (failures are logged by kind only).
+/// Save the shared appearance preferences off the UI thread.
 pub fn save(s: UiSettings) {
-    let writer = WRITER.get_or_init(|| {
-        let dir = dir()?;
-        Writer::new(move |s| s.save_to(&dir)).map_err(|e| {
-            kbcore::log_warn!("starting the UI settings writer failed: io: {:?}", e.kind());
-        }).ok()
-    });
-    if let Some(writer) = writer {
-        writer.save(s);
-    }
+    if let Some(dir) = dir() { save_in(s, dir); }
 }
 
-/// Called after the event loop returns: clipboard shutdown has already finished and
-/// no later UI change can race this final save. Ordinary close waits for persistence;
-/// a stuck filesystem is logged and bounded rather than preventing process exit.
+/// Each account has its own ordered writer and replaceable pending snapshot.
+pub fn save_in(s: UiSettings, dir: PathBuf) {
+    let writers = WRITERS.get_or_init(Default::default);
+    let mut writers = writers.lock().unwrap();
+    if !writers.contains_key(&dir) {
+        let target = dir.clone();
+        match Writer::new(move |s| s.save_to(&target)) {
+            Ok(writer) => { writers.insert(dir.clone(), writer); }
+            Err(e) => {
+                kbcore::log_warn!("starting the UI settings writer failed: io: {:?}", e.kind());
+                return;
+            }
+        }
+    }
+    writers[&dir].save(s);
+}
+
+/// All account writers share one bounded shutdown deadline.
 pub fn flush() {
-    if let Some(Some(writer)) = WRITER.get()
-        && let Err(e) = writer.flush(QUIT_FLUSH_TIMEOUT)
-    {
-        kbcore::log_warn!("finishing the UI settings write failed: io: {:?}", e.kind());
+    let deadline = std::time::Instant::now() + QUIT_FLUSH_TIMEOUT;
+    if let Some(writers) = WRITERS.get() {
+        for writer in writers.lock().unwrap().values() {
+            if let Err(e) = writer.flush(deadline.saturating_duration_since(std::time::Instant::now())) {
+                kbcore::log_warn!("finishing the UI settings write failed: io: {:?}", e.kind());
+            }
+        }
     }
 }
 
@@ -260,6 +268,23 @@ mod tests {
         assert!(restarted.dark_for(None));
         assert!(restarted.dark_for(Some("unknown")));
         assert!(UiSettings::default().dark_for(Some("dark")));
+    }
+
+    #[test]
+    fn account_writers_keep_independent_latest_snapshots_on_shutdown() {
+        let root = std::env::temp_dir().join(format!("rkb-settings-accounts-{}", std::process::id()));
+        let alice = root.join("alice");
+        let bob = root.join("bob");
+        let first = UiSettings { search_regex: true, ..Default::default() };
+        let last = UiSettings { all_search_regex: true, show_hidden_files: true, ..Default::default() };
+        save_in(first, alice.clone());
+        save_in(last, bob.clone());
+        save_in(last, alice.clone());
+        save_in(first, bob.clone());
+        flush();
+        assert_eq!(UiSettings::load_from(&alice), last);
+        assert_eq!(UiSettings::load_from(&bob), first);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

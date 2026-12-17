@@ -111,7 +111,6 @@ mod tests {
         a.filter = "private search".into();
         a.banner = Some("old session banner".into());
         a.notify = Some(NotifyLevel::Full);
-        a.notify_via = Some(NotifyVia::Popups);
         let _ = a.popup(ConvId("old".into()), "private title".into(), "private body".into());
         backend.revoke_for_test(7);
         // Even a queued non-terminal update observes the core's terminal marker first.
@@ -120,7 +119,7 @@ mod tests {
         assert!(a.session.is_none());
         assert!(a.popups.is_empty());
         assert!(a.filter.is_empty() && a.banner.is_none());
-        assert!(a.notify.is_none() && a.notify_via.is_none());
+        assert!(a.notify.is_none());
         assert_eq!(a.update(Msg::Submit).units(), 0);
         let _ = a.update(Msg::Vault(Ok(VaultState::Missing)));
         let _ = a.update(Msg::Unlocked(Ok(None)));

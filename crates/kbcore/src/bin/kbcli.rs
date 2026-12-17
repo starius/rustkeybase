@@ -1872,7 +1872,7 @@ async fn run(args: &[String]) -> Result<(), String> {
                     kbcore::conn::ConnEvent::Activity(chat::Activity::RotateRequest(i)) => {
                         println!("[key rotation request: {:?}]", chat::parse_clkr(&i.body));
                     }
-                    kbcore::conn::ConnEvent::Activity(chat::Activity::Unread { conv_id, count, diff }) => {
+                    kbcore::conn::ConnEvent::Activity(chat::Activity::Unread { conv_id, count, diff, .. }) => {
                         let d = if diff { "+" } else { "" };
                         println!("[unread badge {d}{count} in {}]", &hex::encode(&conv_id)[..16]);
                     }
