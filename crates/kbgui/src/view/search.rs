@@ -54,9 +54,8 @@ impl App {
         let add = pick_list(self.search_senders(conv, from), None::<String>, move |user| {
             if local { Msg::Search(SearchMsg::AddFrom(user)) } else { Msg::All(AllMsg::AddFrom(user)) }
         }).placeholder("Add…").text_size(12).padding([5, 6]).width(118.0);
-        let regex = super::tip(p, checkbox(self.ui.search_regex).label("Regular expressions")
-            .on_toggle(Msg::SearchRegex).size(14).text_size(12).into(),
-            "The whole search text is a pattern; use From for sender filters.".to_string());
+        let regex = checkbox(self.ui.search_regex).label("Regular expressions")
+            .on_toggle(Msg::SearchRegex).size(14).text_size(12);
         let options = column![
             regex,
             row![t("From:", 12.0, style::SEMIBOLD, p.black_50), from_input, add]

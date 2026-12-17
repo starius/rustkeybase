@@ -780,9 +780,8 @@ impl App {
                 .style(style::filter_input(p)),
         ];
         if let Some(clear) = self.all_clear_message() {
-            filter = filter.push(tip(p, button(icon(Icon::Close, 12.0, p.black_50))
-                .padding([4, 6]).on_press(clear).style(style::plain(Some(p.black_05))).into(),
-                "Clear search".into()));
+            filter = filter.push(button(icon(Icon::Close, 12.0, p.black_50))
+                .padding([4, 6]).on_press(clear).style(style::plain(Some(p.black_05))));
         }
         let filter = filter.spacing(6)
         .align_y(Alignment::Center)
@@ -1074,15 +1073,11 @@ impl App {
             .on_press(Msg::Team(TeamMsg::ToggleInfo))
             .style(style::plain(Some(p.black_05)));
         let searching = self.search.as_ref().is_some_and(|s| &s.conv == id);
-        let search_btn = tip(
-            p,
-            button(icon(Icon::Search, 18.0, if searching { p.blue } else { p.black_50 }))
-                .padding([4, 6])
-                .on_press(Msg::Search(SearchMsg::Toggle))
-                .style(style::plain(Some(p.black_05)))
-                .into(),
-            "Search in this chat (Ctrl+F)".into(),
-        );
+        let search_btn: El<'_> = button(icon(Icon::Search, 18.0, if searching { p.blue } else { p.black_50 }))
+            .padding([4, 6])
+            .on_press(Msg::Search(SearchMsg::Toggle))
+            .style(style::plain(Some(p.black_05)))
+            .into();
         let header = container(
             row![
                 column![
