@@ -38,6 +38,7 @@ pub enum SearchStatus {
 /// The search bar of one conversation.
 #[derive(Debug)]
 pub struct Search {
+    context: u64,
     pub conv: ConvId,
     pub input: String,
     /// Dedicated sender selection; comma or whitespace separated usernames.
@@ -73,6 +74,8 @@ pub struct Search {
 }
 
 impl Search {
+    pub fn context(&self) -> u64 { self.context }
+
     /// Editing any search option invalidates its old pages, hits and continuation cursor.
     pub(super) fn invalidate(&mut self) {
         self.halt();
@@ -186,8 +189,6 @@ impl App {
         self.ui.search_regex = on;
         self.save_ui();
         if let Some(search) = &mut self.search { search.invalidate(); }
-        self.all = None;
-        self.all_error = None;
     }
 
     pub fn search_update(&mut self, m: SearchMsg) -> Task<Msg> {
@@ -200,7 +201,9 @@ impl App {
                     self.search = None;
                     return operation::focus(COMPOSER_ID);
                 }
+                let context = self.req();
                 self.search = Some(Search {
+                    context,
                     conv,
                     input: String::new(),
                     from: String::new(),
@@ -594,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn editing_filters_cancels_the_old_scan_and_shared_regex_cancels_both_scopes() {
+    fn editing_local_filters_drops_stale_pages_and_local_regex_keeps_global_settings() {
         let (mut a, _) = app_with_thread(true);
         search(&mut a, "hello");
         let old = a.search.as_ref().unwrap().scan;
@@ -605,15 +608,56 @@ mod tests {
         let stale = SearchPage { hits: vec![msg(2, "hello")], scanned: 1, oldest: None, next: None };
         drop(a.on_data(Data::Search(ConvId("c".into()), old, Some(Ok(stale)))));
         assert!(ids(&a).is_empty());
-        drop(a.search_update(SearchMsg::Submit));
-        drop(a.update(Msg::Filter("hello".into())));
+
+        drop(a.update(Msg::Filter("global".into())));
+        drop(a.all_update(AllMsg::From("alice".into())));
         drop(a.all_update(AllMsg::Start));
-        assert!(a.all.is_some());
+        assert!(a.search.is_none());
+        let global = a.all.as_ref().unwrap().query.clone();
+        let context = a.all.as_ref().unwrap().context();
+        drop(a.search_update(SearchMsg::Toggle));
+        drop(a.search_update(SearchMsg::Input("hello".into())));
+        drop(a.search_update(SearchMsg::From("bob".into())));
+        drop(a.search_update(SearchMsg::Submit));
         drop(a.update(Msg::SearchRegex(true)));
-        assert!(a.ui.search_regex && a.all.is_none());
+        assert!(a.ui.search_regex && !a.ui.all_search_regex);
+        assert_eq!(a.all.as_ref().unwrap().query, global);
+        assert_eq!(a.all.as_ref().unwrap().context(), context);
+        assert_eq!((a.filter.as_str(), a.all_from.as_str()), ("global", "alice"));
         let search = a.search.as_ref().unwrap();
         assert!(search.query.is_none() && search.hits.is_empty());
         assert_eq!((search.input.as_str(), search.from.as_str()), ("hello", "bob"));
+    }
+
+    #[test]
+    fn left_search_changes_abort_local_search_and_old_controls_cannot_touch_a_new_panel() {
+        let (mut a, conv) = app_with_thread(true);
+        for change in [Msg::Filter("left".into()), Msg::All(AllMsg::Start),
+            Msg::All(AllMsg::From("alice".into())), Msg::AllRegex(true), Msg::All(AllMsg::Close)] {
+            a.search = None;
+            search(&mut a, "hello");
+            let old = a.search.as_ref().unwrap().context();
+            let scan = a.search.as_ref().unwrap().scan;
+            let (pending, observer) = Task::done(Msg::Ignore).abortable();
+            a.search.as_mut().unwrap().run = Some(observer.clone().abort_on_drop());
+            assert!(!observer.is_aborted());
+            drop(a.update(change));
+            assert!(a.search.is_none() && observer.is_aborted());
+            drop(a.search_update(SearchMsg::Toggle));
+            let current = a.search.as_ref().unwrap().context();
+            assert_ne!(old, current);
+            let callbacks = [Msg::Search(SearchMsg::Input("stale".into())),
+                Msg::Search(SearchMsg::From("old_sender".into())), Msg::SearchRegex(true),
+                Msg::Search(SearchMsg::Close)];
+            for callback in callbacks { drop(a.update(Msg::InSearch(old, Box::new(callback)))); }
+            let local = a.search.as_ref().unwrap();
+            assert_eq!(local.context(), current);
+            assert!(local.input.is_empty() && local.from.is_empty() && local.query.is_none());
+            let stale = SearchPage { hits: vec![msg(2, "hello")], scanned: 1, oldest: None, next: None };
+            drop(a.on_data(Data::Search(conv.clone(), scan, Some(Ok(stale)))));
+            assert!(ids(&a).is_empty());
+            drop(pending);
+        }
     }
 
     #[test]

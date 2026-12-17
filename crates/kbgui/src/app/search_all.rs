@@ -250,7 +250,6 @@ pub enum AllMsg {
     ForSearch(u64, Box<AllMsg>),
     /// Enter in the inbox search box, or "Search messages for …".
     Start,
-    Options(bool),
     From(String),
     AddFrom(String),
     Stop,
@@ -265,21 +264,21 @@ pub enum AllMsg {
 
 impl App {
     pub(crate) fn all_input_current(&self, search: &AllSearch) -> bool {
-        search.text == super::search::search_input(&self.filter, self.ui.search_regex)
+        search.text == super::search::search_input(&self.filter, self.ui.all_search_regex)
             && search.from == self.all_from.trim()
-            && search.query.is_regex() == self.ui.search_regex
+            && search.query.is_regex() == self.ui.all_search_regex
     }
 
     pub(crate) fn all_text_is_empty(&self) -> bool {
-        super::search::search_input(&self.filter, self.ui.search_regex).is_empty()
+        super::search::search_input(&self.filter, self.ui.all_search_regex).is_empty()
     }
 
     pub(crate) fn has_all_input(&self) -> bool {
-        !self.all_text_is_empty() || !self.all_from.trim().is_empty() || self.all.is_some() || self.all_error.is_some()
+        self.all_options_open || !self.all_text_is_empty() || !self.all_from.trim().is_empty() || self.all.is_some() || self.all_error.is_some()
     }
 
     pub(crate) fn all_options_visible(&self) -> bool {
-        self.all_options_open || self.has_all_input()
+        self.all_options_open || self.all.is_some() || self.all_error.is_some()
     }
 
     /// Both search scopes use this context to paint matches in the open conversation.
@@ -307,13 +306,24 @@ impl App {
             .then(|| Msg::SearchOptions(self.search_options_generation(), Box::new(Msg::All(AllMsg::Close))))
     }
 
+    /// Changing the left search always ends the separate conversation search.
+    fn close_local_for_global(&mut self) {
+        self.search = None;
+    }
+
+    pub(super) fn set_all_search_regex(&mut self, on: bool) {
+        if self.ui.all_search_regex == on { return; }
+        self.close_local_for_global();
+        self.ui.all_search_regex = on;
+        self.save_ui();
+        self.all = None;
+        self.all_error = None;
+    }
+
     pub fn all_update(&mut self, m: AllMsg) -> Task<Msg> {
         match m {
-            AllMsg::Options(open) => {
-                self.all_options_open = open;
-                self.filter_active = true;
-            }
             AllMsg::From(from) => {
+                self.close_local_for_global();
                 self.all = None;
                 self.all_error = None;
                 self.all_from = from;
@@ -330,9 +340,11 @@ impl App {
             }
             AllMsg::ForSearch(..) => {},
             AllMsg::Start => {
+                self.close_local_for_global();
+                self.all_options_open = true;
                 self.filter_active = true;
-                let text = super::search::search_input(&self.filter, self.ui.search_regex).to_string();
-                let q = match Query::parse_with_options(&text, &self.me, self.ui.search_regex, &self.all_from) {
+                let text = super::search::search_input(&self.filter, self.ui.all_search_regex).to_string();
+                let q = match Query::parse_with_options(&text, &self.me, self.ui.all_search_regex, &self.all_from) {
                     Ok(query) => query,
                     Err(error) => {
                         self.all = None;
@@ -381,6 +393,7 @@ impl App {
                 }
             }
             AllMsg::Continue => {
+                self.close_local_for_global();
                 let Some(a) = self.all.as_mut().filter(|a| a.can_continue()) else { return Task::none() };
                 a.limit = a.plan.hits().max(a.hits()) + TOTAL;
                 // Failed conversations are tried again.
@@ -422,12 +435,14 @@ impl App {
                 if self.search.as_ref().is_none_or(|s| s.conv != conv) {
                     let _ = self.search_update(SearchMsg::Toggle);
                 }
+                self.set_search_regex(query.is_regex());
                 let Some(search) = &mut self.search else { return select };
                 search.replace_query(text, from, query);
                 let run = self.search_start();
                 return Task::batch([select, run]);
             }
             AllMsg::Close => {
+                self.close_local_for_global();
                 self.filter.clear();
                 self.all_from.zeroize();
                 self.all_error = None;
@@ -454,6 +469,7 @@ impl App {
 
     /// The inbox search box changed: a message search for another text goes.
     pub(super) fn all_filter_changed(&mut self) {
+        self.close_local_for_global();
         self.filter_active = true;
         self.all_error = None;
         if self.all.as_ref().is_some_and(|a| !self.all_input_current(a)) {
@@ -868,9 +884,61 @@ mod tests {
     }
 
     #[test]
+    fn full_text_filters_stay_hidden_until_explicit_submission_then_survive_edits() {
+        let mut a = app();
+        assert!(!a.all_options_visible() && !a.has_all_input());
+        drop(a.update(Msg::Filter("alice".into())));
+        assert!(!a.all_options_visible(), "conversation-name filtering does not reveal message options");
+        drop(a.update(Msg::Filter(String::new())));
+        drop(a.all_update(AllMsg::Start));
+        assert!(a.all_options_visible() && a.has_all_input());
+        assert!(a.all.is_none(), "blank intent reveals From without fetching an empty query");
+        drop(a.all_update(AllMsg::From("alice".into())));
+        drop(a.all_update(AllMsg::Start));
+        assert!(a.all.is_some());
+        drop(a.update(Msg::Filter("revised".into())));
+        assert!(a.all.is_none() && a.all_options_visible());
+        drop(a.update(Msg::AllRegex(true)));
+        drop(a.update(Msg::Filter("[".into())));
+        drop(a.all_update(AllMsg::Start));
+        assert!(a.all_options_visible() && a.all_error.is_some());
+        drop(a.all_update(AllMsg::Close));
+        assert!(!a.has_all_input() && !a.all_options_visible());
+    }
+
+    #[test]
+    fn opening_local_search_keeps_global_settings_and_more_only_seeds_the_local_mode() {
+        let mut a = app();
+        drop(a.update(Msg::AllRegex(true)));
+        drop(a.all_update(AllMsg::From("alice".into())));
+        let id = start(&mut a, r"hello\d+");
+        a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(1, "hello42")])));
+        let global = a.all.as_ref().unwrap().query.clone();
+        let global_context = a.all.as_ref().unwrap().context();
+        let conv = ConvId("x".into());
+        a.selected = Some(conv.clone());
+        let mut thread = Thread::default();
+        thread.msgs.data = Some(vec![msg(1, "hello42")]);
+        a.threads.insert(conv.clone(), thread);
+        drop(a.search_update(SearchMsg::Toggle));
+        assert!(!a.ui.search_regex && a.ui.all_search_regex);
+        drop(a.update(Msg::SearchRegex(true)));
+        drop(a.update(Msg::SearchRegex(false)));
+        drop(a.search_update(SearchMsg::Input("local".into())));
+        drop(a.search_update(SearchMsg::From("bob".into())));
+        assert_eq!(a.all.as_ref().unwrap().query, global);
+        assert_eq!(a.all.as_ref().unwrap().context(), global_context);
+        assert_eq!((a.filter.as_str(), a.all_from.as_str()), (r"hello\d+", "alice"));
+        drop(a.all_update(AllMsg::More(conv)));
+        assert!(a.ui.search_regex && a.ui.all_search_regex);
+        assert_eq!(a.search.as_ref().unwrap().query.as_ref(), Some(&global));
+        assert_eq!(a.all.as_ref().unwrap().query, global);
+    }
+
+    #[test]
     fn regex_and_multiple_senders_apply_to_global_events_and_invalid_patterns_stop() {
         let mut a = app();
-        drop(a.update(Msg::SearchRegex(true)));
+        drop(a.update(Msg::AllRegex(true)));
         drop(a.all_update(AllMsg::From("@alice, bob".into())));
         let id = start(&mut a, r"hello\d+");
         let mut bob = msg(2, "HELLO42");
@@ -891,12 +959,12 @@ mod tests {
     #[test]
     fn sender_only_global_search_and_more_preserve_the_explicit_query() {
         let mut a = app();
-        drop(a.all_update(AllMsg::Options(true)));
+        drop(a.all_update(AllMsg::Start));
         drop(a.all_update(AllMsg::From("alice, @bob".into())));
         assert!(a.filter.is_empty() && a.has_all_input() && a.all_options_visible());
         drop(a.all_update(AllMsg::Start));
         assert!(a.all.as_ref().unwrap().query.matches_text("bob", 0, "anything"));
-        drop(a.update(Msg::SearchRegex(true)));
+        drop(a.update(Msg::AllRegex(true)));
         let input = r" hello\d+ ";
         let id = start(&mut a, input);
         let query = a.all.as_ref().unwrap().query.clone();
@@ -918,58 +986,53 @@ mod tests {
     fn controls_are_session_bound_and_sender_selections_do_not_survive_logout() {
         let mut a = app();
         let previous = a.search_options_generation();
-        drop(a.update(Msg::SearchOptions(previous, Box::new(Msg::SearchRegex(true)))));
+        drop(a.update(Msg::SearchOptions(previous, Box::new(Msg::AllRegex(true)))));
         drop(a.update(Msg::SearchOptions(previous, Box::new(Msg::All(AllMsg::From("alice".into()))))));
         assert_eq!(a.all_from, "alice");
         a.end_session();
         assert!(a.all_from.is_empty() && a.all_error.is_none() && !a.all_options_open);
-        assert!(a.ui.search_regex, "only the non-secret regex preference survives");
+        assert!(a.ui.all_search_regex, "only the non-secret regex preference survives");
         drop(a.enter_main(Account { username: "successor".into() }));
         drop(a.update(Msg::SearchOptions(previous, Box::new(Msg::All(AllMsg::From("alice".into()))))));
-        drop(a.update(Msg::SearchOptions(previous, Box::new(Msg::SearchRegex(false)))));
-        assert!(a.all_from.is_empty() && a.ui.search_regex);
+        drop(a.update(Msg::SearchOptions(previous, Box::new(Msg::AllRegex(false)))));
+        assert!(a.all_from.is_empty() && a.ui.all_search_regex);
         drop(a.all_update(AllMsg::From("bob".into())));
         drop(a.all_update(AllMsg::Close));
         assert!(a.all_from.is_empty() && !a.has_all_input());
     }
 
     #[test]
-    fn clearing_global_search_aborts_its_run_and_preserves_thread_search_and_preferences() {
+    fn clearing_global_search_aborts_its_run_and_resets_thread_search_but_keeps_preferences() {
         let mut a = app();
+        a.ui.all_search_regex = true;
         a.ui.search_regex = true;
         let conv = ConvId("x".into());
         a.selected = Some(conv.clone());
         let mut thread = Thread::default();
         thread.msgs.data = Some(vec![msg(7, "local42")]);
         a.threads.insert(conv.clone(), thread);
-        drop(a.search_update(SearchMsg::Toggle));
-        drop(a.search_update(SearchMsg::Input(r"local\d+".into())));
-        drop(a.search_update(SearchMsg::From("alice".into())));
-        drop(a.search_update(SearchMsg::Submit));
-        let local_query = a.search.as_ref().unwrap().query.clone();
-        assert_eq!(a.search.as_ref().unwrap().hits.len(), 1);
-
-        drop(a.all_update(AllMsg::Options(true)));
+        drop(a.all_update(AllMsg::Start));
         drop(a.all_update(AllMsg::From("alice".into())));
         let id = start(&mut a, r"global\d+");
         a.all_event(id, Some(conv_ev("x", AllCursor::Below(1), vec![msg(9, "global42")])));
         let (_stream, handle) = observe_run(&mut a);
         assert!(!handle.is_aborted());
+        drop(a.search_update(SearchMsg::Toggle));
+        drop(a.search_update(SearchMsg::Input(r"local\d+".into())));
+        drop(a.search_update(SearchMsg::From("alice".into())));
+        drop(a.search_update(SearchMsg::Submit));
+        assert_eq!(a.search.as_ref().unwrap().hits.len(), 1);
+
         drop(a.update(a.all_clear_message().unwrap()));
 
         assert!(handle.is_aborted(), "the clear button cancels the running stream");
         assert!(a.filter.is_empty() && a.all_from.is_empty() && a.all.is_none());
         assert!(a.all_error.is_none() && !a.all_options_open && !a.filter_active);
         assert!(a.all_clear_message().is_none());
-        assert!(a.ui.search_regex);
+        assert!(a.ui.all_search_regex);
         assert_eq!(a.selected.as_ref(), Some(&conv));
-        let local = a.search.as_ref().unwrap();
-        assert_eq!(local.input, r"local\d+");
-        assert_eq!(local.from, "alice");
-        assert_eq!(local.query, local_query);
-        assert_eq!(local.hits.iter().map(|message| message.id).collect::<Vec<_>>(), [7]);
-        assert_eq!(local.status, SearchStatus::Done);
-        assert_eq!(local.selected, Some(0));
+        assert!(a.search.is_none(), "clearing the left search also resets its local search");
+        assert!(a.ui.search_regex && a.ui.all_search_regex);
         a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(10, "global99")])));
         assert!(a.all.is_none(), "a late event cannot recreate cleared results");
     }
@@ -981,18 +1044,18 @@ mod tests {
         drop(a.update(Msg::Filter(" ".into())));
         drop(a.update(a.all_clear_message().unwrap()));
         assert!(a.filter.is_empty());
-        drop(a.all_update(AllMsg::Options(true)));
+        drop(a.all_update(AllMsg::Start));
         drop(a.update(a.all_clear_message().unwrap()));
         assert!(!a.all_options_open);
         drop(a.all_update(AllMsg::From("alice".into())));
         drop(a.update(a.all_clear_message().unwrap()));
         assert!(a.all_from.is_empty());
-        a.ui.search_regex = true;
+        a.ui.all_search_regex = true;
         drop(a.update(Msg::Filter("[".into())));
         drop(a.all_update(AllMsg::Start));
         assert!(a.all_error.is_some() && a.all.is_none());
         drop(a.update(a.all_clear_message().unwrap()));
-        assert!(a.filter.is_empty() && a.all_error.is_none() && a.ui.search_regex);
+        assert!(a.filter.is_empty() && a.all_error.is_none() && a.ui.all_search_regex);
         assert!(a.all_clear_message().is_none());
     }
 

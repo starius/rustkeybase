@@ -54,8 +54,8 @@ impl App {
         let add = pick_list(self.search_senders(conv, from), None::<String>, move |user| {
             if local { Msg::Search(SearchMsg::AddFrom(user)) } else { Msg::All(AllMsg::AddFrom(user)) }
         }).placeholder("Add…").text_size(12).padding([5, 6]).width(118.0);
-        let regex = checkbox(self.ui.search_regex).label("Regular expressions")
-            .on_toggle(Msg::SearchRegex).size(14).text_size(12);
+        let regex = checkbox(if local { self.ui.search_regex } else { self.ui.all_search_regex }).label("Regular expressions")
+            .on_toggle(move |on| if local { Msg::SearchRegex(on) } else { Msg::AllRegex(on) }).size(14).text_size(12);
         let options = column![
             regex,
             row![t("From:", 12.0, style::SEMIBOLD, p.black_50), from_input, add]
@@ -71,7 +71,7 @@ impl App {
         if !self.all_options_visible() {
             let generation = self.search_options_generation();
             return container(button(t("Message filters", 12.0, style::REGULAR, p.blue_dark))
-                .padding([2, 4]).on_press(Msg::SearchOptions(generation, Box::new(Msg::All(AllMsg::Options(true)))))
+                .padding([2, 4]).on_press(Msg::SearchOptions(generation, Box::new(Msg::All(AllMsg::Start))))
                 .style(style::plain(Some(p.black_05))))
                 .padding(Padding { left: 8.0, right: 8.0, top: 0.0, bottom: 4.0 }).into();
         }
@@ -190,11 +190,13 @@ impl App {
         if n > 0 {
             col = col.push(self.search_results(s, thread));
         }
-        column![
+        let bar: El<'a> = column![
             container(col).width(Fill).style(style::bg(p.blue_grey)),
             hline(p.black_10)
         ]
-        .into()
+        .into();
+        let context = s.context();
+        bar.map(move |message| Msg::InSearch(context, Box::new(message)))
     }
 
     /// One row per hit, newest first: avatar, author, the text (matches highlighted) and time.
@@ -286,7 +288,7 @@ impl App {
 
     fn all_section_content(&self) -> El<'_> {
         let p = self.pal();
-        let text = if self.ui.search_regex { self.filter.as_str() } else { self.filter.trim() };
+        let text = if self.ui.all_search_regex { self.filter.as_str() } else { self.filter.trim() };
         let head = container(
             row![t("Messages", 12.0, style::SEMIBOLD, p.black_50), container(hline(p.black_10)).width(Fill)]
                 .spacing(8)

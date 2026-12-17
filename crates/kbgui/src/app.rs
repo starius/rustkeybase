@@ -790,6 +790,9 @@ pub enum Msg {
     /// Message-search controls retain the account session that rendered them.
     SearchOptions(u64, Box<Msg>),
     SearchRegex(bool),
+    AllRegex(bool),
+    /// The particular local-search panel that rendered a callback.
+    InSearch(u64, Box<Msg>),
     /// Search across all conversations.
     All(AllMsg),
     /// The composer's command suggestions.
@@ -841,7 +844,7 @@ impl Msg {
                 Data::Attach(_) => "data attach",
                 _ => "data",
             },
-            Msg::OnWindow(_, m) | Msg::Auth(_, m) | Msg::InConversation(_, m) | Msg::InTeamPanel(_, m) | Msg::InTeamDialog(_, m) | Msg::SearchOptions(_, m) => m.kind(),
+            Msg::OnWindow(_, m) | Msg::Auth(_, m) | Msg::InConversation(_, m) | Msg::InTeamPanel(_, m) | Msg::InTeamDialog(_, m) | Msg::SearchOptions(_, m) | Msg::InSearch(_, m) => m.kind(),
             _ => "other",
         }
     }
@@ -2099,7 +2102,11 @@ impl App {
             Msg::SearchOptions(generation, m) if !self.secret_clip.closing && matches!(self.screen, Screen::Main)
                 && self.session.as_ref().is_some_and(|s| s.generation == generation) => return self.update_inner(*m),
             Msg::SearchOptions(..) => {},
+            Msg::InSearch(context, message) if !self.secret_clip.closing && matches!(self.screen, Screen::Main)
+                && self.session.is_some() && self.search.as_ref().is_some_and(|s| s.context() == context) => return self.update_inner(*message),
+            Msg::InSearch(..) => {},
             Msg::SearchRegex(on) => self.set_search_regex(on),
+            Msg::AllRegex(on) => self.set_all_search_regex(on),
             Msg::Search(m) => {
                 self.filter_active = false;
                 return self.search_update(m);
