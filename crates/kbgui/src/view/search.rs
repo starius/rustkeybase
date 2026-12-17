@@ -3,7 +3,7 @@
 
 use iced::widget::text::Wrapping;
 use iced::widget::text::Span;
-use iced::widget::{Column, button, column, container, rich_text, row, scrollable, span, text_input};
+use iced::widget::{Column, button, checkbox, column, container, pick_list, rich_text, row, scrollable, span, text_input};
 use iced::{Alignment, Fill, Padding};
 
 use super::{El, clock, day_label, display_name, hline, inbox_time, t, thin_scroll, truncate};
@@ -16,9 +16,71 @@ const RESULTS_HEIGHT: f32 = 180.0;
 const SUGGESTIONS_HEIGHT: f32 = 260.0;
 
 impl App {
+    /// Only locally known names are offered; typing another name never starts a lookup.
+    fn search_senders(&self, conv: Option<&ConvId>, selected: &str) -> Vec<String> {
+        let mut users = std::collections::BTreeSet::new();
+        users.insert(self.me.clone());
+        for conversation in self.inbox.data.iter().flatten().filter(|c| conv.is_none_or(|id| &c.id == id)) {
+            users.extend(conversation.participants.iter().cloned());
+        }
+        for (id, thread) in &self.threads {
+            if conv.is_none_or(|conv| conv == id) {
+                users.extend(thread.msgs.data.iter().flatten().map(|message| message.sender.clone()));
+            }
+        }
+        if let Some(search) = self.search.as_ref().filter(|s| conv.is_none_or(|id| &s.conv == id)) {
+            users.extend(search.hits.iter().map(|message| message.sender.clone()));
+        }
+        if conv.is_none() {
+            users.extend(self.people.ids.keys().cloned());
+            if let Some(search) = &self.all {
+                users.extend(search.groups.iter().flat_map(|group| group.hits.iter().map(|hit| hit.sender.clone())));
+            }
+        }
+        users.into_iter().filter(|u| !u.is_empty() && !selected.split(|c: char| c == ',' || c.is_whitespace())
+            .map(|s| s.trim_start_matches('@'))
+            .any(|s| s.eq_ignore_ascii_case(u)
+                || (s.eq_ignore_ascii_case("me") && u == &self.me))).collect()
+    }
+
+    fn message_search_options<'a>(&'a self, from: &'a str, conv: Option<&ConvId>) -> El<'a> {
+        let p = self.pal();
+        let local = conv.is_some();
+        let from_input = text_input("alice, bob", from)
+            .on_input(move |value| if local { Msg::Search(SearchMsg::From(value)) } else { Msg::All(AllMsg::From(value)) })
+            .on_submit(if local { Msg::Search(SearchMsg::Submit) } else { Msg::All(AllMsg::Start) })
+            .font(style::REGULAR).size(12).padding([5, 6]).style(style::input(p));
+        let add = pick_list(self.search_senders(conv, from), None::<String>, move |user| {
+            if local { Msg::Search(SearchMsg::AddFrom(user)) } else { Msg::All(AllMsg::AddFrom(user)) }
+        }).placeholder("Add…").text_size(12).padding([5, 6]).width(118.0);
+        let regex = super::tip(p, checkbox(self.ui.search_regex).label("Regular expressions")
+            .on_toggle(Msg::SearchRegex).size(14).text_size(12).into(),
+            "The whole search text is a pattern; use From for sender filters.".to_string());
+        let options = column![
+            regex,
+            row![t("From:", 12.0, style::SEMIBOLD, p.black_50), from_input, add]
+                .spacing(6).align_y(Alignment::Center),
+        ].spacing(5);
+        let generation = self.search_options_generation();
+        let options: El<'a> = options.into();
+        options.map(move |message| Msg::SearchOptions(generation, Box::new(message)))
+    }
+
+    pub(super) fn all_search_options(&self) -> El<'_> {
+        let p = self.pal();
+        if !self.all_options_visible() {
+            let generation = self.search_options_generation();
+            return container(button(t("Message filters", 12.0, style::REGULAR, p.blue_dark))
+                .padding([2, 4]).on_press(Msg::SearchOptions(generation, Box::new(Msg::All(AllMsg::Options(true)))))
+                .style(style::plain(Some(p.black_05))))
+                .padding(Padding { left: 8.0, right: 8.0, top: 0.0, bottom: 4.0 }).into();
+        }
+        container(self.message_search_options(&self.all_from, None)).padding([4, 12]).into()
+    }
+
     pub(super) fn search_bar<'a>(&'a self, s: &'a Search, thread: Option<&'a Thread>) -> El<'a> {
         let p = self.pal();
-        let input = text_input("Search...", &s.input)
+        let input = text_input(if self.ui.search_regex { "Pattern…" } else { "Search…" }, &s.input)
             .id(SEARCH_ID)
             .on_input(|v| Msg::Search(SearchMsg::Input(v)))
             .on_submit(Msg::Search(SearchMsg::Submit))
@@ -46,7 +108,7 @@ impl App {
         };
         let running = s.status == SearchStatus::Running;
         // The same text again: go on where the search stopped.
-        let same = s.input.trim() == s.submitted() && s.query.is_some();
+        let same = s.is_current_input(self.ui.search_regex);
         let (label, msg, kind) = if running {
             ("Cancel", Msg::Search(SearchMsg::Stop), Btn::Secondary)
         } else if same && s.can_continue() {
@@ -122,7 +184,9 @@ impl App {
             ),
         };
 
-        let mut col = column![bar].push(status).spacing(4).padding([6, 16]);
+        let error = s.validation_error.as_ref().map(|message| t(message, 12.0, style::REGULAR, p.red_dark));
+        let mut col = column![bar, self.message_search_options(&s.from, Some(&s.conv))]
+            .push(error).push(status).spacing(4).padding([6, 16]);
         if n > 0 {
             col = col.push(self.search_results(s, thread));
         }
@@ -213,7 +277,7 @@ impl App {
     /// search's progress and its hits grouped per conversation.
     pub(super) fn all_section(&self) -> El<'_> {
         let p = self.pal();
-        let text = self.filter.trim();
+        let text = if self.ui.search_regex { self.filter.as_str() } else { self.filter.trim() };
         let head = container(
             row![t("Messages", 12.0, style::SEMIBOLD, p.black_50), container(hline(p.black_10)).width(Fill)]
                 .spacing(8)
@@ -221,11 +285,16 @@ impl App {
         )
         .padding([12, 12]);
         let mut col = column![head];
-        let Some(a) = self.all.as_ref().filter(|a| a.text == text) else {
+        if let Some(error) = &self.all_error {
+            col = col.push(container(t(error, 12.0, style::REGULAR, p.red_dark)).padding([4, 12]));
+        }
+        let Some(a) = self.all.as_ref().filter(|a| self.all_input_current(a)) else {
+            let label = if text.is_empty() { "Search messages from selected users".to_string() }
+                else { format!("Search messages for “{}”", truncate(text, 40)) };
             let b = button(
                 row![
                     icon(Icon::Search, 13.0, p.blue_dark),
-                    t(format!("Search messages for “{}”", truncate(text, 40)), 13.0, style::SEMIBOLD, p.blue_dark).width(Fill),
+                    t(label, 13.0, style::SEMIBOLD, p.blue_dark).width(Fill),
                     t("Enter", 11.0, style::REGULAR, p.black_35),
                 ]
                 .spacing(8)

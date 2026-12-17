@@ -1,6 +1,6 @@
 //! Non-secret UI preferences kept outside the vault, in `$XDG_CONFIG_HOME/rustkeybase/settings.toml`
 //! (`~/.config/rustkeybase/settings.toml` by default), so they apply before the vault is
-//! unlocked (the lock and login screens). Only choices about how the app looks belong here;
+//! unlocked (the lock and login screens). Only appearance and search preferences belong here;
 //! everything about the account, its messages and privacy choices (notification previews,
 //! profile pictures) stays in the vault.
 //!
@@ -26,6 +26,8 @@ pub struct UiSettings {
     pub dark: bool,
     /// The built-in file browser lists hidden files.
     pub show_hidden_files: bool,
+    /// Both message search bars use regular expressions instead of literal text.
+    pub search_regex: bool,
 }
 
 impl UiSettings {
@@ -53,6 +55,7 @@ impl UiSettings {
             match key.trim() {
                 "dark" => s.dark = value,
                 "show_hidden_files" => s.show_hidden_files = value,
+                "search_regex" => s.search_regex = value,
                 _ => {}
             }
         }
@@ -63,8 +66,9 @@ impl UiSettings {
         format!(
             "# rustkeybase UI preferences (not secret; everything else is in the encrypted vault)\n\
              dark = {}\n\
-             show_hidden_files = {}\n",
-            self.dark, self.show_hidden_files
+             show_hidden_files = {}\n\
+             search_regex = {}\n",
+            self.dark, self.show_hidden_files, self.search_regex
         )
     }
 
@@ -240,7 +244,7 @@ mod tests {
 
     #[test]
     fn run_override_does_not_change_the_saved_theme_with_other_preferences() {
-        let mut settings = UiSettings { dark: true, show_hidden_files: false };
+        let mut settings = UiSettings { dark: true, show_hidden_files: false, search_regex: false };
         assert!(settings.dark_for(None));
         assert!(!settings.dark_for(Some("light")));
         settings.show_hidden_files = true;
@@ -253,9 +257,9 @@ mod tests {
     #[test]
     fn closing_flushes_the_latest_change_before_a_restart() {
         let dir = std::env::temp_dir().join(format!("rkb-settings-close-{}", std::process::id()));
-        let first = UiSettings { dark: false, show_hidden_files: true };
+        let first = UiSettings { dark: false, show_hidden_files: true, search_regex: false };
         let superseded = UiSettings::default();
-        let last = UiSettings { dark: true, show_hidden_files: true };
+        let last = UiSettings { dark: true, show_hidden_files: true, search_regex: true };
         let (started, writing) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
         let wrote = Arc::new(Mutex::new(Vec::new()));
@@ -297,19 +301,30 @@ mod tests {
         writer.save(UiSettings::default());
         assert_eq!(writer.flush(Duration::from_secs(2)).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         fail.store(false, std::sync::atomic::Ordering::SeqCst);
-        writer.save(UiSettings { dark: true, show_hidden_files: false });
+        writer.save(UiSettings { dark: true, show_hidden_files: false, search_regex: false });
         writer.flush(Duration::from_secs(2)).unwrap();
     }
 
     #[test]
+    fn regex_search_is_opt_in_and_round_trips_without_saving_search_content() {
+        assert!(!UiSettings::default().search_regex);
+        assert!(!UiSettings::parse("dark = true\nshow_hidden_files = true\n").search_regex);
+        assert!(!UiSettings::parse("search_regex = yes\n").search_regex);
+        let settings = UiSettings::parse("search_regex = true\n");
+        assert!(UiSettings::parse(&settings.render()).search_regex);
+        assert!(!settings.render().contains("from:"));
+        assert_eq!(settings.render().lines().filter(|line| !line.starts_with('#')).count(), 3);
+    }
+
+    #[test]
     fn parses_defensively() {
-        let on = UiSettings { dark: true, show_hidden_files: true };
+        let on = UiSettings { dark: true, show_hidden_files: true, search_regex: false };
         assert_eq!(UiSettings::parse(&on.render()), on);
         assert_eq!(UiSettings::parse(&UiSettings::default().render()), UiSettings::default());
         assert_eq!(UiSettings::parse(""), UiSettings::default());
         // Unknown keys, bad values, junk and comments are ignored.
         let t = "  dark=true # yes\nfuture_thing = 3\nshow_hidden_files = yes\n[table]\n\u{0}\u{7f}=\n=true\n";
-        assert_eq!(UiSettings::parse(t), UiSettings { dark: true, show_hidden_files: false });
+        assert_eq!(UiSettings::parse(t), UiSettings { dark: true, show_hidden_files: false, search_regex: false });
         assert_eq!(UiSettings::parse("# dark = true"), UiSettings::default());
         assert_eq!(UiSettings::parse("dark = \"true\""), UiSettings::default());
     }
@@ -322,7 +337,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         // Missing: defaults.
         assert_eq!(UiSettings::load_from(&dir), UiSettings::default());
-        let s = UiSettings { dark: true, show_hidden_files: false };
+        let s = UiSettings { dark: true, show_hidden_files: false, search_regex: false };
         s.save_to(&dir).unwrap();
         assert_eq!(UiSettings::load_from(&dir), s);
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -337,7 +352,7 @@ mod tests {
         // A symlink in the settings file's place is replaced, not written through.
         std::fs::remove_file(dir.join(FILE)).unwrap();
         std::os::unix::fs::symlink(&victim, dir.join(FILE)).unwrap();
-        UiSettings { dark: false, show_hidden_files: true }.save_to(&dir).unwrap();
+        UiSettings { dark: false, show_hidden_files: true, search_regex: false }.save_to(&dir).unwrap();
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
         assert!(!std::fs::symlink_metadata(dir.join(FILE)).unwrap().file_type().is_symlink());
         assert_eq!(mode(&dir.join(FILE)), 0o600);

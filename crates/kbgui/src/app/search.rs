@@ -40,10 +40,14 @@ pub enum SearchStatus {
 pub struct Search {
     pub conv: ConvId,
     pub input: String,
+    /// Dedicated sender selection; comma or whitespace separated usernames.
+    pub from: String,
+    pub validation_error: Option<String>,
     /// The submitted query (its text is highlighted).
     pub query: Option<Query>,
     /// The input `query` came from (Enter on the same text moves to the next hit).
     submitted: String,
+    submitted_from: String,
     /// Matching messages, newest first (copies: the thread need not hold them).
     pub hits: Vec<ChatMessage>,
     hit_ids: HashSet<MsgId>,
@@ -69,15 +73,40 @@ pub struct Search {
 }
 
 impl Search {
+    /// Editing any search option invalidates its old pages, hits and continuation cursor.
+    pub(super) fn invalidate(&mut self) {
+        self.halt();
+        self.query = None;
+        self.submitted.clear();
+        self.submitted_from.clear();
+        self.hits.clear();
+        self.hit_ids.clear();
+        self.selected = None;
+        self.status = SearchStatus::Idle;
+        self.validation_error = None;
+        (self.scanned, self.oldest, self.resume) = (0, None, None);
+        self.changed.clear();
+    }
+
+    pub fn is_current_input(&self, regex: bool) -> bool {
+        self.query.as_ref().is_some_and(|q| q.is_regex() == regex)
+            && search_input(&self.input, regex) == self.submitted
+            && self.from.trim() == self.submitted_from
+    }
+
+    pub(super) fn replace_query(&mut self, input: String, from: String, query: Query) {
+        self.invalidate();
+        self.submitted = search_input(&input, query.is_regex()).to_string();
+        self.submitted_from = from.trim().to_string();
+        self.input = input;
+        self.from = from;
+        self.query = Some(query);
+    }
+
     /// Lowercase text to highlight in hit `id`, if it is a hit.
     pub fn highlight(&self, id: MsgId) -> Option<&str> {
         let q = self.query.as_ref()?;
         self.hit_ids.contains(&id).then_some(q.text())
-    }
-
-    /// The text the current query came from.
-    pub fn submitted(&self) -> &str {
-        &self.submitted
     }
 
     pub fn selected_id(&self) -> Option<MsgId> {
@@ -135,6 +164,8 @@ pub enum SearchMsg {
     Toggle,
     Close,
     Input(String),
+    From(String),
+    AddFrom(String),
     /// Enter / the Search button: search, or (same text) move to the next older hit.
     Submit,
     /// Stop scanning.
@@ -147,6 +178,18 @@ pub enum SearchMsg {
 }
 
 impl App {
+    /// Epoch for local search controls; captures no account names or query text.
+    pub(crate) fn search_options_generation(&self) -> u64 { self.generation }
+
+    pub(super) fn set_search_regex(&mut self, on: bool) {
+        if self.ui.search_regex == on { return; }
+        self.ui.search_regex = on;
+        self.save_ui();
+        if let Some(search) = &mut self.search { search.invalidate(); }
+        self.all = None;
+        self.all_error = None;
+    }
+
     pub fn search_update(&mut self, m: SearchMsg) -> Task<Msg> {
         match m {
             SearchMsg::Toggle => {
@@ -160,8 +203,11 @@ impl App {
                 self.search = Some(Search {
                     conv,
                     input: String::new(),
+                    from: String::new(),
+                    validation_error: None,
                     query: None,
                     submitted: String::new(),
+                    submitted_from: String::new(),
                     hits: vec![],
                     hit_ids: HashSet::new(),
                     selected: None,
@@ -183,27 +229,42 @@ impl App {
             }
             SearchMsg::Input(s) => {
                 if let Some(x) = &mut self.search {
+                    x.invalidate();
                     x.input = s;
+                }
+            }
+            SearchMsg::From(from) => {
+                if let Some(x) = &mut self.search {
+                    x.invalidate();
+                    x.from = from;
+                }
+            }
+            SearchMsg::AddFrom(user) => {
+                if let Some(x) = &mut self.search {
+                    let from = append_sender(&x.from, &user);
+                    x.invalidate();
+                    x.from = from;
                 }
             }
             SearchMsg::Submit => {
                 let Some(s) = &mut self.search else {
                     return Task::none();
                 };
-                if s.input.trim() == s.submitted && s.query.is_some() && !s.hits.is_empty() {
+                if s.is_current_input(self.ui.search_regex) && !s.hits.is_empty() {
                     return self.search_update(SearchMsg::Step(true));
                 }
-                let q = Query::parse(&s.input, &self.me);
+                let q = match Query::parse_with_options(&s.input, &self.me, self.ui.search_regex, &s.from) {
+                    Ok(query) => query,
+                    Err(error) => {
+                        s.invalidate();
+                        s.validation_error = Some(error);
+                        return Task::none();
+                    }
+                };
                 if q.is_empty() {
                     return Task::none();
                 }
-                s.halt();
-                s.submitted = s.input.trim().to_string();
-                s.query = Some(q);
-                s.hits.clear();
-                s.hit_ids.clear();
-                s.selected = None;
-                (s.scanned, s.oldest, s.resume) = (0, None, None);
+                s.replace_query(s.input.clone(), s.from.clone(), q);
                 return self.search_start();
             }
             SearchMsg::Stop => {
@@ -255,7 +316,7 @@ impl App {
 
     /// A new search: the messages the thread holds first (when it holds the newest ones), then
     /// the history before them.
-    fn search_start(&mut self) -> Task<Msg> {
+    pub(super) fn search_start(&mut self) -> Task<Msg> {
         let Some(s) = &mut self.search else {
             return Task::none();
         };
@@ -392,6 +453,20 @@ impl App {
     }
 }
 
+/// A regular expression is preserved exactly; literal search keeps the old trimming.
+pub(super) fn search_input(text: &str, regex: bool) -> &str {
+    if regex { text } else { text.trim() }
+}
+
+pub(super) fn append_sender(from: &str, username: &str) -> String {
+    let mut users: Vec<String> = from.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty()).map(str::to_string).collect();
+    if !users.iter().any(|u| u.trim_start_matches('@').eq_ignore_ascii_case(username)) {
+        users.push(username.to_string());
+    }
+    users.join(", ")
+}
+
 /// Whether `m` is a hit of `q` (deleted and exploded messages never are).
 fn shows(q: &Query, m: &ChatMessage) -> bool {
     !matches!(m.body, Body::Deleted | Body::Exploded { .. }) && search_matches(q, m)
@@ -485,6 +560,70 @@ mod tests {
         let _ = a.search_update(SearchMsg::Input("hello".into()));
         let _ = a.search_update(SearchMsg::Submit);
         assert_eq!(a.search.as_ref().unwrap().status, SearchStatus::Done);
+    }
+
+    #[test]
+    fn regex_and_sender_selection_filter_held_results_and_keep_pattern_whitespace() {
+        let (mut a, conv) = app_with_thread(false);
+        let messages = a.threads.get_mut(&conv).unwrap().msgs.data.as_mut().unwrap();
+        messages[0] = msg(5, " hello12 ");
+        messages[1] = msg(6, " hello34 ");
+        messages[1].sender = "bob".into();
+        messages[2] = msg(7, " hello56 ");
+        messages[2].sender = "carol".into();
+        drop(a.update(Msg::SearchRegex(true)));
+        drop(a.search_update(SearchMsg::Toggle));
+        drop(a.search_update(SearchMsg::Input(r" hello\d+ ".into())));
+        drop(a.search_update(SearchMsg::From("@alice, bob".into())));
+        drop(a.search_update(SearchMsg::Submit));
+        assert_eq!(ids(&a), [6, 5]);
+        let search = a.search.as_ref().unwrap();
+        assert_eq!(search.input, r" hello\d+ ");
+        assert!(search.is_current_input(true));
+        assert!(!search.is_current_input(false));
+        drop(a.search_update(SearchMsg::Input("[".into())));
+        assert!(a.search.as_ref().unwrap().hits.is_empty());
+        drop(a.search_update(SearchMsg::Submit));
+        let search = a.search.as_ref().unwrap();
+        assert!(search.validation_error.is_some());
+        assert!(search.query.is_none() && !search.can_continue());
+        assert!(search.run.is_none());
+        assert_eq!(search.input, "[");
+        drop(a.search_update(SearchMsg::Input("hello".into())));
+        assert!(a.search.as_ref().unwrap().validation_error.is_none());
+    }
+
+    #[test]
+    fn editing_filters_cancels_the_old_scan_and_shared_regex_cancels_both_scopes() {
+        let (mut a, _) = app_with_thread(true);
+        search(&mut a, "hello");
+        let old = a.search.as_ref().unwrap().scan;
+        drop(a.search_update(SearchMsg::From("bob".into())));
+        let current = a.search.as_ref().unwrap();
+        assert!(current.run.is_none() && current.query.is_none() && current.hits.is_empty());
+        assert_eq!(current.status, SearchStatus::Idle);
+        let stale = SearchPage { hits: vec![msg(2, "hello")], scanned: 1, oldest: None, next: None };
+        drop(a.on_data(Data::Search(ConvId("c".into()), old, Some(Ok(stale)))));
+        assert!(ids(&a).is_empty());
+        drop(a.search_update(SearchMsg::Submit));
+        drop(a.update(Msg::Filter("hello".into())));
+        drop(a.all_update(AllMsg::Start));
+        assert!(a.all.is_some());
+        drop(a.update(Msg::SearchRegex(true)));
+        assert!(a.ui.search_regex && a.all.is_none());
+        let search = a.search.as_ref().unwrap();
+        assert!(search.query.is_none() && search.hits.is_empty());
+        assert_eq!((search.input.as_str(), search.from.as_str()), ("hello", "bob"));
+    }
+
+    #[test]
+    fn sender_picker_appends_without_repeating_an_existing_username() {
+        let (mut a, _) = app_with_thread(false);
+        drop(a.search_update(SearchMsg::Toggle));
+        drop(a.search_update(SearchMsg::From("@Alice".into())));
+        drop(a.search_update(SearchMsg::AddFrom("alice".into())));
+        drop(a.search_update(SearchMsg::AddFrom("bob".into())));
+        assert_eq!(a.search.as_ref().unwrap().from, "@Alice, bob");
     }
 
     #[test]

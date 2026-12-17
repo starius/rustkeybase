@@ -72,6 +72,8 @@ impl AllGroup {
 pub struct AllSearch {
     /// The text searched for (the inbox box, trimmed).
     pub text: String,
+    /// Dedicated sender selection captured with this query.
+    pub from: String,
     pub query: Query,
     /// Conversations with hits (or a failure), by their newest hit.
     pub groups: Vec<AllGroup>,
@@ -224,6 +226,9 @@ fn shows(q: &Query, m: &ChatMessage) -> bool {
 pub enum AllMsg {
     /// Enter in the inbox search box, or "Search messages for …".
     Start,
+    Options(bool),
+    From(String),
+    AddFrom(String),
     Stop,
     Continue,
     /// Open a hit: its conversation, at the message.
@@ -235,16 +240,56 @@ pub enum AllMsg {
 }
 
 impl App {
+    pub(crate) fn all_input_current(&self, search: &AllSearch) -> bool {
+        search.text == super::search::search_input(&self.filter, self.ui.search_regex)
+            && search.from == self.all_from.trim()
+            && search.query.is_regex() == self.ui.search_regex
+    }
+
+    pub(crate) fn all_text_is_empty(&self) -> bool {
+        super::search::search_input(&self.filter, self.ui.search_regex).is_empty()
+    }
+
+    pub(crate) fn has_all_input(&self) -> bool {
+        !self.all_text_is_empty() || !self.all_from.trim().is_empty() || self.all.is_some() || self.all_error.is_some()
+    }
+
+    pub(crate) fn all_options_visible(&self) -> bool {
+        self.all_options_open || self.has_all_input()
+    }
+
     pub fn all_update(&mut self, m: AllMsg) -> Task<Msg> {
         match m {
+            AllMsg::Options(open) => {
+                self.all_options_open = open;
+                self.filter_active = true;
+            }
+            AllMsg::From(from) => {
+                self.all = None;
+                self.all_error = None;
+                self.all_from = from;
+                self.filter_active = true;
+            }
+            AllMsg::AddFrom(user) => {
+                let from = super::search::append_sender(&self.all_from, &user);
+                return self.all_update(AllMsg::From(from));
+            }
             AllMsg::Start => {
                 self.filter_active = true;
-                let text = self.filter.trim().to_string();
-                let q = Query::parse(&text, &self.me);
+                let text = super::search::search_input(&self.filter, self.ui.search_regex).to_string();
+                let q = match Query::parse_with_options(&text, &self.me, self.ui.search_regex, &self.all_from) {
+                    Ok(query) => query,
+                    Err(error) => {
+                        self.all = None;
+                        self.all_error = Some(error);
+                        return Task::none();
+                    }
+                };
+                self.all_error = None;
                 if q.is_empty() {
                     return Task::none();
                 }
-                if self.all.as_ref().is_some_and(|a| a.text == text && (a.running() || a.can_continue())) {
+                if self.all.as_ref().is_some_and(|a| self.all_input_current(a) && (a.running() || a.can_continue())) {
                     return match self.all.as_ref().is_some_and(AllSearch::running) {
                         true => Task::none(),
                         false => self.all_update(AllMsg::Continue),
@@ -252,6 +297,7 @@ impl App {
                 }
                 self.all = Some(AllSearch {
                     text,
+                    from: self.all_from.trim().to_string(),
                     query: q,
                     groups: Vec::new(),
                     status: AllStatus::Running(AllPhase::Cached),
@@ -295,20 +341,26 @@ impl App {
                 return Task::batch([select, self.try_pending_jump()]);
             }
             AllMsg::More(conv) => {
-                let Some(text) = self.all.as_ref().map(|a| a.text.clone()) else { return Task::none() };
+                let Some((text, from, query)) = self.all.as_ref().filter(|a| self.all_input_current(a))
+                    .map(|a| (a.text.clone(), a.from.clone(), a.query.clone())) else { return Task::none() };
                 let select = self.update(Msg::Select(conv.clone()));
-                if self.selected.as_ref() != Some(&conv) {
+                if self.session.is_none() || !matches!(self.screen, Screen::Main)
+                    || self.secret_clip.closing || self.selected.as_ref() != Some(&conv) {
                     return select;
                 }
                 if self.search.as_ref().is_none_or(|s| s.conv != conv) {
                     let _ = self.search_update(SearchMsg::Toggle);
                 }
-                let _ = self.search_update(SearchMsg::Input(text));
-                let run = self.search_update(SearchMsg::Submit);
+                let Some(search) = &mut self.search else { return select };
+                search.replace_query(text, from, query);
+                let run = self.search_start();
                 return Task::batch([select, run]);
             }
             AllMsg::Close => {
                 self.filter.clear();
+                self.all_from.zeroize();
+                self.all_error = None;
+                self.all_options_open = false;
                 self.all = None;
                 self.filter_active = false;
             }
@@ -332,7 +384,8 @@ impl App {
     /// The inbox search box changed: a message search for another text goes.
     pub(super) fn all_filter_changed(&mut self) {
         self.filter_active = true;
-        if self.all.as_ref().is_some_and(|a| a.text != self.filter.trim()) {
+        self.all_error = None;
+        if self.all.as_ref().is_some_and(|a| !self.all_input_current(a)) {
             self.all = None;
         }
     }
@@ -636,6 +689,72 @@ mod tests {
         a.changed(&x, &msg(7, "other"));
         a.all_event(id, Some(AllEvent::End { paused: false }));
         assert!(a.all.as_ref().unwrap().changed.is_empty());
+    }
+
+    #[test]
+    fn regex_and_multiple_senders_apply_to_global_events_and_invalid_patterns_stop() {
+        let mut a = app();
+        drop(a.update(Msg::SearchRegex(true)));
+        drop(a.all_update(AllMsg::From("@alice, bob".into())));
+        let id = start(&mut a, r"hello\d+");
+        let mut bob = msg(2, "HELLO42");
+        bob.sender = "bob".into();
+        let mut carol = msg(3, "hello42");
+        carol.sender = "carol".into();
+        a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(1, "hello7"), bob, carol])));
+        assert_eq!(ids(&a), [("x".into(), vec![2, 1])]);
+        drop(a.update(Msg::Filter("[".into())));
+        assert!(a.all.is_none());
+        drop(a.all_update(AllMsg::Start));
+        assert!(a.all.is_none() && a.all_error.is_some());
+        assert_eq!(a.filter, "[");
+        a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(4, "hello9")])));
+        assert!(a.all.is_none());
+    }
+
+    #[test]
+    fn sender_only_global_search_and_more_preserve_the_explicit_query() {
+        let mut a = app();
+        drop(a.all_update(AllMsg::Options(true)));
+        drop(a.all_update(AllMsg::From("alice, @bob".into())));
+        assert!(a.filter.is_empty() && a.has_all_input() && a.all_options_visible());
+        drop(a.all_update(AllMsg::Start));
+        assert!(a.all.as_ref().unwrap().query.matches_text("bob", 0, "anything"));
+        drop(a.update(Msg::SearchRegex(true)));
+        let input = r" hello\d+ ";
+        let id = start(&mut a, input);
+        let query = a.all.as_ref().unwrap().query.clone();
+        let conv = ConvId("x".into());
+        a.selected = Some(conv.clone());
+        let mut thread = Thread::default();
+        thread.msgs.data = Some(vec![msg(3, " hello12 ")]);
+        a.threads.insert(conv.clone(), thread);
+        a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(3, " hello12 ")])));
+        drop(a.all_update(AllMsg::More(conv)));
+        let search = a.search.as_ref().unwrap();
+        assert_eq!(search.query.as_ref(), Some(&query));
+        assert_eq!(search.input, input);
+        assert_eq!(search.from, "alice, @bob");
+        assert_eq!(search.hits.iter().map(|message| message.id).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn controls_are_session_bound_and_sender_selections_do_not_survive_logout() {
+        let mut a = app();
+        let previous = a.search_options_generation();
+        drop(a.update(Msg::SearchOptions(previous, Box::new(Msg::SearchRegex(true)))));
+        drop(a.update(Msg::SearchOptions(previous, Box::new(Msg::All(AllMsg::From("alice".into()))))));
+        assert_eq!(a.all_from, "alice");
+        a.end_session();
+        assert!(a.all_from.is_empty() && a.all_error.is_none() && !a.all_options_open);
+        assert!(a.ui.search_regex, "only the non-secret regex preference survives");
+        drop(a.enter_main(Account { username: "successor".into() }));
+        drop(a.update(Msg::SearchOptions(previous, Box::new(Msg::All(AllMsg::From("alice".into()))))));
+        drop(a.update(Msg::SearchOptions(previous, Box::new(Msg::SearchRegex(false)))));
+        assert!(a.all_from.is_empty() && a.ui.search_regex);
+        drop(a.all_update(AllMsg::From("bob".into())));
+        drop(a.all_update(AllMsg::Close));
+        assert!(a.all_from.is_empty() && !a.has_all_input());
     }
 
     #[test]

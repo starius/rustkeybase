@@ -799,7 +799,7 @@ impl App {
             None if error.is_some() => space().into(),
             None => container(t("Loading conversations…", 13.0, style::REGULAR, p.black_50)).center_x(Fill).padding(24).into(),
         };
-        container(column![filter].push(error).push(list))
+        container(column![filter, self.all_search_options()].push(error).push(list))
             .width(INBOX_WIDTH)
             .height(Fill)
             .style(style::bg(p.blue_grey))
@@ -845,6 +845,10 @@ impl App {
         let (small, teams) = self.inbox_groups(convs);
 
         let mut col = Column::new();
+        // A sender-only search has no conversation-name term; keep its message results
+        // above the unchanged inbox instead of burying them below every conversation.
+        let sender_only = self.all_text_is_empty() && !self.all_from.trim().is_empty();
+        if sender_only { col = col.push(self.all_section()); }
         for c in &small {
             col = col.push(self.small_row(c));
         }
@@ -874,13 +878,13 @@ impl App {
                 }
             }
         }
-        let searching = !self.filter.trim().is_empty();
+        let searching = self.has_all_input();
         if small.is_empty() && teams.is_empty() {
             let none = if searching { "No conversation names match." } else { "No conversations." };
             col = col.push(container(t(none, 13.0, style::REGULAR, p.black_50)).padding(16));
         }
         // Below the names: the messages of every conversation (Enter, or the button).
-        if searching {
+        if searching && !sender_only {
             col = col.push(self.all_section());
         }
         thin_scroll(scrollable(col).height(Fill), p)

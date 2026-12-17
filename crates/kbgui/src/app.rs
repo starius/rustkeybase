@@ -577,6 +577,10 @@ pub struct App {
     pub search: Option<Search>,
     /// The search across all conversations (the inbox search box's "Messages").
     pub all: Option<AllSearch>,
+    /// Unsubmitted global sender filter; never saved outside this account session.
+    pub all_from: String,
+    pub all_error: Option<String>,
+    pub all_options_open: bool,
     /// The inbox search box was used last (Esc clears it).
     filter_active: bool,
     /// Bot commands per conversation (for `!` suggestions and bot aliases).
@@ -778,6 +782,9 @@ pub enum Msg {
     Team(TeamMsg),
     /// Search in the open conversation.
     Search(SearchMsg),
+    /// Message-search controls retain the account session that rendered them.
+    SearchOptions(u64, Box<Msg>),
+    SearchRegex(bool),
     /// Search across all conversations.
     All(AllMsg),
     /// The composer's command suggestions.
@@ -829,7 +836,7 @@ impl Msg {
                 Data::Attach(_) => "data attach",
                 _ => "data",
             },
-            Msg::OnWindow(_, m) | Msg::Auth(_, m) | Msg::InConversation(_, m) | Msg::InTeamPanel(_, m) | Msg::InTeamDialog(_, m) => m.kind(),
+            Msg::OnWindow(_, m) | Msg::Auth(_, m) | Msg::InConversation(_, m) | Msg::InTeamPanel(_, m) | Msg::InTeamDialog(_, m) | Msg::SearchOptions(_, m) => m.kind(),
             _ => "other",
         }
     }
@@ -954,6 +961,9 @@ impl App {
             files: Files::default(),
             search: None,
             all: None,
+            all_from: String::new(),
+            all_error: None,
+            all_options_open: false,
             filter_active: false,
             bot_cmds: HashMap::new(),
             bot_cmds_req: Default::default(),
@@ -1778,7 +1788,7 @@ impl App {
                 }
                 // Esc in (or after) the inbox search: back to the inbox, unless composing.
                 let composing = self.selected.as_ref().is_some_and(|id| self.compose.contains_key(id));
-                if self.filter_active && !composing && (!self.filter.is_empty() || self.all.is_some()) {
+                if self.filter_active && !composing && (!self.filter.is_empty() || !self.all_from.is_empty() || self.all.is_some() || self.all_options_open) {
                     return self.all_update(AllMsg::Close);
                 }
                 let Some(id) = self.selected.clone() else { return Task::none() };
@@ -2078,6 +2088,10 @@ impl App {
                 let t = self.team_update(m);
                 return Task::batch([t, self.want_avatars()]);
             }
+            Msg::SearchOptions(generation, m) if !self.secret_clip.closing && matches!(self.screen, Screen::Main)
+                && self.session.as_ref().is_some_and(|s| s.generation == generation) => return self.update_inner(*m),
+            Msg::SearchOptions(..) => {},
+            Msg::SearchRegex(on) => self.set_search_regex(on),
             Msg::Search(m) => {
                 self.filter_active = false;
                 return self.search_update(m);
@@ -2456,6 +2470,9 @@ impl App {
         self.drafts.clear();
         self.search = None;
         self.all = None;
+        self.all_from.zeroize();
+        self.all_error = None;
+        self.all_options_open = false;
         self.filter_active = false;
         self.bot_cmds.clear();
         self.bot_cmds_req.clear();
