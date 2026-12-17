@@ -61,6 +61,9 @@ pub(super) struct Reloads {
     /// Per uid: when it was last loaded from the server, and where it stood then (resets,
     /// chain tail).
     seen: Mutex<HashMap<String, (Instant, Version)>>,
+    /// Last accepted verified snapshots, retained across TTL refreshes and failed loads.
+    /// A network cache invalidation must never forget an already known revocation.
+    latest: Mutex<HashMap<String, Arc<User>>>,
     /// When our own chain was last reloaded for a push or an unknown device of ours (tried,
     /// whether or not it loaded).
     me_attempt: Mutex<Option<Instant>>,
@@ -96,6 +99,7 @@ impl Online {
     /// what installs the snapshot elsewhere (our own `Me`) cannot install an older one after a
     /// newer was taken.
     pub(super) fn user_loaded_then(&self, u: &User, cache: bool, publish: impl FnOnce()) -> bool {
+        if self.is_closed() { return false; }
         let mine = self.me();
         let me = mine.user.uid.clone();
         // Profiles also publish verified snapshots. A known removal of our own device
@@ -107,16 +111,47 @@ impl Online {
             return false;
         }
         let taken = publish_in_order(&self.reloads.seen, u, Instant::now(), || {
+            // close takes the same publication lock after cancelling the session. A load
+            // which completed late cannot repopulate its cleared snapshots.
+            if self.is_closed() { return; }
+            self.reloads.latest.lock().unwrap().insert(u.uid.clone(), Arc::new(u.clone()));
             if cache && u.uid != me {
                 self.users.put(&u.uid, u.clone());
             }
             publish();
         });
+        if self.is_closed() { return false; }
         let Some(prev) = taken else { return false };
         if prev.is_some_and(|v| v != u.version()) {
             self.queue_reload(Job::Retry(u.uid.clone()));
         }
         true
+    }
+
+    /// Use the newest already-published sender snapshots through a pure, synchronous
+    /// decision. No publisher can replace one between this check and the decision.
+    pub(super) fn with_latest_users<T>(
+        &self,
+        uids: &BTreeSet<String>,
+        users: &mut HashMap<String, User>,
+        decide: impl FnOnce(&HashMap<String, User>) -> T,
+    ) -> T {
+        let _publication = self.reloads.seen.lock().unwrap();
+        let latest = self.reloads.latest.lock().unwrap();
+        for uid in uids {
+            if let Some(u) = latest.get(uid)
+                && users.get(uid).is_none_or(|old| u.not_older_than(&old.version()))
+            {
+                users.insert(uid.clone(), (**u).clone());
+            }
+        }
+        drop(latest);
+        decide(users)
+    }
+
+    pub(super) fn clear_user_snapshots(&self) {
+        let _publication = self.reloads.seen.lock().unwrap();
+        self.reloads.latest.lock().unwrap().clear();
     }
 
     /// Reload `uid` past the cache, unless it was loaded less than [`FORCE_EVERY`] ago (then

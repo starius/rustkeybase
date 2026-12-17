@@ -1351,6 +1351,7 @@ impl Online {
     fn close(&self) {
         self.closed.send_replace(true);
         self.conn.stop();
+        self.clear_user_snapshots();
     }
 
     /// Whether the session is closed (or its vault state locked).
