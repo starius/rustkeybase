@@ -313,6 +313,7 @@ impl App {
     /// Changing the left search always ends the separate conversation search.
     fn close_local_for_global(&mut self) {
         self.search = None;
+        self.filter_active = true;
     }
 
     pub(super) fn set_all_search_regex(&mut self, on: bool) {
@@ -463,19 +464,22 @@ impl App {
             AllMsg::More(conv) => {
                 let Some((text, from, query)) = self.all.as_ref().filter(|a| self.all_input_current(a))
                     .map(|a| (a.text.clone(), a.from.clone(), a.query.clone())) else { return Task::none() };
-                let select = self.update(Msg::Select(conv.clone()));
+                let select = self.update(Msg::SelectForSearch(conv.clone()));
                 if self.session.is_none() || !matches!(self.screen, Screen::Main)
                     || self.secret_clip.closing || self.selected.as_ref() != Some(&conv) {
                     return select;
                 }
-                if self.search.as_ref().is_none_or(|s| s.conv != conv) {
-                    let _ = self.search_update(SearchMsg::Toggle);
-                }
+                let focus = if self.search.as_ref().is_none_or(|s| s.conv != conv) {
+                    self.search_update(SearchMsg::Toggle)
+                } else {
+                    operation::focus(SEARCH_ID)
+                };
+                self.filter_active = false;
                 self.set_search_regex(query.is_regex());
                 let Some(search) = &mut self.search else { return select };
                 search.replace_query(text, from, query);
                 let run = self.search_start();
-                return Task::batch([select, run]);
+                return Task::batch([select, focus, run]);
             }
             AllMsg::Close => {
                 self.close_local_for_global();
@@ -1040,6 +1044,7 @@ mod tests {
         assert_eq!(a.all.as_ref().unwrap().context(), global_context);
         assert_eq!((a.filter.as_str(), a.all_from.as_str()), (r"hello\d+", "alice"));
         drop(a.all_update(AllMsg::More(conv)));
+        assert!(!a.filter_active, "More hands keyboard focus and Escape to the local search");
         assert!(a.ui.search_regex && a.ui.all_search_regex);
         assert_eq!(a.search.as_ref().unwrap().query.as_ref(), Some(&global));
         assert_eq!(a.all.as_ref().unwrap().query, global);

@@ -693,6 +693,8 @@ pub enum Msg {
     Resync,
     Filter(String),
     Select(ConvId),
+    /// Conversation navigation that will open its search instead of the composer.
+    SelectForSearch(ConvId),
     RetryThread(ConvId),
     /// The thread scrollable moved or its content changed size.
     Scrolled(ConvId, scrollable::Viewport),
@@ -1534,6 +1536,7 @@ impl App {
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
+        let search_selection = matches!(&msg, Msg::SelectForSearch(_));
         // A terminal screen must not be replaced by a late login/unlock/setup completion.
         if matches!(self.screen, Screen::Revoked(_)) && !matches!(&msg,
             Msg::Revoked(_) | Msg::SecretClip(_) | Msg::CloseRequested | Msg::CloseRequestedOf(_)
@@ -1627,10 +1630,11 @@ impl App {
                 self.all_filter_changed();
                 return self.want_avatars();
             }
-            Msg::Select(id) => {
+            Msg::Select(id) | Msg::SelectForSearch(id) => {
                 if self.selected.as_ref() == Some(&id) {
                     return Task::none();
                 }
+                self.filter_active = false;
                 self.close_attachment_dialogs();
                 // The thread left keeps only its newest messages.
                 let left = self.selected.replace(id.clone()).map(|old| self.background(old)).unwrap_or_else(Task::none);
@@ -1659,7 +1663,8 @@ impl App {
                 // A chat link's jump scrolls instead: a snap to the bottom batched with it could
                 // run after it and undo it.
                 let snap = if self.link_jump_to(&id) { Task::none() } else { to_bottom() };
-                let focus = Task::batch([operation::focus(COMPOSER_ID), snap, info, bots, ids, left]);
+                let focus_id = if search_selection { SEARCH_ID } else { COMPOSER_ID };
+                let focus = Task::batch([operation::focus(focus_id), snap, info, bots, ids, left]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
                     Some(t) if t.msgs.loading() => focus,
@@ -2259,7 +2264,12 @@ impl App {
                 if self.selected.as_ref() == Some(&id) {
                     let mut tasks = vec![self.mark_read()];
                     if first {
-                        tasks.extend([self.show_unread(&id), operation::focus(COMPOSER_ID)]);
+                        tasks.push(self.show_unread(&id));
+                        // A delayed first page must not take focus from a search or modal.
+                        let searching = self.search.as_ref().is_some_and(|s| s.conv == id);
+                        if self.people.tab == Tab::Chat && !searching && !self.filter_active && !self.has_modal() {
+                            tasks.push(operation::focus(COMPOSER_ID));
+                        }
                     }
                     return Task::batch(tasks);
                 }
@@ -3350,3 +3360,6 @@ pub(crate) mod tests {
         assert!(!a.dialog.as_ref().unwrap().busy);
     }
 }
+
+#[cfg(test)]
+mod focus_tests;

@@ -27,3 +27,7 @@ libloading = "0.8.9"
 # checks for the desktop portal.
 zbus = { version = "~5.19", default-features = false, features = ["tokio"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+
+[dev-dependencies]
+# Already locked through iced; lets UI regressions execute the real Task widget operations.
+iced_runtime = "=0.14.0"
