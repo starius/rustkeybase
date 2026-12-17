@@ -116,6 +116,8 @@ struct State {
     cache_filler: u64,
     cache_full_since: Option<i64>,
     teams: BTreeMap<String, MockTeam>,
+    /// Explicit synthetic membership of non-default channels.
+    channel_members: BTreeMap<String, HashSet<String>>,
     /// Users we follow (`bob` from the start; his twitter proof broke since).
     following: HashSet<String>,
     /// Device ids revoked in this session.
@@ -184,6 +186,8 @@ impl State {
             retention: Default::default(),
             error: None,
         };
+        let me = self.me();
+        self.channel_members.insert(id.clone(), [me].into());
         self.convs.insert(id, Conv { summary: summary.clone(), msgs: Vec::new() });
         summary
     }
@@ -552,6 +556,23 @@ impl Backend for MockBackend {
         })
     }
 
+    fn channel_members(&self, conv: ConvId) -> BoxFuture<Vec<TeamMember>> {
+        self.call(move |st| {
+            let summary = st.convs.get(&conv.0).ok_or_else(|| BackendError("no such conversation".into()))?.summary.clone();
+            if !summary.is_team || summary.channel.is_none() {
+                return fail("only team channels have a channel member list");
+            }
+            let selected = st.channel_members.get(&conv.0).cloned().unwrap_or_default();
+            let team = st.team(&summary.name)?;
+            let mut members: Vec<_> = team.members.iter()
+                .filter(|(username, _)| summary.channel.as_deref() == Some("general") || selected.contains(username))
+                .map(|(username, role)| TeamMember { username: username.clone(), role: role.clone() }).collect();
+            let rank = |role: &str| ROLES.iter().position(|known| *known == role).unwrap_or(9);
+            members.sort_by(|a, b| rank(&a.role).cmp(&rank(&b.role)).then(a.username.cmp(&b.username)));
+            Ok(members)
+        })
+    }
+
     fn create_team(&self, name: String) -> BoxFuture<ConvSummary> {
         self.call(move |st| {
             let name = name.trim().to_lowercase();
@@ -664,7 +685,10 @@ impl Backend for MockBackend {
         self.call(move |st| {
             let c = st.conv(&conv)?;
             c.summary.left = false;
-            Ok(c.summary())
+            let summary = c.summary();
+            let me = st.me();
+            st.channel_members.entry(conv.0).or_default().insert(me);
+            Ok(summary)
         })
     }
 
@@ -675,6 +699,8 @@ impl Backend for MockBackend {
                 return fail("you can't leave #general; leave the team instead");
             }
             c.summary.left = true;
+            let me = st.me();
+            if let Some(members) = st.channel_members.get_mut(&conv.0) { members.remove(&me); }
             Ok(())
         })
     }
@@ -1595,6 +1621,8 @@ fn seed(st: &mut State) {
     add("c7", "mallory", false, None, &[&me, "mallory"], 0, mallory);
     let ops = vec![m("max", t - 8 * day, "ops talk goes here")];
     add("c8", "keybasefriends", true, Some("ops"), &[], 0, ops);
+    st.channel_members.insert("c4".into(), [me.clone(), "alice".into()].into());
+    st.channel_members.insert("c8".into(), ["max".into()].into());
     if let Some(c) = st.convs.get_mut("c6") {
         c.summary.reset = vec!["dave".into()];
     }

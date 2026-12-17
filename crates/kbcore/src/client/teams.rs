@@ -15,7 +15,8 @@ const TEAM_OP_TIMEOUT: Duration = Duration::from_secs(180);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TeamMember {
     pub username: String,
-    /// `owner`, `admin`, `writer`, `reader`, `bot` or `restricted_bot`.
+    /// `owner`, `admin`, `writer`, `reader`, `bot` or `restricted_bot`. Channel lists
+    /// additionally use `implicit_admin` for a verified admin of an ancestor team.
     pub role: String,
 }
 
@@ -67,6 +68,15 @@ pub struct ChannelInfo {
 
 fn role_str(r: Role) -> String {
     teamops::role_key(r).to_string()
+}
+
+/// Current user-version roles only; channel membership never grants a team role. Ancestor
+/// admins can participate in subteam channels without an explicit membership in the subteam.
+fn channel_member_roles(team: &Team) -> BTreeMap<String, (Role, bool)> {
+    let mut roles: BTreeMap<_, _> = team.members.iter().filter(|(_, role)| **role != Role::None)
+        .map(|(uv, role)| (uv.clone(), (*role, false))).collect();
+    for (uv, _, _) in team.implicit_admins() { roles.entry(uv).or_insert((Role::Admin, true)); }
+    roles
 }
 
 impl channels::ChannelNames for Online {
@@ -347,6 +357,47 @@ impl Online {
         // A refresh of our own chain first: the links we sign must be by live keys.
         self.refresh_me().await?;
         self.named_team(name, true).await
+    }
+
+    /// Channel membership is advertised by the chat server. Every displayed username and
+    /// team role is independently checked against the verified user/team chains.
+    async fn channel_members(&self, conv_id: &[u8]) -> Result<Vec<TeamMember>> {
+        let conv = self.conversation(conv_id).await?;
+        if conv.members_type != chat::MEMBERS_TEAM || conv.topic_type != chat::TOPIC_CHAT {
+            return Err(client_err("only team chat channels have a channel member list"));
+        }
+        let mut team = self.conv_team(&conv, 0).await?;
+        if team.implicit {
+            return Err(client_err("the conversation is not a named-team channel"));
+        }
+        let uids = channels::participant_uids(&self.rpc().await?, conv_id).await?;
+        let mut roles = channel_member_roles(&team);
+        let refresh = {
+            let known: BTreeSet<_> = roles.keys().filter_map(|uv| uv.split('%').next()).collect();
+            uids.iter().any(|uid| !known.contains(uid.as_str()))
+        };
+        // A newly added channel member may precede the cached team snapshot. Refresh
+        // that verified chain once instead of presenting a guessed identity or role.
+        if refresh {
+            self.invalidate_team(&team.id);
+            self.merkle.expire();
+            team = self.conv_team(&conv, 0).await?;
+            roles = channel_member_roles(&team);
+        }
+        let known: BTreeSet<_> = roles.keys().filter_map(|uv| uv.split('%').next()).collect();
+        let mut members = Vec::new();
+        for uid in uids {
+            if !known.contains(uid.as_str()) { continue; }
+            let user = self.user(&uid).await?;
+            let uv = format!("{}%{}", user.uid, user.subchain_start);
+            if let Some((role, implicit)) = roles.get(&uv) {
+                members.push((*role, user.username, *implicit));
+            }
+        }
+        members.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        Ok(members.into_iter().map(|(role, username, implicit)| TeamMember {
+            username, role: if implicit { "implicit_admin".into() } else { role_str(role) },
+        }).collect())
     }
 
     async fn team_info(&self, name: &str) -> Result<TeamInfo> {
@@ -1011,6 +1062,14 @@ impl Client {
             .await
     }
 
+    /// The current members of a named-team channel. The server advertises channel
+    /// membership; usernames and team roles are verified before being returned.
+    pub async fn channel_members(&self, conv: &str) -> Result<Vec<TeamMember>> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        if id.len() != 32 { return Err(client_err("invalid channel conversation id")); }
+        self.team_op("channel members", async |o| o.channel_members(&id).await).await
+    }
+
     /// Rotate a team's key now (a visible `team.rotate_key`; writers and up), as the official
     /// client does for a key rotation request or a failed box audit.
     pub async fn rotate_team_key(&self, name: &str) -> Result<()> {
@@ -1317,5 +1376,29 @@ mod join_tests {
         }
         me.uid = "bb".repeat(16);
         assert!(!join_member(&team, &me));
+    }
+}
+
+
+#[cfg(test)]
+mod channel_members_tests {
+    use super::*;
+
+    #[test]
+    fn channel_membership_cannot_create_a_role_or_follow_an_old_user_incarnation() {
+        let mut parent = Team::default();
+        parent.members.insert("parent_admin%2".into(), Role::Admin);
+        parent.members.insert("parent_reader%1".into(), Role::Reader);
+        let mut team = Team::default();
+        team.members.insert("writer%3".into(), Role::Writer);
+        team.members.insert("removed%1".into(), Role::None);
+        team.ancestors.push(Arc::new(parent));
+        let roles = channel_member_roles(&team);
+        assert_eq!(roles.get("writer%3"), Some(&(Role::Writer, false)));
+        assert_eq!(roles.get("parent_admin%2"), Some(&(Role::Admin, true)));
+        assert!(!roles.contains_key("writer%4"), "an account reset does not inherit the old membership");
+        assert!(!roles.contains_key("removed%1"));
+        assert!(!roles.contains_key("server_advertised_stranger%1"));
+        assert!(!roles.contains_key("parent_reader%1"), "parent readers are not implicit subteam admins");
     }
 }

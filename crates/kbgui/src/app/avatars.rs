@@ -13,7 +13,8 @@ use std::collections::{HashMap, HashSet};
 use iced::Task;
 use iced::widget::image;
 
-use super::{App, Data, Msg, Res};
+use super::{App, Data, Msg, Res, Tab};
+use crate::teams::InfoTab;
 use crate::backend::Image;
 
 /// Pixel bytes kept (a 96x96 picture takes 36 KiB: about 680 pictures).
@@ -200,13 +201,22 @@ impl App {
                 }
             }
         }
-        if let Some(info) = &self.info {
-            match &info.team_info {
-                Some(Ok(ti)) => ti.members.iter().take(MEMBERS).for_each(|m| add(false, &m.username)),
-                // A 1:1 or group chat lists its participants.
-                _ if info.team.is_none() => {
+        if self.people.tab == Tab::Chat && let Some(info) = &self.info {
+            if let Some(team) = &info.team { add(true, team); }
+            match info.tab {
+                InfoTab::Members if info.team.is_some() => {
+                    if let Some(Ok(members)) = &info.channel_members {
+                        members.iter().take(MEMBERS).for_each(|member| add(false, &member.username));
+                    }
+                }
+                InfoTab::Members => {
                     if let Some(c) = self.conv(&info.conv) {
                         c.participants.iter().take(MEMBERS).for_each(|u| add(false, u));
+                    }
+                }
+                InfoTab::Team => {
+                    if let Some(Ok(team)) = &info.team_info {
+                        team.members.iter().take(MEMBERS).for_each(|member| add(false, &member.username));
                     }
                 }
                 _ => {}
@@ -443,6 +453,7 @@ mod tests {
         a.selected = Some(id.clone());
         let _ = a.team_update(crate::teams::TeamMsg::ToggleInfo);
         assert!(a.info.is_some());
+        a.info.as_mut().unwrap().tab = InfoTab::Members;
         a.bot_cmds.insert(
             id,
             BotCommands {
@@ -622,4 +633,30 @@ mod tests {
         a.clear();
         assert_eq!(a.bytes, 0);
     }
+
+    #[test]
+    fn channel_member_avatars_do_not_expand_to_the_whole_team_or_hidden_tabs() {
+        use crate::backend::{TeamInfo, TeamMember};
+        let mut a = app();
+        let mut c = dm(1);
+        c.is_team = true; c.name = "avatar_team".into(); c.channel = Some("project".into());
+        let conv = c.id.clone();
+        a.inbox.data = Some(vec![c]); a.selected = Some(conv.clone());
+        drop(a.open_info(conv, InfoTab::Members));
+        let member = |name: &str| TeamMember { username: name.into(), role: "reader".into() };
+        let info = a.info.as_mut().unwrap();
+        info.channel_members = Some(Ok(vec![member("visible_channel_member")]));
+        info.team_info = Some(Ok(TeamInfo { members: vec![member("visible_channel_member"), member("team_only_member")], ..Default::default() }));
+        let wanted = a.wanted_avatars();
+        assert!(wanted.contains(&(false, "visible_channel_member".into())));
+        assert!(!wanted.contains(&(false, "team_only_member".into())));
+        a.info.as_mut().unwrap().tab = InfoTab::Team;
+        assert!(a.wanted_avatars().contains(&(false, "team_only_member".into())));
+        a.info.as_mut().unwrap().tab = InfoTab::Settings;
+        assert!(!a.wanted_avatars().contains(&(false, "visible_channel_member".into())));
+        a.info.as_mut().unwrap().tab = InfoTab::Members;
+        a.people.tab = Tab::Devices;
+        assert!(!a.wanted_avatars().contains(&(false, "visible_channel_member".into())));
+    }
+
 }

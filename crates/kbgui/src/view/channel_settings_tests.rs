@@ -71,7 +71,7 @@ fn labels(app: &App) -> Labels {
 }
 
 #[test]
-fn saving_keeps_notification_controls_in_place() {
+fn saving_keeps_notification_controls_in_place_and_channel_scope_stays_visible() {
     {
         let mut fonts = iced::advanced::graphics::text::font_system()
             .write()
@@ -82,6 +82,13 @@ fn saving_keeps_notification_controls_in_place() {
     }
     let mut app = app();
     let idle = labels(&app);
+    assert!(idle.0.contains_key("layout_team"));
+    assert!(idle.0.contains_key("#project_updates"));
+    assert!(idle.0.contains_key("Settings for #project_updates"));
+    assert!(
+        idle.0
+            .contains_key("Notifications below apply to this channel only.")
+    );
     assert!(
         !idle.0.contains_key("Saving…"),
         "an idle panel does not announce a save"
@@ -110,4 +117,49 @@ fn saving_keeps_notification_controls_in_place() {
             "finishing moved {heading}"
         );
     }
+}
+
+#[test]
+fn channel_members_and_team_administration_have_separate_data_and_scope_labels() {
+    let mut app = app();
+    let info = app.info.as_mut().unwrap();
+    info.channel_members = Some(Ok(vec![TeamMember {
+        username: "channel_alice".into(),
+        role: "reader".into(),
+    }]));
+    info.members_loading = false;
+    info.team_info = Some(Ok(TeamInfo {
+        name: "layout_team".into(),
+        my_role: "owner".into(),
+        members: vec![
+            TeamMember {
+                username: "channel_alice".into(),
+                role: "reader".into(),
+            },
+            TeamMember {
+                username: "team_only_bob".into(),
+                role: "owner".into(),
+            },
+        ],
+        ..Default::default()
+    }));
+    info.tab = InfoTab::Members;
+    let members = labels(&app);
+    assert!(members.0.contains_key("Members of #project_updates"));
+    assert!(members.0.contains_key("channel_alice"));
+    assert!(!members.0.contains_key("team_only_bob"));
+    assert!(
+        members
+            .0
+            .contains_key("Members of this channel. Roles shown are team-wide.")
+    );
+    app.info.as_mut().unwrap().tab = InfoTab::Team;
+    let team = labels(&app);
+    assert!(team.0.contains_key("Team layout_team"));
+    assert!(
+        team.0
+            .contains_key("Membership, roles and description here apply to the entire team.")
+    );
+    assert!(team.0.contains_key("channel_alice"));
+    assert!(team.0.contains_key("team_only_bob"));
 }

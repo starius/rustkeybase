@@ -108,6 +108,49 @@ pub async fn tlf_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<TlfConv>> 
     Ok(out)
 }
 
+/// Maximum channel-member list accepted from the server. Member names are resolved only
+/// after this bound and each fixed-size UID have been checked.
+const MAX_PARTICIPANTS: usize = 10_000;
+
+/// The channel's current member UIDs, requested fresh (`ParticipantSource` in the official
+/// client). Membership in a channel is server data; callers verify names and team roles
+/// separately. This does not join the channel or change any membership.
+pub async fn participant_uids(rpc: &Rpc, conv_id: &[u8]) -> Result<Vec<String>> {
+    if conv_id.len() != 32 {
+        return Err(chat_err("invalid channel conversation id"));
+    }
+    let arg = msgpack::map([
+        ("convID", msgpack::bin(conv_id.to_vec())),
+        ("hash", Value::from("")),
+    ]);
+    let response = rpc.call("chat.1.remote.refreshParticipantsRemote", arg, CALL_TIMEOUT).await?;
+    parse_participant_uids(&response)
+}
+
+fn parse_participant_uids(response: &Value) -> Result<Vec<String>> {
+    if msgpack::get(response, "hashMatch").and_then(Value::as_bool) != Some(false) {
+        return Err(chat_err("the channel member list was not returned"));
+    }
+    let uids: &[Value] = match msgpack::get(response, "uids") {
+        Some(Value::Array(uids)) if uids.len() <= MAX_PARTICIPANTS => uids,
+        Some(Value::Nil) => &[],
+        _ => return Err(chat_err("invalid or oversized channel member list")),
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for value in uids {
+        match value {
+            Value::Binary(bytes) if bytes.len() == 16 => {},
+            Value::Array(bytes) if bytes.len() == 16 => {},
+            _ => return Err(chat_err("invalid channel member uid")),
+        }
+        let uid = hex::encode(msgpack::as_array::<16>(value)?);
+        if !seen.insert(uid) {
+            return Err(chat_err("duplicate channel member uid"));
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
 /// The newest METADATA message of each conversation, sorted by conversation id, hashed as Go's
 /// `GetTopicNameState` (`sha256(msgpack({pairs: [{convID, msgID}]}))`). The server refuses a
 /// new channel whose state is stale (someone else created or renamed one meanwhile).
@@ -441,4 +484,50 @@ mod tests {
         nil.push(0xc0);
         assert_eq!(topic_name_state(&[]), sha256(&nil));
     }
+
+    #[test]
+    fn participant_lists_accept_binary_uids_and_reject_malformed_or_oversized_results() {
+        let response = |uids| msgpack::map([("hashMatch", false.into()), ("uids", uids)]);
+        let array_uid = Value::Array((0..16).map(|_| Value::from(2)).collect());
+        let parsed = parse_participant_uids(&response(Value::Array(vec![msgpack::bin(vec![1; 16]), array_uid]))).unwrap();
+        assert_eq!(parsed, vec![hex::encode([1; 16]), hex::encode([2; 16])]);
+        assert!(parse_participant_uids(&response(Value::Nil)).unwrap().is_empty());
+        for invalid in [
+            Value::from("not a list"),
+            Value::Array(vec![msgpack::bin(vec![1; 15])]),
+            Value::Array(vec![Value::Array(vec![Value::from(300); 16])]),
+            Value::Array(vec![msgpack::bin(vec![1; 16]), msgpack::bin(vec![1; 16])]),
+            Value::Array(vec![Value::Nil; MAX_PARTICIPANTS + 1]),
+        ] { assert!(parse_participant_uids(&response(invalid)).is_err()); }
+        assert!(parse_participant_uids(&msgpack::map([("hashMatch", true.into()), ("uids", Value::Nil)])).is_err());
+        assert!(parse_participant_uids(&msgpack::map([("uids", Value::Nil)])).is_err());
+        assert!(parse_participant_uids(&msgpack::map([("hashMatch", false.into())])).is_err());
+    }
+
+    #[tokio::test]
+    async fn participant_read_uses_only_the_official_channel_scoped_rpc() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (rpc, mut server) = Rpc::test_connection();
+        let task = tokio::spawn(async move { participant_uids(&rpc, &[7; 32]).await });
+        let prefix = server.read_u8().await.unwrap();
+        let length = match prefix { n @ 0..=127 => n as usize, 0xcc => server.read_u8().await.unwrap() as usize, 0xcd => server.read_u16().await.unwrap() as usize, _ => panic!("unexpected frame size") };
+        let mut bytes = vec![0; length]; server.read_exact(&mut bytes).await.unwrap();
+        let request = msgpack::decode(&bytes).unwrap();
+        let request = request.as_array().unwrap();
+        assert_eq!(request[0].as_i64(), Some(0));
+        assert_eq!(request[2].as_str(), Some("chat.1.remote.refreshParticipantsRemote"));
+        let args = request[3].as_array().unwrap(); assert_eq!(args.len(), 1);
+        let args = &args[0]; assert_eq!(args.as_map().unwrap().len(), 2);
+        assert_eq!(msgpack::get(args, "convID"), Some(&msgpack::bin(vec![7; 32])));
+        assert_eq!(msgpack::get(args, "hash").and_then(Value::as_str), Some(""));
+        let response = msgpack::encode(&Value::Array(vec![1.into(), request[1].clone(), Value::Nil,
+            msgpack::map([("hashMatch", false.into()), ("uids", Value::Array(vec![msgpack::bin(vec![9; 16])]))]),
+        ]));
+        let mut framed = msgpack::encode(&Value::from(response.len() as u64)); framed.extend(response);
+        server.write_all(&framed).await.unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), vec![hex::encode([9; 16])]);
+        let (rpc, _server) = Rpc::test_connection();
+        assert!(participant_uids(&rpc, &[7; 31]).await.is_err());
+    }
+
 }

@@ -31,9 +31,9 @@ mod secret;
 mod signup;
 mod team_join;
 #[cfg(test)]
-mod formatting_tests;
-#[cfg(test)]
 mod channel_settings_tests;
+#[cfg(test)]
+mod formatting_tests;
 use people::to_profile;
 
 pub(crate) type El<'a> = Element<'a, Msg>;
@@ -1945,6 +1945,7 @@ fn tip<'a>(p: Pal, content: El<'a>, label: String) -> El<'a> {
 fn role_label(r: &str) -> String {
     match r {
         "restricted_bot" => "Restricted bot".into(),
+        "implicit_admin" => "Parent team admin".into(),
         r => {
             let mut c = r.chars();
             c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
@@ -1977,17 +1978,20 @@ impl App {
         };
         let mut tabs = row![tab("Members", InfoTab::Members)];
         if info.team.is_some() {
-            tabs = tabs.push(tab("Channels", InfoTab::Channels));
+            tabs = tabs.push(tab("Team", InfoTab::Team)).push(tab("Channels", InfoTab::Channels));
         }
         tabs = tabs.push(tab("Settings", InfoTab::Settings)).push(
             button(icon(Icon::Close, 12.0, p.black_50)).padding([8, 8]).on_press(Msg::Team(TeamMsg::ToggleInfo)).style(style::plain(None)),
         );
         let conv = self.conv(&info.conv);
         let heading: El<'a> = match (&info.team, conv) {
-            (Some(team), _) => row![self.avatar(team, 32.0, true), t(team, 16.0, style::BOLD, p.black)]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .into(),
+            (Some(team), _) => {
+                let mut name = column![t(team, 16.0, style::BOLD, p.black)].spacing(2).width(Fill);
+                if let Some(channel) = conv.and_then(|c| c.channel.as_deref()) {
+                    name = name.push(t(format!("#{channel}"), 13.0, style::SEMIBOLD, p.black_50));
+                }
+                row![self.avatar(team, 32.0, true), name].spacing(10).align_y(Alignment::Center).into()
+            }
             (None, Some(c)) => t(display_name(c), 16.0, style::BOLD, p.black).into(),
             (None, None) => space().into(),
         };
@@ -2000,6 +2004,7 @@ impl App {
         col = col.push(container(saving).padding([0, 16]).height(32).align_y(Alignment::Center));
         let body = match info.tab {
             InfoTab::Members => self.members_tab(info, conv),
+            InfoTab::Team => self.team_members_tab(info),
             InfoTab::Channels => self.channels_tab(info),
             InfoTab::Settings => self.settings_tab(info, conv),
         };
@@ -2007,7 +2012,41 @@ impl App {
         container(col).width(INFO_WIDTH).height(Fill).style(style::bg(p.white)).into()
     }
 
+    /// Read-only membership of this conversation. Team administration lives in its own
+    /// explicitly team-wide tab, so removing a teammate cannot look like leaving a channel.
     fn members_tab<'a>(&'a self, info: &'a Info, conv: Option<&'a ConvSummary>) -> El<'a> {
+        let p = self.pal();
+        let heading = conv.and_then(|c| c.channel.as_deref()).map(|channel| format!("Members of #{channel}"))
+            .unwrap_or_else(|| "Conversation members".into());
+        let mut col = Column::new().spacing(10).push(t(heading, 15.0, style::SEMIBOLD, p.black));
+        let row = |username: &'a str, role: Option<&'a str>| -> El<'a> {
+            let who = to_profile(row![self.avatar(username, 32.0, false), t(username, 14.0, style::SEMIBOLD, p.black)]
+                .spacing(10).align_y(Alignment::Center), username);
+            let mut line = row![container(who).width(Fill)].spacing(8).align_y(Alignment::Center);
+            if let Some(role) = role { line = line.push(t(role_label(role), 12.0, style::REGULAR, p.black_50)); }
+            line.into()
+        };
+        if info.team.is_none() {
+            for username in conv.map_or(&[][..], |c| c.participants.as_slice()) {
+                col = col.push(row(username, None));
+            }
+            return col.into();
+        }
+        col = col.push(t("Members of this channel. Roles shown are team-wide.", 12.0, style::REGULAR, p.black_50));
+        col = col.push(self.small_btn(if info.members_loading { "Refreshing…" } else { "Refresh members" }, Btn::Secondary,
+            (!info.members_loading).then_some(Msg::Team(TeamMsg::ReloadMembers))));
+        match &info.channel_members {
+            None => col = col.push(t("Loading channel members…", 13.0, style::REGULAR, p.black_50)),
+            Some(Err(error)) => col = col.push(t(format!("Couldn't load the channel members: {error}"), 13.0, style::REGULAR, p.red_dark)),
+            Some(Ok(members)) => {
+                col = col.push(t(format!("{} channel members", members.len()), 12.0, style::REGULAR, p.black_50));
+                for member in members { col = col.push(row(&member.username, Some(&member.role))); }
+            }
+        }
+        col.into()
+    }
+
+    fn team_members_tab<'a>(&'a self, info: &'a Info) -> El<'a> {
         let p = self.pal();
         let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
         // Clicking a member's avatar or name opens their profile, as in the official client;
@@ -2024,21 +2063,17 @@ impl App {
                 .align_y(Alignment::Center)
                 .into()
         };
-        if info.team.is_none() {
-            let mut col = Column::new().spacing(8);
-            for u in conv.map_or(&[][..], |c| c.participants.as_slice()) {
-                col = col.push(member(u, space().into()));
-            }
-            return col.into();
-        }
+        let scope = Column::new().spacing(10)
+            .push(t(format!("Team {}", info.team.as_deref().unwrap_or_default()), 15.0, style::SEMIBOLD, p.black))
+            .push(small("Membership, roles and description here apply to the entire team.".into()));
         let ti = match &info.team_info {
-            None => return small("Loading members…".into()).into(),
-            Some(Err(e)) => return t(format!("Couldn't load the team: {e}"), 13.0, style::SEMIBOLD, p.red_dark).into(),
+            None => return scope.push(small("Loading team members…".into())).into(),
+            Some(Err(e)) => return scope.push(t(format!("Couldn't load the team: {e}"), 13.0, style::SEMIBOLD, p.red_dark)).into(),
             Some(Ok(ti)) => ti,
         };
         let admin = ti.can_admin();
         let idle = !info.busy;
-        let mut col = Column::new().spacing(10);
+        let mut col = scope;
         if let Some(w) = &ti.warning {
             col = col.push(
                 container(t(w.clone(), 13.0, style::SEMIBOLD, Color::WHITE))
@@ -2262,6 +2297,12 @@ impl App {
         let idle = !info.busy;
         let small = |s: &'static str| t(s, 12.0, style::REGULAR, p.black_50);
         let mut col = Column::new().spacing(10);
+        if let Some(channel) = c.channel.as_deref().filter(|_| c.is_team) {
+            col = col.push(t(format!("Settings for #{channel}"), 15.0, style::SEMIBOLD, p.black))
+                .push(small("Notifications below apply to this channel only."));
+        } else {
+            col = col.push(t("Conversation settings", 15.0, style::SEMIBOLD, p.black));
+        }
         col = col.push(
             checkbox(c.muted)
                 .label("Mute all notifications")

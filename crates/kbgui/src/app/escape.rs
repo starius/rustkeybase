@@ -56,7 +56,7 @@ impl App {
                 let info = self.info.as_ref()?;
                 let close = if info.confirm.is_some() {
                     TeamMsg::Ask(None)
-                } else if info.tab == InfoTab::Members && info.desc_edit.is_some() {
+                } else if info.tab == InfoTab::Team && info.desc_edit.is_some() {
                     TeamMsg::EditDesc(None)
                 } else if info.tab == InfoTab::Settings && info.headline_edit.is_some() {
                     TeamMsg::EditHeadline(None)

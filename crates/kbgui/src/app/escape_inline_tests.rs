@@ -206,7 +206,7 @@ fn panel(tab: InfoTab) -> App {
 
 #[test]
 fn info_panel_escape_cancels_visible_edits_and_confirmations_before_closing_the_panel() {
-    let mut app = panel(InfoTab::Members);
+    let mut app = panel(InfoTab::Team);
     drop(app.team_update(TeamMsg::EditDesc(Some("an unsaved description".into()))));
     escape(&mut app);
     assert!(app.info.as_ref().unwrap().desc_edit.is_none());

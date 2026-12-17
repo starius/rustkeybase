@@ -17,6 +17,8 @@ pub const ADD_MEMBER_ID: &str = "add-member";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InfoTab {
     Members,
+    /// Whole-team administration, separate from a channel's membership list.
+    Team,
     Channels,
     Settings,
 }
@@ -37,6 +39,9 @@ pub struct Info {
     /// The team of a team conversation.
     pub team: Option<String>,
     pub team_info: Option<Res<TeamInfo>>,
+    pub channel_members: Option<Res<Vec<TeamMember>>>,
+    pub members_loading: bool,
+    members_req: u64,
     pub channels: Option<Res<Vec<ChannelInfo>>>,
     pub add_user: String,
     pub add_role: String,
@@ -153,6 +158,7 @@ impl DialogContext {
 pub enum TeamMsg {
     ToggleInfo,
     Tab(InfoTab),
+    ReloadMembers,
     /// Open the team's channel list (from its inbox heading).
     OpenTeam(String),
     AddUser(String),
@@ -185,6 +191,7 @@ pub enum TeamMsg {
 #[derive(Debug, Clone)]
 pub enum TeamData {
     Info(u64, Res<TeamInfo>),
+    Members(u64, ConvId, Res<Vec<TeamMember>>),
     Channels(u64, Res<Vec<ChannelInfo>>),
     /// A member change or description save finished.
     Changed(PanelOperation, Res<()>),
@@ -219,13 +226,16 @@ impl App {
     /// Open (or retarget) the info panel on conversation `id`.
     pub fn open_info(&mut self, id: ConvId, tab: InfoTab) -> Task<Msg> {
         let team = self.team_of(&id);
-        let tab = if team.is_none() && tab == InfoTab::Channels { InfoTab::Members } else { tab };
+        let tab = if team.is_none() && matches!(tab, InfoTab::Channels | InfoTab::Team) { InfoTab::Members } else { tab };
         let req = self.req();
         self.info = Some(Info {
             conv: id,
             tab,
             team,
             team_info: None,
+            channel_members: None,
+            members_loading: false,
+            members_req: 0,
             channels: None,
             add_user: String::new(),
             add_role: "writer".into(),
@@ -249,9 +259,24 @@ impl App {
         let Some(team) = info.team.clone() else { return Task::none() };
         info.req = req;
         info.actions = req;
+        info.channel_members = None;
+        info.members_loading = false;
+        info.members_req = 0;
+        let members = info.tab == InfoTab::Members;
         let a = self.spawn(self.backend.team_info(team.clone()), move |r| team_data(TeamData::Info(req, r)));
         let b = self.spawn(self.backend.channels(team), move |r| team_data(TeamData::Channels(req, r)));
-        Task::batch([a, b])
+        let c = if members { self.load_channel_members() } else { Task::none() };
+        Task::batch([a, b, c])
+    }
+
+    /// A single bounded read for the explicitly opened channel-members list.
+    fn load_channel_members(&mut self) -> Task<Msg> {
+        let request = self.req();
+        let Some(info) = self.info.as_mut().filter(|info| info.team.is_some() && !info.members_loading) else { return Task::none() };
+        info.members_loading = true;
+        info.members_req = request;
+        let conv = info.conv.clone();
+        self.spawn(self.backend.channel_members(conv.clone()), move |result| team_data(TeamData::Members(request, conv, result)))
     }
 
     /// Start a panel operation (one at a time).
@@ -308,10 +333,19 @@ impl App {
             }
             TeamMsg::Tab(tab) => {
                 let actions = self.req();
+                let mut members = false;
                 if let Some(i) = &mut self.info {
+                    let tab = if i.team.is_none() && matches!(tab, InfoTab::Channels | InfoTab::Team) { InfoTab::Members } else { tab };
+                    members = tab == InfoTab::Members && i.channel_members.is_none() && !i.members_loading;
                     i.tab = tab;
                     i.confirm = None;
                     i.actions = actions;
+                }
+                if members { return self.load_channel_members(); }
+            }
+            TeamMsg::ReloadMembers => {
+                if self.info.as_ref().is_some_and(|info| info.tab == InfoTab::Members) {
+                    return self.load_channel_members();
                 }
             }
             TeamMsg::OpenTeam(team) => {
@@ -500,6 +534,12 @@ impl App {
             TeamData::Info(req, r) => {
                 if let Some(i) = self.info.as_mut().filter(|i| i.req == req) {
                     i.team_info = Some(r);
+                }
+            }
+            TeamData::Members(request, conv, result) => {
+                if let Some(info) = self.info.as_mut().filter(|info| info.members_req == request && info.conv == conv) {
+                    info.members_loading = false;
+                    info.channel_members = Some(result);
                 }
             }
             TeamData::Channels(req, r) => {
@@ -854,4 +894,31 @@ mod tests {
         assert_eq!(a.dialog.as_ref().unwrap().kind, DialogKind::Channel("u".into()));
         assert!(a.selected.is_none());
     }
+
+    #[test]
+    fn channel_member_reads_are_single_flight_and_old_panels_cannot_replace_the_current_list() {
+        let mut app = app();
+        drop(app.open_info(ConvId("g".into()), InfoTab::Members));
+        let first = app.info.as_ref().unwrap().members_req;
+        assert!(app.info.as_ref().unwrap().members_loading);
+        assert_eq!(app.team_update(TeamMsg::ReloadMembers).units(), 0);
+        assert_eq!(app.info.as_ref().unwrap().members_req, first);
+        drop(app.open_info(ConvId("r".into()), InfoTab::Members));
+        let second = app.info.as_ref().unwrap().members_req;
+        assert_ne!(first, second);
+        let alice = vec![TeamMember { username: "alice".into(), role: "reader".into() }];
+        drop(app.team_data(TeamData::Members(first, ConvId("g".into()), Ok(alice.clone()))));
+        assert!(app.info.as_ref().unwrap().channel_members.is_none());
+        drop(app.team_data(TeamData::Members(second, ConvId("g".into()), Ok(alice.clone()))));
+        assert!(app.info.as_ref().unwrap().channel_members.is_none());
+        drop(app.team_data(TeamData::Members(second, ConvId("r".into()), Ok(alice.clone()))));
+        assert_eq!(app.info.as_ref().unwrap().channel_members.as_ref(), Some(&Ok(alice)));
+        assert!(!app.info.as_ref().unwrap().members_loading);
+        drop(app.team_update(TeamMsg::ReloadMembers));
+        let third = app.info.as_ref().unwrap().members_req;
+        assert_ne!(second, third);
+        drop(app.team_data(TeamData::Members(second, ConvId("r".into()), Ok(Vec::new()))));
+        assert!(app.info.as_ref().unwrap().members_loading, "an old refresh cannot finish a newer one");
+    }
+
 }

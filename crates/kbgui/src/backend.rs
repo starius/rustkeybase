@@ -106,7 +106,8 @@ pub struct ConvSummary {
     /// The snippet's message has a verification warning (its content is left out).
     pub snippet_warning: Option<String>,
     pub unread: bool,
-    /// Server-counted unread messages (badge); 0 if unknown.
+    /// Server-counted desktop-notifying unread messages; 0 if unknown. Separate from
+    /// total unread, so mentions-only chats can be bold without orange attention.
     pub unread_count: u32,
     /// Total unread messages independent of desktop notification preferences; None unknown.
     pub unread_total: Option<u32>,
@@ -380,7 +381,8 @@ pub const ROLES: [&str; 4] = ["owner", "admin", "writer", "reader"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamMember {
     pub username: String,
-    /// `owner`, `admin`, `writer`, `reader` (or `bot`, `restricted_bot`).
+    /// `owner`, `admin`, `writer`, `reader` (or `bot`, `restricted_bot`). A channel
+    /// list may also show `implicit_admin`, a verified admin of an ancestor team.
     pub role: String,
 }
 
@@ -744,6 +746,9 @@ pub trait Backend: Send + Sync + 'static {
     fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String) -> TransferStream<ChatMessage>;
     /// Members, roles and description of named team `team`.
     fn team_info(&self, team: String) -> BoxFuture<TeamInfo>;
+    /// Members of one channel; names and team roles are verified independently of the
+    /// server's channel-membership list. Does not change any membership.
+    fn channel_members(&self, conv: ConvId) -> BoxFuture<Vec<TeamMember>>;
     /// Create team `name` (we own it); returns its #general.
     fn create_team(&self, name: String) -> BoxFuture<ConvSummary>;
     fn prepare_team_join(&self, input: Secret) -> BoxFuture<JoinPreview>;

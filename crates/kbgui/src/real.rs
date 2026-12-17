@@ -659,6 +659,14 @@ impl Backend for RealBackend {
         })
     }
 
+    fn channel_members(&self, conv: ConvId) -> BoxFuture<Vec<TeamMember>> {
+        self.with(move |c| async move {
+            Ok(c.channel_members(&conv.0).await?.into_iter().map(|member| TeamMember {
+                username: member.username, role: member.role,
+            }).collect())
+        })
+    }
+
     fn create_team(&self, name: String) -> BoxFuture<ConvSummary> {
         self.with(move |c| async move { Ok(summary(c.create_team(&name).await?)) })
     }
