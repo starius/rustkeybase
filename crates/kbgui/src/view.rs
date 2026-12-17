@@ -769,7 +769,7 @@ impl App {
 
     fn inbox_view(&self) -> El<'_> {
         let p = self.pal();
-        let filter = row![
+        let mut filter = row![
             icon(Icon::Search, 14.0, p.black_50),
             text_input("Search", &self.filter)
                 .on_input(Msg::Filter)
@@ -778,8 +778,13 @@ impl App {
                 .font(style::REGULAR)
                 .padding([5, 8])
                 .style(style::filter_input(p)),
-        ]
-        .spacing(6)
+        ];
+        if let Some(clear) = self.all_clear_message() {
+            filter = filter.push(tip(p, button(icon(Icon::Close, 12.0, p.black_50))
+                .padding([4, 6]).on_press(clear).style(style::plain(Some(p.black_05))).into(),
+                "Clear search".into()));
+        }
+        let filter = filter.spacing(6)
         .align_y(Alignment::Center)
         .width(Fill);
         // The official desktop inbox header: filter plus a small primary "New chat" button.

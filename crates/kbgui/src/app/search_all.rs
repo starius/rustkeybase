@@ -301,6 +301,12 @@ impl App {
             .is_some_and(|(selected, hit)| selected == conv && *hit == id)
     }
 
+    /// The header's clear action also works before a message search is submitted.
+    pub(crate) fn all_clear_message(&self) -> Option<Msg> {
+        (!self.filter.is_empty() || !self.all_from.is_empty() || self.all_options_visible())
+            .then(|| Msg::SearchOptions(self.search_options_generation(), Box::new(Msg::All(AllMsg::Close))))
+    }
+
     pub fn all_update(&mut self, m: AllMsg) -> Task<Msg> {
         match m {
             AllMsg::Options(open) => {
@@ -623,6 +629,14 @@ mod tests {
         a.all.as_ref().unwrap().id
     }
 
+    fn observe_run(a: &mut App) -> (Task<Msg>, iced::task::Handle) {
+        let (task, observer) = Task::done(Msg::Ignore).abortable();
+        // Keep a Manual observer: cloning the installed AbortOnDrop handle would keep
+        // its shared owner alive and prevent the drop these tests need to observe.
+        a.all.as_mut().unwrap().run = Some(observer.clone().abort_on_drop());
+        (task, observer)
+    }
+
     fn state(conv: &str, cursor: AllCursor, hits: usize) -> ConvState {
         ConvState { conv: conv.into(), cursor, hits, capped: false, cached: true, failed: false, carry: Vec::new() }
     }
@@ -917,6 +931,94 @@ mod tests {
         drop(a.all_update(AllMsg::From("bob".into())));
         drop(a.all_update(AllMsg::Close));
         assert!(a.all_from.is_empty() && !a.has_all_input());
+    }
+
+    #[test]
+    fn clearing_global_search_aborts_its_run_and_preserves_thread_search_and_preferences() {
+        let mut a = app();
+        a.ui.search_regex = true;
+        let conv = ConvId("x".into());
+        a.selected = Some(conv.clone());
+        let mut thread = Thread::default();
+        thread.msgs.data = Some(vec![msg(7, "local42")]);
+        a.threads.insert(conv.clone(), thread);
+        drop(a.search_update(SearchMsg::Toggle));
+        drop(a.search_update(SearchMsg::Input(r"local\d+".into())));
+        drop(a.search_update(SearchMsg::From("alice".into())));
+        drop(a.search_update(SearchMsg::Submit));
+        let local_query = a.search.as_ref().unwrap().query.clone();
+        assert_eq!(a.search.as_ref().unwrap().hits.len(), 1);
+
+        drop(a.all_update(AllMsg::Options(true)));
+        drop(a.all_update(AllMsg::From("alice".into())));
+        let id = start(&mut a, r"global\d+");
+        a.all_event(id, Some(conv_ev("x", AllCursor::Below(1), vec![msg(9, "global42")])));
+        let (_stream, handle) = observe_run(&mut a);
+        assert!(!handle.is_aborted());
+        drop(a.update(a.all_clear_message().unwrap()));
+
+        assert!(handle.is_aborted(), "the clear button cancels the running stream");
+        assert!(a.filter.is_empty() && a.all_from.is_empty() && a.all.is_none());
+        assert!(a.all_error.is_none() && !a.all_options_open && !a.filter_active);
+        assert!(a.all_clear_message().is_none());
+        assert!(a.ui.search_regex);
+        assert_eq!(a.selected.as_ref(), Some(&conv));
+        let local = a.search.as_ref().unwrap();
+        assert_eq!(local.input, r"local\d+");
+        assert_eq!(local.from, "alice");
+        assert_eq!(local.query, local_query);
+        assert_eq!(local.hits.iter().map(|message| message.id).collect::<Vec<_>>(), [7]);
+        assert_eq!(local.status, SearchStatus::Done);
+        assert_eq!(local.selected, Some(0));
+        a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(10, "global99")])));
+        assert!(a.all.is_none(), "a late event cannot recreate cleared results");
+    }
+
+    #[test]
+    fn clear_is_available_for_unsubmitted_inputs_filters_and_validation_errors() {
+        let mut a = app();
+        assert!(a.all_clear_message().is_none());
+        drop(a.update(Msg::Filter(" ".into())));
+        drop(a.update(a.all_clear_message().unwrap()));
+        assert!(a.filter.is_empty());
+        drop(a.all_update(AllMsg::Options(true)));
+        drop(a.update(a.all_clear_message().unwrap()));
+        assert!(!a.all_options_open);
+        drop(a.all_update(AllMsg::From("alice".into())));
+        drop(a.update(a.all_clear_message().unwrap()));
+        assert!(a.all_from.is_empty());
+        a.ui.search_regex = true;
+        drop(a.update(Msg::Filter("[".into())));
+        drop(a.all_update(AllMsg::Start));
+        assert!(a.all_error.is_some() && a.all.is_none());
+        drop(a.update(a.all_clear_message().unwrap()));
+        assert!(a.filter.is_empty() && a.all_error.is_none() && a.ui.search_regex);
+        assert!(a.all_clear_message().is_none());
+    }
+
+    #[test]
+    fn stale_account_and_quit_callbacks_cannot_clear_a_global_search() {
+        let mut a = app();
+        drop(a.update(Msg::Filter("old query".into())));
+        let old_clear = a.all_clear_message().unwrap();
+        a.end_session();
+        drop(a.enter_main(Account { username: "successor".into() }));
+        drop(a.all_update(AllMsg::From("bob".into())));
+        let id = start(&mut a, "new query");
+        let (_stream, handle) = observe_run(&mut a);
+        drop(a.update(old_clear));
+        assert_eq!(a.filter, "new query");
+        assert_eq!(a.all_from, "bob");
+        assert_eq!(a.all.as_ref().unwrap().id, id);
+        assert!(!handle.is_aborted());
+        let current_clear = a.all_clear_message().unwrap();
+        a.secret_clip.closing = true;
+        drop(a.update(current_clear.clone()));
+        assert_eq!(a.all.as_ref().unwrap().id, id);
+        assert!(!handle.is_aborted());
+        a.secret_clip.closing = false;
+        drop(a.update(current_clear));
+        assert!(a.all.is_none() && handle.is_aborted());
     }
 
     #[test]
