@@ -303,16 +303,6 @@ impl App {
         was_open
     }
 
-    pub(super) fn close_attach_dialog(&mut self) -> bool {
-        let was_open = self.files.dialog.take().is_some();
-        if was_open {
-            self.files.picker = None;
-            self.files.picking = None;
-            self.native_picker_finished();
-        }
-        was_open
-    }
-
     pub(super) fn close_attachment_dialogs(&mut self) {
         self.files.dialog = None;
         self.files.picker = None;

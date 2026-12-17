@@ -649,48 +649,79 @@ impl App {
             || self.schedules.discard.is_some()
     }
 
+    /// Shared by the backdrop and Escape. Dismissal handlers retain their busy,
+    /// identity and acknowledgement guards; a blocked dismissal must not reach the page.
+    pub(crate) fn modal_close_message(&self) -> Option<Msg> {
+        if let Some((id, revision)) = self.schedules.discard {
+            Some(self.schedule_message(ScheduledMsg::Keep(id, revision)))
+        } else if let Some(editor) = &self.schedules.editor {
+            Some(self.schedule_message(ScheduledMsg::Close(editor.token)))
+        } else if let Some(d) = &self.team_join {
+            Some(Msg::Join(JoinMsg::Close(d.context)))
+        } else if self.people.devices.add.is_some() {
+            Some(Msg::Add(AddMsg::Close))
+        } else if self.people.devices.confirm.is_some() {
+            Some(Msg::People(PeopleMsg::AskRevoke(None)))
+        } else if self.people.profile.is_some() {
+            Some(Msg::People(PeopleMsg::CloseProfile))
+        } else if let Some(d) = &self.dialog {
+            Some(self.team_dialog_context(d).wrap(Msg::Team(TeamMsg::Dialog(None))))
+        } else if let Some(context) = &self.picker {
+            Some(Msg::Reacji(context.clone(), ReacjiMsg::Close))
+        } else if let Some(c) = &self.confirm_delete {
+            Some(Msg::CancelDelete(c.request))
+        } else if self.new_chat.is_some() {
+            Some(Msg::NewChat(false))
+        } else if let Some(f) = &self.files.picker {
+            Some(f.message(PickerMsg::Cancel))
+        } else if let Some(d) = &self.files.dialog {
+            Some(d.message(AttachMsg::Cancel))
+        } else if self.about {
+            Some(Msg::ToggleAbout)
+        } else {
+            None
+        }
+    }
+
     /// The open dialog over the page, if any (keep [`App::has_modal`] in step).
     fn modal_layer(&self) -> El<'_> {
+        let Some(close) = self.modal_close_message() else { return space().into() };
         if let Some((id, revision)) = self.schedules.discard {
-            return self.modal(self.scheduled_discard(id, revision), self.schedule_message(ScheduledMsg::Keep(id, revision)));
+            return self.modal(self.scheduled_discard(id, revision), close);
         }
         if let Some(editor) = &self.schedules.editor {
-            return self.modal(self.scheduled_editor(editor), self.schedule_message(ScheduledMsg::Close(editor.token)));
+            return self.modal(self.scheduled_editor(editor), close);
         }
         if let Some(d) = &self.team_join {
-            return self.modal(self.team_join_view(d), Msg::Join(JoinMsg::Close(d.context)));
+            return self.modal(self.team_join_view(d), close);
         }
         if let Some(f) = &self.people.devices.add {
-            return self.modal(self.add_device_view(f), Msg::Add(AddMsg::Close));
+            return self.modal(self.add_device_view(f), close);
         }
         if let Some(d) = &self.people.devices.confirm {
-            return self.modal(self.revoke_view(d), Msg::People(PeopleMsg::AskRevoke(None)));
+            return self.modal(self.revoke_view(d), close);
         }
         if let Some(pp) = &self.people.profile {
-            return self.modal(self.profile_view(pp), Msg::People(PeopleMsg::CloseProfile));
+            return self.modal(self.profile_view(pp), close);
         }
         if let Some(d) = &self.dialog {
             let origin = self.team_dialog_context(d);
-            let close = origin.wrap(Msg::Team(TeamMsg::Dialog(None)));
             return self.modal(self.dialog_view(d).map(move |msg| origin.wrap(msg)), close);
         }
         if let Some(context) = &self.picker {
-            return self.modal(self.reacji_picker(context.clone()), Msg::Reacji(context.clone(), ReacjiMsg::Close));
+            return self.modal(self.reacji_picker(context.clone()), close);
         }
         if let Some(c) = &self.confirm_delete {
-            return self.modal(self.delete_view(c.request), Msg::CancelDelete(c.request));
+            return self.modal(self.delete_view(c.request), close);
         }
         if let Some(n) = &self.new_chat {
-            return self.modal(self.new_chat_view(n), Msg::NewChat(false));
+            return self.modal(self.new_chat_view(n), close);
         }
         if let Some(f) = &self.files.picker {
-            return self.modal(self.file_picker(f), f.message(PickerMsg::Cancel));
+            return self.modal(self.file_picker(f), close);
         }
         if let Some(d) = &self.files.dialog {
-            return self.modal(self.attach_dialog(d), d.message(AttachMsg::Cancel));
-        }
-        if !self.about {
-            return space().into();
+            return self.modal(self.attach_dialog(d), close);
         }
         let p = self.pal();
         let mut bullets = column![].spacing(10).padding(iced::Padding { right: 12.0, ..Default::default() });
@@ -715,7 +746,7 @@ impl App {
                     .style(style::btn(p, Btn::Primary)),
             ],
         );
-        self.modal(col.into(), Msg::ToggleAbout)
+        self.modal(col.into(), close)
     }
 
     fn tab_bar(&self) -> El<'_> {

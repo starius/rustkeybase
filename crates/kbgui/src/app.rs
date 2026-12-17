@@ -37,6 +37,11 @@ pub mod scheduled;
 mod search;
 mod search_all;
 mod window;
+mod escape;
+#[cfg(test)]
+mod escape_tests;
+#[cfg(test)]
+mod escape_inline_tests;
 pub use window::{Row, TAIL_ID};
 pub use popup::{Popup, PopupMsg};
 pub use outbox::{DeadlineQuery, Outgoing};
@@ -1644,7 +1649,7 @@ impl App {
         // A terminal screen must not be replaced by a late login/unlock/setup completion.
         if matches!(self.screen, Screen::Revoked(_)) && !matches!(&msg,
             Msg::Revoked(_) | Msg::SecretClip(_) | Msg::CloseRequested | Msg::CloseRequestedOf(_)
-            | Msg::WindowClosed(_) | Msg::OnWindow(_, _) | Msg::WindowFocus(_) | Msg::Popup(_)
+            | Msg::WindowClosed(_) | Msg::OnWindow(_, _) | Msg::WindowFocus(_) | Msg::Popup(_) | Msg::CancelCompose
         ) {
             return Task::none();
         }
@@ -1915,24 +1920,9 @@ impl App {
                 return self.set_read_marker(id, ReadMarker::Unread(from));
             }
             Msg::CancelCompose => {
-                if !self.has_modal() {
-                    if self.all_from_open { return self.all_update(AllMsg::CloseFrom); }
-                    if self.search.as_ref().is_some_and(|s| s.from_open) { return self.search_update(SearchMsg::CloseFrom); }
-                }
-                if let Some((id, revision)) = self.schedules.discard { return self.scheduled_update(ScheduledMsg::Keep(id, revision)); }
-                if let Some(editor) = &self.schedules.editor { return self.scheduled_update(ScheduledMsg::Close(editor.token)); }
-                if let Some(d) = &self.team_join { return self.join_update(JoinMsg::Close(d.context)); }
-                if self.picker.take().is_some()
-                    || self.close_file_picker()
-                    || std::mem::take(&mut self.explode_menu)
-                    || self.confirm_delete.take().is_some()
-                    || self.new_chat.take_if(|n| !n.starting).is_some()
-                    || self.close_attach_dialog()
-                    || (!self.people.devices.busy && self.people.devices.confirm.take().is_some())
-                    || self.people.profile.take_if(|p| !p.busy).is_some()
-                {
-                    return Task::none();
-                }
+                if let Some(close) = self.escape_close_message() { return self.update_inner(close); }
+                // Credential pages and blocked dialogs never pass Escape to chat controls.
+                if !matches!(self.screen, Screen::Main) || self.people.tab != Tab::Chat { return Task::none(); }
                 // Esc in (or after) the inbox search: back to the inbox, unless composing.
                 let composing = self.selected.as_ref().is_some_and(|id| self.compose.contains_key(id));
                 if self.filter_active && !composing && (!self.filter.is_empty() || !self.all_from.is_empty() || self.all.is_some() || self.all_options_open) {
@@ -2803,7 +2793,8 @@ pub fn composer_keys(empty: bool, composing: bool, suggesting: bool) -> impl Fn(
             match kp.key {
                 Key::Named(Named::Enter) if !kp.modifiers.shift() => return Some(text_editor::Binding::Custom(Msg::Send)),
                 Key::Named(Named::ArrowUp) if empty && !composing => return Some(text_editor::Binding::Custom(Msg::EditLast)),
-                Key::Named(Named::Escape) if composing => return Some(text_editor::Binding::Custom(Msg::CancelCompose)),
+                // The window subscription owns Escape, including captured keys.
+                Key::Named(Named::Escape) => return Some(text_editor::Binding::Custom(Msg::Ignore)),
                 _ => {}
             }
         }
