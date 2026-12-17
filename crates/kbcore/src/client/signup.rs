@@ -561,7 +561,7 @@ impl Online {
                 )));
             }
         };
-        self.store.update(|d| pin_user(d, &u)).await?;
+        self.pin_verified_user(&u).await?;
         self.reload_me().await?;
         Ok(PaperKey {
             phrase: paper.phrase,

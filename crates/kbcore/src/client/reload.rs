@@ -99,17 +99,8 @@ impl Online {
     /// what installs the snapshot elsewhere (our own `Me`) cannot install an older one after a
     /// newer was taken.
     pub(super) fn user_loaded_then(&self, u: &User, cache: bool, publish: impl FnOnce()) -> bool {
-        if self.is_closed() { return false; }
-        let mine = self.me();
-        let me = mine.user.uid.clone();
-        // Profiles also publish verified snapshots. A known removal of our own device
-        // is terminal immediately, not only after the queued refresh eventually runs.
-        if u.uid == me && u.not_older_than(&mine.user.version())
-            && !crate::provision::device_is_active(u, &self.device_id, &self.keys)
-        {
-            self.own_device_revoked();
-            return false;
-        }
+        if self.check_known_own_device(u).is_err() { return false; }
+        let me = self.me().user.uid.clone();
         let taken = publish_in_order(&self.reloads.seen, u, Instant::now(), || {
             // close takes the same publication lock after cancelling the session. A load
             // which completed late cannot repopulate its cleared snapshots.
@@ -126,6 +117,11 @@ impl Online {
             self.queue_reload(Job::Retry(u.uid.clone()));
         }
         true
+    }
+
+    pub(super) fn knows_newer_user(&self, user: &User) -> bool {
+        self.reloads.seen.lock().unwrap().get(&user.uid)
+            .is_some_and(|(_, version)| !user.not_older_than(version))
     }
 
     /// Use the newest already-published sender snapshots through a pure, synchronous

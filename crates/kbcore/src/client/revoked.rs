@@ -86,12 +86,26 @@ impl Store {
 }
 
 impl Online {
-    pub(super) fn require_own_device(&self, user: &User) -> Result<()> {
-        if crate::provision::device_is_active(user, &self.device_id, &self.keys) {
-            return Ok(());
+    /// Admission for a verified, eldest-pin-checked snapshot. Only a current snapshot of
+    /// our own account can terminate this device; another user's or an older load cannot.
+    pub(super) fn check_known_own_device(&self, user: &User) -> Result<()> {
+        if self.is_closed() { return Err(self.store.closed_error()); }
+        let mine = self.me();
+        if user.uid == mine.user.uid && user.not_older_than(&mine.user.version())
+            && !self.knows_newer_user(user)
+            && !crate::provision::device_is_active(user, &self.device_id, &self.keys)
+        {
+            self.own_device_revoked();
+            return Err(Error::DeviceRevoked);
         }
-        self.own_device_revoked();
-        Err(Error::DeviceRevoked)
+        Ok(())
+    }
+
+    /// Do not let a slow vault writer delay a terminal decision already established by
+    /// the verified snapshot. Callers validate the requested user and eldest pin first.
+    pub(super) async fn pin_verified_user(&self, user: &User) -> Result<()> {
+        self.check_known_own_device(user)?;
+        self.store.update(|d| pin_user(d, user)).await
     }
 
     pub(super) fn own_device_revoked(&self) {
@@ -281,12 +295,56 @@ mod tests {
         let began = Instant::now();
         // The exact synchronous admission step refresh_me runs immediately after the
         // Merkle-verified user load, before attempting to persist its pins.
-        assert!(matches!(o.require_own_device(&revoked_snapshot(&o)), Err(Error::DeviceRevoked)));
+        assert!(matches!(o.check_known_own_device(&revoked_snapshot(&o)), Err(Error::DeviceRevoked)));
         assert!(began.elapsed() < Duration::from_secs(1), "terminal marking waited for a disk writer");
         assert_eq!(c.device_revocation(), Some(store.id));
         assert!(store.closed() && o.is_closed());
         let _ = release.send(());
         writer.await.unwrap();
+        cleaned(&c).await;
+        drop(o); drop(store); drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinning_a_verified_revoked_self_does_not_wait_for_the_vault_writer() {
+        let (dir, c, store, o) = fixture().await;
+        let writer = store.writer.lock().await;
+        let snapshot = revoked_snapshot(&o);
+        // The real admission helper used by every Online pin call must reject before it
+        // even attempts the held writer, not only after a later publication or reload.
+        let result = tokio::time::timeout(Duration::from_secs(1), o.pin_verified_user(&snapshot)).await.unwrap();
+        assert!(matches!(result, Err(Error::DeviceRevoked)));
+        assert_eq!(c.device_revocation(), Some(store.id));
+        assert!(store.closed() && o.is_closed());
+        drop(writer);
+        cleaned(&c).await;
+        drop(o); drop(store); drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn other_accounts_and_older_own_snapshots_cannot_terminate_the_current_device() {
+        let (dir, c, store, o) = fixture().await;
+        let mut older = revoked_snapshot(&o);
+        older.tail = None; // older than the installed Me
+        assert!(o.check_known_own_device(&older).is_ok());
+        let mut latest = o.me().user.clone();
+        latest.tail = Some((3, [3; 32]));
+        assert!(o.user_loaded(&latest, true)); // newer than Me, retained by publication
+        let stale_revoked = revoked_snapshot(&o); // seqno 2, between Me and latest
+        assert!(o.check_known_own_device(&stale_revoked).is_ok());
+        assert!(!o.user_loaded(&stale_revoked, true));
+        let mut other = revoked_snapshot(&o);
+        other.uid = "cc".repeat(16);
+        other.tail = Some((99, [9; 32]));
+        assert!(o.check_known_own_device(&other).is_ok());
+        assert!(o.pin_verified_user(&latest).await.is_ok());
+        assert!(c.device_revocation().is_none());
+        assert!(!store.closed() && !o.is_closed());
+        let mut current = revoked_snapshot(&o);
+        current.tail = Some((4, [4; 32]));
+        assert!(matches!(o.pin_verified_user(&current).await, Err(Error::DeviceRevoked)));
         cleaned(&c).await;
         drop(o); drop(store); drop(c);
         std::fs::remove_dir_all(dir).unwrap();

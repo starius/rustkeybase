@@ -1317,7 +1317,7 @@ impl UserSource for Online {
                 let pin = pin.map(|k| Kid::from_hex(&k)).transpose()?;
                 let u = user::load_user(&self.api, &self.merkle, UserRef::Uid(uid), pin.as_ref())
                     .await?;
-                self.store.update(|d| pin_user(d, &u)).await?;
+                self.pin_verified_user(&u).await?;
                 if !self.user_loaded(&u, false) {
                     // A newer snapshot was published meanwhile: that one.
                     return self.users.peek(uid).ok_or_else(|| client_err("user load superseded"));
@@ -1335,7 +1335,7 @@ impl crate::impteam::Directory for Online {
         let u = user::load_user(&self.api, &self.merkle, UserRef::Name(username), None).await?;
         let pin = self.store.read(|d| d.user_pins.get(&u.uid).cloned());
         crate::impteam::check_eldest_pin(&u, pin.as_deref())?;
-        self.store.update(|d| pin_user(d, &u)).await?;
+        self.pin_verified_user(&u).await?;
         if !self.user_loaded(&u, true) {
             return Err(client_err("user changed while it was loading; try again"));
         }
@@ -1401,8 +1401,7 @@ impl Online {
             user::load_user(&self.api, &self.merkle, UserRef::Uid(&uid), pin.as_ref()).await?;
         // Verification already establishes the loss of authorization: do not wait for a
         // disk writer, pin update, key fetch or cache operation before closing the session.
-        self.require_own_device(&user)?;
-        self.store.update(|d| pin_user(d, &user)).await?;
+        self.pin_verified_user(&user).await?;
         let puks = puk::fetch(&self.api, &user, &self.device_id, &self.keys.dh).await?;
         // Not over a later state of our account taken meanwhile (a profile load of ourselves
         // that knows of a revocation or reset): that one is loaded again instead.

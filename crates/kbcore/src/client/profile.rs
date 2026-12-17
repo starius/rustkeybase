@@ -93,7 +93,7 @@ impl Online {
         .await?;
         let pin = self.store.read(|d| d.user_pins.get(&u.uid).cloned());
         crate::impteam::check_eldest_pin(&u, pin.as_deref())?;
-        self.store.update(|d| pin_user(d, &u)).await?;
+        self.pin_verified_user(&u).await?;
         if !self.user_loaded(&u, true) {
             return Err(client_err("user changed while it was loading; try again"));
         }
@@ -446,7 +446,7 @@ impl Online {
         .await;
         let u = r?;
         // The verified self with our link is pinned (tail, eldest) so it cannot roll back.
-        self.store.update(|d| pin_user(d, &u)).await?;
+        self.pin_verified_user(&u).await?;
         // Our new self (and per-user keys) next, then the barrier goes.
         self.reload_me().await?;
         self.settle_revoke(&record).await

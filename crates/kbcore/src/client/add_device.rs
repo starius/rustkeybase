@@ -429,7 +429,7 @@ impl Online {
                 "our sigchain does not show the new device as we signed it",
             ));
         }
-        self.store.update(|d| pin_user(d, &u)).await?;
+        self.pin_verified_user(&u).await?;
         self.reload_me().await
     }
 }
