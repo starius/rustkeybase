@@ -16,6 +16,9 @@ use std::time::Duration;
 use iced::futures::{StreamExt, stream};
 
 use crate::backend::*;
+use crate::scheduled::*;
+
+mod scheduled;
 
 /// Simulated network latency of every call (`RUSTKEYBASE_MOCK_LATENCY_MS` overrides it, e.g.
 /// for benchmarks).
@@ -72,6 +75,7 @@ struct MockTeam {
 
 #[derive(Default)]
 struct State {
+    scheduled: scheduled::MockSchedule,
     #[cfg(test)]
     notification_requests: Vec<(ConvId, ChatNotifications)>,
     #[cfg(test)]
@@ -316,6 +320,18 @@ impl MockBackend {
 }
 
 impl Backend for MockBackend {
+    fn schedule_snapshot(&self) -> BoxFuture<ScheduleSnapshot> { self.call(scheduled::snapshot) }
+    fn schedule_action(&self, action: ScheduleAction) -> BoxFuture<ScheduleCommit> {
+        self.call(move |st| scheduled::action(st, action).map(|snapshot| ScheduleCommit { snapshot: Some(snapshot) }))
+    }
+    fn schedule_poll(&self) -> BoxFuture<SchedulePoll> { self.call(scheduled::poll) }
+    fn schedule_notified(&self, id: ScheduledId) -> BoxFuture<()> {
+        self.call(move |st| scheduled::notified(st, id))
+    }
+    fn schedule_ack(&self, id: ScheduledId) -> BoxFuture<()> {
+        self.call(move |st| scheduled::ack(st, id))
+    }
+
     fn prepare_team_join(&self, input: Secret) -> BoxFuture<JoinPreview> {
         self.call(move |st| {
             let (name, invitation) = match kbcore::client::team_join_input(&input).map_err(BackendError::from)? {
@@ -358,13 +374,14 @@ impl Backend for MockBackend {
                 return fail("password must be at least 8 characters");
             }
             st.password = Some(password.to_string());
+            st.scheduled_unlock();
             Ok(())
         })
     }
 
     fn unlock(&self, password: Secret) -> BoxFuture<Option<Account>> {
         self.call(move |st| match &st.password {
-            Some(p) if *p == *password => Ok(st.account.clone()),
+            Some(p) if *p == *password => { st.scheduled_unlock(); Ok(st.account.clone()) }
             _ => fail("Incorrect password."),
         })
     }
@@ -390,6 +407,7 @@ impl Backend for MockBackend {
             }
             let acct = Account { username };
             st.account = Some(acct.clone());
+            st.scheduled_unlock();
             seed(st);
             Ok(acct)
         })
@@ -421,6 +439,7 @@ impl Backend for MockBackend {
             st.paper_prompt = true;
             let acct = Account { username };
             st.account = Some(acct.clone());
+            st.scheduled_unlock();
             seed(st);
             Ok(acct)
         })
@@ -505,9 +524,9 @@ impl Backend for MockBackend {
     }
 
     fn lock(&self) -> BoxFuture<()> {
-        #[cfg(test)]
         let state = self.st.clone();
         Box::pin(async move {
+            state.lock().unwrap().scheduled.lock();
             #[cfg(test)]
             { state.lock().unwrap().lock_polls += 1; }
             Ok(())
@@ -699,6 +718,7 @@ impl Backend for MockBackend {
             s.password = None;
             s.account = None;
             s.device = None;
+            s.scheduled = Default::default();
             Ok(())
         })
     }
@@ -1744,47 +1764,7 @@ impl MockBackend {
         reply_to: Option<MsgId>,
         lifetime: Option<u64>,
     ) -> BoxFuture<ChatMessage> {
-        self.call(move |st| {
-            if let Some(m) = st.sent.get(&outbox_id) {
-                return Ok(m.clone());
-            }
-            // Lets the "Failed to send / Retry" path be exercised by hand.
-            if text.starts_with("/fail") && st.failed_once.insert(outbox_id) {
-                return fail("simulated network error");
-            }
-            let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
-            st.next_id += 1;
-            let c = st.convs.get_mut(&conv.0).ok_or(BackendError("unknown conversation".into()))?;
-            let reply_to = reply_to.map(|id| ReplyRef {
-                id,
-                parent: c.msgs.iter().find(|m| m.id == id).and_then(|m| match &m.body {
-                    Body::Text(t) => Some((m.sender.clone(), t.clone())),
-                    _ => None,
-                }),
-                warnings: vec![],
-            });
-            let msg = ChatMessage {
-                id: st.next_id,
-                sender: me,
-                sender_device: "paperkey".into(),
-                outbox_id: Some(outbox_id),
-                ts: now(),
-                body: Body::Text(text.clone()),
-                edited: false,
-                verification: Verification::Verified,
-                reactions: Vec::new(),
-                reply_to,
-                explode: lifetime.map(|l| now() + l as i64 * 1000),
-                sender_is_bot: false,
-                bot: None,
-            };
-            c.msgs.push(msg.clone());
-            c.summary.snippet = if lifetime.is_some() { "[exploding message]".into() } else { text };
-            c.summary.snippet_warning = None;
-            c.summary.last_ts = msg.ts;
-            st.sent.insert(outbox_id, msg.clone());
-            Ok(msg)
-        })
+        self.call(move |st| st.send_text(conv, outbox_id, text, reply_to, lifetime))
     }
 }
 
@@ -1826,6 +1806,7 @@ impl DeviceLoginOps for MockDeviceLogin {
             st.device = Some(name);
             let acct = Account { username };
             st.account = Some(acct.clone());
+            st.scheduled_unlock();
             seed(&mut st);
             Ok(acct)
         })

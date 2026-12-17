@@ -9,6 +9,7 @@ use kbcore::vault as kv;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::backend::*;
+use crate::scheduled::*;
 
 pub struct RealBackend {
     /// `Err` when there is no usable data directory.
@@ -158,6 +159,11 @@ fn messages(v: Vec<kc::ChatMessage>) -> Vec<ChatMessage> {
     v.into_iter().map(message).collect()
 }
 
+async fn schedule_snapshot(client: &kc::Client) -> kbcore::Result<ScheduleSnapshot> {
+    Ok(ScheduleSnapshot { messages: client.scheduled_messages().await?,
+        receipts: client.scheduled_receipts().await?, policy: client.scheduled_overdue_policy().await? })
+}
+
 /// Group a hex fingerprint as `94AA 3A5B ...`.
 fn fingerprint(hex: &str) -> String {
     let up = hex.to_uppercase();
@@ -213,6 +219,49 @@ fn profile(id: &kbcore::identify::Identity) -> Profile {
 }
 
 impl Backend for RealBackend {
+    fn schedule_snapshot(&self) -> BoxFuture<ScheduleSnapshot> {
+        self.with(|c| async move { schedule_snapshot(&c).await })
+    }
+
+    fn schedule_action(&self, action: ScheduleAction) -> BoxFuture<ScheduleCommit> {
+        self.with(move |c| async move {
+            match action {
+                ScheduleAction::Create { conv, draft, at } => { c.schedule_message(&conv.0, &draft, at).await?; }
+                ScheduleAction::Update { id, revision, draft, at } => { c.update_scheduled_message(id, revision, &draft, at).await?; }
+                ScheduleAction::Cancel(id, revision) => c.cancel_scheduled_message(id, revision).await?,
+                ScheduleAction::Forget(id, revision) => c.forget_scheduled_message(id, revision).await?,
+                ScheduleAction::SendNow(id, revision) => { c.send_scheduled_now(id, revision).await?; }
+                ScheduleAction::Retry(id, revision) => { c.retry_scheduled_message(id, revision).await?; }
+                ScheduleAction::Policy(policy) => c.set_scheduled_overdue_policy(policy).await?,
+            }
+            // The mutation above has already been saved. A failed refresh must retain
+            // that acknowledgement rather than invite a second Create with a new id.
+            let snapshot = match schedule_snapshot(&c).await {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) => {
+                    kbcore::log::failed(module_path!(), "refreshing scheduled messages after saving", &error);
+                    None
+                }
+            };
+            Ok(ScheduleCommit { snapshot })
+        })
+    }
+
+    fn schedule_poll(&self) -> BoxFuture<SchedulePoll> {
+        self.with(|c| async move {
+            let result = c.poll_scheduled().await?;
+            Ok(SchedulePoll { changed: result.changed, sent: result.sent.map(|s| (s.receipt, message(s.message))) })
+        })
+    }
+
+    fn schedule_notified(&self, id: ScheduledId) -> BoxFuture<()> {
+        self.with(move |c| async move { c.mark_scheduled_notified(id).await })
+    }
+
+    fn schedule_ack(&self, id: ScheduledId) -> BoxFuture<()> {
+        self.with(move |c| async move { c.acknowledge_scheduled(id).await })
+    }
+
     fn prepare_team_join(&self, input: Secret) -> BoxFuture<JoinPreview> {
         self.with(move |c| async move {
             let p = c.prepare_team_join(&input).await?;

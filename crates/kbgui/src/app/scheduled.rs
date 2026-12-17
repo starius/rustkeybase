@@ -1,0 +1,1177 @@
+//! Revision-checked, account-owned scheduling controls and persistent delivery attention.
+use super::*;
+use crate::scheduled::*;
+use std::collections::{BTreeMap, HashSet};
+
+pub const SCHEDULE_EDITOR: &str = "scheduled-message-editor";
+
+#[derive(Default)]
+pub struct Schedules {
+    pub messages: Vec<ScheduledMessage>,
+    pub receipts: Vec<ScheduledReceipt>,
+    pub policy: Option<OverduePolicy>,
+    pub loaded: bool,
+    pub busy: bool,
+    pub saving: bool,
+    pub polling: bool,
+    pub error: Option<String>,
+    pub editor: Option<ScheduleEditor>,
+    pub discard: Option<(ScheduledId, u64)>,
+    pub chat: Option<ConvId>,
+    request: u64,
+    poll_request: u64,
+    reload: bool,
+    startup: bool,
+    notified: HashSet<ScheduledId>,
+    acknowledging: HashSet<ScheduledId>,
+    read: HashSet<ScheduledId>,
+    expired_views: HashSet<ScheduledId>,
+}
+
+pub struct ScheduleEditor {
+    pub token: u64,
+    pub conv: ConvId,
+    pub target: Option<(ScheduledId, u64)>,
+    pub body: text_editor::Content,
+    pub date: String,
+    pub time: String,
+    pub reply_to: Option<MsgId>,
+    pub lifetime: Option<u64>,
+    pub error: Option<String>,
+    original: Option<(kbcore::vault::SecretString, Option<Compose>)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScheduledMsg {
+    Open(Option<ConvId>),
+    Compose,
+    Edit(ScheduledId, u64),
+    Body(u64, text_editor::Action),
+    Date(u64, String),
+    Time(u64, String),
+    Save(u64),
+    Close(u64),
+    Cancel(ScheduledId, u64),
+    SendNow(ScheduledId, u64),
+    Retry(ScheduledId, u64),
+    Policy(bool),
+    Refresh,
+    Read(ConvId),
+    Forget(ScheduledId, u64),
+    ForgetConfirmed(ScheduledId, u64),
+    Keep(ScheduledId, u64),
+}
+
+#[derive(Clone, Debug)]
+pub enum ScheduledData {
+    Snapshot(u64, Res<ScheduleSnapshot>, Option<u64>),
+    Committed(u64, Res<ScheduleCommit>, Option<u64>),
+    Poll(u64, Box<Res<SchedulePoll>>),
+    Notified(ScheduledId, Res<()>),
+    Acknowledged(ScheduledId, Res<()>),
+}
+
+pub fn parse_time(date: &str, time: &str, now: i64) -> Result<i64, &'static str> {
+    let civil: jiff::civil::DateTime = format!("{}T{}:00", date.trim(), time.trim())
+        .parse()
+        .map_err(|_| "Enter a date as YYYY-MM-DD and a time as HH:MM.")?;
+    let zoned = jiff::tz::TimeZone::system()
+        .into_ambiguous_zoned(civil)
+        .unambiguous()
+        .map_err(|_| "That local time is ambiguous or does not exist. Choose another time.")?;
+    let at = zoned.timestamp().as_millisecond();
+    if at <= now {
+        return Err("Choose a time in the future.");
+    }
+    Ok(at)
+}
+
+pub fn grouped<'a>(
+    messages: impl Iterator<Item = &'a ScheduledMessage>,
+) -> BTreeMap<String, Vec<&'a ScheduledMessage>> {
+    let mut groups: BTreeMap<String, Vec<_>> = BTreeMap::new();
+    for message in messages {
+        groups
+            .entry(message.conv.clone())
+            .or_default()
+            .push(message);
+    }
+    for group in groups.values_mut() {
+        group.sort_by_key(|m| (m.send_at_ms, m.created_at_ms, m.id));
+    }
+    groups
+}
+
+impl App {
+    pub fn schedule_message(&self, message: ScheduledMsg) -> Msg {
+        Msg::Scheduled(self.generation, message)
+    }
+
+    pub fn scheduled_unread(&self, conv: &ConvId) -> u32 {
+        self.schedules
+            .receipts
+            .iter()
+            .filter(|r| r.conv == conv.0)
+            .count()
+            .min(u32::MAX as usize) as u32
+    }
+
+    pub fn chat_has_unread(&self, conv: &ConvSummary) -> bool {
+        conv.unread || self.scheduled_unread(&conv.id) > 0
+    }
+
+    pub fn scheduled_boundary(&self, conv: &ConvId) -> Option<MsgId> {
+        self.schedules
+            .receipts
+            .iter()
+            .filter(|r| r.conv == conv.0)
+            .map(|r| r.message_id.saturating_sub(1))
+            .min()
+    }
+
+    pub(super) fn load_schedules(&mut self, saved_editor: Option<u64>) -> Task<Msg> {
+        if self.suspended || !self.is_signed_in() || self.secret_clip.closing {
+            return Task::none();
+        }
+        if self.schedules.busy {
+            self.schedules.reload = true;
+            return Task::none();
+        }
+        self.schedules.reload = false;
+        self.schedules.busy = true;
+        let request = self.req();
+        self.schedules.request = request;
+        self.spawn(self.backend.schedule_snapshot(), move |r| {
+            Data::Scheduled(ScheduledData::Snapshot(request, r, saved_editor))
+        })
+    }
+
+    pub(super) fn poll_schedules(&mut self) -> Task<Msg> {
+        if self.suspended
+            || self.logout_busy
+            || self.schedules.busy
+            || !self.is_signed_in()
+            || self.secret_clip.closing
+        {
+            return Task::none();
+        }
+        if !self.schedules.loaded {
+            return self.load_schedules(None);
+        }
+        if self.schedules.polling {
+            return self.load_schedules(None);
+        }
+        let now = crate::view::now_ms();
+        let work = self.schedules.messages.iter().any(|m| {
+            matches!(
+                m.status,
+                ScheduledStatus::Sending
+                    | ScheduledStatus::RetryPending
+                    | ScheduledStatus::Uncertain
+            ) || (m.status == ScheduledStatus::Pending && m.send_at_ms <= now)
+        });
+        if !work {
+            return Task::none();
+        }
+        self.schedules.polling = true;
+        let request = self.req();
+        self.schedules.poll_request = request;
+        self.spawn(self.backend.schedule_poll(), move |r| {
+            Data::Scheduled(ScheduledData::Poll(request, Box::new(r)))
+        })
+    }
+
+    fn mutate_schedule(&mut self, action: ScheduleAction, editor: Option<u64>) -> Task<Msg> {
+        if self.suspended
+            || self.logout_busy
+            || self.schedules.busy
+            || !self.is_signed_in()
+            || self.secret_clip.closing
+        {
+            return Task::none();
+        }
+        self.schedules.busy = true;
+        self.schedules.saving = true;
+        self.schedules.error = None;
+        let request = self.req();
+        self.schedules.request = request;
+        self.spawn(self.backend.schedule_action(action), move |r| {
+            Data::Scheduled(ScheduledData::Committed(request, r, editor))
+        })
+    }
+
+    pub(super) fn scheduled_update(&mut self, message: ScheduledMsg) -> Task<Msg> {
+        if !self.is_signed_in() || self.secret_clip.closing {
+            return Task::none();
+        }
+        match message {
+            ScheduledMsg::Open(chat) => {
+                self.schedules.chat = chat;
+                self.people.tab = Tab::Scheduled;
+                return self.load_schedules(None);
+            }
+            ScheduledMsg::Compose => {
+                let Some(conv) = self.selected.clone().filter(|_| {
+                    self.foreground && self.people.tab == Tab::Chat && !self.has_modal()
+                }) else {
+                    return Task::none();
+                };
+                let compose = self.compose.get(&conv).copied();
+                if matches!(compose, Some(Compose::Edit(_)))
+                    || self.resolving_message(&conv).is_some()
+                {
+                    return Task::none();
+                }
+                let body = self.drafts.get(&conv).map(|d| d.text()).unwrap_or_default();
+                if body.trim().is_empty() {
+                    return Task::none();
+                }
+                let token = self.req();
+                let at = crate::view::local(crate::view::now_ms().saturating_add(3_600_000));
+                self.schedules.editor = Some(ScheduleEditor {
+                    token,
+                    conv: conv.clone(),
+                    target: None,
+                    body: text_editor::Content::with_text(&body),
+                    date: at.strftime("%Y-%m-%d").to_string(),
+                    time: at.strftime("%H:%M").to_string(),
+                    reply_to: match compose {
+                        Some(Compose::Reply(id)) => Some(id),
+                        _ => None,
+                    },
+                    lifetime: self.composer_lifetime(&conv),
+                    error: None,
+                    original: Some((kbcore::vault::SecretString::new(body), compose)),
+                });
+                return operation::focus(SCHEDULE_EDITOR);
+            }
+            ScheduledMsg::Edit(id, revision) => {
+                let Some(message) = self
+                    .schedules
+                    .messages
+                    .iter()
+                    .find(|m| m.id == id && m.revision == revision && m.status.editable())
+                    .cloned()
+                else {
+                    return Task::none();
+                };
+                let token = self.req();
+                let at = crate::view::local(
+                    message
+                        .send_at_ms
+                        .max(crate::view::now_ms().saturating_add(60_000)),
+                );
+                self.schedules.editor = Some(ScheduleEditor {
+                    token,
+                    conv: ConvId(message.conv),
+                    target: Some((id, revision)),
+                    body: text_editor::Content::with_text(message.draft.text.expose()),
+                    date: at.strftime("%Y-%m-%d").to_string(),
+                    time: at.strftime("%H:%M").to_string(),
+                    reply_to: message.draft.reply_to,
+                    lifetime: message.draft.lifetime,
+                    error: None,
+                    original: None,
+                });
+                return operation::focus(SCHEDULE_EDITOR);
+            }
+            ScheduledMsg::Body(token, action) => {
+                if let Some(editor) = self
+                    .schedules
+                    .editor
+                    .as_mut()
+                    .filter(|e| e.token == token && !self.schedules.saving)
+                {
+                    editor.body.perform(action);
+                    editor.error = None;
+                }
+            }
+            ScheduledMsg::Date(token, value) | ScheduledMsg::Time(token, value)
+                if value.len() > 32 =>
+            {
+                let _ = token;
+            }
+            ScheduledMsg::Date(token, value) => {
+                if let Some(editor) = self
+                    .schedules
+                    .editor
+                    .as_mut()
+                    .filter(|e| e.token == token && !self.schedules.saving)
+                {
+                    editor.date = value;
+                    editor.error = None;
+                }
+            }
+            ScheduledMsg::Time(token, value) => {
+                if let Some(editor) = self
+                    .schedules
+                    .editor
+                    .as_mut()
+                    .filter(|e| e.token == token && !self.schedules.saving)
+                {
+                    editor.time = value;
+                    editor.error = None;
+                }
+            }
+            ScheduledMsg::Close(token) => {
+                if !self.schedules.saving
+                    && self
+                        .schedules
+                        .editor
+                        .as_ref()
+                        .is_some_and(|e| e.token == token)
+                {
+                    self.schedules.editor = None;
+                }
+            }
+            ScheduledMsg::Save(token) => {
+                if self.schedules.busy {
+                    return Task::none();
+                }
+                let Some(editor) = self.schedules.editor.as_mut().filter(|e| e.token == token)
+                else {
+                    return Task::none();
+                };
+                let body = editor.body.text();
+                if body.trim().is_empty() {
+                    editor.error = Some("Enter a message.".into());
+                    return Task::none();
+                }
+                let at = match parse_time(&editor.date, &editor.time, crate::view::now_ms()) {
+                    Ok(at) => at,
+                    Err(error) => {
+                        editor.error = Some(error.into());
+                        return Task::none();
+                    }
+                };
+                let draft = ScheduledDraft {
+                    text: kbcore::vault::SecretString::new(body),
+                    reply_to: editor.reply_to,
+                    lifetime: editor.lifetime,
+                };
+                let action = match editor.target {
+                    Some((id, revision)) => ScheduleAction::Update {
+                        id,
+                        revision,
+                        draft,
+                        at,
+                    },
+                    None => ScheduleAction::Create {
+                        conv: editor.conv.clone(),
+                        draft,
+                        at,
+                    },
+                };
+                return self.mutate_schedule(action, Some(token));
+            }
+            ScheduledMsg::Cancel(id, revision) => {
+                return self.mutate_schedule(ScheduleAction::Cancel(id, revision), None);
+            }
+            ScheduledMsg::SendNow(id, revision) => {
+                return self.mutate_schedule(ScheduleAction::SendNow(id, revision), None);
+            }
+            ScheduledMsg::Retry(id, revision) => {
+                return self.mutate_schedule(ScheduleAction::Retry(id, revision), None);
+            }
+            ScheduledMsg::Policy(automatic) => {
+                return self.mutate_schedule(
+                    ScheduleAction::Policy(if automatic {
+                        OverduePolicy::SendAutomatically
+                    } else {
+                        OverduePolicy::HoldForReview
+                    }),
+                    None,
+                );
+            }
+            ScheduledMsg::Refresh => {
+                self.schedules.error = None;
+                return self.load_schedules(None);
+            }
+            ScheduledMsg::Read(conv) if self.viewing_chat(&conv) => {
+                return self.read_scheduled(&conv);
+            }
+            ScheduledMsg::Read(_) => {}
+            ScheduledMsg::Forget(id, revision) => {
+                if !self.has_modal()
+                    && self.schedules.messages.iter().any(|m| {
+                        m.id == id
+                            && m.revision == revision
+                            && m.status == ScheduledStatus::Uncertain
+                    })
+                {
+                    self.schedules.discard = Some((id, revision));
+                }
+            }
+            ScheduledMsg::ForgetConfirmed(id, revision)
+                if self.schedules.discard == Some((id, revision)) && !self.schedules.busy =>
+            {
+                self.schedules.discard = None;
+                return self.mutate_schedule(ScheduleAction::Forget(id, revision), None);
+            }
+            ScheduledMsg::Keep(id, revision) if self.schedules.discard == Some((id, revision)) => {
+                self.schedules.discard = None
+            }
+            ScheduledMsg::ForgetConfirmed(..) | ScheduledMsg::Keep(..) => {}
+        }
+        Task::none()
+    }
+
+    fn finish_scheduled_editor(&mut self, token: u64) -> bool {
+        if !self
+            .schedules
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.token == token)
+        {
+            return false;
+        }
+        let editor = self.schedules.editor.take().unwrap();
+        if let Some((original, compose)) = editor.original {
+            let unchanged = self
+                .drafts
+                .get(&editor.conv)
+                .is_some_and(|d| d.text() == original.expose())
+                && self.compose.get(&editor.conv).copied() == compose;
+            if unchanged {
+                self.set_draft(&editor.conv, "");
+                self.compose.remove(&editor.conv);
+            }
+        }
+        true
+    }
+
+    pub(super) fn scheduled_data(&mut self, data: ScheduledData) -> Task<Msg> {
+        match data {
+            ScheduledData::Committed(request, result, saved)
+                if self.schedules.request == request =>
+            {
+                self.schedules.busy = false;
+                self.schedules.saving = false;
+                match result {
+                    Ok(commit) => {
+                        self.schedules.error = None;
+                        let closed = saved.is_some_and(|token| self.finish_scheduled_editor(token));
+                        let refresh = if let Some(snapshot) = commit.snapshot {
+                            self.scheduled_data(ScheduledData::Snapshot(
+                                request,
+                                Ok(snapshot),
+                                None,
+                            ))
+                        } else {
+                            self.schedules.error = Some("Change saved, but the queue could not be refreshed. Refresh to reload it.".into());
+                            self.schedules.reload = true;
+                            Task::none()
+                        };
+                        let toast = if closed {
+                            self.show_toast("Message scheduled")
+                        } else {
+                            Task::none()
+                        };
+                        return Task::batch([refresh, toast]);
+                    }
+                    Err(error) => {
+                        self.schedules.error = Some(error.0);
+                        self.schedules.reload = true;
+                    }
+                }
+            }
+            ScheduledData::Snapshot(request, result, saved)
+                if self.schedules.request == request =>
+            {
+                let mutated = self.schedules.saving;
+                self.schedules.busy = false;
+                self.schedules.saving = false;
+                match result {
+                    Ok(snapshot) => {
+                        self.schedules.messages = snapshot.messages;
+                        self.schedules.receipts = snapshot
+                            .receipts
+                            .into_iter()
+                            .filter(|r| !self.schedules.read.contains(&r.id))
+                            .collect();
+                        self.schedules.policy = Some(snapshot.policy);
+                        self.schedules.loaded = true;
+                        if !self.schedules.startup {
+                            self.schedules.startup = true;
+                            if snapshot.policy == OverduePolicy::HoldForReview
+                                && self
+                                    .schedules
+                                    .messages
+                                    .iter()
+                                    .any(|m| m.overdue && m.status == ScheduledStatus::Review)
+                            {
+                                self.people.tab = Tab::Scheduled;
+                                self.schedules.chat = None;
+                            }
+                        }
+                        if let Some(token) = saved
+                            && self
+                                .schedules
+                                .editor
+                                .as_ref()
+                                .is_some_and(|e| e.token == token)
+                        {
+                            self.schedules.error = None;
+                            let editor = self.schedules.editor.take().unwrap();
+                            if let Some((original, compose)) = editor.original {
+                                let unchanged = self
+                                    .drafts
+                                    .get(&editor.conv)
+                                    .is_some_and(|d| d.text() == original.expose())
+                                    && self.compose.get(&editor.conv).copied() == compose;
+                                if unchanged {
+                                    self.set_draft(&editor.conv, "");
+                                    self.compose.remove(&editor.conv);
+                                }
+                            }
+                            return self.show_toast("Message scheduled");
+                        }
+                        let invalidated = self
+                            .schedules
+                            .editor
+                            .as_ref()
+                            .and_then(|e| e.target)
+                            .is_some_and(|(id, revision)| {
+                                !self.schedules.messages.iter().any(|m| {
+                                    m.id == id && m.revision == revision && m.status.editable()
+                                })
+                            });
+                        if invalidated {
+                            self.schedules.editor = None;
+                            return self.show_toast("Scheduled message changed; editor closed");
+                        }
+                    }
+                    Err(error) => {
+                        self.schedules.error = Some(error.0);
+                        if mutated {
+                            self.schedules.reload = true;
+                        }
+                    }
+                }
+            }
+            ScheduledData::Poll(request, result) if self.schedules.poll_request == request => {
+                self.schedules.polling = false;
+                match *result {
+                    Ok(result) => {
+                        let task = if let Some((receipt, message)) = result.sent {
+                            if self
+                                .schedules
+                                .editor
+                                .as_ref()
+                                .and_then(|e| e.target)
+                                .is_some_and(|(id, _)| id == receipt.id)
+                            {
+                                self.schedules.editor = None;
+                            }
+                            let conv = ConvId(receipt.conv.clone());
+                            if !self.schedules.receipts.iter().any(|r| r.id == receipt.id) {
+                                self.schedules.receipts.push(receipt);
+                            }
+                            self.on_data(Data::Event(Event::NewMessage(conv, message)))
+                        } else {
+                            Task::none()
+                        };
+                        if result.changed {
+                            return Task::batch([task, self.load_schedules(None)]);
+                        }
+                        return task;
+                    }
+                    Err(error) => self.schedules.error = Some(error.0),
+                }
+            }
+            ScheduledData::Notified(id, result) => {
+                if let Err(error) = result {
+                    self.schedules.error = Some(error.0);
+                } else if let Some(receipt) =
+                    self.schedules.receipts.iter_mut().find(|r| r.id == id)
+                {
+                    receipt.notified = true;
+                }
+            }
+            ScheduledData::Acknowledged(id, result) => {
+                self.schedules.acknowledging.remove(&id);
+                match result {
+                    Ok(()) => {
+                        self.schedules.read.insert(id);
+                        self.schedules.receipts.retain(|r| r.id != id);
+                    }
+                    Err(error) => self.schedules.error = Some(error.0),
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    /// Incoming snapshots and existing UI copies must obey the earliest local deadline,
+    /// including when event delivery was paused while the core finished a send.
+    pub(super) fn expire_scheduled_views(&mut self) {
+        let now = crate::view::now_ms();
+        for message in &mut self.schedules.messages {
+            if message.plaintext_until_ms.is_some_and(|at| at <= now) {
+                if message.status != ScheduledStatus::Expired
+                    && self.schedules.expired_views.insert(message.id)
+                {
+                    self.schedules.reload = true;
+                }
+                message.draft = ScheduledDraft::default();
+                message.status = ScheduledStatus::Expired;
+                message.overdue = false;
+            }
+        }
+        let invalid = self
+            .schedules
+            .editor
+            .as_ref()
+            .and_then(|e| e.target)
+            .is_some_and(|(id, revision)| {
+                !self
+                    .schedules
+                    .messages
+                    .iter()
+                    .any(|m| m.id == id && m.revision == revision && m.status.editable())
+            });
+        if invalid {
+            self.schedules.editor = None;
+        }
+        if self.schedules.discard.is_some_and(|(id, revision)| {
+            !self.schedules.messages.iter().any(|m| {
+                m.id == id && m.revision == revision && m.status == ScheduledStatus::Uncertain
+            })
+        }) {
+            self.schedules.discard = None;
+        }
+    }
+
+    pub(super) fn schedule_refresh_if_needed(&mut self) -> Task<Msg> {
+        if self.schedules.reload && !self.schedules.busy {
+            self.load_schedules(None)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Receipts keep local attention durable even though Keybase marks our own sends read.
+    /// Notification policy is loaded before any receipt can leave the vault boundary.
+    pub(super) fn scheduled_attention(&mut self) -> Task<Msg> {
+        if self.suspended
+            || self.logout_busy
+            || self.secret_clip.closing
+            || !self.is_signed_in()
+            || self.notify.is_none()
+            || self.inbox.data.is_none()
+        {
+            return Task::none();
+        }
+        let receipts: Vec<_> = self
+            .schedules
+            .receipts
+            .iter()
+            .filter(|r| !r.notified && !self.schedules.notified.contains(&r.id))
+            .cloned()
+            .collect();
+        let mut tasks = Vec::new();
+        for receipt in receipts {
+            let conv = ConvId(receipt.conv.clone());
+            let Some(chat) = self.conv(&conv) else {
+                continue;
+            };
+            let allowed = !chat.muted
+                && !chat.left
+                && chat.error.is_none()
+                && chat.notifications.allows_desktop("", &self.me, true)
+                && self.notify != Some(NotifyLevel::Off);
+            let place = chat.channel.as_ref().map_or_else(
+                || chat.name.clone(),
+                |channel| format!("{}#{channel}", chat.name),
+            );
+            self.schedules.notified.insert(receipt.id);
+            if allowed {
+                let summary = if self.embedded {
+                    format!("{place} · {}", self.me)
+                } else {
+                    place.clone()
+                };
+                if self.viewing_chat(&conv) {
+                    tasks.push(self.show_toast("Scheduled message sent"));
+                } else if self.notifier.unavailable() {
+                    tasks.push(self.popup(conv, summary, "Scheduled message sent".into()));
+                } else {
+                    self.notifier.show(summary, "Scheduled message sent".into());
+                }
+            }
+            let id = receipt.id;
+            tasks.push(self.spawn(self.backend.schedule_notified(id), move |r| {
+                Data::Scheduled(ScheduledData::Notified(id, r))
+            }));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Only an explicit navigation to the conversation acknowledges delivery attention;
+    /// timer ticks or an already-visible conversation must not erase a fresh receipt.
+    pub(super) fn read_scheduled(&mut self, conv: &ConvId) -> Task<Msg> {
+        let ids: Vec<_> = self
+            .schedules
+            .receipts
+            .iter()
+            .filter(|r| r.conv == conv.0 && !self.schedules.acknowledging.contains(&r.id))
+            .map(|r| r.id)
+            .collect();
+        Task::batch(
+            ids.into_iter()
+                .map(|id| {
+                    self.schedules.acknowledging.insert(id);
+                    self.spawn(self.backend.schedule_ack(id), move |r| {
+                        Data::Scheduled(ScheduledData::Acknowledged(id, r))
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(id: u8, chat: &str, at: i64, overdue: bool) -> ScheduledMessage {
+        ScheduledMessage {
+            id: [id; 16],
+            conv: chat.into(),
+            draft: ScheduledDraft {
+                text: kbcore::vault::SecretString::new("scheduled private text".into()),
+                ..Default::default()
+            },
+            send_at_ms: at,
+            created_at_ms: at - 1,
+            revision: 1,
+            status: if overdue {
+                ScheduledStatus::Review
+            } else {
+                ScheduledStatus::Pending
+            },
+            overdue,
+            error: None,
+            plaintext_until_ms: None,
+        }
+    }
+
+    fn receipt(id: u8, chat: &str) -> ScheduledReceipt {
+        ScheduledReceipt {
+            id: [id; 16],
+            conv: chat.into(),
+            message_id: u64::from(id),
+            sent_at_ms: 10,
+            scheduled_at_ms: 5,
+            notified: false,
+        }
+    }
+
+    fn app() -> App {
+        let mut a = super::super::tests::app();
+        drop(a.enter_main(Account {
+            username: "me".into(),
+        }));
+        a.new_chat = None;
+        a
+    }
+
+    #[test]
+    fn grouping_keeps_each_chat_in_time_order_without_mixing_accounts() {
+        let messages = [
+            message(1, "z", 90, false),
+            message(2, "a", 80, false),
+            message(3, "z", 40, true),
+        ];
+        let grouped = grouped(messages.iter());
+        assert_eq!(
+            grouped["z"]
+                .iter()
+                .map(|m| m.send_at_ms)
+                .collect::<Vec<_>>(),
+            [40, 90]
+        );
+        assert_eq!(grouped["a"].len(), 1);
+        assert!(parse_time("bad-date", "12:00", 0).is_err());
+        assert!(parse_time("2000-01-01", "00:00", crate::view::now_ms()).is_err());
+    }
+
+    #[test]
+    fn held_overdue_startup_opens_the_management_tab_once_but_auto_does_not() {
+        for (policy, expected) in [
+            (OverduePolicy::HoldForReview, Tab::Scheduled),
+            (OverduePolicy::SendAutomatically, Tab::Chat),
+        ] {
+            let mut a = app();
+            a.schedules.request = 9;
+            let snapshot = ScheduleSnapshot {
+                messages: vec![message(1, "chat", 1, true)],
+                policy,
+                ..Default::default()
+            };
+            drop(a.scheduled_data(ScheduledData::Snapshot(9, Ok(snapshot.clone()), None)));
+            assert_eq!(a.people.tab, expected);
+            a.people.tab = Tab::Chat;
+            drop(a.scheduled_data(ScheduledData::Snapshot(9, Ok(snapshot), None)));
+            assert_eq!(
+                a.people.tab,
+                Tab::Chat,
+                "an ordinary refresh must not steal navigation"
+            );
+        }
+    }
+
+    #[test]
+    fn old_queue_results_and_editors_cannot_mutate_the_current_session() {
+        let mut a = app();
+        a.schedules.request = 10;
+        a.schedules.busy = true;
+        drop(a.scheduled_data(ScheduledData::Snapshot(
+            9,
+            Ok(ScheduleSnapshot {
+                messages: vec![message(1, "old", 1, true)],
+                ..Default::default()
+            }),
+            None,
+        )));
+        assert!(a.schedules.messages.is_empty() && a.schedules.busy);
+        let old_generation = a.generation;
+        a.end_session();
+        drop(a.enter_main(Account {
+            username: "replacement".into(),
+        }));
+        drop(a.update(Msg::Scheduled(
+            old_generation,
+            ScheduledMsg::Open(Some(ConvId("old".into()))),
+        )));
+        assert!(a.schedules.chat.is_none());
+        assert_eq!(a.people.tab, Tab::Chat);
+    }
+
+    #[test]
+    fn confirmed_delivery_attention_survives_refresh_until_explicit_chat_read() {
+        let mut a = app();
+        let id = [5; 16];
+        let conv = ConvId("chat".into());
+        a.schedules.receipts = vec![receipt(5, "chat"), receipt(6, "other")];
+        assert_eq!(a.scheduled_unread(&conv), 1);
+        assert_eq!(a.scheduled_boundary(&conv), Some(4));
+        drop(a.scheduled_data(ScheduledData::Acknowledged(id, Ok(()))));
+        assert_eq!(a.scheduled_unread(&conv), 0);
+        // An older concurrent load cannot restore a receipt acknowledged after its read.
+        a.schedules.request = 1;
+        drop(a.scheduled_data(ScheduledData::Snapshot(
+            1,
+            Ok(ScheduleSnapshot {
+                receipts: vec![receipt(5, "chat"), receipt(6, "other")],
+                ..Default::default()
+            }),
+            None,
+        )));
+        assert_eq!(a.scheduled_unread(&conv), 0);
+        assert_eq!(a.schedules.receipts.len(), 1);
+    }
+
+    #[test]
+    fn scheduled_send_notifies_like_a_mention_and_honors_each_chat_and_account_policy() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt = rt.enter();
+        for (mode, muted, level, expected) in [
+            (
+                NotificationMode::Mentions,
+                false,
+                NotifyLevel::SenderOnly,
+                1,
+            ),
+            (NotificationMode::Never, false, NotifyLevel::SenderOnly, 0),
+            (NotificationMode::AnyActivity, true, NotifyLevel::Full, 0),
+            (NotificationMode::AnyActivity, false, NotifyLevel::Off, 0),
+        ] {
+            let mut a = app();
+            let conv = ConvId("chat".into());
+            let mut summary = super::super::tests::summary(&conv);
+            summary.notifications.desktop = mode;
+            summary.muted = muted;
+            a.inbox.data = Some(vec![summary]);
+            a.notify = Some(level);
+            a.schedules.receipts = vec![receipt(5, "chat")];
+            drop(a.scheduled_attention());
+            assert_eq!(a.popups.len(), expected);
+            assert_eq!(
+                a.scheduled_unread(&conv),
+                1,
+                "notification policy does not discard attention"
+            );
+            drop(a.scheduled_attention());
+            assert_eq!(
+                a.popups.len(),
+                expected,
+                "one notification per receipt in this run"
+            );
+            if expected > 0 {
+                assert_eq!(a.popups[0].body.as_str(), "Scheduled message sent");
+                assert!(!a.popups[0].body.contains("private"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    fn app() -> App {
+        let mut a = super::super::tests::app();
+        drop(a.enter_main(Account {
+            username: "me".into(),
+        }));
+        a.new_chat = None;
+        a.schedules.busy = false;
+        a
+    }
+
+    fn message(id: u8, chat: &str) -> ScheduledMessage {
+        ScheduledMessage {
+            id: [id; 16],
+            conv: chat.into(),
+            draft: ScheduledDraft {
+                text: kbcore::vault::SecretString::new("private scheduled text".into()),
+                ..Default::default()
+            },
+            send_at_ms: crate::view::now_ms() + 3_600_000,
+            created_at_ms: 1,
+            revision: 1,
+            status: ScheduledStatus::Pending,
+            overdue: false,
+            error: None,
+            plaintext_until_ms: None,
+        }
+    }
+
+    fn receipt(id: u8, chat: &str) -> ScheduledReceipt {
+        ScheduledReceipt {
+            id: [id; 16],
+            conv: chat.into(),
+            message_id: u64::from(id),
+            sent_at_ms: 10,
+            scheduled_at_ms: 5,
+            notified: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_save_closes_creation_editor_even_when_readback_fails() {
+        let mut a = app();
+        let conv = ConvId("chat".into());
+        a.selected = Some(conv.clone());
+        a.drafts.insert(
+            conv.clone(),
+            text_editor::Content::with_text("private scheduled text"),
+        );
+        drop(a.scheduled_update(ScheduledMsg::Compose));
+        let token = a.schedules.editor.as_ref().unwrap().token;
+        drop(a.scheduled_update(ScheduledMsg::Save(token)));
+        let request = a.schedules.request;
+        drop(a.scheduled_data(ScheduledData::Committed(
+            request,
+            Ok(ScheduleCommit { snapshot: None }),
+            Some(token),
+        )));
+        assert!(
+            a.schedules.editor.is_none(),
+            "a committed creation cannot be submitted a second time"
+        );
+        assert!(a.drafts[&conv].text().is_empty());
+        assert!(
+            a.schedules.reload
+                && a.schedules
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("Change saved"))
+        );
+        a.schedules.busy = false;
+        assert_eq!(a.scheduled_update(ScheduledMsg::Save(token)).units(), 0);
+    }
+
+    #[tokio::test]
+    async fn opening_the_current_chat_from_schedules_navigates_and_acknowledges_attention() {
+        let mut a = app();
+        let conv = ConvId("chat".into());
+        a.selected = Some(conv.clone());
+        a.people.tab = Tab::Scheduled;
+        a.schedules.receipts = vec![receipt(5, "chat")];
+        drop(a.update(Msg::Select(conv)));
+        assert_eq!(a.people.tab, Tab::Chat);
+        assert!(a.schedules.acknowledging.contains(&[5; 16]));
+    }
+
+    #[tokio::test]
+    async fn a_different_schedule_can_be_canceled_while_a_send_is_in_flight() {
+        let mut a = app();
+        let queued = message(1, "chat");
+        a.schedules.messages = vec![queued.clone()];
+        a.schedules.loaded = true;
+        a.schedules.polling = true;
+        a.schedules.poll_request = 70;
+        drop(a.scheduled_update(ScheduledMsg::Cancel(queued.id, queued.revision)));
+        assert!(a.schedules.busy && a.schedules.saving && a.schedules.polling);
+        let mutation = a.schedules.request;
+        drop(a.scheduled_data(ScheduledData::Poll(
+            70,
+            Box::new(Ok(SchedulePoll {
+                changed: true,
+                sent: None,
+            })),
+        )));
+        assert!(a.schedules.busy && !a.schedules.polling && a.schedules.reload);
+        assert_eq!(
+            a.schedules.request, mutation,
+            "a poll cannot replace the local mutation's response token"
+        );
+        drop(a.scheduled_data(ScheduledData::Committed(
+            mutation,
+            Ok(ScheduleCommit {
+                snapshot: Some(ScheduleSnapshot::default()),
+            }),
+            None,
+        )));
+        assert!(!a.schedules.busy && a.schedules.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_editors_close_and_expired_view_copies_request_persistent_cleanup() {
+        let mut a = app();
+        let queued = message(1, "chat");
+        a.schedules.messages = vec![queued.clone()];
+        drop(a.scheduled_update(ScheduledMsg::Edit(queued.id, queued.revision)));
+        assert!(a.schedules.editor.is_some());
+        let current = &mut a.schedules.messages[0];
+        current.status = ScheduledStatus::Sending;
+        current.plaintext_until_ms = Some(crate::view::now_ms() - 1);
+        a.expire_scheduled_views();
+        assert!(a.schedules.editor.is_none());
+        assert!(a.schedules.messages[0].draft.text.expose().is_empty());
+        assert_eq!(a.schedules.messages[0].status, ScheduledStatus::Expired);
+        assert!(
+            a.schedules.reload,
+            "local redaction must also request durable core expiry"
+        );
+        a.schedules.reload = false;
+        a.expire_scheduled_views();
+        assert!(
+            !a.schedules.reload,
+            "already redacted views must not loop on refresh"
+        );
+        // A core send may still be finishing its expiry write. A late snapshot of that
+        // same record must be redacted again without starting another refresh loop.
+        a.schedules.messages[0].status = ScheduledStatus::Sending;
+        a.schedules.messages[0].draft.text =
+            kbcore::vault::SecretString::new("stale snapshot text".into());
+        a.expire_scheduled_views();
+        assert!(!a.schedules.reload);
+        assert!(a.schedules.messages[0].draft.text.expose().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_receipts_wait_for_a_pending_sign_out_to_finish_or_be_refused() {
+        let mut a = app();
+        let conv = ConvId("chat".into());
+        a.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
+        a.notify = Some(NotifyLevel::SenderOnly);
+        a.schedules.receipts = vec![receipt(5, "chat")];
+        a.logout_busy = true;
+        drop(a.scheduled_attention());
+        assert!(a.popups.is_empty() && a.schedules.notified.is_empty());
+        a.logout_busy = false;
+        drop(a.scheduled_attention());
+        assert_eq!(a.popups.len(), 1);
+        assert!(a.schedules.notified.contains(&[5; 16]));
+    }
+
+    #[tokio::test]
+    async fn visible_scheduled_confirmations_keep_attention_and_show_a_toast() {
+        let mut a = app();
+        let conv = ConvId("chat".into());
+        a.selected = Some(conv.clone());
+        a.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
+        a.notify = Some(NotifyLevel::SenderOnly);
+        a.schedules.receipts = vec![receipt(5, "chat")];
+        drop(a.scheduled_attention());
+        assert!(
+            a.popups.is_empty(),
+            "the visible chat uses an in-window confirmation"
+        );
+        assert_eq!(
+            a.toast.as_ref().map(|(text, _)| *text),
+            Some("Scheduled message sent")
+        );
+        assert_eq!(
+            a.scheduled_unread(&conv),
+            1,
+            "a toast does not silently acknowledge delivery attention"
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_scheduled_send_results_cannot_resurrect_expired_exploded_or_deleted_text() {
+        for (deleted, exploded, deadline) in [
+            (true, false, None),
+            (false, true, Some(crate::view::now_ms() + 60_000)),
+            (false, false, Some(crate::view::now_ms() - 1)),
+        ] {
+            let mut a = app();
+            let conv = ConvId("chat".into());
+            a.selected = Some(conv.clone());
+            a.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
+            let original = ChatMessage {
+                id: 5,
+                sender: "me".into(),
+                sender_device: String::new(),
+                outbox_id: Some(OutboxId([5; 16])),
+                ts: 1,
+                body: Body::Text("must never resurrect".into()),
+                edited: false,
+                verification: Verification::Verified,
+                reactions: vec![],
+                reply_to: None,
+                explode: deadline,
+                sender_is_bot: false,
+                bot: None,
+            };
+            if deleted {
+                a.deleted.insert((conv.clone(), 5));
+            }
+            if exploded {
+                a.exploded.insert((conv.clone(), 5));
+            }
+            let mut thread = Thread::default();
+            thread.msgs.data = Some(vec![]);
+            a.threads.insert(conv.clone(), thread);
+            a.schedules.poll_request = 9;
+            a.schedules.polling = true;
+            drop(a.scheduled_data(ScheduledData::Poll(
+                9,
+                Box::new(Ok(SchedulePoll {
+                    changed: false,
+                    sent: Some((receipt(5, "chat"), original)),
+                })),
+            )));
+            let shown = a.threads[&conv]
+                .msgs
+                .data
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|m| m.id == 5)
+                .unwrap();
+            assert!(
+                matches!(shown.body, Body::Deleted | Body::Exploded { .. }),
+                "a late successful send must pass the usual message redaction path"
+            );
+        }
+    }
+}

@@ -25,6 +25,7 @@ mod highlight;
 mod people;
 mod picker;
 mod reacji;
+mod scheduled;
 mod search;
 mod secret;
 mod signup;
@@ -68,7 +69,7 @@ pub(crate) fn letter_avatar<'a>(p: Pal, name: &str, size: f32, square: bool) -> 
 }
 
 /// `ts` in the system's local time zone.
-fn local(ts: Timestamp) -> Zoned {
+pub(crate) fn local(ts: Timestamp) -> Zoned {
     jiff::Timestamp::from_millisecond(ts)
         .unwrap_or_default()
         .to_zoned(jiff::tz::TimeZone::system())
@@ -124,13 +125,14 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-const ABOUT: [&str; 13] = [
+const ABOUT: [&str; 14] = [
     "At login this computer becomes a new device of your account, signed in by your paper key or by another of your devices after the two exchange a one-time secret phrase (its keys never leave the encrypted vault; the phrase is never kept, and the paper key only until this device is on your sigchain). A device signed in with a paper key is a normal device. The other device must be a current device of your account in Keybase's signed Merkle tree. This app can also approve a new device (Devices → Add a device): nothing is signed before you confirm its name. It never revokes the device you are using; do that from another device after logging out.",
     "Accounts created here (and on phones) have a random password that nobody knows: no password exists, so new devices sign in, and a lost account is recovered, only with a paper key or another of your devices. A paper key is a full key to your account (anyone who has it can add devices and read everything), so this app never keeps it; keep it offline. If you lose a computer, revoke just that device from another device or from a new one signed in with your paper key: the paper key was never on the lost computer, so it stays valid. Revoking a device stops its keys; messages it sent before stay readable, marked as sent from a revoked device.",
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Identity proofs are checked in the background as the official client does (PVL), and followed users whose proofs broke are flagged. Teams are audited in the background against the tree's history and for keys boxed to members' current keys, as the official client does; a failed audit is shown on the team, and keys are rotated when a box audit or the server asks for it. The hidden team chain's length is stated by the server, as in the official client.",
     "Each account has its own encrypted vault and message cache. The account selector keeps usernames and random storage identifiers outside the vault; appearance and search preferences are also plaintext. Saved attachments are written to the files you choose. The vault, encrypted with your password, holds your account, device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root, settings and the key of the message cache.",
     "Click your name at the top left to switch accounts or add one. Unlocked accounts stay connected together and deliver notifications; an orange dot and unread badges show activity in other accounts. Locking and signing out affect only that account. The theme is shared; notification privacy, cache and avatar fetching are per account. Group-chat notification settings synchronize desktop/mobile choices with Keybase.",
-    "Messages of the conversations you open are kept in an encrypted message cache next to the vault (on by default, at most 1 GiB), so they reopen at once and can be searched without downloading them again. Exploding messages are never stored. Deleted and edited-away text is removed from it, and text past the conversation's retention is removed at the next sync. Someone who reads the disk learns no message content, only roughly how much is cached per conversation and when it changed. Settings → This computer shows where the vault and the cache are, and turns the cache off (deleting it at once); then messages are kept in memory only.",
+    "Messages of the conversations you open are kept in an encrypted message cache next to the vault (on by default, at most 1 GiB), so they reopen at once and can be searched without downloading them again. Exploding messages are never stored in the message cache. Deleted and edited-away text is removed from it, and text past the conversation's retention is removed at the next sync. Someone who reads the disk learns no message content, only roughly how much is cached per conversation and when it changed. Settings → This computer shows where the vault and the cache are, and turns the cache off (deleting it at once); then messages are kept in memory only.",
+    "Scheduled texts, including unsent exploding drafts, are encrypted in the current account's vault. The app must be running with that account unlocked to send. Missed times are held for review by default; Settings can enable automatic delivery. Confirmed sends retain unread attention until you read them. An uncertain delivery is checked or retried only when you choose, using the same outgoing identifier; removing its local copy cannot undo a message already delivered. An attempted exploding draft's local copy expires at its earliest preparation deadline.",
     "Every message is authenticated when it is downloaded (signed by the sender's device key, or for exploding messages a MAC between the sender's device and this one); cached messages keep that result. Messages from later-revoked keys are flagged.",
     "Attachments are verified and decrypted like the official client (signed, hash-checked chunks); previews are kept in memory only, and plaintext is written only to the file you choose.",
     "Exploding messages use ephemeral keys as the official client: this device's key secrets are kept only in the vault and deleted on the official schedule (but may linger in old disk blocks until overwritten). Messages explode on time and their text is wiped from memory; they are never written to the message cache, and their content never appears in notifications. Not available in paper-key-only mode.",
@@ -569,6 +571,7 @@ impl App {
         }
         let page: El<'_> = match self.people.tab {
             Tab::Chat => chat.into(),
+            Tab::Scheduled => self.scheduled_page(),
             Tab::Devices => self.devices_page(),
             Tab::Settings => self.settings_page(),
         };
@@ -640,10 +643,18 @@ impl App {
             || self.files.dialog.is_some()
             || self.about
             || self.team_join.is_some()
+            || self.schedules.editor.is_some()
+            || self.schedules.discard.is_some()
     }
 
     /// The open dialog over the page, if any (keep [`App::has_modal`] in step).
     fn modal_layer(&self) -> El<'_> {
+        if let Some((id, revision)) = self.schedules.discard {
+            return self.modal(self.scheduled_discard(id, revision), self.schedule_message(ScheduledMsg::Keep(id, revision)));
+        }
+        if let Some(editor) = &self.schedules.editor {
+            return self.modal(self.scheduled_editor(editor), self.schedule_message(ScheduledMsg::Close(editor.token)));
+        }
         if let Some(d) = &self.team_join {
             return self.modal(self.team_join_view(d), Msg::Join(JoinMsg::Close(d.context)));
         }
@@ -734,7 +745,7 @@ impl App {
                 .into()
         };
         // Badge: the server's count of unread messages that notify on desktop (as the official badger).
-        let unread: u32 = self.inbox.data.iter().flatten().map(|c| c.unread_count).sum();
+        let unread = self.account_unread_count();
         let cur = self.people.tab;
         let nav = |ic: Icon, label: &'static str, which: Tab, badge: u32| -> El<'_> {
             let selected = cur == which;
@@ -755,6 +766,7 @@ impl App {
         container(column![
             header,
             nav(Icon::Chat, "Chat", Tab::Chat, unread),
+            nav(Icon::Clock, "Scheduled\nmessages", Tab::Scheduled, 0),
             nav(Icon::Devices, "Devices", Tab::Devices, 0),
             nav(Icon::Settings, "Settings", Tab::Settings, 0),
             space::vertical(),
@@ -910,13 +922,13 @@ impl App {
     fn small_row<'a>(&'a self, c: &'a ConvSummary) -> El<'a> {
         let p = self.pal();
         let selected = self.selected.as_ref() == Some(&c.id);
-        let bold = c.unread && !selected;
-        let (name_c, sub_c) = match (selected, c.unread) {
+        let bold = self.chat_has_unread(c) && !selected;
+        let (name_c, sub_c) = match (selected, self.chat_has_unread(c)) {
             (true, _) => (Color::WHITE, Color::WHITE),
             (false, true) => (p.black, p.black),
             (false, false) => (p.black, p.black_50),
         };
-        let ts_c = if selected { Color::WHITE } else if c.unread { p.blue_dark } else { p.black_50 };
+        let ts_c = if selected { Color::WHITE } else if self.chat_has_unread(c) { p.blue_dark } else { p.black_50 };
         let mut top = row![
             container(t(display_name(c), 14.0, if bold { style::BOLD } else { style::SEMIBOLD }, name_c).wrapping(Wrapping::None))
                 .width(Fill)
@@ -932,7 +944,7 @@ impl App {
             // The official red "reset" meta.
             top = top.push(container(t("reset", 10.0, style::BOLD, Color::WHITE)).padding([0, 4]).style(style::rounded(p.red, 3.0, None)));
         }
-        if c.unread && !selected {
+        if self.chat_has_unread(c) && !selected {
             top = top.push(container(space()).width(8).height(8).style(style::rounded(p.orange, 4.0, None)));
         }
         let snippet: El<'a> = match &c.error {
@@ -981,13 +993,13 @@ impl App {
     fn channel_row<'a>(&'a self, c: &'a ConvSummary) -> El<'a> {
         let p = self.pal();
         let selected = self.selected.as_ref() == Some(&c.id);
-        let fg = if selected { Color::WHITE } else if c.unread { p.black } else { p.black_50 };
-        let font = if c.unread && !selected { style::BOLD } else { style::SEMIBOLD };
+        let fg = if selected { Color::WHITE } else if self.chat_has_unread(c) { p.black } else { p.black_50 };
+        let font = if self.chat_has_unread(c) && !selected { style::BOLD } else { style::SEMIBOLD };
         let mut r = row![t(format!("#{}", c.channel.as_deref().unwrap_or("")), 14.0, font, fg).width(Fill)]
             .align_y(Alignment::Center)
             .height(24)
             .padding(Padding { left: 46.0, right: 12.0, ..Padding::ZERO });
-        if c.unread && !selected {
+        if self.chat_has_unread(c) && !selected {
             r = r.push(container(space()).width(8).height(8).style(style::rounded(p.orange, 4.0, None)));
         }
         let hover = if selected { None } else { Some(p.blue_grey_dark) };
@@ -1089,6 +1101,7 @@ impl App {
                 ]
                 .spacing(0)
                 .width(Fill),
+                self.small_btn("Scheduled", Btn::Secondary, Some(self.schedule_message(ScheduledMsg::Open(Some(id.clone()))))),
                 search_btn,
                 info_btn,
             ]
@@ -1100,6 +1113,10 @@ impl App {
         .align_y(Alignment::Center)
         .width(Fill);
 
+        let scheduled_notice = (self.scheduled_unread(id) > 0).then(|| container(row![
+            t("Scheduled message sent", 13.0, style::SEMIBOLD, p.blue_dark).width(Fill),
+            self.small_btn("Mark read", Btn::Secondary, Some(self.schedule_message(ScheduledMsg::Read(id.clone())))),
+        ].spacing(8).align_y(Alignment::Center)).padding([6, 16]).style(style::bg(p.blue_grey)));
         let thread = self.threads.get(id);
         let outbox = self.outboxes.get(id).map_or(&[][..], |v| v.as_slice());
         let body: El<'_> = match (conv.and_then(|c| c.error.as_ref()), thread) {
@@ -1139,7 +1156,7 @@ impl App {
         let search = Column::new().push(self.search.as_ref().filter(|s| &s.conv == id).map(|s| self.search_bar(s, thread)));
         let ids: Option<El<'_>> = conv.map(|c| self.identity_banners(c));
         let origin = self.conversation_context(id);
-        let view: El<'_> = column![header, hline(p.black_10), search].push(banners).push(ids).push(body).into();
+        let view: El<'_> = column![header, hline(p.black_10), search, Column::new().push(scheduled_notice)].push(banners).push(ids).push(body).into();
         view.map(move |msg| origin.wrap(msg))
     }
 
@@ -1740,6 +1757,7 @@ impl App {
         let empty = content.text().trim().is_empty();
         let suggestions = self.suggestions(id);
         let route_cancel = self.resolving_message(id);
+        let routing = route_cancel.is_some();
         let editor = text_editor(content)
             .id(COMPOSER_ID)
             .placeholder(hint)
@@ -1802,7 +1820,11 @@ impl App {
                 .into(),
         };
         let timer = button(timer).padding(0).on_press(Msg::ExplodeMenu(!self.explode_menu)).style(style::plain(None));
-        let boxed = container(row![self.attach_button(), timer, editor].spacing(2).align_y(Alignment::Center))
+        let schedule = button(icon(Icon::Clock, 16.0, p.black_50)).padding([6, 8])
+            .on_press_maybe((!empty && !editing && !routing).then(|| self.schedule_message(ScheduledMsg::Compose)))
+            .style(style::plain(Some(p.black_05)));
+        let schedule = tip(p, schedule.into(), "Schedule message".into());
+        let boxed = container(row![self.attach_button(), timer, editor, schedule].spacing(2).align_y(Alignment::Center))
             .padding(2)
             .style(style::rounded(p.white, 4.0, Some(border)));
         let typers: Vec<String> = self.typing.get(id).map(|v| v.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default();

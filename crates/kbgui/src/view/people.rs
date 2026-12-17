@@ -1084,6 +1084,7 @@ impl App {
                     opt("Show only the sender", NotifyLevel::SenderOnly),
                     opt("No notifications", NotifyLevel::Off),
                 ]
+                .push(self.scheduled_overdue_setting())
                 .push(missing)
                 .spacing(12)
             }

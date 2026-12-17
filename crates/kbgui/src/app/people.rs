@@ -19,6 +19,7 @@ const IDENTIFY_MEMBERS: usize = 6;
 pub enum Tab {
     #[default]
     Chat,
+    Scheduled,
     Devices,
     Settings,
 }
@@ -293,11 +294,16 @@ impl App {
             PeopleMsg::SetTab(t) => {
                 self.people.tab = t;
                 self.confirm_logout = false;
+                if t == Tab::Scheduled {
+                    self.schedules.chat = None;
+                    return self.load_schedules(None);
+                }
                 if t == Tab::Devices && !self.people.devices.loading {
                     return self.load_devices();
                 }
                 if t == Tab::Chat {
-                    return Task::batch([operation::focus(COMPOSER_ID), self.mark_read()]);
+                    let scheduled = self.selected.clone().filter(|conv| self.viewing_chat(conv)).map_or_else(Task::none, |conv| self.read_scheduled(&conv));
+                    return Task::batch([operation::focus(COMPOSER_ID), self.mark_read(), scheduled]);
                 }
             }
             PeopleMsg::Section(s) => {

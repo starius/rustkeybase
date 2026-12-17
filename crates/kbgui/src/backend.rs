@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use iced::futures::{Future, Stream};
+use crate::scheduled::{ScheduleAction, ScheduleCommit, SchedulePoll, ScheduleSnapshot, ScheduledId};
 
 /// Passwords and paper keys: wiped from memory when dropped.
 pub type Secret = zeroize::Zeroizing<String>;
@@ -701,6 +702,13 @@ pub trait Backend: Send + Sync + 'static {
     /// Effective local deadlines learned while preparing sends (including tighter retention
     /// first seen by the core). This reads an initialized session only, without networking.
     fn outgoing_deadlines(&self, requested: Vec<(ConvId, OutboxId)>, forget: Vec<(ConvId, OutboxId)>) -> BoxFuture<Vec<OutgoingDeadline>>;
+    /// Local encrypted scheduled texts, overdue policy, and unread delivery receipts.
+    fn schedule_snapshot(&self) -> BoxFuture<ScheduleSnapshot>;
+    fn schedule_action(&self, action: ScheduleAction) -> BoxFuture<ScheduleCommit>;
+    /// Deliver at most one due text through an already connected, unlocked account.
+    fn schedule_poll(&self) -> BoxFuture<SchedulePoll>;
+    fn schedule_notified(&self, id: ScheduledId) -> BoxFuture<()>;
+    fn schedule_ack(&self, id: ScheduledId) -> BoxFuture<()>;
     /// Edit our message; returns its new state.
     fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>>;
     /// Delete our message; returns the messages that changed.

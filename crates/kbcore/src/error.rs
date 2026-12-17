@@ -8,6 +8,9 @@ pub enum Error {
     Crypto(String),
     #[error("decode: {0}")]
     Decode(String),
+    /// A deterministic local refusal before posting a text (including encoded mentions).
+    #[error("the message exceeds Keybase's text or encrypted-body byte limit")]
+    MessageTooLong,
     #[error("vault: {0}")]
     Vault(String),
     #[error("wrong password or corrupted vault")]
@@ -61,6 +64,7 @@ impl Error {
         match self {
             Error::Crypto(_) => "crypto".into(),
             Error::Decode(_) => "decode".into(),
+            Error::MessageTooLong => "message size".into(),
             Error::Vault(_) => "vault".into(),
             Error::VaultAuth => "vault: wrong password or corrupted".into(),
             Error::VaultInUse => "vault in use".into(),

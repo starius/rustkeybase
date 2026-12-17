@@ -19,12 +19,15 @@ mod unread;
 mod outbox;
 mod profile;
 mod scan;
+mod scheduled;
 mod signup;
 mod team_join;
 pub use add_device::{
     AddDevice, AddDeviceReadiness, LKS_FETCH_FAILED, LksSource, NEED_SECRET, NO_PASSWORD, NewDeviceInfo,
 };
 pub use scan::{Scan, ScanPage};
+pub use crate::scheduled::{OverduePolicy, ScheduledDraft, ScheduledId, ScheduledMessage, ScheduledPoll,
+    ScheduledReceipt, ScheduledSent, ScheduledStatus};
 pub use signup::{Availability, PaperKey};
 pub use attach::SaveMode;
 pub use outbox::OutgoingDeadline;
@@ -554,6 +557,7 @@ struct Store {
     avatars_epoch: watch::Sender<u64>,
     /// Changes of that setting being saved: no picture work starts meanwhile.
     avatars_changing: std::sync::atomic::AtomicUsize,
+    scheduled: scheduled::Runtime,
     /// Tests: a cap below the smallest one a user may set, used when the cache is opened.
     #[cfg(test)]
     test_cap: Mutex<Option<u64>>,
@@ -593,6 +597,7 @@ impl Store {
             cache_fence: Default::default(),
             avatars_epoch: watch::channel(0).0,
             avatars_changing: Default::default(),
+            scheduled: scheduled::Runtime::new(),
             #[cfg(test)]
             test_cap: Default::default(),
         })
@@ -2390,6 +2395,7 @@ impl Online {
             }));
         }
         if let Some(l) = lifetime {
+            self.scheduled_prepared(conv.id.as_slice(), outbox_id, l).await?;
             self.pending_sends.lock().unwrap().prepared(conv.id.as_slice(), outbox_id, l, Instant::now());
             let mut m = self.send_lifetimes.lock().unwrap();
             let e = m.entry(outbox_id.to_vec()).or_insert(l);
@@ -2441,7 +2447,8 @@ impl Online {
         // `send_with` reads the policy known locally again right before boxing (after its
         // last await): a stricter one learned meanwhile (a push) means preparing it again.
         let read = || self.latest(conv).forced_lifetime();
-        let live = chat::LivePolicy::new(&read);
+        let check = || self.check_scheduled_deadline(&conv.id, outbox_id);
+        let live = chat::LivePolicy::new(&read).with_send_check(&check);
         match chat::send_with(&rpc, &self.api, &cx, &newest, outbox_id, draft, ek.as_ref(), Some(&live)).await {
             // Retried with the lifetime the refusal saw (not read again: it may relax).
             Err(Error::Ephemeral(m)) if m == chat::RETENTION_TIGHTENED => {

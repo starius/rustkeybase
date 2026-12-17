@@ -64,6 +64,12 @@ impl ChatConn {
         self.stop.lock().unwrap().take();
     }
 
+    /// A cheap readiness snapshot. Local scheduled-message polling must not start a
+    /// connection or repeatedly wait for one while the account is offline.
+    pub(crate) fn connected(&self) -> bool {
+        self.rpc.borrow().as_ref().is_some_and(|rpc| !rpc.is_closed())
+    }
+
     /// The current connection, waiting up to `wait` for one.
     pub async fn rpc(&self, wait: Duration) -> Result<Rpc> {
         let mut rx = self.rpc.clone();

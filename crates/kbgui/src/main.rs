@@ -9,6 +9,7 @@ mod libs;
 mod markdown;
 mod mock;
 mod real;
+mod scheduled;
 mod selectable;
 mod settings;
 mod style;

@@ -98,8 +98,8 @@ impl PendingLink {
     }
 }
 
-/// Everything rustkeybase keeps in the vault. Chat messages are not stored here, only in the
-/// encrypted message cache next to it (see [`CacheState`]).
+/// Everything rustkeybase keeps in the vault. Received chat messages are stored only in the
+/// encrypted message cache next to it; explicitly scheduled, unsent texts live here too.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VaultState {
@@ -143,6 +143,8 @@ pub struct VaultState {
     pub team_audits: BTreeMap<String, crate::client::TeamAudits>,
     /// The encrypted message cache's key and generation (`docs/protocol/cache.md`).
     pub cache: CacheState,
+    /// Unsent scheduled texts, their per-account overdue policy, and body-free receipts.
+    pub scheduled: crate::scheduled::ScheduledStore,
 }
 
 /// The message cache's secrets, kept in the vault: a password change needs no cache rewrite,

@@ -290,13 +290,15 @@ impl Thread {
     /// Rebuild the rows if what they derive from changed.
     pub fn sync_rows(&mut self, me: &str) {
         let w = if self.view_w > 0.0 { self.view_w } else { DEFAULT_VIEW.0 };
-        let key = (self.msgs.version, self.new_after, self.marked_unread, (w / 40.0) as u32);
+        let boundary = match (self.new_after, self.scheduled_after) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+        let marked = self.marked_unread || self.scheduled_after.is_some();
+        let key = (self.msgs.version, boundary, marked, (w / 40.0) as u32);
         if self.rows_key == Some(key) {
             return;
         }
         self.rows_key = Some(key);
         let msgs = self.msgs.data.as_deref().unwrap_or_default();
-        self.rows = rows(msgs, self.new_after, self.marked_unread, me, w);
+        self.rows = rows(msgs, boundary, marked, me, w);
     }
 
     pub fn positions(&self) -> Positions<'_> {

@@ -33,6 +33,7 @@ mod popup;
 mod reacji;
 mod revoked;
 mod read;
+pub mod scheduled;
 mod search;
 mod search_all;
 mod window;
@@ -48,6 +49,7 @@ pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, Sig
 pub use search::{RESULTS_ID, SEARCH_ID, Search, SearchMsg, SearchStatus};
 pub use search_all::{AllHit, AllMsg, AllSearch, AllStatus};
 pub use read::ReadMarker;
+pub use scheduled::{Schedules, ScheduledMsg, ScheduledData};
 pub use team_join::{JOIN_INPUT_ID, JoinData, JoinDialog, JoinMsg};
 pub use revoked::{RevokedMsg, RevokedPage};
 pub use reacji::{COLS as REACJI_COLS, GridRow, REACJI_GRID_ID, ROW_H as REACJI_ROW_H, Reacji, ReacjiContext, ReacjiMsg};
@@ -317,6 +319,7 @@ pub struct Thread {
     pub msgs: Loadable<ChatMessage>,
     /// Messages after this id get the orange "new" line.
     pub new_after: Option<MsgId>,
+    pub scheduled_after: Option<MsgId>,
     /// `new_after` is from "Mark as unread": the line goes above the next message even if it
     /// is ours.
     pub marked_unread: bool,
@@ -454,6 +457,7 @@ pub struct App {
     pub other_activity: bool,
     pub account_label: Option<String>,
     ui_dir: Option<std::path::PathBuf>,
+    pub schedules: Schedules,
     pub backend: Handle,
     pub dark: bool,
     /// The UI preferences kept outside the vault (`settings.toml`).
@@ -650,6 +654,7 @@ pub enum Data {
     Command(Res<CommandDone>),
     Join(JoinData),
     MessageRoute(ConvId, u64, Res<ResolvedMessage>),
+    Scheduled(ScheduledData),
     People(PeopleData),
     /// "Add a device" results.
     Add(AddMsg),
@@ -792,6 +797,7 @@ pub enum Msg {
     /// Teams, channels and conversation settings.
     Team(TeamMsg),
     /// Search in the open conversation.
+    Scheduled(u64, ScheduledMsg),
     Search(SearchMsg),
     /// Message-search controls retain the account session that rendered them.
     SearchOptions(u64, Box<Msg>),
@@ -929,6 +935,7 @@ impl App {
             other_activity: false,
             account_label: None,
             ui_dir,
+            schedules: Schedules::default(),
             backend,
             dark,
             ui,
@@ -1041,7 +1048,7 @@ impl App {
             subs.push(iced::time::every(cache::REFRESH).map(|_| Msg::Cache(CacheMsg::Refresh)));
         }
         // Typing indicators expire; exploding messages count down and explode.
-        if !self.suspended && (!self.typing.is_empty() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing()) {
+        if !self.suspended && (!self.typing.is_empty() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing() || self.schedules.messages.iter().any(|m| matches!(m.status, crate::scheduled::ScheduledStatus::Pending | crate::scheduled::ScheduledStatus::Sending | crate::scheduled::ScheduledStatus::RetryPending | crate::scheduled::ScheduledStatus::Uncertain))) {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
         Subscription::batch(subs)
@@ -1093,11 +1100,11 @@ impl App {
     pub fn viewing_chat(&self, conv: &ConvId) -> bool {
         self.foreground && self.focused && self.is_signed_in()
             && self.people.tab == Tab::Chat && self.selected.as_ref() == Some(conv)
-            && !self.has_modal()
+            && !self.suspended && !self.has_modal()
     }
 
     pub fn account_unread_count(&self) -> u32 {
-        self.inbox.data.iter().flatten().map(|c| c.unread_total.unwrap_or_else(|| c.unread_count.max(u32::from(c.unread)))).fold(0u32, u32::saturating_add)
+        self.inbox.data.iter().flatten().map(|c| c.unread_total.unwrap_or_else(|| c.unread_count.max(u32::from(c.unread)))).fold(0u32, u32::saturating_add).saturating_add(self.schedules.receipts.len().min(u32::MAX as usize) as u32)
     }
 
     pub fn set_foreground(&mut self, active: bool, window_focused: bool) -> Task<Msg> {
@@ -1112,10 +1119,11 @@ impl App {
         } else { Task::none() };
         let clipboard = self.secret_clip_check();
         let read = if self.focused { self.mark_read() } else { Task::none() };
+        let scheduled = self.selected.clone().filter(|conv| self.viewing_chat(conv)).map_or_else(Task::none, |conv| self.read_scheduled(&conv));
         let popups = self.drop_seen_popups();
         let pictures = self.want_avatars();
         let previews = self.fetch_previews();
-        Task::batch([typing, clipboard, read, popups, pictures, previews])
+        Task::batch([typing, clipboard, read, popups, pictures, previews, scheduled])
     }
 
     /// Show `text` briefly at the bottom of the window.
@@ -1335,7 +1343,7 @@ impl App {
         let device = self.spawn(self.backend.device(), Data::Device);
         // For the full bar.
         let cache = self.load_cache_status(true);
-        Task::batch([self.load_inbox(), notify, device, cache])
+        Task::batch([self.load_inbox(), notify, device, cache, self.load_schedules(None)])
     }
 
     fn load_inbox(&mut self) -> Task<Msg> {
@@ -1569,9 +1577,12 @@ impl App {
         }
         let epoch = self.auth_epoch;
         let task = Task::batch([terminal, updated.map(move |m| m.auth_scoped(epoch))]);
-        // The open thread's rows follow its messages.
+        self.expire_scheduled_views();
+        // The open thread's rows follow its messages, including scheduled-send attention.
+        let scheduled_boundary = self.selected.as_ref().and_then(|id| self.scheduled_boundary(id));
         let me = self.me.clone();
         if let Some(t) = self.selected.as_ref().and_then(|id| self.threads.get_mut(id)) {
+            t.scheduled_after = scheduled_boundary;
             t.sync_rows(&me);
         }
         // Previews of newly shown image attachments.
@@ -1582,7 +1593,8 @@ impl App {
         let seen = self.drop_seen_popups();
         let rescan = self.all_rescan();
         let outbox = self.flush_outbox_metadata();
-        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan, outbox])
+        let scheduled = Task::batch([self.scheduled_attention(), self.schedule_refresh_if_needed()]);
+        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled])
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
@@ -1682,7 +1694,8 @@ impl App {
             }
             Msg::Select(id) | Msg::SelectForSearch(id) => {
                 if self.selected.as_ref() == Some(&id) {
-                    return Task::none();
+                    if self.people.tab != Tab::Chat { return self.on_people(PeopleMsg::SetTab(Tab::Chat)); }
+                    return if self.viewing_chat(&id) { self.read_scheduled(&id) } else { Task::none() };
                 }
                 self.filter_active = false;
                 self.close_attachment_dialogs();
@@ -1714,7 +1727,8 @@ impl App {
                 // run after it and undo it.
                 let snap = if self.link_jump_to(&id) { Task::none() } else { to_bottom() };
                 let focus_id = if search_selection { SEARCH_ID } else { COMPOSER_ID };
-                let focus = Task::batch([operation::focus(focus_id), snap, info, bots, ids, left]);
+                let scheduled = if self.viewing_chat(&id) { self.read_scheduled(&id) } else { Task::none() };
+                let focus = Task::batch([operation::focus(focus_id), snap, info, bots, ids, left, scheduled]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
                     Some(t) if t.msgs.loading() => focus,
@@ -1854,6 +1868,8 @@ impl App {
                     if self.all_from_open { return self.all_update(AllMsg::CloseFrom); }
                     if self.search.as_ref().is_some_and(|s| s.from_open) { return self.search_update(SearchMsg::CloseFrom); }
                 }
+                if let Some((id, revision)) = self.schedules.discard { return self.scheduled_update(ScheduledMsg::Keep(id, revision)); }
+                if let Some(editor) = &self.schedules.editor { return self.scheduled_update(ScheduledMsg::Close(editor.token)); }
                 if let Some(d) = &self.team_join { return self.join_update(JoinMsg::Close(d.context)); }
                 if self.picker.take().is_some()
                     || self.close_file_picker()
@@ -1971,7 +1987,7 @@ impl App {
                 self.typing.retain(|_, v| !v.is_empty());
                 self.explode_due();
                 self.expire_outgoing(Instant::now());
-                return self.poll_outbox_metadata();
+                return Task::batch([self.poll_outbox_metadata(), self.poll_schedules()]);
             }
             Msg::ExplodeMenu(open) => self.explode_menu = open,
             Msg::ExplodePolicy => {
@@ -2178,6 +2194,8 @@ impl App {
             Msg::InSearch(..) => {},
             Msg::SearchRegex(on) => self.set_search_regex(on),
             Msg::AllRegex(on) => self.set_all_search_regex(on),
+            Msg::Scheduled(generation, message) if generation == self.generation => return self.scheduled_update(message),
+            Msg::Scheduled(..) => {},
             Msg::Search(m) => {
                 self.filter_active = false;
                 let task = self.search_update(m);
@@ -2466,6 +2484,7 @@ impl App {
             Data::Command(r) => return self.on_command_done(r),
             Data::Join(d) => return self.join_data(d),
             Data::MessageRoute(source, request, r) => return self.message_route_ready(source, request, r),
+            Data::Scheduled(d) => return self.scheduled_data(d),
             Data::People(d) => return self.on_people_data(d),
             Data::Add(m) => return self.add_update(m),
             Data::Done => {}
@@ -2492,6 +2511,7 @@ impl App {
     fn end_session(&mut self) {
         self.retire_auth();
         self.session = None;
+        self.schedules = Schedules::default();
         self.filter.zeroize();
         if let Some(mut banner) = self.banner.take() {
             banner.zeroize();

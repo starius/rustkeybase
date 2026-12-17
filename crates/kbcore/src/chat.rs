@@ -2300,6 +2300,25 @@ fn find_bytes(h: &[u8], n: &[u8]) -> Option<usize> {
 }
 
 impl Draft {
+    /// Match Go's chat/msgchecker UTF-8 text and encrypted body byte limits. The wrapper
+    /// is the same MessageBodyVersioned used by box_message_with; secretbox adds 16 bytes.
+    pub(crate) fn check_text_bounds(&self, topic: i64) -> Result<()> {
+        if self.typ != MT_TEXT { return Ok(()); }
+        let (text_limit, boxed_limit) = if topic == TOPIC_DEV { (1_000_000, 1_100_000) } else { (10_000, 11_000) };
+        if self.text_of().is_some_and(|text| text.len() > text_limit) {
+            return Err(Error::MessageTooLong);
+        }
+        let encoded = Zeroizing::new(msgpack::encode(&self.body));
+        let shell = msgpack::encode(&msgpack::map([
+            ("version", Value::from(1)),
+            ("v1", msgpack::map([("messageBody", Value::Nil)])),
+        ]));
+        if encoded.len() + shell.len() - 1 + 16 > boxed_limit {
+            return Err(Error::MessageTooLong);
+        }
+        Ok(())
+    }
+
     /// A text, optionally replying to `reply_to` (message id and its sender's uid). Like Go's
     /// `handleReplyTo`, a reply supersedes its parent.
     pub fn text(text: &str, reply_to: Option<(u64, &str)>) -> Result<Draft> {
@@ -2903,6 +2922,7 @@ pub const RETENTION_TIGHTENED: &str =
 pub struct LivePolicy<'a> {
     read: &'a (dyn Fn() -> Option<u64> + Sync),
     refused_at: std::sync::Mutex<Option<u64>>,
+    before_post: Option<&'a (dyn Fn() -> Result<()> + Sync)>,
 }
 
 impl<'a> LivePolicy<'a> {
@@ -2910,7 +2930,19 @@ impl<'a> LivePolicy<'a> {
         LivePolicy {
             read,
             refused_at: Default::default(),
+            before_post: None,
         }
+    }
+
+    /// An account-local cancellation/deadline guard, checked after the final network
+    /// preparation and once more immediately before submitting the boxed message.
+    pub(crate) fn with_send_check(mut self, check: &'a (dyn Fn() -> Result<()> + Sync)) -> Self {
+        self.before_post = Some(check);
+        self
+    }
+
+    fn check_send(&self) -> Result<()> {
+        self.before_post.map_or(Ok(()), |check| check())
     }
 
     /// Read the policy once: `false` (and the forced lifetime kept) if a message of type `typ`
@@ -2965,6 +2997,7 @@ pub async fn send_with(
     // after the last await); see [`RETENTION_TIGHTENED`].
     live_forced: Option<&LivePolicy<'_>>,
 ) -> Result<Item> {
+    draft.check_text_bounds(cx.conv.topic_type)?;
     if ek.is_some() && draft.bot_uid.is_some() {
         return Err(chat_err("exploding messages for bots are not supported"));
     }
@@ -3045,6 +3078,7 @@ pub async fn send_with(
         return Ok(done);
     }
     let root = merkle_root(api, cx.merkle).await?;
+    if let Some(live) = live_forced { live.check_send()?; }
     // No await from here to the box: a stricter policy learned until now is honored.
     if let Some(live) = live_forced
         && !live.allows(draft.typ, ek.map(|e| e.lifetime))
@@ -3086,6 +3120,7 @@ pub async fn send_with(
         macs: e.mac_recipients.as_deref().map(|r| (e.device_dh, r)),
     });
     let boxed = box_message_with(&o, draft.typ, draft.body, box_ek.as_ref())?;
+    if let Some(live) = live_forced { live.check_send()?; }
     match post(rpc, &cx.conv.id, boxed, &at, draft.channel).await {
         Ok(posted) => {
             let item = unbox_with(&posted, cx.conv, &keys, cx.users, &ek_keys);
