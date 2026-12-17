@@ -32,6 +32,8 @@ mod signup;
 mod team_join;
 #[cfg(test)]
 mod formatting_tests;
+#[cfg(test)]
+mod channel_settings_tests;
 use people::to_profile;
 
 pub(crate) type El<'a> = Element<'a, Msg>;
@@ -1993,9 +1995,9 @@ impl App {
         if let Some(e) = &info.error {
             col = col.push(container(t(e, 12.0, style::SEMIBOLD, p.red_dark)).padding([8, 16]));
         }
-        if info.busy {
-            col = col.push(container(t("Working…", 12.0, style::REGULAR, p.black_50)).padding([8, 16]));
-        }
+        // Keep this row in the layout while idle so saving does not move the controls.
+        let saving: El<'a> = if info.busy { t("Saving…", 12.0, style::REGULAR, p.black_50).into() } else { space().into() };
+        col = col.push(container(saving).padding([0, 16]).height(32).align_y(Alignment::Center));
         let body = match info.tab {
             InfoTab::Members => self.members_tab(info, conv),
             InfoTab::Channels => self.channels_tab(info),
