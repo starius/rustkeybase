@@ -1,0 +1,3 @@
+# License copies retain upstream text, including trailing spaces.
+THIRD-PARTY-NOTICES.txt whitespace=-blank-at-eol
+notices/*.txt whitespace=-blank-at-eol

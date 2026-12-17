@@ -25,7 +25,19 @@
           "crates/kbgui/assets/fonts/SourceCodePro-OFL.txt"
           "crates/kbgui/assets/fonts/NotoColorEmoji-OFL.txt"
           "crates/kbgui/assets/emoji/emoji-datasource-LICENSE.txt" "crates/kbgui/assets/emoji/CLDR-LICENSE.txt"
+          "packaging/THIRD-PARTY-NOTICES.txt"
         ];
+        # These come from the compiler used for this build, so a toolchain update
+        # cannot accidentally ship notices from an older standard library.
+        installRustNotices = ''
+          install -Dm644 ${pkgs.rustc.doc}/share/doc/rustc/COPYRIGHT-library.html $out/share/licenses/rustkeybase/RUST-STANDARD-LIBRARY.html
+          for notice in ${pkgs.rustc.doc}/share/doc/rustc/licenses/*; do
+            install -Dm644 "$notice" "$out/share/licenses/rustkeybase/RUST-$(basename "$notice")"
+          done
+        '';
+        checkNotices = ''
+          python3 packaging/collect-notices.py --check
+        '';
         rustTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
       in rec {
         # A plain ELF (no wrapper script): the dlopen'ed libraries are found through its
@@ -36,11 +48,12 @@
           version = "0.1.0";
           inherit src;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = [ pkgs.pkg-config ];
+          nativeBuildInputs = [ pkgs.pkg-config pkgs.python3 ];
           buildInputs = runtimeLibs pkgs;
+          preBuild = checkNotices;
           postInstall = ''
             install -Dm644 -t $out/share/licenses/rustkeybase ${licenses}
-          '';
+          '' + installRustNotices;
           # After the fixup hooks (patchelf --shrink-rpath would drop these: nothing links them).
           postFixup = ''
             patchelf --add-rpath ${pkgs.lib.makeLibraryPath (runtimeLibs pkgs)} $out/bin/rustkeybase
@@ -60,7 +73,8 @@
           cargoLock.lockFile = ./Cargo.lock;
           # No pkg-config and no X11 libraries: x11-dl and tiny-xlib would otherwise bake
           # their nix store libdirs into the binary as dlopen paths.
-          nativeBuildInputs = [ pkgs.cargo-zigbuild pkgs.zig pkgs.patchelf ];
+          nativeBuildInputs = [ pkgs.cargo-zigbuild pkgs.zig pkgs.patchelf pkgs.python3 ];
+          preBuild = checkNotices;
           buildPhase = ''
             runHook preBuild
             export HOME=$TMPDIR XDG_CACHE_HOME=$TMPDIR/cache ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-cache
@@ -78,6 +92,8 @@
               patchelf --set-interpreter ${if pkgs.stdenv.hostPlatform.isx86_64 then "/lib64/ld-linux-x86-64.so.2" else "/lib/ld-linux-aarch64.so.1"} --remove-rpath $out/bin/$b
             done
             install -Dm644 -t $out/share/licenses/rustkeybase ${licenses}
+            ${installRustNotices}
+            install -Dm644 ${pkgs.zig}/lib/zig/libunwind/LICENSE.TXT $out/share/licenses/rustkeybase/ZIG-LIBUNWIND-LICENSE.txt
             install -Dm644 packaging/README-portable.txt $out/share/doc/rustkeybase/README-portable.txt
             runHook postInstall
           '';

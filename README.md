@@ -228,6 +228,7 @@ Known gaps, also shown in the app under *About security*:
   ```sh
   cargo deny check          # advisories (RustSec), licenses, bans, sources: must pass
   cargo audit               # RustSec advisories over all of Cargo.lock: must pass
+  python3 packaging/collect-notices.py --check # locked GUI redistribution notices
   ```
 
   `cargo deny` checks the Linux graph that is actually compiled. `Cargo.lock` lists a few more crates: Windows/macOS-only crates, and iced's wgpu renderer, which cargo locks because of a weak feature but never builds. `cargo audit` reads the whole lock file, so it also sees `lru` (RUSTSEC-2026-0253, unsound), which is only reachable through wgpu's text renderer and is not compiled here; `.cargo/audit.toml` ignores it along with the advisories below.
@@ -237,7 +238,8 @@ Known gaps, also shown in the app under *About security*:
   - `RUSTSEC-2026-0370`/`0371`/`0372` (zvariant, zbus_names, zvariant_derive "unmaintained"): zbus 6 absorbed them. We stay on zbus 5 on purpose (see above). They only encode and decode D-Bus messages on the local session bus.
   - `RUSTSEC-2026-0192` (ttf-parser unmaintained): comes in through iced 0.14 → cosmic-text and only parses system and bundled fonts.
 - **Build tools:** the portable build adds `zig` and `cargo-zigbuild` from nixpkgs as build tools only; it adds no crates.
-- When adding or upgrading a dependency, run both checks. Prefer crates that are already in the tree, and look at the diff of `Cargo.lock` (`cargo tree -d` lists duplicate versions).
+- **Redistribution notices:** `packaging/THIRD-PARTY-NOTICES.txt` includes the full published license and notice files for a conservative superset of the GUI's normal/build dependencies on both packaged Linux architectures, including nested notices. For packages that omit a license file, versioned fallbacks in `packaging/notices/` record their sources and hashes. The generator verifies cached crate archives against `Cargo.lock`; it performs no build or network access. After a dependency update, run `python3 packaging/collect-notices.py`, review the diff and commit it. Both Nix packages fail the build if these notices are stale, and install them alongside the application, Keybase-derived code, font and emoji licenses. The compiler's own standard-library notices are copied at packaging time; portable packages also include Zig's statically linked libunwind license. Keep these files with redistributed binaries. MPL components' exact unmodified source archives are linked in the notices.
+- When adding or upgrading a dependency, run all three checks. Prefer crates that are already in the tree, and look at the diff of `Cargo.lock` (`cargo tree -d` lists duplicate versions).
 
 ## Layout
 
