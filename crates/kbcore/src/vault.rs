@@ -549,6 +549,21 @@ impl Vault {
         Self::create_with(path, password, state, KdfParams::default())
     }
 
+    /// Create a first-run vault, refusing any existing filesystem entry under the vault lock.
+    /// A stale setup window must never replace another window's account or device keys.
+    pub fn create_new(path: &Path, password: &str, state: &VaultState) -> Result<Vault> {
+        check_password(password)?;
+        let lock = VaultLock::acquire(path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Err(Error::Vault(
+                "a vault already exists; restart the app to unlock it instead".into(),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Self::create_held(path, password, state, KdfParams::default(), lock)
+    }
+
     pub fn create_with(
         path: &Path,
         password: &str,
@@ -557,6 +572,16 @@ impl Vault {
     ) -> Result<Vault> {
         check_password(password)?;
         let lock = VaultLock::acquire(path)?;
+        Self::create_held(path, password, state, params, lock)
+    }
+
+    fn create_held(
+        path: &Path,
+        password: &str,
+        state: &VaultState,
+        params: KdfParams,
+        lock: VaultLock,
+    ) -> Result<Vault> {
         let salt = random_bytes::<16>();
         let v = Vault {
             path: path.to_owned(),
@@ -771,6 +796,19 @@ mod tests {
             },
         );
         s
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_run_creation_refuses_an_existing_dangling_symlink() {
+        let dir = tmpdir();
+        let path = dir.join("vault.bin");
+        let target = dir.join("missing-target");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(Vault::create_new(&path, "new local password", &sample()).is_err());
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

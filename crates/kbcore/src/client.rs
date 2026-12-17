@@ -3446,12 +3446,12 @@ impl Client {
         retire(std::mem::replace(st, new)).await;
     }
 
-    /// First run: create an empty vault (it is unlocked afterwards). Holds the state lock, so a
-    /// concurrent lock/logout happens strictly before or after.
+    /// First run: create an empty vault without replacing an existing one (unlocked afterwards).
+    /// Holds the state lock, so a concurrent lock/logout happens strictly before or after.
     pub async fn create_vault(&self, password: &str) -> Result<()> {
         let mut st = self.shared.state.lock().await;
         let (path, pw) = (self.path.clone(), Zeroizing::new(password.to_string()));
-        let vault = blocking(move || Vault::create(&path, &pw, &VaultState::default())).await?;
+        let vault = blocking(move || Vault::create_new(&path, &pw, &VaultState::default())).await?;
         let new = Lock::Unlocked {
             store: Store::new(vault, VaultState::default()),
             session: Default::default(),
@@ -4147,6 +4147,36 @@ pub fn unread_marker(from: u64) -> Result<u64> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn stale_setup_never_replaces_an_existing_account_vault() {
+        let dir = std::env::temp_dir().join(format!("rkb-review-create-{}", hex::encode(crate::crypto::random_bytes::<8>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vault.bin");
+        let stale_setup = Client::new(path.clone());
+        assert!(matches!(stale_setup.vault_state(), VaultPresence::Missing));
+        // Another GUI creates an account vault and exits while the first stays on Setup.
+        let original = VaultState {
+            username: "review_fake_account".into(),
+            uid: "aa".repeat(16),
+            device: Some(StoredDevice { id: "fake-device".into(), name: "review-only".into(),
+                sig_seed: SecretString::new("11".repeat(32)), dh_secret: SecretString::new("22".repeat(32)),
+                ..Default::default() }),
+            ..Default::default()
+        };
+        let vault = Vault::create_with(&path, "original local password", &original,
+            crate::vault::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 }).unwrap();
+        drop(vault);
+        assert!(matches!(stale_setup.vault_state(), VaultPresence::Locked));
+        let before = std::fs::read(&path).unwrap();
+        // A stale first-run request cannot replace the account or its local password.
+        assert!(stale_setup.create_vault("replacement local password").await.is_err());
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        let (vault, restored) = Vault::open(&path, "original local password").unwrap();
+        assert_eq!(restored, original);
+        drop(vault);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Closing a session cancels its background work with `locked()` (kind "login"): that is
     /// not logged as a failure, while the same error in an open session, other errors and
