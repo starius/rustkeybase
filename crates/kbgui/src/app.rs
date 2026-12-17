@@ -12,7 +12,7 @@ use iced::{Subscription, Task};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::*;
-use crate::teams::{Info, PanelContext, TeamData, TeamDialog, TeamMsg};
+use crate::teams::{DialogContext, Info, PanelContext, TeamData, TeamDialog, TeamMsg};
 use notify::Notifier;
 
 mod add_device;
@@ -769,6 +769,7 @@ pub enum Msg {
     /// Rendered chat and panel callbacks retain their origin until handled.
     InConversation(ConversationContext, Box<Msg>),
     InTeamPanel(PanelContext, Box<Msg>),
+    InTeamDialog(DialogContext, Box<Msg>),
     /// The window manager asks to close a window: the main one quits through
     /// [`Msg::CloseRequested`], a popup just goes.
     CloseRequestedOf(iced::window::Id),
@@ -796,7 +797,7 @@ impl Msg {
                 Data::Attach(_) => "data attach",
                 _ => "data",
             },
-            Msg::OnWindow(_, m) | Msg::InConversation(_, m) | Msg::InTeamPanel(_, m) => m.kind(),
+            Msg::OnWindow(_, m) | Msg::InConversation(_, m) | Msg::InTeamPanel(_, m) | Msg::InTeamDialog(_, m) => m.kind(),
             _ => "other",
         }
     }
@@ -808,7 +809,7 @@ impl App {
     }
 
     fn conversation_current(&self, origin: &ConversationContext) -> bool {
-        matches!(self.screen, Screen::Main)
+        !self.secret_clip.closing && matches!(self.screen, Screen::Main)
             && self.people.tab == Tab::Chat
             && self.session.as_ref().is_some_and(|s| s.generation == origin.generation)
             && self.selected.as_ref() == Some(&origin.conv)
@@ -818,8 +819,12 @@ impl App {
         PanelContext::new(self.generation, info)
     }
 
+    pub(crate) fn team_dialog_context(&self, dialog: &TeamDialog) -> DialogContext {
+        DialogContext::new(self.generation, dialog)
+    }
+
     fn panel_current(&self, origin: &PanelContext) -> bool {
-        matches!(self.screen, Screen::Main)
+        !self.secret_clip.closing && matches!(self.screen, Screen::Main)
             && self.people.tab == Tab::Chat
             && self.session.as_ref().is_some_and(|s| origin.in_session(s.generation))
             && self.info.as_ref().is_some_and(|info| origin.matches(info))
@@ -1973,7 +1978,11 @@ impl App {
             Msg::OnWindow(..) => {}
             Msg::InConversation(origin, m) if self.conversation_current(&origin) => return self.update_inner(*m),
             Msg::InTeamPanel(origin, m) if self.panel_current(&origin) => return self.update_inner(*m),
-            Msg::InConversation(..) | Msg::InTeamPanel(..) => {}
+            Msg::InTeamDialog(origin, m)
+                if !self.secret_clip.closing && matches!(self.screen, Screen::Main)
+                    && self.session.as_ref().is_some_and(|s| origin.in_session(s.generation))
+                    && self.dialog.as_ref().is_some_and(|d| origin.matches(d)) => return self.update_inner(*m),
+            Msg::InConversation(..) | Msg::InTeamPanel(..) | Msg::InTeamDialog(..) => {}
             Msg::CloseRequestedOf(id) if id == self.main_window => return self.update_inner(Msg::CloseRequested),
             Msg::CloseRequestedOf(id) => return self.close_popup(id),
             Msg::WindowClosed(id) => return self.window_closed(id),
@@ -3089,7 +3098,9 @@ pub(crate) mod tests {
         let current = a.panel_context(a.info.as_ref().unwrap());
         drop(a.update(current.wrap(Msg::Team(TeamMsg::SetRole("alice".into(), "admin".into())))));
         assert_eq!(backend.team_role_requests(), [("beta".into(), "alice".into(), "admin".into())]);
-        a.info.as_mut().unwrap().busy = false;
+        let operation = a.info.as_ref().unwrap().operation();
+        drop(a.team_data(TeamData::Changed(operation, Ok(()))));
+        let current = a.panel_context(a.info.as_ref().unwrap());
         drop(a.update(current.wrap(Msg::Team(TeamMsg::Ask(Some(crate::teams::Confirm::Remove("alice".into())))))));
         let first_confirmation = a.panel_context(a.info.as_ref().unwrap());
         drop(a.update(first_confirmation.wrap(Msg::Team(TeamMsg::Ask(Some(crate::teams::Confirm::Remove("bob".into())))))));
@@ -3105,5 +3116,31 @@ pub(crate) mod tests {
         drop(a.enter_main(Account { username: "another_account".into() }));
         assert_eq!(a.update(old_session.wrap(Msg::Team(TeamMsg::SetRole("alice".into(), "owner".into())))).units(), 0);
         assert_eq!(backend.team_role_requests().len(), 1);
+    }
+
+    #[test]
+    fn rendered_chat_panel_and_creation_actions_stop_during_orderly_quit() {
+        let (mut a, backend, first, _) = action_app();
+        let chat = a.conversation_context(&first);
+        drop(a.update(chat.wrap(Msg::AskDelete(3))));
+        let confirmation = a.confirm_delete.as_ref().unwrap().request;
+        let c = a.inbox.data.as_mut().unwrap().first_mut().unwrap();
+        c.name = "alpha".into();
+        c.is_team = true;
+        c.channel = Some("general".into());
+        drop(a.open_info(first, crate::teams::InfoTab::Members));
+        let panel = a.panel_context(a.info.as_ref().unwrap());
+        drop(a.team_update(TeamMsg::Dialog(Some(crate::teams::DialogKind::Team))));
+        let dialog = a.team_dialog_context(a.dialog.as_ref().unwrap());
+        a.secret_clip.closing = true;
+        assert_eq!(a.update(chat.wrap(Msg::AskDelete(5))).units(), 0);
+        assert_eq!(a.update(Msg::ConfirmDelete(confirmation)).units(), 0);
+        assert_eq!(a.update(panel.wrap(Msg::Team(TeamMsg::SetRole("alice".into(), "admin".into())))).units(), 0);
+        assert_eq!(a.update(dialog.wrap(Msg::Team(TeamMsg::DialogName("too-late".into())))).units(), 0);
+        assert_eq!(a.update(dialog.wrap(Msg::Team(TeamMsg::DialogSubmit))).units(), 0);
+        assert_eq!(a.confirm_delete.as_ref().unwrap().request, confirmation);
+        assert!(backend.delete_requests().is_empty() && backend.team_role_requests().is_empty());
+        assert!(a.dialog.as_ref().unwrap().name.is_empty());
+        assert!(!a.dialog.as_ref().unwrap().busy);
     }
 }

@@ -51,6 +51,19 @@ pub struct Info {
     req: u64,
     /// A rendered panel's callback generation (separate from its load request).
     actions: u64,
+    /// This opening of the panel, and its one mutation currently in flight.
+    instance: u64,
+    operation: Option<u64>,
+}
+
+#[cfg(test)]
+impl Info {
+    pub(crate) fn operation(&self) -> PanelOperation {
+        PanelOperation {
+            instance: self.instance, request: self.operation.expect("operation in flight"),
+            conv: self.conv.clone(), label: self.team.clone().unwrap_or_else(|| "the conversation".into()),
+        }
+    }
 }
 
 /// A rendered info panel, including its session and confirmation/tab generation.
@@ -93,6 +106,47 @@ pub struct TeamDialog {
     pub description: String,
     pub error: Option<String>,
     pub busy: bool,
+    request: u64,
+}
+
+/// A particular panel mutation. Loads and operations in another panel cannot release it.
+#[derive(Debug, Clone)]
+pub struct PanelOperation {
+    instance: u64,
+    request: u64,
+    conv: ConvId,
+    label: String,
+}
+
+impl PanelOperation {
+    fn matches(&self, info: &Info) -> bool {
+        self.instance == info.instance && self.conv == info.conv && info.operation == Some(self.request)
+    }
+}
+
+/// A rendered create-team/channel dialog, or the creation submitted from it.
+#[derive(Debug, Clone)]
+pub struct DialogContext {
+    generation: u64,
+    request: u64,
+}
+
+impl DialogContext {
+    pub(crate) fn new(generation: u64, dialog: &TeamDialog) -> Self {
+        Self { generation, request: dialog.request }
+    }
+
+    pub(crate) fn in_session(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+
+    pub(crate) fn matches(&self, dialog: &TeamDialog) -> bool {
+        self.request == dialog.request
+    }
+
+    pub(crate) fn wrap(&self, msg: Msg) -> Msg {
+        Msg::InTeamDialog(self.clone(), Box::new(msg))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -130,12 +184,12 @@ pub enum TeamData {
     Info(u64, Res<TeamInfo>),
     Channels(u64, Res<Vec<ChannelInfo>>),
     /// A member change or description save finished.
-    Changed(Res<()>),
-    LeftTeam(String, Res<()>),
+    Changed(PanelOperation, Res<()>),
+    LeftTeam(PanelOperation, String, Res<()>),
     /// A conversation changed (joined, muted, hidden, new headline).
-    Conv(Res<ConvSummary>),
-    LeftChannel(ConvId, Res<()>),
-    Created(Res<ConvSummary>),
+    Conv(PanelOperation, Res<ConvSummary>),
+    LeftChannel(PanelOperation, ConvId, Res<()>),
+    Created(u64, Res<ConvSummary>),
 }
 
 fn team_data(d: TeamData) -> Data {
@@ -168,6 +222,8 @@ impl App {
             confirm: None,
             req,
             actions: req,
+            instance: req,
+            operation: None,
         });
         self.load_team()
     }
@@ -185,13 +241,45 @@ impl App {
     }
 
     /// Start a panel operation (one at a time).
-    fn begin(&mut self) -> Option<(&mut Info, String)> {
-        let info = self.info.as_mut().filter(|i| !i.busy)?;
-        let team = info.team.clone()?;
+    fn begin_panel(&mut self) -> Option<(&mut Info, PanelOperation)> {
+        let label = self.info.as_ref().and_then(|i| self.conv(&i.conv)).map(|c| match &c.channel {
+            Some(channel) => format!("{}#{channel}", c.name),
+            None => c.name.clone(),
+        }).unwrap_or_else(|| "the conversation".into());
+        let request = self.req();
+        let info = self.info.as_mut().filter(|i| !i.busy && i.operation.is_none())?;
         info.busy = true;
         info.error = None;
         info.confirm = None;
-        Some((info, team))
+        info.operation = Some(request);
+        info.actions = request;
+        let operation = PanelOperation { instance: info.instance, request, conv: info.conv.clone(), label };
+        Some((info, operation))
+    }
+
+    fn begin(&mut self) -> Option<(&mut Info, String, PanelOperation)> {
+        let team = self.info.as_ref()?.team.clone()?;
+        let (info, operation) = self.begin_panel()?;
+        Some((info, team, operation))
+    }
+
+    fn finish_panel(&mut self, operation: &PanelOperation) -> bool {
+        let actions = self.req();
+        let Some(info) = self.info.as_mut().filter(|i| operation.matches(i)) else { return false };
+        info.busy = false;
+        info.operation = None;
+        info.actions = actions;
+        true
+    }
+
+    fn panel_failed(&mut self, operation: &PanelOperation, current: bool, error: BackendError) {
+        if current {
+            if let Some(info) = &mut self.info {
+                info.error = Some(error.0);
+            }
+        } else {
+            self.banner = Some(format!("Earlier action in {} failed: {}", operation.label, error.0));
+        }
     }
 
     pub fn team_update(&mut self, m: TeamMsg) -> Task<Msg> {
@@ -236,16 +324,16 @@ impl App {
                 if user.is_empty() {
                     return Task::none();
                 }
-                let Some((i, team)) = self.begin() else { return Task::none() };
+                let Some((i, team, operation)) = self.begin() else { return Task::none() };
                 let role = i.add_role.clone();
                 i.add_user.clear();
                 let fut = self.backend.add_member(team, user, role);
-                return self.spawn(fut, |r| team_data(TeamData::Changed(r)));
+                return self.spawn(fut, move |r| team_data(TeamData::Changed(operation, r)));
             }
             TeamMsg::SetRole(user, role) => {
-                let Some((_, team)) = self.begin() else { return Task::none() };
+                let Some((_, team, operation)) = self.begin() else { return Task::none() };
                 let fut = self.backend.set_role(team, user, role);
-                return self.spawn(fut, |r| team_data(TeamData::Changed(r)));
+                return self.spawn(fut, move |r| team_data(TeamData::Changed(operation, r)));
             }
             TeamMsg::Ask(c) => {
                 let actions = self.req();
@@ -257,20 +345,19 @@ impl App {
             TeamMsg::Confirmed => {
                 let Some(c) = self.info.as_ref().and_then(|i| i.confirm.clone()) else { return Task::none() };
                 if let Confirm::LeaveChannel(conv) = c {
-                    let Some(i) = self.info.as_mut().filter(|i| !i.busy) else { return Task::none() };
-                    (i.busy, i.error, i.confirm) = (true, None, None);
+                    let Some((_, operation)) = self.begin_panel() else { return Task::none() };
                     let fut = self.backend.leave_channel(conv.clone());
-                    return self.spawn(fut, move |r| team_data(TeamData::LeftChannel(conv, r)));
+                    return self.spawn(fut, move |r| team_data(TeamData::LeftChannel(operation, conv, r)));
                 }
-                let Some((_, team)) = self.begin() else { return Task::none() };
+                let Some((_, team, operation)) = self.begin() else { return Task::none() };
                 return match c {
                     Confirm::Remove(user) => {
                         let fut = self.backend.remove_member(team, user);
-                        self.spawn(fut, |r| team_data(TeamData::Changed(r)))
+                        self.spawn(fut, move |r| team_data(TeamData::Changed(operation, r)))
                     }
                     _ => {
                         let fut = self.backend.leave_team(team.clone());
-                        self.spawn(fut, move |r| team_data(TeamData::LeftTeam(team, r)))
+                        self.spawn(fut, move |r| team_data(TeamData::LeftTeam(operation, team, r)))
                     }
                 };
             }
@@ -281,10 +368,10 @@ impl App {
             }
             TeamMsg::SaveDesc => {
                 let Some(text) = self.info.as_ref().and_then(|i| i.desc_edit.clone()) else { return Task::none() };
-                let Some((i, team)) = self.begin() else { return Task::none() };
+                let Some((i, team, operation)) = self.begin() else { return Task::none() };
                 i.desc_edit = None;
                 let fut = self.backend.set_team_description(team, text.trim().to_string());
-                return self.spawn(fut, |r| team_data(TeamData::Changed(r)));
+                return self.spawn(fut, move |r| team_data(TeamData::Changed(operation, r)));
             }
             TeamMsg::EditHeadline(d) => {
                 if let Some(i) = &mut self.info {
@@ -292,27 +379,27 @@ impl App {
                 }
             }
             TeamMsg::SaveHeadline => {
-                let Some(i) = self.info.as_mut().filter(|i| !i.busy) else { return Task::none() };
-                let Some(text) = i.headline_edit.take() else { return Task::none() };
-                (i.busy, i.error) = (true, None);
-                let fut = self.backend.set_headline(i.conv.clone(), text.trim().to_string());
-                return self.spawn(fut, |r| team_data(TeamData::Conv(r)));
+                let Some(text) = self.info.as_ref().and_then(|i| i.headline_edit.clone()) else { return Task::none() };
+                let Some((i, operation)) = self.begin_panel() else { return Task::none() };
+                i.headline_edit = None;
+                let conv = i.conv.clone();
+                let fut = self.backend.set_headline(conv, text.trim().to_string());
+                return self.spawn(fut, move |r| team_data(TeamData::Conv(operation, r)));
             }
             TeamMsg::Dismiss => {
-                let Some((_, team)) = self.begin() else { return Task::none() };
+                let Some((_, team, operation)) = self.begin() else { return Task::none() };
                 let fut = self.backend.dismiss_failed_change(team);
-                return self.spawn(fut, |r| team_data(TeamData::Changed(r)));
+                return self.spawn(fut, move |r| team_data(TeamData::Changed(operation, r)));
             }
             TeamMsg::Retry => {
-                let Some((_, team)) = self.begin() else { return Task::none() };
+                let Some((_, team, operation)) = self.begin() else { return Task::none() };
                 let fut = self.backend.retry_change(team);
-                return self.spawn(fut, |r| team_data(TeamData::Changed(r)));
+                return self.spawn(fut, move |r| team_data(TeamData::Changed(operation, r)));
             }
             TeamMsg::Join(conv) => {
-                let Some(i) = self.info.as_mut().filter(|i| !i.busy) else { return Task::none() };
-                (i.busy, i.error) = (true, None);
+                let Some((_, operation)) = self.begin_panel() else { return Task::none() };
                 let fut = self.backend.join_channel(conv);
-                return self.spawn(fut, |r| team_data(TeamData::Conv(r)));
+                return self.spawn(fut, move |r| team_data(TeamData::Conv(operation, r)));
             }
             TeamMsg::Open(conv) => {
                 let tab = self.info.as_ref().map_or(InfoTab::Channels, |i| i.tab);
@@ -320,28 +407,29 @@ impl App {
                 return Task::batch([select, self.open_info(conv, tab)]);
             }
             TeamMsg::Mute(on) | TeamMsg::Hide(on) => {
-                let Some(i) = self.info.as_mut().filter(|i| !i.busy) else { return Task::none() };
-                (i.busy, i.error) = (true, None);
+                let Some((i, operation)) = self.begin_panel() else { return Task::none() };
                 let conv = i.conv.clone();
                 let fut = if matches!(m, TeamMsg::Mute(_)) {
                     self.backend.set_muted(conv, on)
                 } else {
                     self.backend.set_hidden(conv, on)
                 };
-                return self.spawn(fut, |r| team_data(TeamData::Conv(r)));
+                return self.spawn(fut, move |r| team_data(TeamData::Conv(operation, r)));
             }
             TeamMsg::Dialog(kind) => {
                 if kind.is_none() {
                     self.dialog.take_if(|d| !d.busy);
                     return Task::none();
                 }
-                if self.session.is_some() {
+                if self.session.is_some() && self.dialog.as_ref().is_none_or(|d| !d.busy) {
+                    let request = self.req();
                     self.dialog = kind.map(|kind| TeamDialog {
                         kind,
                         name: String::new(),
                         description: String::new(),
                         error: None,
                         busy: false,
+                        request,
                     });
                 }
                 return operation::focus(DIALOG_NAME_ID);
@@ -357,10 +445,11 @@ impl App {
                 }
             }
             TeamMsg::DialogSubmit => {
+                let request = self.req();
                 let Some(d) = self.dialog.as_mut().filter(|d| !d.busy && !d.name.trim().is_empty()) else {
                     return Task::none();
                 };
-                (d.busy, d.error) = (true, None);
+                (d.busy, d.error, d.request) = (true, None, request);
                 let name = d.name.trim().to_string();
                 let fut = match &d.kind {
                     DialogKind::Team => self.backend.create_team(name),
@@ -368,7 +457,7 @@ impl App {
                         self.backend.create_channel(team.clone(), name, d.description.trim().to_string())
                     }
                 };
-                return self.spawn(fut, |r| team_data(TeamData::Created(r)));
+                return self.spawn(fut, move |r| team_data(TeamData::Created(request, r)));
             }
         }
         Task::none()
@@ -386,18 +475,16 @@ impl App {
                     i.channels = Some(r);
                 }
             }
-            TeamData::Changed(r) => {
-                let Some(i) = &mut self.info else { return Task::none() };
-                i.busy = false;
+            TeamData::Changed(operation, r) => {
+                let current = self.finish_panel(&operation);
                 match r {
-                    Ok(()) => return self.load_team(),
-                    Err(e) => i.error = Some(e.0),
+                    Ok(()) if current => return self.load_team(),
+                    Ok(()) => {},
+                    Err(e) => self.panel_failed(&operation, current, e),
                 }
             }
-            TeamData::LeftTeam(team, r) => {
-                if let Some(i) = &mut self.info {
-                    i.busy = false;
-                }
+            TeamData::LeftTeam(operation, team, r) => {
+                let current = self.finish_panel(&operation);
                 match r {
                     Ok(()) => {
                         let gone = |c: &ConvSummary| c.is_team && c.name == team && c.channel.is_some();
@@ -405,68 +492,61 @@ impl App {
                         if self.selected.as_ref().and_then(|s| self.conv(s)).is_none() {
                             self.selected = None;
                         }
-                        self.info = None;
-                    }
-                    Err(e) => {
-                        if let Some(i) = &mut self.info {
-                            i.error = Some(e.0);
+                        // A successful leave invalidates panels of that team only.
+                        if self.info.as_ref().is_some_and(|i| i.team.as_ref() == Some(&team)) {
+                            self.info = None;
                         }
                     }
+                    Err(e) => self.panel_failed(&operation, current, e),
                 }
             }
-            TeamData::Conv(r) => {
-                if let Some(i) = &mut self.info {
-                    i.busy = false;
-                }
+            TeamData::Conv(operation, r) => {
+                let current = self.finish_panel(&operation);
                 match r {
                     Ok(s) => {
+                        // The operation really changed this conversation, whichever panel is open.
                         self.apply_summary(s);
-                        return self.load_team();
+                        if current { return self.load_team(); }
                     }
-                    Err(e) => {
-                        if let Some(i) = &mut self.info {
-                            i.error = Some(e.0);
-                        }
-                    }
+                    Err(e) => self.panel_failed(&operation, current, e),
                 }
             }
-            TeamData::LeftChannel(conv, r) => {
-                if let Some(i) = &mut self.info {
-                    i.busy = false;
-                }
+            TeamData::LeftChannel(operation, conv, r) => {
+                let current = self.finish_panel(&operation);
                 match r {
                     Ok(()) => {
                         self.inbox.remove(|c| c.id == conv);
                         if self.selected.as_ref() == Some(&conv) {
                             self.selected = None;
-                            // Keep browsing the team's channels.
-                            if let Some(i) = &mut self.info {
+                            // Keep browsing the originating team's channels.
+                            if let Some(i) = self.info.as_mut().filter(|i| i.conv == conv) {
                                 i.tab = InfoTab::Channels;
                             }
                         }
-                        return self.load_team();
+                        if current { return self.load_team(); }
                     }
-                    Err(e) => {
-                        if let Some(i) = &mut self.info {
-                            i.error = Some(e.0);
-                        }
-                    }
+                    Err(e) => self.panel_failed(&operation, current, e),
                 }
             }
-            TeamData::Created(r) => {
-                let Some(d) = &mut self.dialog else { return Task::none() };
-                d.busy = false;
+            TeamData::Created(request, r) => {
+                let current = self.dialog.as_ref().is_some_and(|d| d.request == request && d.busy);
                 match r {
                     Ok(s) => {
-                        self.dialog = None;
                         let id = s.id.clone();
                         self.inbox.push(s);
+                        if !current { return Task::none(); }
+                        self.dialog = None;
                         let select = self.update(Msg::Select(id.clone()));
                         let tab = if self.info.is_some() { InfoTab::Channels } else { InfoTab::Members };
                         let open = if self.info.is_some() { self.open_info(id, tab) } else { Task::none() };
                         return Task::batch([select, open]);
                     }
-                    Err(e) => d.error = Some(e.0),
+                    Err(e) if current => {
+                        let d = self.dialog.as_mut().expect("checked above");
+                        d.busy = false;
+                        d.error = Some(e.0);
+                    }
+                    Err(e) => self.banner = Some(format!("Earlier team or channel creation failed: {}", e.0)),
                 }
             }
         }
@@ -548,7 +628,8 @@ mod tests {
         let mut a = app();
         a.selected = Some(ConvId("r".into()));
         let _ = a.open_info(ConvId("r".into()), InfoTab::Settings);
-        let _ = a.team_data(TeamData::LeftChannel(ConvId("r".into()), Ok(())));
+        let (_, operation) = a.begin_panel().unwrap();
+        let _ = a.team_data(TeamData::LeftChannel(operation, ConvId("r".into()), Ok(())));
         assert_eq!(a.inbox.data.as_ref().unwrap().len(), 2);
         assert!(a.selected.is_none());
         // A pushed summary of a channel we left also removes it.
@@ -560,7 +641,8 @@ mod tests {
         a.inbox.data = Some(vec![summary("g", "t", "general"), summary("r", "t", "random"), summary("x", "u", "general")]);
         a.selected = Some(ConvId("g".into()));
         let _ = a.open_info(ConvId("g".into()), InfoTab::Settings);
-        let _ = a.team_data(TeamData::LeftTeam("t".into(), Ok(())));
+        let (_, operation) = a.begin_panel().unwrap();
+        let _ = a.team_data(TeamData::LeftTeam(operation, "t".into(), Ok(())));
         assert_eq!(a.inbox.data.as_ref().unwrap().len(), 1);
         assert!(a.selected.is_none() && a.info.is_none());
     }
@@ -575,9 +657,95 @@ mod tests {
         // A second operation waits for the first.
         let _ = a.team_update(TeamMsg::Ask(Some(Confirm::Remove("bob".into()))));
         let _ = a.team_update(TeamMsg::Confirmed);
-        let _ = a.team_data(TeamData::Changed(Err(BackendError("not an admin".into()))));
+        let operation = a.info.as_ref().unwrap().operation();
+        let _ = a.team_data(TeamData::Changed(operation, Err(BackendError("not an admin".into()))));
         let i = a.info.as_ref().unwrap();
         assert!(!i.busy);
         assert_eq!(i.error.as_deref(), Some("not an admin"));
+    }
+
+    #[test]
+    fn mutation_results_only_release_their_own_panel_and_operation() {
+        let mut a = app();
+        drop(a.open_info(ConvId("g".into()), InfoTab::Members));
+        drop(a.team_update(TeamMsg::SetRole("alice".into(), "reader".into())));
+        let old_panel = a.info.as_ref().unwrap().operation();
+        drop(a.open_info(ConvId("x".into()), InfoTab::Members));
+        drop(a.team_update(TeamMsg::SetRole("bob".into(), "reader".into())));
+        let old_operation = a.info.as_ref().unwrap().operation();
+        drop(a.team_data(TeamData::Changed(old_panel, Err(BackendError("old failure".into())))));
+        assert!(a.info.as_ref().unwrap().busy);
+        assert!(a.info.as_ref().unwrap().error.is_none());
+        assert!(a.banner.as_deref().is_some_and(|s| s.contains("Earlier action in t")));
+        drop(a.team_data(TeamData::Changed(old_operation.clone(), Ok(()))));
+        assert!(!a.info.as_ref().unwrap().busy);
+        drop(a.team_update(TeamMsg::SetRole("carol".into(), "reader".into())));
+        let current = a.info.as_ref().unwrap().operation();
+        drop(a.team_data(TeamData::Changed(old_operation, Err(BackendError("duplicate late failure".into())))));
+        assert!(a.info.as_ref().unwrap().busy);
+        assert!(a.info.as_ref().unwrap().error.is_none());
+        drop(a.team_data(TeamData::Changed(current, Err(BackendError("current failure".into())))));
+        assert!(!a.info.as_ref().unwrap().busy);
+        assert_eq!(a.info.as_ref().unwrap().error.as_deref(), Some("current failure"));
+    }
+
+    #[test]
+    fn an_old_successful_leave_keeps_another_teams_panel_and_operation() {
+        let mut a = app();
+        a.selected = Some(ConvId("g".into()));
+        drop(a.open_info(ConvId("g".into()), InfoTab::Settings));
+        drop(a.team_update(TeamMsg::Ask(Some(Confirm::LeaveTeam))));
+        drop(a.team_update(TeamMsg::Confirmed));
+        let old = a.info.as_ref().unwrap().operation();
+        a.selected = Some(ConvId("x".into()));
+        drop(a.open_info(ConvId("x".into()), InfoTab::Members));
+        drop(a.team_update(TeamMsg::SetRole("bob".into(), "reader".into())));
+        drop(a.team_data(TeamData::LeftTeam(old, "t".into(), Ok(()))));
+        assert!(a.inbox.data.iter().flatten().all(|c| c.name != "t"));
+        assert_eq!(a.selected.as_ref(), Some(&ConvId("x".into())));
+        let info = a.info.as_ref().unwrap();
+        assert_eq!(info.team.as_deref(), Some("u"));
+        assert!(info.busy);
+    }
+
+    #[test]
+    fn an_old_conversation_result_still_updates_that_conversation_only() {
+        let mut a = app();
+        drop(a.open_info(ConvId("g".into()), InfoTab::Settings));
+        drop(a.team_update(TeamMsg::Mute(true)));
+        let old = a.info.as_ref().unwrap().operation();
+        drop(a.open_info(ConvId("x".into()), InfoTab::Settings));
+        drop(a.team_update(TeamMsg::Mute(true)));
+        let mut changed = summary("g", "t", "general");
+        changed.muted = true;
+        drop(a.team_data(TeamData::Conv(old, Ok(changed))));
+        assert!(a.conv(&ConvId("g".into())).unwrap().muted);
+        assert!(a.info.as_ref().unwrap().busy);
+        assert_eq!(a.info.as_ref().unwrap().conv, ConvId("x".into()));
+    }
+
+    #[test]
+    fn creation_and_dialog_callbacks_cannot_replace_a_newer_dialog() {
+        let mut a = app();
+        drop(a.update(Msg::LoggedIn(Ok(Account { username: "me".into() }))));
+        drop(a.team_update(TeamMsg::Dialog(Some(DialogKind::Team))));
+        let old_callback = a.team_dialog_context(a.dialog.as_ref().unwrap());
+        drop(a.team_update(TeamMsg::DialogName("first".into())));
+        drop(a.team_update(TeamMsg::DialogSubmit));
+        let old_request = a.dialog.as_ref().unwrap().request;
+        // A running creation cannot be replaced by another open command.
+        drop(a.team_update(TeamMsg::Dialog(Some(DialogKind::Channel("t".into())))));
+        assert_eq!(a.dialog.as_ref().unwrap().request, old_request);
+        drop(a.team_data(TeamData::Created(old_request, Err(BackendError("refused".into())))));
+        drop(a.team_update(TeamMsg::Dialog(None)));
+        drop(a.team_update(TeamMsg::Dialog(Some(DialogKind::Channel("u".into())))));
+        let current_request = a.dialog.as_ref().unwrap().request;
+        assert_eq!(a.update(old_callback.wrap(Msg::Team(TeamMsg::DialogName("stale".into())))).units(), 0);
+        assert!(a.dialog.as_ref().unwrap().name.is_empty());
+        drop(a.team_data(TeamData::Created(old_request, Ok(summary("created", "first", "general")))));
+        assert!(a.conv(&ConvId("created".into())).is_some());
+        assert_eq!(a.dialog.as_ref().unwrap().request, current_request);
+        assert_eq!(a.dialog.as_ref().unwrap().kind, DialogKind::Channel("u".into()));
+        assert!(a.selected.is_none());
     }
 }

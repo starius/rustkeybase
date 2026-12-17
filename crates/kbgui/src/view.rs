@@ -628,7 +628,9 @@ impl App {
             return self.modal(self.profile_view(pp), Msg::People(PeopleMsg::CloseProfile));
         }
         if let Some(d) = &self.dialog {
-            return self.modal(self.dialog_view(d), Msg::Team(TeamMsg::Dialog(None)));
+            let origin = self.team_dialog_context(d);
+            let close = origin.wrap(Msg::Team(TeamMsg::Dialog(None)));
+            return self.modal(self.dialog_view(d).map(move |msg| origin.wrap(msg)), close);
         }
         if let Some(context) = &self.picker {
             return self.modal(self.reacji_picker(context.clone()), Msg::Reacji(context.clone(), ReacjiMsg::Close));
