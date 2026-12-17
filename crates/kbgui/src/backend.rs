@@ -655,6 +655,8 @@ pub trait Backend: Send + Sync + 'static {
         Box::pin(async { Err(BackendError("there is no revoked local vault to remove".into())) })
     }
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>>;
+    /// Complete desktop and total unread metadata, without fetching conversation history.
+    fn unread_badges(&self) -> BoxFuture<Vec<kbcore::client::UnreadBadge>>;
     /// The most recent messages, oldest first, and the cursor for `older` (`None`: nothing
     /// older). The cursor is there even if no message of the page is shown.
     fn thread(&self, conv: ConvId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)>;

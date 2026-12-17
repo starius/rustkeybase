@@ -156,3 +156,163 @@ mod tests {
         assert_eq!(totals.update(&[2; 32], Some(7), false, Some(2)), Some(7));
     }
 }
+
+/// One conversation's unread metadata. A complete snapshot implies zero for absent IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadBadge {
+    pub conv: String,
+    pub desktop: u32,
+    pub total: Option<u32>,
+}
+
+const MAX_BADGE_CONVERSATIONS: usize = 50_000;
+
+fn badge_snapshot_version(counts: &crate::chat::UnreadCounts) -> crate::Result<u64> {
+    use crate::chat::UnreadSync;
+    let version = counts
+        .total
+        .version
+        .ok_or_else(|| super::client_err("Unread snapshot has no version."))?;
+    let complete = counts.total.sync == Some(UnreadSync::Clear)
+        || version == 0
+            && counts.total.sync == Some(UnreadSync::Current)
+            && counts.total.updates.is_empty();
+    if !complete
+        || counts.total.ignore != Some(false)
+        || !counts.desktop_complete
+        || counts.desktop.len() > MAX_BADGE_CONVERSATIONS
+        || counts.total.updates.len() != counts.desktop.len()
+        || counts.total.updates.iter().any(|update| {
+            update.diff || update.conv.len() != 32 || !counts.desktop.contains_key(&update.conv)
+        })
+        || counts.desktop.keys().any(|id| id.len() != 32)
+    {
+        return Err(super::client_err(
+            "Unread snapshot is incomplete or invalid.",
+        ));
+    }
+    Ok(version)
+}
+
+fn install_badge_snapshot(
+    desktop: &mut HashMap<Vec<u8>, u32>,
+    total: &mut Totals,
+    mut counts: crate::chat::UnreadCounts,
+) -> crate::Result<Vec<UnreadBadge>> {
+    let version = badge_snapshot_version(&counts)?;
+    if version == 0 && counts.total.sync == Some(crate::chat::UnreadSync::Current) {
+        counts.total.sync = Some(crate::chat::UnreadSync::Clear);
+    }
+    if total.version.is_some_and(|newer| newer > version) {
+        return Err(super::client_err(
+            "A newer unread update superseded this snapshot.",
+        ));
+    }
+    *desktop = counts.desktop;
+    total.snapshot(counts.total);
+    let mut result: Vec<_> = desktop
+        .iter()
+        .map(|(conv, desktop)| UnreadBadge {
+            conv: hex::encode(conv),
+            desktop: *desktop,
+            total: total.get(conv),
+        })
+        .collect();
+    result.sort_by(|a, b| a.conv.cmp(&b.conv));
+    Ok(result)
+}
+
+impl super::Client {
+    /// Refresh badges only. This never fetches messages, sigchains, teams or attachments.
+    pub async fn unread_badges(&self) -> crate::Result<Vec<UnreadBadge>> {
+        let online = self.online().await?;
+        online
+            .guard(super::timed("unread badges", async {
+                let session = online
+                    .api
+                    .session()
+                    .ok_or_else(|| super::client_err("no session"))?
+                    .clone();
+                let counts = crate::chat::unread_counts_all(&online.rpc().await?, &session).await?;
+                // Use the same lock order as badge pushes.
+                let mut desktop = online.unread.lock().unwrap();
+                let mut total = online.unread_total.lock().unwrap();
+                install_badge_snapshot(&mut desktop, &mut total, counts)
+            }))
+            .await
+    }
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::*;
+    use crate::chat::{UnreadCounts, UnreadSync, UnreadTotalSnapshot, UnreadTotalUpdate};
+
+    fn complete() -> UnreadCounts {
+        UnreadCounts {
+            desktop: [(vec![1; 32], 2)].into(),
+            desktop_complete: true,
+            total: UnreadTotalSnapshot {
+                version: Some(5),
+                sync: Some(UnreadSync::Clear),
+                ignore: Some(false),
+                updates: vec![UnreadTotalUpdate {
+                    conv: vec![1; 32],
+                    total: Some(8),
+                    diff: false,
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn attention_refresh_requires_a_complete_modern_bounded_snapshot() {
+        assert_eq!(badge_snapshot_version(&complete()).unwrap(), 5);
+        let mut counts = complete();
+        counts.desktop_complete = false;
+        assert!(badge_snapshot_version(&counts).is_err());
+        let mut counts = complete();
+        counts.total.sync = Some(UnreadSync::Incremental);
+        assert!(badge_snapshot_version(&counts).is_err());
+        let mut counts = complete();
+        counts.total.ignore = Some(true);
+        assert!(badge_snapshot_version(&counts).is_err());
+        let mut counts = complete();
+        counts.total.updates[0].diff = true;
+        assert!(badge_snapshot_version(&counts).is_err());
+        let mut counts = complete();
+        counts.total.updates[0].conv = vec![2; 31];
+        assert!(badge_snapshot_version(&counts).is_err());
+        let mut counts = complete();
+        counts.total.updates.push(counts.total.updates[0].clone());
+        assert!(badge_snapshot_version(&counts).is_err());
+        let mut counts = complete();
+        counts.desktop = (0..=MAX_BADGE_CONVERSATIONS)
+            .map(|id| {
+                let mut conv = vec![0; 32];
+                conv[..8].copy_from_slice(&(id as u64).to_le_bytes());
+                (conv, 0)
+            })
+            .collect();
+        assert!(badge_snapshot_version(&counts).is_err());
+    }
+    #[test]
+    fn complete_snapshot_never_overwrites_a_newer_pushed_version() {
+        let mut desktop = [(vec![1; 32], 9)].into();
+        let mut total = Totals::default();
+        total.update(&[1; 32], Some(12), false, Some(7));
+        assert!(install_badge_snapshot(&mut desktop, &mut total, complete()).is_err());
+        assert_eq!(desktop[&vec![1; 32]], 9);
+        assert_eq!(total.get(&[1; 32]), Some(12));
+        let mut newer = complete();
+        newer.total.version = Some(8);
+        let snapshot = install_badge_snapshot(&mut desktop, &mut total, newer).unwrap();
+        assert_eq!(snapshot[0].desktop, 2);
+        assert_eq!(snapshot[0].total, Some(8));
+        assert_eq!(
+            total.get(&[2; 32]),
+            Some(0),
+            "complete snapshot zero for absent chats"
+        );
+    }
+}

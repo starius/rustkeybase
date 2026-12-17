@@ -395,6 +395,10 @@ impl Backend for RealBackend {
         }))
     }
 
+    fn unread_badges(&self) -> BoxFuture<Vec<kbcore::client::UnreadBadge>> {
+        self.with(|client| async move { client.unread_badges().await })
+    }
+
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>> {
         self.with(|c| async move { Ok(c.inbox().await?.into_iter().map(summary).collect()) })
     }

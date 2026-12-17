@@ -959,7 +959,7 @@ impl App {
     fn small_row<'a>(&'a self, c: &'a ConvSummary) -> El<'a> {
         let p = self.pal();
         let selected = self.selected.as_ref() == Some(&c.id);
-        let bold = self.chat_has_unread(c) && !selected;
+        let bold = self.chat_has_unread(c);
         let (name_c, sub_c) = match (selected, self.chat_has_unread(c)) {
             (true, _) => (Color::WHITE, Color::WHITE),
             (false, true) => (p.black, p.black),
@@ -981,7 +981,7 @@ impl App {
             // The official red "reset" meta.
             top = top.push(container(t("reset", 10.0, style::BOLD, Color::WHITE)).padding([0, 4]).style(style::rounded(p.red, 3.0, None)));
         }
-        if self.chat_has_unread(c) && !selected {
+        if self.chat_has_attention(c) {
             top = top.push(container(space()).width(8).height(8).style(style::rounded(p.orange, 4.0, None)));
         }
         let snippet: El<'a> = match &c.error {
@@ -1031,12 +1031,12 @@ impl App {
         let p = self.pal();
         let selected = self.selected.as_ref() == Some(&c.id);
         let fg = if selected { Color::WHITE } else if self.chat_has_unread(c) { p.black } else { p.black_50 };
-        let font = if self.chat_has_unread(c) && !selected { style::BOLD } else { style::SEMIBOLD };
+        let font = if self.chat_has_unread(c) { style::BOLD } else { style::SEMIBOLD };
         let mut r = row![t(format!("#{}", c.channel.as_deref().unwrap_or("")), 14.0, font, fg).width(Fill)]
             .align_y(Alignment::Center)
             .height(24)
             .padding(Padding { left: 46.0, right: 12.0, ..Padding::ZERO });
-        if self.chat_has_unread(c) && !selected {
+        if self.chat_has_attention(c) {
             r = r.push(container(space()).width(8).height(8).style(style::rounded(p.orange, 4.0, None)));
         }
         let hover = if selected { None } else { Some(p.blue_grey_dark) };

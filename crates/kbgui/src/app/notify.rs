@@ -14,7 +14,7 @@ use crate::backend::{Body, ChatMessage, ConvSummary, Verification};
 /// The per-chat part of desktop notification policy. The message and quoted parent must
 /// have passed the ordinary message authentication path; push mention hints are unused.
 /// Account privacy, session, focus, unread and self-sender checks belong to the caller.
-pub(super) fn desktop_allowed(c: &ConvSummary, m: &ChatMessage, me: &str) -> bool {
+pub(crate) fn desktop_allowed(c: &ConvSummary, m: &ChatMessage, me: &str) -> bool {
     if c.muted || c.left || c.error.is_some() || !matches!(m.verification, Verification::Verified) {
         return false;
     }
@@ -31,6 +31,23 @@ pub(super) fn desktop_allowed(c: &ConvSummary, m: &ChatMessage, me: &str) -> boo
     c.notifications.allows_desktop(text, me, reply_to_me)
 }
 
+/// Only authenticated text/quoted parents supply local mention evidence. Keep no body
+/// text in the attention tracker, and keep channel-wide mentions separate for policy edits.
+pub(super) fn mention_flags(message: &ChatMessage, me: &str) -> Option<(bool, bool)> {
+    if !matches!(message.verification, Verification::Verified) { return None; }
+    let text = match &message.body {
+        Body::Text(text) => text.as_str(),
+        Body::Attachment(attachment) if !attachment.title.is_empty() => attachment.title.as_str(),
+        Body::Attachment(attachment) => attachment.filename.trim_end_matches('/').rsplit('/').next().unwrap_or(""),
+        _ => return None,
+    };
+    let (users, channel) = kbcore::chat::parse_mentions(text);
+    let reply = !me.is_empty() && message.reply_to.as_ref().is_some_and(|reply| reply.warnings.is_empty()
+        && reply.parent.as_ref().is_some_and(|(sender, _)| sender.eq_ignore_ascii_case(me)));
+    Some((reply || !me.is_empty() && users.iter().any(|user| user.eq_ignore_ascii_case(me)),
+        channel != kbcore::chat::CHANNEL_MENTION_NONE))
+}
+
 impl App {
     /// Another-device updates and our readback both invalidate jobs queued under the old
     /// policy. Popups of this conversation are wiped and closed by the normal update tail.
@@ -39,6 +56,7 @@ impl App {
             old.notifications != summary.notifications || old.muted != summary.muted || old.left != summary.left
         });
         if !changed { return; }
+        self.attention_policy_changed(summary);
         drop(self.notifier.fence());
         let popups = std::mem::take(&mut self.popups);
         for popup in popups {

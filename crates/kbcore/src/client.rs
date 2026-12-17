@@ -16,6 +16,7 @@ mod cached;
 mod kex2;
 mod notifications;
 mod unread;
+pub use unread::UnreadBadge;
 mod outbox;
 mod profile;
 mod scan;
@@ -292,7 +293,7 @@ pub struct ConvSummary {
     /// with keys from before its sender's reset): its content is left out of `snippet`.
     pub snippet_warning: Option<String>,
     pub unread: bool,
-    /// Server-counted unread messages (the badge), 0 if unknown.
+    /// Server-counted desktop-notifying unread messages (the badge), 0 if unknown.
     pub unread_count: u32,
     /// Total unread visible messages, independent of notification preferences; unknown
     /// until a full server count is received. Never derived from message-id subtraction.
@@ -3890,7 +3891,13 @@ impl Client {
                     *o.unread.lock().unwrap() = counts.desktop;
                     o.unread_total.lock().unwrap().snapshot(counts.total);
                 }
-                Err(e) => crate::log::failed(module_path!(), "badge counts", &e),
+                Err(e) => {
+                    // A previous desktop badge can describe an older notification policy.
+                    // On failure retain the conversation unread flags, but no stale counts.
+                    o.unread.lock().unwrap().clear();
+                    o.unread_total.lock().unwrap().snapshot(Default::default());
+                    crate::log::failed(module_path!(), "badge counts", &e);
+                }
             }
             // Pull only a small window of summaries at once: large inboxes must not start
             // network verification work for every conversation simultaneously. Dropping

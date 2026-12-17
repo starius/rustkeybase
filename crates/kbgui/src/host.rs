@@ -29,8 +29,7 @@ const MAX_POPUPS: usize = 3;
 struct Entry {
     id: AccountId,
     app: App,
-    /// Activity stays visible until this account is selected, even if a later service
-    /// update has already reduced its unread count.
+    /// Derived important unread activity, independently of total unread messages.
     activity: bool,
     /// An explicitly forgotten slot drains clipboard cleanup without retaining a selector
     /// entry, an authenticated event subscription, or a usable credential form.
@@ -392,7 +391,6 @@ impl Host {
         let opened = match unwrapped(&msg) { AppMsg::Popup(PopupMsg::Opened(window)) => Some(*window), _ => None };
         let completing_logout = matches!(unwrapped(&msg), AppMsg::LoggedOut(_, _, Ok(())));
         let unlocked_username = match unwrapped(&msg) { AppMsg::Unlocked(Ok(Some(account))) | AppMsg::ManagedVault(_, Ok(app::ManagedVaultResult::Ready(Some(account)))) => Some(account.username.clone()), _ => None };
-        let before = self.entries[index].app.account_unread_count();
         let task = self.entries[index].app.update(msg);
         if let Some(username) = unlocked_username && previous_screen != std::mem::discriminant(&self.entries[index].app.screen)
             && matches!(self.entries[index].app.screen, Screen::Finishing { .. } | Screen::Main) {
@@ -460,8 +458,6 @@ impl Host {
         if let Screen::Login(form) = &self.entries[index].app.screen && form.busy {
             self.entries[index].pending_username = Some(form.a.trim().to_ascii_lowercase());
         }
-        let app = &self.entries[index].app;
-        if self.active != Some(id) && app.account_unread_count() > before { self.entries[index].activity = true; }
         // The account's App is authoritative: a stale wrapped ToggleTheme may have been
         // rejected by its own session guard. Only synchronize a change it accepted.
         let dark = self.entries[index].app.dark;
@@ -612,8 +608,8 @@ impl Host {
 
     fn refresh_activity(&mut self) {
         let active = self.active;
-        let other_activity = self.entries.iter().any(|entry| !entry.retired && Some(entry.id) != active
-            && (entry.activity || entry.app.account_unread_count() > 0));
+        for entry in &mut self.entries { entry.activity = !entry.retired && entry.app.account_has_attention(); }
+        let other_activity = self.entries.iter().any(|entry| !entry.retired && Some(entry.id) != active && entry.activity);
         for entry in &mut self.entries { entry.app.other_activity = other_activity; }
     }
 
@@ -926,8 +922,8 @@ impl Host {
             let mut line = row![avatar, text(label).font(style::SEMIBOLD).size(15).color(p.black).width(Fill)].spacing(10).align_y(Alignment::Center);
             let count = entry.app.account_unread_count();
             if count > 0 {
-                let badge = container(text(if count > 999 { "999+".into() } else { count.to_string() }).size(12).color(Color::WHITE))
-                    .padding([3, 7]).style(style::rounded(p.orange, 20.0, None));
+                let badge = container(text(if count > 999 { "999+".into() } else { count.to_string() }).size(12).color(if entry.activity { Color::WHITE } else { p.black }))
+                    .padding([3, 7]).style(style::rounded(if entry.activity { p.orange } else { p.blue_grey }, 20.0, (!entry.activity).then_some(p.black_20)));
                 line = line.push(badge);
             } else if entry.activity { line = line.push(text("●").color(p.orange)); }
             let selected = self.active == Some(entry.id);
@@ -1067,7 +1063,8 @@ mod tests {
         let mut host = host();
         let a = host.entries[0].id;
         let b = host.entries[1].id;
-        let conv = conversation();
+        let mut conv = conversation();
+        conv.notifications.desktop = crate::backend::NotificationMode::AnyActivity;
         host.entries[1].app.inbox.data = Some(vec![conv.clone()]);
         host.entries[1].app.selected = Some(conv.id.clone());
         host.focused = true;
@@ -1091,8 +1088,34 @@ mod tests {
         assert_eq!(host.entries[1].app.filter, "background owner");
         assert!(host.entries[0].app.filter.is_empty());
         drop(host.switch(b));
-        assert!(!host.entries[1].activity);
+        assert_eq!(host.entries[1].activity, host.entries[1].app.account_has_attention());
         assert!(!host.entries[1].app.other_activity);
+    }
+
+    #[tokio::test]
+    async fn account_attention_follows_chat_desktop_policy_instead_of_all_unread_messages() {
+        use crate::backend::NotificationMode;
+        for (mode, body, important) in [
+            (NotificationMode::AnyActivity, "ordinary", true),
+            (NotificationMode::Mentions, "ordinary", false),
+            (NotificationMode::Mentions, "hello @account1", true),
+            (NotificationMode::Mentions, "hello @here", false),
+            (NotificationMode::Never, "hello @account1", false),
+        ] {
+            let mut host = host();
+            let id = host.entries[1].id;
+            let mut chat = conversation();
+            chat.notifications.desktop = mode;
+            chat.notifications.channel_wide = false;
+            host.entries[1].app.inbox.data = Some(vec![chat.clone()]);
+            let mut message = message(); message.body = Body::Text(body.into());
+            for event in [Event::NewMessage(chat.id.clone(), message), Event::Unread(chat.id.clone(), u32::from(important)), Event::UnreadTotal(chat.id.clone(), Some(1))] {
+                drop(host.update(Msg::Background(id, AppMsg::Data(1, Box::new(app::Data::Event(event))))));
+            }
+            assert_eq!(host.entries[1].app.account_unread_count(), 1);
+            assert_eq!(host.entries[1].activity, important, "{mode:?}: {body}");
+            assert_eq!(host.entries[0].app.other_activity, important, "{mode:?}: {body}");
+        }
     }
 
     #[tokio::test]

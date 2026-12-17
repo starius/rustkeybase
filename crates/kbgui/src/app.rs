@@ -14,6 +14,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::backend::*;
 use crate::teams::{DialogContext, Info, PanelContext, TeamData, TeamDialog, TeamMsg};
 use notify::Notifier;
+pub(crate) use notify::desktop_allowed;
 
 mod add_device;
 mod cache;
@@ -25,6 +26,7 @@ mod signup;
 mod team_join;
 mod links;
 mod notify;
+mod attention;
 mod outbox;
 mod secret_clip;
 mod people;
@@ -466,6 +468,7 @@ pub struct App {
     ui_dir: Option<std::path::PathBuf>,
     managed_vault_request: Option<u64>,
     pub schedules: Schedules,
+    attention: attention::State,
     pub backend: Handle,
     pub dark: bool,
     /// The UI preferences kept outside the vault (`settings.toml`).
@@ -624,6 +627,7 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub enum Data {
     Inbox(u64, Res<Vec<ConvSummary>>),
+    Attention(u64, Res<Vec<kbcore::client::UnreadBadge>>),
     Thread(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     /// The newest cached messages for thread request `req`, shown until it finishes.
     ThreadCached(ConvId, u64, Res<Option<(Vec<ChatMessage>, Option<MsgId>)>>),
@@ -957,6 +961,7 @@ impl App {
             ui_dir,
             managed_vault_request: None,
             schedules: Schedules::default(),
+            attention: attention::State::default(),
             backend,
             dark,
             ui,
@@ -1247,6 +1252,7 @@ impl App {
         if matches!(m.body, Body::Deleted) {
             self.deleted.insert((conv.clone(), m.id));
         }
+        self.note_attention(conv, m);
         self.search_follow(conv, m);
         self.all_follow(conv, m);
     }
@@ -1644,7 +1650,8 @@ impl App {
         let rescan = self.all_rescan();
         let outbox = self.flush_outbox_metadata();
         let scheduled = Task::batch([self.scheduled_attention(), self.schedule_refresh_if_needed()]);
-        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled])
+        let attention = self.refresh_attention();
+        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention])
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
@@ -2314,7 +2321,12 @@ impl App {
                     Err(e) => n.error = Some(e.0),
                 }
             }
+            Data::Attention(request, result) => return self.attention_done(request, result),
             Data::Inbox(req, r) => {
+                if self.inbox.is_current(req) && let Ok(summaries) = &r {
+                    for summary in summaries { self.chat_notification_policy_changed(summary); }
+                    self.attention_snapshot(req, summaries);
+                }
                 if self.inbox.finish(req, r) && self.inbox.error.is_none() {
                     for id in self.reads.keys().cloned().collect::<Vec<_>>() {
                         self.read_summary(&id, Some(req));
@@ -2557,6 +2569,7 @@ impl App {
         self.retire_auth();
         self.session = None;
         self.schedules = Schedules::default();
+        self.attention = attention::State::default();
         self.filter.zeroize();
         if let Some(mut banner) = self.banner.take() {
             banner.zeroize();
@@ -2694,8 +2707,12 @@ impl App {
                     self.purge_exploded(&id, m);
                 }
             }
-            Event::UnreadTotal(id, total) => self.unread_total_update(&id, total),
+            Event::UnreadTotal(id, total) => {
+                self.attention_total(&id, total);
+                self.unread_total_update(&id, total);
+            }
             Event::Unread(id, n) => {
+                self.attention_badge(&id);
                 if let Some(c) = self.conv_mut(&id) {
                     c.unread_count = n;
                 }
@@ -2714,6 +2731,7 @@ impl App {
                 return Task::none();
             }
             Event::NewMessage(id, m) => {
+                self.note_attention(&id, &m);
                 let notified = self.notify(&id, &m);
                 // A message ends its sender's typing.
                 if let Some(v) = self.typing.get_mut(&id) {

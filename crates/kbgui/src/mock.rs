@@ -48,6 +48,13 @@ struct Conv {
 }
 
 impl Conv {
+    fn refresh_attention(&mut self, me: &str) {
+        self.summary.unread_count = self.msgs.iter().filter(|message| {
+            message.id > self.summary.read_upto && !message.sender.eq_ignore_ascii_case(me)
+                && crate::app::desktop_allowed(&self.summary, message, me)
+        }).count().min(u32::MAX as usize) as u32;
+    }
+
     /// The summary with the newest message id.
     fn summary(&self) -> ConvSummary {
         let max_id = self.msgs.iter().map(|m| m.id).max().unwrap_or(0).max(self.summary.max_id);
@@ -725,8 +732,10 @@ impl Backend for MockBackend {
         #[cfg(test)]
         self.st.lock().unwrap().notification_requests.push((conv.clone(), settings));
         self.call(move |st| {
+            let me = st.me();
             let c = st.conv(&conv)?;
             c.summary.notifications = settings;
+            c.refresh_attention(&me);
             Ok(c.summary())
         })
     }
@@ -753,6 +762,13 @@ impl Backend for MockBackend {
             s.scheduled = Default::default();
             Ok(())
         })
+    }
+
+    fn unread_badges(&self) -> BoxFuture<Vec<kbcore::client::UnreadBadge>> {
+        self.call(|state| Ok(state.convs.values().filter(|chat| !chat.summary.left).map(|chat| {
+            let summary = chat.summary();
+            kbcore::client::UnreadBadge { conv: summary.id.0, desktop: summary.unread_count, total: summary.unread_total }
+        }).collect()))
     }
 
     fn inbox(&self) -> BoxFuture<Vec<ConvSummary>> {
@@ -1061,12 +1077,14 @@ impl Backend for MockBackend {
 
     fn mark_unread(&self, conv: ConvId, from: MsgId) -> BoxFuture<()> {
         self.call(move |st| {
+            let me = st.me();
             if let Some(c) = st.convs.get_mut(&conv.0) {
                 let n = c.msgs.iter().filter(|m| m.id >= from).count();
                 c.summary.unread = true;
                 c.summary.unread_count = n as u32;
                 c.summary.unread_total = Some(n as u32);
                 c.summary.read_upto = from.saturating_sub(1);
+                c.refresh_attention(&me);
             }
             Ok(())
         })
@@ -1356,6 +1374,7 @@ impl Backend for MockBackend {
                 let msg = text_msg(s.next_id, "alice", now(), lines[n % lines.len()]);
                 // With the long conversation, alice talks there.
                 let conv = if s.convs.contains_key(BIG_CONV) { BIG_CONV } else { "c1" };
+                let me = s.me();
                 let Some(c) = s.convs.get_mut(conv) else { return stream::iter(vec![]) };
                 c.msgs.push(msg.clone());
                 c.summary.snippet = format!("alice: {}", lines[n % lines.len()]);
@@ -1364,7 +1383,7 @@ impl Backend for MockBackend {
                     c.summary.read_upto = msg.id - 1;
                 }
                 c.summary.unread = true;
-                c.summary.unread_count += 1;
+                c.refresh_attention(&me);
                 c.summary.unread_total = c.summary.unread_total.map(|n| n.saturating_add(1));
                 vec![
                     Event::Typing(ConvId(conv.into()), "alice".into(), false),

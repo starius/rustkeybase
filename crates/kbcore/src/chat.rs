@@ -599,6 +599,8 @@ pub async fn unread_counts(rpc: &Rpc, session: &Session) -> Result<HashMap<Vec<u
 #[derive(Clone, Debug, Default)]
 pub struct UnreadCounts {
     pub desktop: HashMap<Vec<u8>, u32>,
+    /// A complete modern per-device counter map was present for every update.
+    pub(crate) desktop_complete: bool,
     pub(crate) total: UnreadTotalSnapshot,
 }
 
@@ -654,6 +656,7 @@ pub async fn unread_counts_all(rpc: &Rpc, session: &Session) -> Result<UnreadCou
 fn unread_snapshot(badge: &Value) -> UnreadCounts {
     let updates_valid = matches!(field(badge, "updates"), Some(Value::Array(_) | Value::Nil));
     let mut counts = UnreadCounts {
+        desktop_complete: updates_valid && list(badge, "updates").iter().all(|update| matches!(field(update, "unreadNotifyingMessages"), Some(Value::Map(_)))),
         total: UnreadTotalSnapshot {
             version: field(badge, "inboxVers").and_then(Value::as_u64),
             sync: match field(badge, "inboxSyncStatus").and_then(Value::as_i64) {

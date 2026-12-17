@@ -117,7 +117,8 @@ impl App {
     }
 
     pub fn chat_has_unread(&self, conv: &ConvSummary) -> bool {
-        conv.unread || self.scheduled_unread(&conv.id) > 0
+        conv.unread_total.map_or(conv.unread || conv.unread_count > 0, |total| total > 0)
+            || self.live_unread(conv) || self.scheduled_unread(&conv.id) > 0
     }
 
     pub fn scheduled_boundary(&self, conv: &ConvId) -> Option<MsgId> {
