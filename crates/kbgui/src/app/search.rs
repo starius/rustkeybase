@@ -103,10 +103,10 @@ impl Search {
         self.query = Some(query);
     }
 
-    /// Lowercase text to highlight in hit `id`, if it is a hit.
-    pub fn highlight(&self, id: MsgId) -> Option<&str> {
+    /// The submitted matcher to highlight in hit `id`, if it is a hit.
+    pub fn highlight(&self, id: MsgId) -> Option<&Query> {
         let q = self.query.as_ref()?;
-        self.hit_ids.contains(&id).then_some(q.text())
+        self.hit_ids.contains(&id).then_some(q)
     }
 
     pub fn selected_id(&self) -> Option<MsgId> {
@@ -542,7 +542,7 @@ mod tests {
         let s = a.search.as_ref().unwrap();
         assert_eq!(s.status, SearchStatus::Done);
         assert_eq!(s.selected, Some(0));
-        assert_eq!(s.highlight(2), Some("hello"));
+        assert_eq!(s.highlight(2).map(Query::text), Some("hello"));
         assert_eq!(s.highlight(6), None);
         // The thread holds only what it held.
         assert_eq!(a.threads[&conv].msgs.data.as_ref().unwrap().len(), 3);

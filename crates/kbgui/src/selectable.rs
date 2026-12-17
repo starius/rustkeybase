@@ -151,6 +151,7 @@ impl<'a, Message> Selectable<'a, Message> {
 
 #[derive(Default)]
 struct State {
+    key: Option<SelKey>,
     spans: Vec<Span<'static, String, Font>>,
     paragraph: Paragraph,
     hovered_link: Option<usize>,
@@ -226,6 +227,16 @@ impl PendingClick {
 }
 
 impl State {
+    fn adopt_key(&mut self, key: SelKey) {
+        if self.key == Some(key) { return; }
+        self.clear();
+        self.claim = None;
+        self.last_click = None;
+        self.pressed_link = None;
+        self.hovered_link = None;
+        self.key = Some(key);
+    }
+
     /// The selection, ordered, if not empty.
     fn range(&self) -> Option<(Cursor, Cursor)> {
         let (a, b) = self.sel?;
@@ -351,6 +362,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
 
     fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
         let state = tree.state.downcast_mut::<State>();
+        state.adopt_key(self.key);
         let spans = &self.spans;
         let (size, font, wrapping) = (self.size, self.font.unwrap_or_else(|| renderer.default_font()), self.wrapping);
         layout::sized(limits, self.width, Length::Shrink, |limits| {
@@ -752,6 +764,31 @@ impl<'a, Message: Clone + 'a> From<Selectable<'a, Message>> for Element<'a, Mess
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_widget_identity_clears_a_pending_click_even_when_the_text_is_identical() {
+        let first = SelKey { kind: 3, id: 8, block: 1 };
+        let next = SelKey { block: 2, ..first };
+        let mut state = State::default();
+        state.adopt_key(first);
+        state.spans = vec![iced::widget::span("identical snippet".to_string())];
+        let spans = state.spans.clone();
+        let now = Instant::now();
+        state.click.press(Some(Point::ORIGIN));
+        state.click.release(Some(Point::ORIGIN), false, now);
+        state.claim = Some(None);
+        state.dragging = true;
+        state.pressed_link = Some(0);
+        state.hovered_link = Some(0);
+        state.adopt_key(first);
+        assert!(matches!(state.click, PendingClick::Due(_)), "the same hit keeps its pending click");
+        state.adopt_key(next);
+        assert_eq!(state.spans, spans, "no text change is needed to invalidate the old identity");
+        assert_eq!(state.click, PendingClick::None);
+        assert!(state.claim.is_none() && state.pressed_link.is_none() && state.hovered_link.is_none());
+        assert!(!state.dragging);
+        assert_eq!(state.key, Some(next));
+    }
 
     fn buffer(text: &str) -> Buffer {
         use iced::advanced::graphics::text::cosmic_text::{Attrs, Metrics, Shaping};

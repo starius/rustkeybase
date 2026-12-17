@@ -35,22 +35,110 @@ pub enum Block {
     Quote(Vec<Inline>),
 }
 
+/// A parsed block with UTF-8 highlight ranges for each displayed inline (one entry for
+/// a code block). Matching happens in the original message before markdown removes syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightedBlock {
+    pub block: Block,
+    pub highlights: Vec<Vec<(usize, usize)>>,
+}
+
+/// The source of a parser slice. Prose may join quote lines after dropping their prefixes;
+/// `positions` then maps each logical byte back to its original message byte.
+#[derive(Clone, Copy)]
+struct Input<'a> {
+    text: &'a str,
+    positions: Option<&'a [usize]>,
+    base: usize,
+    matches: &'a [(usize, usize)],
+}
+
+impl<'a> Input<'a> {
+    fn slice(self, range: std::ops::Range<usize>) -> Self {
+        Self { text: &self.text[range.clone()], positions: self.positions.map(|p| &p[range.clone()]),
+            base: self.base + range.start, matches: self.matches }
+    }
+
+    fn trim(self) -> Self {
+        let start = self.text.len() - self.text.trim_start().len();
+        self.slice(start..start + self.text.trim().len())
+    }
+
+    fn position(self, i: usize) -> usize {
+        self.positions.map_or(self.base + i, |p| p.get(i).copied().unwrap_or_else(|| p.last().map_or(self.base, |n| n + 1)))
+    }
+
+    fn intersects(self, start: usize, end: usize) -> bool {
+        if start >= end { return false; }
+        let (start, end) = (self.position(start), self.position(end - 1) + 1);
+        let i = self.matches.partition_point(|(_, e)| *e <= start);
+        self.matches.get(i).is_some_and(|(s, _)| *s < end)
+    }
+
+    fn highlights(self, display: &str, replacement: bool) -> Vec<(usize, usize)> {
+        if self.matches.is_empty() || display.is_empty() { return Vec::new(); }
+        if replacement {
+            return if self.intersects(0, self.text.len()) { vec![(0, display.len())] } else { Vec::new() };
+        }
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (start, c) in display.char_indices() {
+            let end = start + c.len_utf8();
+            if self.intersects(start, end) {
+                if let Some((_, e)) = out.last_mut().filter(|(_, e)| *e == start) { *e = end; }
+                else { out.push((start, end)); }
+            }
+        }
+        out
+    }
+}
+
+impl Inline {
+    pub fn display_text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Inline::Text(text, _) | Inline::Code(text) | Inline::Link(text, _) | Inline::Emoji(text) => text.as_str().into(),
+            Inline::Mention(name) => format!("@{name}").into(),
+            Inline::Channel(name) => format!("#{name}").into(),
+            Inline::LineBreak => "\n".into(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Inlines {
+    values: Vec<Inline>,
+    highlights: Vec<Vec<(usize, usize)>>,
+}
+
+impl Inlines {
+    fn push(&mut self, value: Inline, input: Input<'_>, replacement: bool) {
+        // A decorated token keeps one border/padding; a partial hit paints it atomically.
+        let atomic = replacement || matches!(&value, Inline::Code(_) | Inline::Mention(_));
+        self.highlights.push(input.highlights(&value.display_text(), atomic));
+        self.values.push(value);
+    }
+}
+
 /// Parse a message. `channels`: whether `#name` is a channel (team chats).
 pub fn parse(text: &str, channels: bool) -> Vec<Block> {
+    parse_highlighted(text, channels, &[]).into_iter().map(|b| b.block).collect()
+}
+
+fn parse_highlighted(text: &str, channels: bool, matches: &[(usize, usize)]) -> Vec<HighlightedBlock> {
     let mut out = Vec::new();
-    let mut rest = text;
+    let mut rest = Input { text, positions: None, base: 0, matches };
     // Fenced code first: ``` … ``` anywhere (Go/JS: anyScopeRegex), the rest is prose.
-    while let Some(start) = rest.find("```") {
-        let after = &rest[start + 3..];
-        let Some(end) = after.find("```") else { break };
-        prose(&rest[..start], channels, &mut out);
-        let code = after[..end].strip_prefix('\n').unwrap_or(&after[..end]);
-        let code = code.strip_suffix('\n').unwrap_or(code);
-        if !code.is_empty() {
-            out.push(Block::Code(code.to_string()));
+    while let Some(start) = rest.text.find("```") {
+        let after = rest.slice(start + 3..rest.text.len());
+        let Some(end) = after.text.find("```") else { break };
+        prose(rest.slice(0..start), channels, &mut out);
+        let mut code = after.slice(0..end);
+        if code.text.starts_with('\n') { code = code.slice(1..code.text.len()); }
+        if code.text.ends_with('\n') { code = code.slice(0..code.text.len() - 1); }
+        if !code.text.is_empty() {
+            out.push(HighlightedBlock { block: Block::Code(code.text.to_string()), highlights: vec![code.highlights(code.text, false)] });
         }
-        rest = &after[end + 3..];
-        rest = rest.strip_prefix('\n').unwrap_or(rest);
+        rest = after.slice(end + 3..after.text.len());
+        if rest.text.starts_with('\n') { rest = rest.slice(1..rest.text.len()); }
     }
     prose(rest, channels, &mut out);
     out
@@ -62,77 +150,113 @@ pub const MAX_RENDER_BYTES: usize = 16 * 1024;
 /// At most this many rendered items (blocks and inline spans) per message.
 pub const MAX_RENDER_ITEMS: usize = 2_000;
 
-/// [`parse`] with the rendering work bounded: a message over [`MAX_RENDER_BYTES`] or
-/// [`MAX_RENDER_ITEMS`] is shown as plain text, cut at [`MAX_RENDER_BYTES`]. The flag says the
-/// display was truncated or simplified.
+/// [`parse`] with rendering work bounded. Oversized or excessively fragmented input falls
+/// back to bounded plain text. Search painting also counts its added span fragments.
 pub fn parse_bounded(text: &str, channels: bool) -> (Vec<Block>, bool) {
     if text.len() <= MAX_RENDER_BYTES {
         let blocks = parse(text, channels);
-        let items: usize = blocks
-            .iter()
-            .map(|b| match b {
-                Block::Para(i) | Block::Quote(i) => 1 + i.len(),
-                Block::Code(_) => 1,
-            })
-            .sum();
-        if items <= MAX_RENDER_ITEMS {
-            return (blocks, false);
-        }
+        let items: usize = blocks.iter().map(|b| match b {
+            Block::Para(i) | Block::Quote(i) => 1 + i.len(), Block::Code(_) => 1,
+        }).sum();
+        if items <= MAX_RENDER_ITEMS { return (blocks, false); }
     }
     let mut cut = text.len().min(MAX_RENDER_BYTES);
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    while !text.is_char_boundary(cut) { cut -= 1; }
     (vec![Block::Para(vec![Inline::Text(text[..cut].to_string(), Style::default())])], true)
 }
 
-/// Lines: runs of `>` lines are quotes, other runs paragraphs.
-fn prose(text: &str, channels: bool, out: &mut Vec<Block>) {
-    let text = text.trim_matches('\n');
-    if text.trim().is_empty() {
-        return;
+pub fn parse_bounded_highlighted(text: &str, channels: bool, matches: &[(usize, usize)]) -> (Vec<HighlightedBlock>, bool) {
+    let mut matches: Vec<_> = matches.iter().copied().take(MAX_RENDER_ITEMS).filter(|&(s, e)| s < e && e <= text.len()
+        && text.is_char_boundary(s) && text.is_char_boundary(e)).collect();
+    matches.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in matches {
+        if let Some((_, end)) = merged.last_mut().filter(|(_, end)| s <= *end) { *end = (*end).max(e); }
+        else { merged.push((s, e)); }
     }
-    let mut para: Vec<&str> = Vec::new();
-    let mut quote: Vec<&str> = Vec::new();
-    let flush = |lines: &mut Vec<&str>, quote: bool, out: &mut Vec<Block>| {
-        if lines.is_empty() {
-            return;
+    if text.len() <= MAX_RENDER_BYTES {
+        let blocks = parse_highlighted(text, channels, &merged);
+        let items: usize = blocks.iter().map(|b| match &b.block {
+            Block::Para(i) | Block::Quote(i) => 1 + i.len(), Block::Code(_) => 1,
+        } + b.highlights.iter().map(|h| 2 * h.len()).sum::<usize>()).sum();
+        if items <= MAX_RENDER_ITEMS { return (blocks, false); }
+    }
+    let mut cut = text.len().min(MAX_RENDER_BYTES);
+    while !text.is_char_boundary(cut) { cut -= 1; }
+    let plain = &text[..cut];
+    let input = Input { text: plain, positions: None, base: 0, matches: &merged };
+    (vec![HighlightedBlock { block: Block::Para(vec![Inline::Text(plain.to_string(), Style::default())]),
+        highlights: vec![input.highlights(plain, false)] }], true)
+}
+
+/// Lines: runs of `>` lines are quotes, other runs paragraphs.
+fn prose(text: Input<'_>, channels: bool, out: &mut Vec<HighlightedBlock>) {
+    let start = text.text.len() - text.text.trim_start_matches('\n').len();
+    let text = text.slice(start..start + text.text.trim_matches('\n').len());
+    if text.text.trim().is_empty() { return; }
+    let mut para: Vec<Input<'_>> = Vec::new();
+    let mut quote: Vec<Input<'_>> = Vec::new();
+    let flush = |lines: &mut Vec<Input<'_>>, quote: bool, out: &mut Vec<HighlightedBlock>| {
+        if lines.is_empty() { return; }
+        let mut joined = String::new();
+        let mut positions = Vec::new();
+        let track = !text.matches.is_empty();
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                joined.push('\n');
+                if track { let previous = lines[i - 1]; positions.push(previous.position(previous.text.len())); }
+            }
+            joined.push_str(line.text);
+            if track { positions.extend((0..line.text.len()).map(|i| line.position(i))); }
         }
-        let inl = inlines(&lines.join("\n"), channels);
-        out.push(if quote { Block::Quote(inl) } else { Block::Para(inl) });
+        let input = Input { text: &joined, positions: track.then_some(positions.as_slice()), base: 0, matches: text.matches };
+        let mut inl = Inlines::default();
+        parse_inline(input, Style::default(), channels, &mut inl);
+        out.push(HighlightedBlock { block: if quote { Block::Quote(inl.values) } else { Block::Para(inl.values) }, highlights: inl.highlights });
         lines.clear();
     };
-    for line in text.split('\n') {
-        let t = line.trim_start_matches(' ');
-        if let Some(q) = t.strip_prefix('>') {
+    let mut offset = 0;
+    for line in text.text.split('\n') {
+        let input = text.slice(offset..offset + line.len());
+        offset += line.len() + 1;
+        let trimmed = line.len() - line.trim_start_matches(' ').len();
+        if line[trimmed..].starts_with('>') {
             flush(&mut para, false, out);
-            quote.push(q.strip_prefix(' ').unwrap_or(q));
+            let mut input = input.slice(trimmed + 1..input.text.len());
+            if input.text.starts_with(' ') { input = input.slice(1..input.text.len()); }
+            quote.push(input);
         } else {
             flush(&mut quote, true, out);
-            para.push(line);
+            para.push(input);
         }
     }
     flush(&mut para, false, out);
     flush(&mut quote, true, out);
 }
 
+#[cfg(test)]
 pub fn inlines(text: &str, channels: bool) -> Vec<Inline> {
-    let mut out = Vec::new();
-    parse_inline(text, Style::default(), channels, &mut out);
-    out
+    let mut out = Inlines::default();
+    parse_inline(Input { text, positions: None, base: 0, matches: &[] }, Style::default(), channels, &mut out);
+    out.values
 }
 
-fn push_text(out: &mut Vec<Inline>, s: &str, st: Style) {
-    if s.is_empty() {
-        return;
-    }
-    if let Some(Inline::Text(t, prev)) = out.last_mut()
-        && *prev == st
-    {
+fn push_text(out: &mut Inlines, input: Input<'_>, st: Style) {
+    let s = input.text;
+    if s.is_empty() { return; }
+    let ranges = input.highlights(s, false);
+    if let Some(Inline::Text(t, prev)) = out.values.last_mut() && *prev == st {
+        let offset = t.len();
         t.push_str(s);
+        let painted = out.highlights.last_mut().unwrap();
+        for (s, e) in ranges.into_iter().map(|(s, e)| (s + offset, e + offset)) {
+            if let Some((_, end)) = painted.last_mut().filter(|(_, end)| *end == s) { *end = e; }
+            else { painted.push((s, e)); }
+        }
         return;
     }
-    out.push(Inline::Text(s.to_string(), st));
+    out.values.push(Inline::Text(s.to_string(), st));
+    out.highlights.push(ranges);
 }
 
 fn boundary_before(text: &str, i: usize) -> bool {
@@ -172,32 +296,31 @@ fn url_at(s: &str) -> Option<usize> {
     (end > scheme).then_some(end)
 }
 
-fn parse_inline(text: &str, st: Style, channels: bool, out: &mut Vec<Inline>) {
+fn parse_inline(input: Input<'_>, st: Style, channels: bool, out: &mut Inlines) {
+    let text = input.text;
     let mut i = 0;
     let mut plain = 0; // start of pending plain text
     while i < text.len() {
         let rest = &text[i..];
         let c = rest.chars().next().unwrap();
-        let emit = |out: &mut Vec<Inline>, item: Option<Inline>, plain: &mut usize, from: usize, to: usize| {
-            push_text(out, &text[*plain..from], st);
-            if let Some(it) = item {
-                out.push(it);
-            }
-            *plain = to;
+        let emit = |out: &mut Inlines, item: Inline, plain: &mut usize, consumed: std::ops::Range<usize>, shown: Input<'_>, replacement: bool| {
+            push_text(out, input.slice(*plain..consumed.start), st);
+            out.push(item, shown, replacement);
+            *plain = consumed.end;
         };
         // Escaped marker: drop the backslash.
         if c == '\\'
             && let Some(n) = rest[1..].chars().next()
             && "*_~`>:@#\\".contains(n)
         {
-            push_text(out, &text[plain..i], st);
-            push_text(out, &n.to_string(), st);
+            push_text(out, input.slice(plain..i), st);
+            push_text(out, input.slice(i + 1..i + 1 + n.len_utf8()), st);
             i += 1 + n.len_utf8();
             plain = i;
             continue;
         }
         if c == '\n' {
-            emit(out, Some(Inline::LineBreak), &mut plain, i, i + 1);
+            emit(out, Inline::LineBreak, &mut plain, i..i + 1, input.slice(i..i + 1), false);
             i += 1;
             continue;
         }
@@ -207,8 +330,8 @@ fn parse_inline(text: &str, st: Style, channels: bool, out: &mut Vec<Inline>) {
             && rest.as_bytes()[1 + end] == b'`'
             && !rest[1..1 + end].trim().is_empty()
         {
-            let code = rest[1..1 + end].trim().to_string();
-            emit(out, Some(Inline::Code(code)), &mut plain, i, i + end + 2);
+            let code = input.slice(i + 1..i + 1 + end).trim();
+            emit(out, Inline::Code(code.text.to_string()), &mut plain, i..i + end + 2, code, false);
             i += end + 2;
             continue;
         }
@@ -227,8 +350,8 @@ fn parse_inline(text: &str, st: Style, channels: bool, out: &mut Vec<Inline>) {
                     '_' => s2.italic = true,
                     _ => s2.strike = true,
                 }
-                push_text(out, &text[plain..i], st);
-                parse_inline(&inner[..end], s2, channels, out);
+                push_text(out, input.slice(plain..i), st);
+                parse_inline(input.slice(i + 1..i + 1 + end), s2, channels, out);
                 i += end + 2;
                 plain = i;
                 continue;
@@ -237,7 +360,7 @@ fn parse_inline(text: &str, st: Style, channels: bool, out: &mut Vec<Inline>) {
         if c == ':'
             && let Some((e, n)) = crate::emoji::shortcode_at(rest)
         {
-            emit(out, Some(Inline::Emoji(e.to_string())), &mut plain, i, i + n);
+            emit(out, Inline::Emoji(e.to_string()), &mut plain, i..i + n, input.slice(i..i + n), true);
             i += n;
             continue;
         }
@@ -245,7 +368,7 @@ fn parse_inline(text: &str, st: Style, channels: bool, out: &mut Vec<Inline>) {
         if !c.is_ascii_alphabetic()
             && let Some(n) = crate::emoji::glyph_at(rest)
         {
-            emit(out, Some(Inline::Emoji(rest[..n].to_string())), &mut plain, i, i + n);
+            emit(out, Inline::Emoji(rest[..n].to_string()), &mut plain, i..i + n, input.slice(i..i + n), true);
             i += n;
             continue;
         }
@@ -253,7 +376,7 @@ fn parse_inline(text: &str, st: Style, channels: bool, out: &mut Vec<Inline>) {
             let n = name_len(&rest[1..], &['.']);
             let name = rest[1..1 + n].trim_end_matches('.');
             if name.len() >= 2 {
-                emit(out, Some(Inline::Mention(name.to_string())), &mut plain, i, i + 1 + name.len());
+                emit(out, Inline::Mention(name.to_string()), &mut plain, i..i + 1 + name.len(), input.slice(i..i + 1 + name.len()), false);
                 i += 1 + name.len();
                 continue;
             }
@@ -261,7 +384,7 @@ fn parse_inline(text: &str, st: Style, channels: bool, out: &mut Vec<Inline>) {
         if c == '#' && channels && boundary_before(text, i) {
             let n = name_len(&rest[1..], &['-']);
             if n > 0 {
-                emit(out, Some(Inline::Channel(rest[1..1 + n].to_string())), &mut plain, i, i + 1 + n);
+                emit(out, Inline::Channel(rest[1..1 + n].to_string()), &mut plain, i..i + 1 + n, input.slice(i..i + 1 + n), false);
                 i += 1 + n;
                 continue;
             }
@@ -269,13 +392,13 @@ fn parse_inline(text: &str, st: Style, channels: bool, out: &mut Vec<Inline>) {
         if matches!(c, 'h' | 'H' | 'k') && boundary_before(text, i)
             && let Some(n) = url_at(rest)
         {
-            emit(out, Some(Inline::Link(rest[..n].to_string(), st)), &mut plain, i, i + n);
+            emit(out, Inline::Link(rest[..n].to_string(), st), &mut plain, i..i + n, input.slice(i..i + n), false);
             i += n;
             continue;
         }
         i += c.len_utf8();
     }
-    push_text(out, &text[plain..], st);
+    push_text(out, input.slice(plain..text.len()), st);
 }
 
 /// A message that is only a few emoji is shown large, as in the official client.
@@ -299,6 +422,96 @@ pub fn emoji_only(blocks: &[Block]) -> bool {
 mod tests {
     use super::*;
 
+    fn painted(src: &str, pattern: &str) -> (Vec<HighlightedBlock>, Vec<String>) {
+        let query = kbcore::search::Query::parse_with_options(pattern, "me", true, "").unwrap();
+        let (blocks, truncated) = parse_bounded_highlighted(src, true, &query.ranges(src));
+        assert!(!truncated);
+        assert_eq!(blocks.iter().map(|b| b.block.clone()).collect::<Vec<_>>(), parse(src, true));
+        let mut pieces = Vec::new();
+        for b in &blocks {
+            match &b.block {
+                Block::Para(inl) | Block::Quote(inl) => {
+                    assert_eq!(inl.len(), b.highlights.len());
+                    for (inline, marks) in inl.iter().zip(&b.highlights) {
+                        let text = inline.display_text();
+                        pieces.extend(marks.iter().map(|&(s, e)| text[s..e].to_string()));
+                    }
+                }
+                Block::Code(text) => pieces.extend(b.highlights[0].iter().map(|&(s, e)| text[s..e].to_string())),
+            }
+        }
+        (blocks, pieces)
+    }
+
+    #[test]
+    fn original_source_regex_anchors_and_cross_style_matches_keep_markdown() {
+        let src = "*Alpha* _Beta_\n> quoted\n```\ncode\n```";
+        let (blocks, pieces) = painted(src, r"\A\*Alpha\* _Beta_");
+        assert_eq!(pieces, ["Alpha", " ", "Beta"]);
+        let Block::Para(inl) = &blocks[0].block else { panic!("paragraph") };
+        assert!(matches!(&inl[0], Inline::Text(_, style) if style.bold));
+        assert!(matches!(&inl[2], Inline::Text(_, style) if style.italic));
+        assert!(blocks[1..].iter().all(|b| b.highlights.iter().all(Vec::is_empty)));
+        // A span starting with Alpha must not act like the start of the original message.
+        let (_, pieces) = painted("prefix *Alpha*", r"\AAlpha");
+        assert!(pieces.is_empty());
+    }
+
+    #[test]
+    fn escapes_shortcodes_and_typed_emoji_project_to_visible_characters() {
+        let (_, pieces) = painted(r"escaped \* and :+1: 👩🏽‍💻", r"\\\*|:\+1:|👩");
+        assert_eq!(pieces, ["*", "👍", "👩🏽‍💻"]);
+        let (blocks, _) = painted("go https://example.test/path @alice #general", "example|alice|general");
+        let Block::Para(inl) = &blocks[0].block else { panic!("paragraph") };
+        assert!(inl.iter().any(|i| matches!(i, Inline::Link(url, _) if url == "https://example.test/path")));
+        assert!(inl.iter().any(|i| matches!(i, Inline::Mention(name) if name == "alice")));
+        assert!(inl.iter().any(|i| matches!(i, Inline::Channel(name) if name == "general")));
+    }
+
+    #[test]
+    fn quote_prefixes_newlines_and_trimmed_code_keep_original_utf8_locations() {
+        let src = "`  café  `\n> élan\n> second\n```\nfinal\ncode\n```";
+        let (blocks, pieces) = painted(src, "café|élan\\n> second|final\\ncode");
+        assert_eq!(pieces, ["café", "élan", "\n", "second", "final\ncode"]);
+        assert!(matches!(&blocks[0].block, Block::Para(inl) if matches!(&inl[0], Inline::Code(t) if t == "café")));
+        assert!(matches!(&blocks[1].block, Block::Quote(_)));
+        assert!(matches!(&blocks[2].block, Block::Code(code) if code == "final\ncode"));
+    }
+
+    #[test]
+    fn decorated_inline_tokens_keep_single_padding_and_borders_for_partial_hits() {
+        let (blocks, pieces) = painted("`  café au lait  ` @alice", "fé|lic");
+        assert_eq!(pieces, ["café au lait", "@alice"]);
+        assert_eq!(blocks[0].highlights, [vec![(0, "café au lait".len())], vec![], vec![(0, "@alice".len())]]);
+        let (_, pieces) = painted("```\ncafé au lait\n```", "fé");
+        assert_eq!(pieces, ["fé"], "code-block padding belongs to the outer container");
+    }
+
+    #[test]
+    fn highlight_metadata_is_utf8_safe_and_hidden_markers_have_no_visible_match() {
+        let src = "*é*";
+        let (blocks, _) = parse_bounded_highlighted(src, false, &[(2, 3), (0, 100), (3, 1), (1, 3), (0, 4)]);
+        assert_eq!(blocks[0].highlights, [vec![(0, 2)]]);
+        let (blocks, _) = parse_bounded_highlighted(src, false, &[(0, 1), (3, 4)]);
+        assert!(blocks[0].highlights.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn active_search_keeps_the_existing_render_byte_and_fragment_limits() {
+        let src = "é".repeat(MAX_RENDER_BYTES);
+        let (blocks, truncated) = parse_bounded_highlighted(&src, false, &[(0, src.len())]);
+        assert!(truncated);
+        let Block::Para(inl) = &blocks[0].block else { panic!("bounded fallback") };
+        let text = inl[0].display_text();
+        assert!(text.len() <= MAX_RENDER_BYTES);
+        assert_eq!(blocks[0].highlights, [vec![(0, text.len())]]);
+        let src = "ab".repeat(6_000);
+        let ranges: Vec<_> = (0..6_000).map(|i| (i * 2, i * 2 + 1)).collect();
+        let (blocks, truncated) = parse_bounded_highlighted(&src, false, &ranges);
+        assert!(truncated && blocks.len() == 1);
+        assert!(matches!(&blocks[0].block, Block::Para(inl) if inl.len() == 1));
+    }
+
     /// Received text is arbitrary: parsing must never panic (e.g. slicing inside a character).
     #[test]
     fn never_panics() {
@@ -317,6 +530,7 @@ mod tests {
                 t.push_str(parts[(x % parts.len() as u64) as usize]);
             }
             emoji_only(&parse(&t, true));
+            parse_bounded_highlighted(&t, true, &[(0, t.len())]);
             crate::emoji::shortcodes_glyph(&t);
             x = x.wrapping_add(1);
         }

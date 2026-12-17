@@ -2855,7 +2855,7 @@ pub(crate) mod tests {
         assert_eq!(c.snippet_warning.as_deref(), Some("w"));
     }
 
-    fn summary(id: &ConvId) -> ConvSummary {
+    pub(crate) fn summary(id: &ConvId) -> ConvSummary {
         ConvSummary {
             id: id.clone(),
             name: "alice".into(),

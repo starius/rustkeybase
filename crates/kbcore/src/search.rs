@@ -27,6 +27,83 @@ impl PartialEq for Pattern {
 
 impl Eq for Pattern {}
 
+/// A streaming lowercase view: no folded copy of the complete message is retained.
+struct Folded<'a> {
+    chars: std::str::CharIndices<'a>,
+    current: Option<(std::char::ToLowercase, usize, usize)>,
+}
+
+impl Iterator for Folded<'_> {
+    type Item = (char, usize, usize);
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((lower, start, end)) = &mut self.current
+                && let Some(c) = lower.next()
+            {
+                return Some((c, *start, *end));
+            }
+            let (i, c) = self.chars.next()?;
+            self.current = Some((c.to_lowercase(), i, i + c.len_utf8()));
+        }
+    }
+}
+
+struct LiteralMatches<'a> {
+    source: Folded<'a>,
+    needle: Vec<char>,
+    window: std::collections::VecDeque<(char, usize, usize)>,
+    last_end: usize,
+    before: Option<usize>,
+}
+
+impl<'a> LiteralMatches<'a> {
+    fn new(text: &'a str, needle: &str, before: Option<usize>) -> Self {
+        Self {
+            source: Folded {
+                chars: text.char_indices(),
+                current: None,
+            },
+            needle: needle.chars().collect(),
+            window: Default::default(),
+            last_end: 0,
+            before,
+        }
+    }
+}
+
+impl Iterator for LiteralMatches<'_> {
+    type Item = (usize, usize);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.needle.is_empty() {
+            return None;
+        }
+        loop {
+            while self.window.len() < self.needle.len() {
+                self.window.push_back(self.source.next()?);
+            }
+            let start = self.window.front()?.1;
+            if self.before.is_some_and(|end| start >= end) {
+                return None;
+            }
+            if self
+                .window
+                .iter()
+                .zip(&self.needle)
+                .all(|((c, _, _), n)| c == n)
+            {
+                let end = self.window.back()?.2;
+                self.window.clear();
+                if start >= self.last_end {
+                    self.last_end = end;
+                    return Some((start, end));
+                }
+            } else {
+                self.window.pop_front();
+            }
+        }
+    }
+}
+
 /// A parsed search query.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
@@ -155,18 +232,47 @@ impl Query {
         self.pattern.is_some()
     }
 
+    fn range_iter<'a>(
+        &'a self,
+        text: &'a str,
+        before: Option<usize>,
+    ) -> Box<dyn Iterator<Item = (usize, usize)> + 'a> {
+        match &self.pattern {
+            Some(pattern) => Box::new(
+                pattern
+                    .0
+                    .find_iter(text)
+                    .take_while(move |m| before.is_none_or(|end| m.start() < end))
+                    .map(|m| (m.start(), m.end())),
+            ),
+            None => Box::new(LiteralMatches::new(text, &self.text, before)),
+        }
+    }
+
     /// Original UTF-8 byte ranges to paint. Zero-width regex matches select messages but
     /// have no characters to highlight; the regex iterator advances past them safely.
     pub fn ranges(&self, text: &str) -> Vec<(usize, usize)> {
-        match &self.pattern {
-            Some(pattern) => pattern
-                .0
-                .find_iter(text)
-                .filter(|m| !m.is_empty())
-                .map(|m| (m.start(), m.end()))
-                .collect(),
-            None => find_ranges(text, &self.text),
+        self.range_iter(text, None).filter(|(s, e)| s < e).collect()
+    }
+
+    /// At most `limit` original matches intersecting a visible byte window. Regex still
+    /// receives the complete original input, so anchors and context never see a clipped
+    /// message. The result allocation is bounded even when the message has many matches.
+    pub fn ranges_in(
+        &self,
+        text: &str,
+        visible: std::ops::Range<usize>,
+        limit: usize,
+    ) -> Vec<(usize, usize)> {
+        if visible.start >= visible.end || limit == 0 {
+            return Vec::new();
         }
+        self.range_iter(text, Some(visible.end))
+            .filter(|(s, e)| s < e)
+            .skip_while(|(_, e)| *e <= visible.start)
+            .take_while(|(s, _)| *s < visible.end)
+            .take(limit)
+            .collect()
     }
 
     /// A compact excerpt starting near the first actual match, for either search mode.
@@ -175,7 +281,11 @@ impl Query {
     }
 
     pub fn excerpt(&self, text: &str, width: usize) -> Excerpt {
-        excerpt(text, &self.ranges(text), width)
+        excerpt(
+            text,
+            self.range_iter(text, None).filter(|(s, e)| s < e),
+            width,
+        )
     }
 
     /// Nothing to search for.
@@ -206,14 +316,16 @@ impl Query {
             return false;
         }
         if let Some(to) = &self.to
-            && find_ranges(text, &format!("@{to}")).is_empty()
+            && LiteralMatches::new(text, &format!("@{to}"), None)
+                .next()
+                .is_none()
         {
             return false;
         }
         self.text.is_empty()
             || match &self.pattern {
                 Some(pattern) => pattern.0.is_match(text),
-                None => !find_ranges(text, &self.text).is_empty(),
+                None => LiteralMatches::new(text, &self.text, None).next().is_some(),
             }
     }
 
@@ -238,41 +350,34 @@ pub fn searchable_text(b: &MsgBody) -> Option<String> {
 /// Byte ranges of `text` where (already lowercase) `needle` occurs, ignoring case; for
 /// highlighting.
 pub fn find_ranges(text: &str, needle: &str) -> Vec<(usize, usize)> {
-    let needle: Vec<char> = needle.chars().collect();
-    if needle.is_empty() {
-        return vec![];
-    }
-    // Each lowercase char with the byte range of the original char it came from.
-    let folded: Vec<(char, usize, usize)> = text
-        .char_indices()
-        .flat_map(|(i, c)| c.to_lowercase().map(move |l| (l, i, i + c.len_utf8())))
-        .collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + needle.len() <= folded.len() {
-        if folded[i..i + needle.len()]
-            .iter()
-            .zip(&needle)
-            .all(|((c, _, _), n)| c == n)
-        {
-            let (start, end) = (folded[i].1, folded[i + needle.len() - 1].2);
-            if out.last().is_none_or(|&(_, e)| start >= e) {
-                out.push((start, end));
-            }
-            i += needle.len();
-        } else {
-            i += 1;
-        }
-    }
-    out
+    LiteralMatches::new(text, needle, None).collect()
 }
 
-fn excerpt(text: &str, matches: &[(usize, usize)], width: usize) -> Excerpt {
-    let at = matches.first().map_or(0, |r| r.0);
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let pos = chars.partition_point(|(i, _)| *i < at);
-    let start = pos.saturating_sub(width / 4);
-    let end = start.saturating_add(width).min(chars.len());
+fn excerpt(text: &str, mut matches: impl Iterator<Item = (usize, usize)>, width: usize) -> Excerpt {
+    let first = matches.next();
+    let at = first.map_or(0, |r| r.0);
+    let lead = width / 4;
+    let start = if lead == 0 {
+        at
+    } else {
+        text[..at]
+            .char_indices()
+            .rev()
+            .nth(lead - 1)
+            .map_or(0, |(i, _)| i)
+    };
+    let end = text[start..]
+        .char_indices()
+        .nth(width)
+        .map_or(text.len(), |(i, _)| start + i);
+    // Only the visible window's matches are retained, not matches later in the message.
+    let matches: Vec<_> = first
+        .into_iter()
+        .chain(matches)
+        .take_while(|(s, _)| *s < end)
+        .filter(|(s, e)| s < e)
+        .take(width)
+        .collect();
     let mut out = Excerpt {
         text: String::new(),
         ranges: Vec::new(),
@@ -281,7 +386,8 @@ fn excerpt(text: &str, matches: &[(usize, usize)], width: usize) -> Excerpt {
         out.text.push('…');
     }
     let mut matched = 0;
-    for &(source, c) in &chars[start..end] {
+    for (offset, c) in text[start..end].char_indices() {
+        let source = start + offset;
         while matched < matches.len() && matches[matched].1 <= source {
             matched += 1;
         }
@@ -300,7 +406,7 @@ fn excerpt(text: &str, matches: &[(usize, usize)], width: usize) -> Excerpt {
             }
         }
     }
-    if end < chars.len() {
+    if end < text.len() {
         out.text.push('…');
     }
     out
@@ -589,6 +695,64 @@ mod tests {
         m.explode = None;
         m.body = MsgBody::Deleted;
         assert!(!q.matches(&m));
+    }
+
+    #[test]
+    fn bounded_windows_and_excerpts_keep_full_source_regex_context() {
+        let text = format!("START{}END", " ab".repeat(1_000_000));
+        let dense = Query::parse_with_options("(?-i:a)", "me1", true, "").unwrap();
+        assert_eq!(
+            dense.ranges_in(&text, 0..16_384, 3),
+            [(6, 7), (9, 10), (12, 13)]
+        );
+        assert!(dense.ranges_in(&text, 0..16_384, 0).is_empty());
+        let excerpt = dense.excerpt(&text, 64);
+        assert!(excerpt.text.chars().count() <= 65);
+        assert!(excerpt.ranges.len() <= 64);
+        let entire = Query::parse_with_options(r"\ASTART(?s:.*)END\z", "me1", true, "").unwrap();
+        assert_eq!(entire.ranges_in(&text, 0..16_384, 2), [(0, text.len())]);
+        let false_edge = Query::parse_with_options(r"ab$", "me1", true, "").unwrap();
+        assert!(
+            false_edge.ranges_in(&text, 0..8, 2).is_empty(),
+            "the clipped prefix ends with ab but the original does not"
+        );
+        let late = Query::parse_with_options(r"END\z", "me1", true, "").unwrap();
+        let excerpt = late.excerpt(&text, 64);
+        assert!(excerpt.text.starts_with('…') && excerpt.text.ends_with("END"));
+        assert_eq!(excerpt.ranges.len(), 1);
+        let (s, e) = excerpt.ranges[0];
+        assert_eq!(&excerpt.text[s..e], "END");
+    }
+
+    #[test]
+    fn literal_streaming_keeps_unicode_expansion_and_nonoverlapping_source_ranges() {
+        for (text, needle, expected) in [
+            ("İİi", "i", vec![(0, 2), (2, 4), (4, 5)]),
+            ("İİi", "\u{307}i", vec![(0, 4)]),
+            ("İi\u{307}", "i\u{307}", vec![(0, 2), (2, 5)]),
+            ("aaaaa", "aa", vec![(0, 2), (2, 4)]),
+            ("Éxéx", "éx", vec![(0, 3), (3, 6)]),
+            ("Σσς", "σ", vec![(0, 2), (2, 4)]),
+        ] {
+            assert_eq!(find_ranges(text, needle), expected, "{text:?} / {needle:?}");
+            let query = Query::parse(needle, "me1");
+            assert_eq!(query.ranges_in(text, 0..text.len(), 1), expected[..1]);
+            assert!(query.matches_text("alice", 0, text));
+        }
+        let query = Query::parse("aa", "me1");
+        assert_eq!(query.ranges_in("aaaaa", 1..3, 20), [(0, 2), (2, 4)]);
+    }
+
+    #[test]
+    fn zero_width_regex_alternatives_do_not_hide_late_visible_excerpt_matches() {
+        let text = format!("{}needle tail", "x ".repeat(1_000_000));
+        let query = Query::parse_with_options(r"^|needle", "me1", true, "").unwrap();
+        let excerpt = query.excerpt(&text, 40);
+        assert!(excerpt.text.starts_with('…') && excerpt.text.ends_with("needle tail"));
+        let (s, e) = excerpt.ranges[0];
+        assert_eq!(&excerpt.text[s..e], "needle");
+        let empty = Query::parse_with_options(r"(?:)", "me1", true, "").unwrap();
+        assert!(empty.ranges_in(&text, 0..16_384, 20).is_empty());
     }
 
     #[test]

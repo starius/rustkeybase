@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use kbcore::search::Query;
-use kbcore::search::all::{TOTAL, snippet};
+use kbcore::search::all::TOTAL;
 
 use super::*;
 
@@ -50,6 +50,10 @@ pub struct AllHit {
     pub sender: String,
     pub ts: Timestamp,
     pub snippet: Zeroizing<String>,
+    /// Visible intersections of original matches, in the excerpt's UTF-8 bytes.
+    pub ranges: Vec<(usize, usize)>,
+    /// Stable widget identity within this query, independent of streamed row order.
+    pub selection_key: u32,
     pub warning: Option<String>,
 }
 
@@ -75,6 +79,10 @@ pub struct AllSearch {
     /// Dedicated sender selection captured with this query.
     pub from: String,
     pub query: Query,
+    /// Stable for this query, including stopped/completed scans and continuations.
+    context: u64,
+    pub selected: Option<(ConvId, MsgId)>,
+    next_hit_key: u32,
     /// Conversations with hits (or a failure), by their newest hit.
     pub groups: Vec<AllGroup>,
     pub status: AllStatus,
@@ -99,6 +107,8 @@ pub struct AllSearch {
 }
 
 impl AllSearch {
+    pub(crate) fn context(&self) -> u64 { self.context }
+
     pub fn hits(&self) -> usize {
         self.groups.iter().map(|g| g.hits.len()).sum()
     }
@@ -167,7 +177,13 @@ impl AllSearch {
         &mut self.groups[i]
     }
 
-    fn add(&mut self, conv: &ConvId, h: AllHit) {
+    fn add(&mut self, conv: &ConvId, mut h: AllHit) {
+        if self.groups.iter().filter(|g| &g.conv == conv).flat_map(|g| &g.hits).any(|hit| hit.id == h.id) {
+            return;
+        }
+        let Some(next) = self.next_hit_key.checked_add(1) else { return };
+        h.selection_key = self.next_hit_key;
+        self.next_hit_key = next;
         let g = self.group(conv);
         if let Err(at) = g.hits.binary_search_by(|x| h.id.cmp(&x.id)) {
             g.hits.insert(at, h);
@@ -175,6 +191,9 @@ impl AllSearch {
     }
 
     fn remove(&mut self, conv: &ConvId, id: MsgId) {
+        if self.selected.as_ref().is_some_and(|(c, selected)| c == conv && *selected == id) {
+            self.selected = None;
+        }
         if let Some(g) = self.groups.iter_mut().find(|g| &g.conv == conv) {
             g.hits.retain(|h| h.id != id);
         }
@@ -205,11 +224,14 @@ fn hit(q: &Query, m: &ChatMessage) -> AllHit {
         Body::Attachment(a) => a.title.as_str(),
         _ => "",
     };
+    let excerpt = q.excerpt(text, SNIPPET);
     AllHit {
         id: m.id,
         sender: m.sender.clone(),
         ts: m.ts,
-        snippet: Zeroizing::new(snippet(text, q.text(), SNIPPET)),
+        snippet: Zeroizing::new(excerpt.text),
+        ranges: excerpt.ranges,
+        selection_key: 0,
         warning: match &m.verification {
             Verification::Warning(w) => Some(w.clone()),
             Verification::Verified => None,
@@ -224,6 +246,8 @@ fn shows(q: &Query, m: &ChatMessage) -> bool {
 
 #[derive(Debug, Clone)]
 pub enum AllMsg {
+    /// Rendered results retain the query that produced them, even after its scan ends.
+    ForSearch(u64, Box<AllMsg>),
     /// Enter in the inbox search box, or "Search messages for …".
     Start,
     Options(bool),
@@ -258,6 +282,25 @@ impl App {
         self.all_options_open || self.has_all_input()
     }
 
+    /// Both search scopes use this context to paint matches in the open conversation.
+    pub(crate) fn message_search_query(&self, conv: &ConvId, id: MsgId) -> Option<&Query> {
+        if let Some(search) = self.search.as_ref().filter(|s| &s.conv == conv) {
+            return search.highlight(id);
+        }
+        let all = self.all.as_ref()?;
+        if !all.selected.as_ref().is_some_and(|(selected, _)| selected == conv) { return None; }
+        all.groups.iter().filter(|g| &g.conv == conv).flat_map(|g| &g.hits)
+            .any(|h| h.id == id).then_some(&all.query)
+    }
+
+    pub(crate) fn message_search_selected(&self, conv: &ConvId, id: MsgId) -> bool {
+        if let Some(search) = self.search.as_ref().filter(|s| &s.conv == conv) {
+            return search.selected_id() == Some(id);
+        }
+        self.all.as_ref().and_then(|a| a.selected.as_ref())
+            .is_some_and(|(selected, hit)| selected == conv && *hit == id)
+    }
+
     pub fn all_update(&mut self, m: AllMsg) -> Task<Msg> {
         match m {
             AllMsg::Options(open) => {
@@ -274,6 +317,12 @@ impl App {
                 let from = super::search::append_sender(&self.all_from, &user);
                 return self.all_update(AllMsg::From(from));
             }
+            AllMsg::ForSearch(context, message)
+                if !self.secret_clip.closing && matches!(self.screen, Screen::Main)
+                    && self.session.is_some() && self.all.as_ref().is_some_and(|a| a.context == context) => {
+                return self.all_update(*message);
+            }
+            AllMsg::ForSearch(..) => {},
             AllMsg::Start => {
                 self.filter_active = true;
                 let text = super::search::search_input(&self.filter, self.ui.search_regex).to_string();
@@ -295,10 +344,14 @@ impl App {
                         false => self.all_update(AllMsg::Continue),
                     };
                 }
+                let context = self.req();
                 self.all = Some(AllSearch {
                     text,
                     from: self.all_from.trim().to_string(),
                     query: q,
+                    context,
+                    selected: None,
+                    next_hit_key: 0,
                     groups: Vec::new(),
                     status: AllStatus::Running(AllPhase::Cached),
                     plan: AllPlan::default(),
@@ -333,11 +386,23 @@ impl App {
                 return self.all_run(plan);
             }
             AllMsg::Open(conv, id) => {
+                let Some(context) = self.all.as_ref().filter(|a| a.groups.iter().any(|g| g.conv == conv && g.hits.iter().any(|h| h.id == id)))
+                    .map(|a| a.context) else { return Task::none() };
                 if self.conv(&conv).is_none() {
                     return self.show_toast("Not in your conversations");
                 }
                 self.pending_jump = Some((conv.clone(), id));
-                let select = self.update(Msg::Select(conv));
+                let generation = self.session.as_ref().map(|s| s.generation);
+                let select = self.update(Msg::Select(conv.clone()));
+                if self.secret_clip.closing || !matches!(self.screen, Screen::Main)
+                    || self.session.as_ref().map(|s| s.generation) != generation || generation.is_none()
+                    || self.selected.as_ref() != Some(&conv)
+                    || self.all.as_ref().is_none_or(|a| a.context != context) {
+                    return select;
+                }
+                // This explicit global-result selection supersedes an older local query.
+                self.search = None;
+                self.all.as_mut().expect("context checked above").selected = Some((conv, id));
                 return Task::batch([select, self.try_pending_jump()]);
             }
             AllMsg::More(conv) => {
@@ -498,7 +563,7 @@ impl App {
         } else {
             let h = hit(&a.query, m);
             if let Some(x) = a.groups.iter_mut().filter(|g| &g.conv == conv).flat_map(|g| g.hits.iter_mut()).find(|x| x.id == m.id) {
-                *x = h;
+                *x = AllHit { selection_key: x.selection_key, ..h };
             }
         }
     }
@@ -541,6 +606,17 @@ mod tests {
         a
     }
 
+    fn with_threads(mut a: App) -> App {
+        a.inbox.data = Some(["x", "y"].into_iter().map(|name| {
+            let conv = ConvId(name.into());
+            let mut thread = Thread::default();
+            thread.msgs.data = Some(vec![msg(1, "hello first"), msg(2, "hello second")]);
+            a.threads.insert(conv.clone(), thread);
+            super::super::tests::summary(&conv)
+        }).collect());
+        a
+    }
+
     fn start(a: &mut App, text: &str) -> u64 {
         let _ = a.update(Msg::Filter(text.into()));
         let _ = a.all_update(AllMsg::Start);
@@ -562,6 +638,92 @@ mod tests {
 
     fn plan(convs: &[&str]) -> AllEvent {
         AllEvent::Plan(AllPlan { convs: convs.iter().map(|c| ConvState::new(c.to_string())).collect() })
+    }
+
+    #[test]
+    fn selecting_global_hit_reuses_the_query_and_scopes_the_selected_message_to_its_chat() {
+        let mut a = with_threads(app());
+        let id = start(&mut a, "hello");
+        for conv in ["x", "y"] {
+            a.all_event(id, Some(conv_ev(conv, AllCursor::Done, vec![msg(1, "hello first"), msg(2, "hello second")])));
+        }
+        a.all_event(id, Some(AllEvent::End { paused: false }));
+        let context = a.all.as_ref().unwrap().context();
+        let (x, y) = (ConvId("x".into()), ConvId("y".into()));
+        drop(a.all_update(AllMsg::ForSearch(context, Box::new(AllMsg::Open(x.clone(), 1)))));
+        assert_eq!(a.selected.as_ref(), Some(&x));
+        assert!(a.message_search_selected(&x, 1));
+        assert!(!a.message_search_selected(&x, 2));
+        assert!(!a.message_search_selected(&y, 1));
+        assert_eq!(a.message_search_query(&x, 2).unwrap().ranges("HELLO second"), [(0, 5)]);
+        assert!(a.message_search_query(&y, 1).is_none());
+        drop(a.all_update(AllMsg::ForSearch(context, Box::new(AllMsg::Open(y.clone(), 2)))));
+        assert!(a.message_search_selected(&y, 2));
+        assert!(!a.message_search_selected(&x, 1));
+        a.all_gone(&y, 2);
+        assert!(a.all.as_ref().unwrap().selected.is_none());
+    }
+
+    #[test]
+    fn callbacks_from_replaced_searches_cannot_navigate_or_stop_the_current_query() {
+        let mut a = with_threads(app());
+        let old = start(&mut a, "hello");
+        a.all_event(old, Some(conv_ev("x", AllCursor::Done, vec![msg(1, "hello")])));
+        let context = a.all.as_ref().unwrap().context();
+        let current = start(&mut a, "first");
+        a.all_event(current, Some(conv_ev("y", AllCursor::Done, vec![msg(1, "hello first")])));
+        assert_eq!(a.all_update(AllMsg::ForSearch(context, Box::new(AllMsg::Open(ConvId("x".into()), 1)))).units(), 0);
+        assert_eq!(a.all_update(AllMsg::ForSearch(context, Box::new(AllMsg::Stop))).units(), 0);
+        assert!(a.selected.is_none());
+        assert!(a.all.as_ref().unwrap().running());
+        let context = a.all.as_ref().unwrap().context();
+        a.end_session();
+        drop(a.enter_main(Account { username: "successor".into() }));
+        assert_eq!(a.all_update(AllMsg::ForSearch(context, Box::new(AllMsg::Open(ConvId("y".into()), 1)))).units(), 0);
+        assert!(a.all.is_none() && a.selected.is_none());
+    }
+
+    #[test]
+    fn a_nested_revocation_while_opening_a_result_cannot_restore_search_selection() {
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        let (mut a, _) = App::new(Handle(backend.clone()));
+        drop(a.enter_main(Account { username: "me".into() }));
+        let mut a = with_threads(a);
+        let id = start(&mut a, "hello");
+        a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(1, "hello")])));
+        backend.revoke_for_test(7);
+        drop(a.all_update(AllMsg::Open(ConvId("x".into()), 1)));
+        assert!(matches!(a.screen, Screen::Revoked(_)));
+        assert!(a.all.is_none() && a.search.is_none() && a.pending_jump.is_none());
+    }
+
+    #[test]
+    fn global_excerpt_highlights_keep_the_original_regex_matches_after_truncation() {
+        let query = Query::parse_with_options(r"\ASTART(?s:.*)END\z", "me", true, "").unwrap();
+        let message = msg(1, &format!("START\n{} END", "é".repeat(100)));
+        let shown = hit(&query, &message);
+        assert!(shown.snippet.ends_with('…'));
+        assert_eq!(shown.ranges, [(0, shown.snippet.len() - '…'.len_utf8())]);
+        assert!(query.ranges(&shown.snippet).is_empty());
+    }
+
+    #[test]
+    fn identical_result_snippets_keep_distinct_stable_keys_as_groups_reorder() {
+        let mut a = app();
+        let id = start(&mut a, "hello");
+        for conv in ["x", "y"] {
+            a.all_event(id, Some(conv_ev(conv, AllCursor::Done, vec![msg(1, "hello")])));
+        }
+        let keys = |a: &App| a.all.as_ref().unwrap().groups.iter()
+            .flat_map(|g| g.hits.iter().map(|h| ((g.conv.clone(), h.id), h.selection_key)))
+            .collect::<HashMap<_, _>>();
+        let original = keys(&a);
+        assert_ne!(original[&(ConvId("x".into()), 1)], original[&(ConvId("y".into()), 1)]);
+        a.all_event(id, Some(conv_ev("y", AllCursor::Done, vec![msg(9, "hello"), msg(1, "hello")])));
+        a.all_follow(&ConvId("x".into()), &msg(1, "hello edited"));
+        let current = keys(&a);
+        for (hit, key) in original { assert_eq!(current[&hit], key); }
+        assert_eq!(current.values().collect::<std::collections::HashSet<_>>().len(), current.len());
     }
 
     #[test]

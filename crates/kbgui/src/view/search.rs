@@ -2,14 +2,15 @@
 //! composer's command suggestions (official chat/conversation/input-area/suggestors/commands).
 
 use iced::widget::text::Wrapping;
-use iced::widget::text::Span;
-use iced::widget::{Column, button, checkbox, column, container, pick_list, rich_text, row, scrollable, span, text_input};
+use iced::widget::{Column, button, checkbox, column, container, pick_list, row, scrollable, span, text_input};
 use iced::{Alignment, Fill, Padding};
 
 use super::{El, clock, day_label, display_name, hline, inbox_time, t, thin_scroll, truncate};
 use crate::app::*;
 use crate::backend::*;
 use crate::style::{self, Btn, Icon, icon};
+use crate::selectable::{SelKey, selectable};
+use super::highlight::paint_matches;
 
 /// At most this many result rows are visible at once (the list scrolls).
 const RESULTS_HEIGHT: f32 = 180.0;
@@ -212,7 +213,7 @@ impl App {
                 return None;
             }
             let summary = match &m.body {
-                Body::Text(x) => x.replace('\n', " "),
+                Body::Text(x) => x.clone(),
                 Body::Attachment(a) if a.title.is_empty() => a.filename.clone(),
                 Body::Attachment(a) => a.title.clone(),
                 _ => String::new(),
@@ -223,14 +224,14 @@ impl App {
                 day_label(m.ts)
             };
             let selected = s.selected == Some(i);
-            let body = self.markdown(
-                &truncate(&summary, 200),
-                false,
-                p.black,
-                false,
-                s.highlight(m.id),
-                (2, m.id),
-            );
+            let excerpt = s.query.as_ref()?.excerpt(&summary, 200);
+            let spans = paint_matches(&excerpt.text, &excerpt.ranges,
+                |piece, _| span(piece.to_string()).color(p.black), p.search_match);
+            let open = Msg::Search(SearchMsg::Select(i));
+            let body: El<'a> = selectable(spans, super::selection_look(p),
+                SelKey { kind: 2, id: m.id, block: 0 }, self.text_selection, Msg::SelectText)
+                .suspended(self.has_modal()).size(14).font(style::REGULAR).width(Fill)
+                .on_click(open).on_copy(Msg::Copied).into();
             // A warned message keeps its warning here too (icon, and the warning as tooltip).
             let mut author = row![t(&m.sender, 12.0, style::BOLD, p.black)]
                 .spacing(4)
@@ -276,6 +277,15 @@ impl App {
     /// The inbox search's "Messages": a button to search them (Enter does too), then the
     /// search's progress and its hits grouped per conversation.
     pub(super) fn all_section(&self) -> El<'_> {
+        let content = self.all_section_content();
+        let Some(context) = self.all.as_ref().map(AllSearch::context) else { return content };
+        content.map(move |message| match message {
+            Msg::All(message) => Msg::All(AllMsg::ForSearch(context, Box::new(message))),
+            other => other,
+        })
+    }
+
+    fn all_section_content(&self) -> El<'_> {
         let p = self.pal();
         let text = if self.ui.search_regex { self.filter.as_str() } else { self.filter.trim() };
         let head = container(
@@ -335,7 +345,6 @@ impl App {
         if hits == 0 && !a.running() && !matches!(a.status, AllStatus::Failed(_)) {
             col = col.push(container(t("No messages found.", 13.0, style::REGULAR, p.black_50)).padding([8, 12]));
         }
-        let needle = a.query.text();
         for g in &a.groups {
             let name = self.conv(&g.conv).map_or_else(|| "(conversation not in the inbox)".to_string(), display_name);
             let (team, pic) = match self.conv(&g.conv) {
@@ -367,7 +376,9 @@ impl App {
                 );
             }
             for h in &g.hits {
-                col = col.push(self.all_hit(&g.conv, h, needle));
+                let selected = a.selected.as_ref().is_some_and(|(conv, id)| conv == &g.conv && *id == h.id);
+                col = col.push(self.all_hit(&g.conv, h, selected,
+                    SelKey { kind: 3, id: a.context(), block: h.selection_key }));
             }
             if a.capped(&g.conv) {
                 col = col.push(
@@ -382,33 +393,28 @@ impl App {
     }
 
     /// One hit: sender and time, then its excerpt with the matches highlighted.
-    fn all_hit<'a>(&'a self, conv: &ConvId, h: &'a AllHit, needle: &str) -> El<'a> {
+    fn all_hit<'a>(&'a self, conv: &ConvId, h: &'a AllHit, selected: bool, key: SelKey) -> El<'a> {
         let p = self.pal();
-        let mut spans: Vec<Span<'a, String>> = Vec::new();
-        let mut at = 0;
-        let s = h.snippet.as_str();
-        for (a, b) in kbcore::search::find_ranges(s, needle) {
-            if a > at {
-                spans.push(span(s[at..a].to_string()).color(p.black_50));
-            }
-            // Bold rather than a background: iced misplaces span backgrounds on wrapped lines.
-            spans.push(span(s[a..b].to_string()).color(p.black).font(style::BOLD));
-            at = b;
-        }
-        if at < s.len() {
-            spans.push(span(s[at..].to_string()).color(p.black_50));
-        }
+        let spans = paint_matches(&h.snippet, &h.ranges,
+            |piece, hit| span(piece.to_string())
+                .color(if hit { p.black } else { p.black_50 })
+                .font(if hit { style::BOLD } else { style::REGULAR }), p.search_match);
+        let open = Msg::All(AllMsg::Open(conv.clone(), h.id));
         let mut who = row![t(&h.sender, 12.0, style::SEMIBOLD, p.black)].spacing(4).align_y(Alignment::Center);
         if let Some(w) = &h.warning {
             who = who.push(super::tip(p, icon(Icon::Exclamation, 11.0, p.brown_75), w.clone()));
         }
         let top = row![who.width(Fill), t(inbox_time(h.ts), 11.0, style::REGULAR, p.black_35)].align_y(Alignment::Center);
-        let body = column![top, container(rich_text(spans).size(13).font(style::REGULAR)).max_height(36).clip(true)].spacing(1);
+        // The same selectable text painter as the conversation handles wrapped backgrounds.
+        let preview = selectable(spans, super::selection_look(p), key, self.text_selection, Msg::SelectText)
+            .suspended(self.has_modal()).size(13).font(style::REGULAR).width(Fill)
+            .on_click(open.clone()).on_copy(Msg::Copied);
+        let body = column![top, container(preview).max_height(36).clip(true)].spacing(1);
         button(body)
             .padding(Padding { top: 4.0, bottom: 4.0, left: 44.0, right: 12.0 })
             .width(Fill)
-            .on_press(Msg::All(AllMsg::Open(conv.clone(), h.id)))
-            .style(style::plain(Some(p.blue_grey_dark)))
+            .on_press(open)
+            .style(style::choice(selected.then_some(p.search_selected), p.blue_grey_dark))
             .into()
     }
 

@@ -403,7 +403,7 @@ fn failed<M>(mut st: ConvState, e: crate::Error, tx: &Sender<M>) -> ConvState {
 /// (so the match is near its start, in view even where only its first lines show), on one
 /// line: at most `width` characters, with `…` where it was cut.
 pub fn snippet(text: &str, needle: &str, width: usize) -> String {
-    super::excerpt(text, &super::find_ranges(text, needle), width).text
+    super::excerpt(text, super::LiteralMatches::new(text, needle, None), width).text
 }
 
 #[cfg(test)]

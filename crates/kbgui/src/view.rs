@@ -21,6 +21,7 @@ mod add_device;
 mod attach;
 pub(crate) use attach::{MAX_PREVIEW, fit};
 mod device_login;
+mod highlight;
 mod people;
 mod picker;
 mod reacji;
@@ -1364,37 +1365,37 @@ impl App {
 
     /// Markdown body of a message.
     /// Rendered markdown; `edited` adds the official client's inline "EDITED" after the text.
-    /// `highlight`: lowercase search text whose matches get a yellow background.
+    /// `highlight`: the query matched once against the original message before markdown parsing.
     /// `sel`: what the text is (kind and id of a [`crate::selectable::SelKey`]), for its selection.
-    fn markdown<'a>(&self, src: &str, channels: bool, color: Color, edited: bool, highlight: Option<&str>, sel: (u8, u64)) -> El<'a> {
+    fn markdown<'a>(&self, src: &str, channels: bool, color: Color, edited: bool, highlight: Option<&kbcore::search::Query>, sel: (u8, u64)) -> El<'a> {
         let p = self.pal();
         // Bounded work per message: an oversized one is shown as (cut) plain text.
-        let (blocks, truncated) = markdown::parse_bounded(src, channels);
-        let big = markdown::emoji_only(&blocks);
+        let (blocks, truncated) = match highlight {
+            Some(query) => {
+                let mut end = src.len().min(markdown::MAX_RENDER_BYTES);
+                while !src.is_char_boundary(end) { end -= 1; }
+                let ranges = query.ranges_in(src, 0..end, markdown::MAX_RENDER_ITEMS);
+                markdown::parse_bounded_highlighted(src, channels, &ranges)
+            },
+            None => {
+                let (blocks, truncated) = markdown::parse_bounded(src, channels);
+                (blocks.into_iter().map(|block| markdown::HighlightedBlock { block, highlights: Vec::new() }).collect(), truncated)
+            }
+        };
+        let big = blocks.first().filter(|_| blocks.len() == 1)
+            .is_some_and(|b| markdown::emoji_only(std::slice::from_ref(&b.block)));
         let me = self.me.clone();
-        let needle = highlight.filter(|h| !h.is_empty()).map(str::to_string);
-        let spans = move |inl: &[Inline]| -> Vec<Span<'static, String>> {
-            inl.iter()
-                .flat_map(|i| -> Vec<Span<'static, String>> {
-                    let Inline::Text(t, st) = i else { return vec![inline_span(p, &me, big, color, i)] };
-                    let font = if st.bold { style::BOLD } else if st.italic { style::ITALIC } else { style::REGULAR };
-                    let plain = |s: &str| span(s.to_string()).font(font).color(color).strikethrough(st.strike).size(if big { 32.0 } else { 14.0 });
-                    let ranges = needle.as_deref().map(|n| kbcore::search::find_ranges(t, n)).unwrap_or_default();
-                    let mut out = Vec::new();
-                    let mut at = 0;
-                    for (a, b) in ranges {
-                        if a > at {
-                            out.push(plain(&t[at..a]));
-                        }
-                        out.push(plain(&t[a..b]).color(p.black).background(p.search_match));
-                        at = b;
-                    }
-                    if at < t.len() || out.is_empty() {
-                        out.push(plain(&t[at..]));
-                    }
-                    out
-                })
-                .collect()
+        let spans = |inl: &[Inline], marks: &[Vec<(usize, usize)>]| -> Vec<Span<'static, String>> {
+            inl.iter().enumerate().flat_map(|(i, item)| {
+                let mut base = inline_span(p, &me, big, color, item);
+                // Clone only the style; each fragment supplies its own visible text.
+                base.text = String::new().into();
+                highlight::paint_matches(&item.display_text(), marks.get(i).map_or(&[], Vec::as_slice), |piece, _| {
+                    let mut span = base.clone();
+                    span.text = piece.to_string().into();
+                    span
+                }, p.search_match)
+            }).collect()
         };
         let look = selection_look(p);
         let current = self.text_selection;
@@ -1402,21 +1403,22 @@ impl App {
         let suspended = self.has_modal();
         let key = |block: usize| crate::selectable::SelKey { kind: sel.0, id: sel.1, block: block as u32 };
         let edited_span = || span("  EDITED".to_string()).font(style::SEMIBOLD).size(10.0).color(p.black_20);
-        let para = |inl: &[Inline], suffix: bool, i: usize| -> El<'a> {
-            let mut sp = spans(inl);
+        let para = |inl: &[Inline], marks: &[Vec<(usize, usize)>], suffix: bool, i: usize| -> El<'a> {
+            let mut sp = spans(inl, marks);
             if suffix {
                 sp.push(edited_span());
             }
             selectable(sp, look, key(i), current, Msg::SelectText).suspended(suspended).size(14).on_link(Msg::OpenUrl).on_copy(Msg::Copied).width(Fill).into()
         };
-        let suffix_inline = edited && matches!(blocks.last(), Some(Block::Para(_)));
+        let suffix_inline = edited && matches!(blocks.last().map(|b| &b.block), Some(Block::Para(_)));
         let mut col = Column::new().spacing(4);
         for (i, b) in blocks.iter().enumerate() {
             let last = i + 1 == blocks.len();
-            col = col.push(match b {
-                Block::Para(inl) => para(inl, last && suffix_inline, i),
+            col = col.push(match &b.block {
+                Block::Para(inl) => para(inl, &b.highlights, last && suffix_inline, i),
                 Block::Code(code) => container(
-                    selectable(vec![span(code.clone())], look, key(i), current, Msg::SelectText).suspended(suspended).font(style::MONO).size(13).color(color).on_copy(Msg::Copied).width(Fill),
+                    selectable(highlight::paint_matches(code, b.highlights.first().map_or(&[], Vec::as_slice),
+                        |piece, _| span(piece.to_string()), p.search_match), look, key(i), current, Msg::SelectText).suspended(suspended).font(style::MONO).size(13).color(color).on_copy(Msg::Copied).width(Fill),
                 )
                     .padding([6, 8])
                     .width(Fill)
@@ -1424,7 +1426,7 @@ impl App {
                     .into(),
                 Block::Quote(inl) => row![
                     container(space()).width(3).height(Length::Fill).style(style::rounded(p.black_20, 1.5, None)),
-                    para(inl, false, i),
+                    para(inl, &b.highlights, false, i),
                 ]
                 .spacing(8)
                 .height(Length::Shrink)
@@ -1501,7 +1503,7 @@ impl App {
         }
         let content: El<'a> = match &m.body {
             Body::Text(s) => {
-                self.markdown(s, self.channels(), p.black, m.edited, self.search.as_ref().and_then(|x| x.highlight(m.id)), (0, m.id))
+                self.markdown(s, self.channels(), p.black, m.edited, self.selected.as_ref().and_then(|conv| self.message_search_query(conv, m.id)), (0, m.id))
             }
             Body::Placeholder(s) => t(s.as_str(), 14.0, style::REGULAR, p.black_50).into(),
             Body::Attachment(a) => match &self.selected {
@@ -1558,7 +1560,7 @@ impl App {
         // The actions' column is always reserved; the bar itself floats over it (a stack sized
         // by the row alone), so hovering never changes the row's layout or measured height.
         let line = row![container(main).width(Fill), self.explode_badge(m), bot, space().width(ACTIONS_W)].align_y(Alignment::Start);
-        let found = self.search.as_ref().and_then(Search::selected_id) == Some(m.id);
+        let found = self.selected.as_ref().is_some_and(|conv| self.message_search_selected(conv, m.id));
         let bgc = if found { p.search_selected } else if hovered { p.blue_grey } else { Color::TRANSPARENT };
         mouse_area(container(stack![line, actions]).width(Fill).style(style::bg(bgc)))
             .on_enter(Msg::Hover(m.id))
@@ -1817,7 +1819,9 @@ impl App {
 /// A non-text inline of a message (code, link, mention, channel, emoji, line break).
 fn inline_span(p: Pal, me: &str, big: bool, color: Color, i: &Inline) -> Span<'static, String> {
     match i {
-        Inline::Text(t, _) => span(t.clone()).color(color),
+        Inline::Text(t, st) => span(t.clone())
+            .font(if st.bold { style::BOLD } else if st.italic { style::ITALIC } else { style::REGULAR })
+            .color(color).strikethrough(st.strike).size(if big { 32.0 } else { 14.0 }),
         Inline::Code(c) => span(c.clone())
             .font(style::MONO)
             .size(13.0)
