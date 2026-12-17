@@ -66,6 +66,8 @@ impl Upload {
 /// The attach dialog: files to send into `conv`, one caption each.
 #[derive(Debug)]
 pub struct Dialog {
+    /// A unique opening, never reused across sessions.
+    epoch: u64,
     pub conv: ConvId,
     pub files: Vec<(PathBuf, String)>,
     pub index: usize,
@@ -88,23 +90,46 @@ pub struct Files {
     pub dialog: Option<Dialog>,
     /// The built-in file browser, when open.
     pub picker: Option<FilePicker>,
+    /// The one native/built-in picker whose result may still be accepted.
+    pub(super) picking: Option<FileContext>,
+    /// Best-effort cancellation of the native chooser future; context guards still apply
+    /// because closing a portal window on future cancellation depends on the desktop.
+    picking_handle: Option<iced::task::Handle>,
     /// Where the browser last attached from / saved to.
     pub last_dir: Option<PathBuf>,
     pub last_save_dir: Option<PathBuf>,
 }
 
+/// The immutable intent of a native or built-in file dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileContext {
+    session: u64,
+    request: u64,
+    pub(super) conv: ConvId,
+    pub(super) mode: PickMode,
+    dialog: Option<u64>,
+}
+
+/// The exact attachment and caption that produced a dialog callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogContext {
+    epoch: u64,
+    index: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum AttachMsg {
+    Dialog(DialogContext, Box<AttachMsg>),
     /// The composer's attach button: open the dialog and the native picker.
     Open,
-    Picked(Vec<PathBuf>),
+    Picked(FileContext, Vec<PathBuf>),
     Dropped(PathBuf),
     Path(String),
     AddPath,
     Browse,
     /// Open the built-in file browser.
-    ShowPicker(PickMode),
-    Picker(PickerMsg),
+    ShowPicker(FileContext),
+    Picker(FileContext, u64, PickerMsg),
     Caption(String),
     /// Send this file and go to the next (or close after the last).
     Next,
@@ -114,8 +139,8 @@ pub enum AttachMsg {
     SaveAs(MsgId),
     /// Save to this path (`None`: cancelled). `Replace` only with the user's consent to
     /// overwrite (the portal's dialog asks itself; ours asks when the file exists).
-    SaveTo(ConvId, MsgId, Option<PathBuf>, SaveMode),
-    LocalPreview(PathBuf, Option<Image>),
+    SaveTo(FileContext, Option<PathBuf>, SaveMode),
+    LocalPreview(u64, PathBuf, Option<Image>),
     CancelDownload(ConvId, MsgId),
     DismissDownload(ConvId, MsgId),
     ShowInFolder(PathBuf),
@@ -177,8 +202,13 @@ pub fn safe_filename(name: &str) -> String {
 }
 
 impl Dialog {
-    fn new(conv: ConvId) -> Dialog {
+    pub fn message(&self, m: AttachMsg) -> Msg {
+        Msg::Attach(AttachMsg::Dialog(DialogContext { epoch: self.epoch, index: self.index }, Box::new(m)))
+    }
+
+    fn new(conv: ConvId, epoch: u64) -> Dialog {
         Dialog {
+            epoch,
             conv,
             files: vec![],
             index: 0,
@@ -203,28 +233,93 @@ pub(super) fn downloads_dir() -> PathBuf {
 }
 
 /// "Open file(s)" dialog (or the test override).
-fn pick_files(start: PathBuf) -> Task<Msg> {
+fn pick_files(context: FileContext, start: PathBuf) -> Task<Msg> {
     if let Some(v) = std::env::var_os("RUSTKEYBASE_TEST_PICK_FILE") {
         let paths: Vec<PathBuf> = std::env::split_paths(&v).collect();
-        return Task::done(wrap(AttachMsg::Picked(paths)));
+        return Task::done(wrap(AttachMsg::Picked(context, paths)));
     }
-    Task::perform(picker::choose_files(start), wrap)
+    Task::perform(picker::choose_files(context, start), wrap)
 }
 
 /// "Save as" dialog (or the test override).
-fn pick_save(conv: ConvId, id: MsgId, dir: PathBuf, name: String) -> Task<Msg> {
+fn pick_save(context: FileContext, dir: PathBuf, name: String) -> Task<Msg> {
     if let Some(p) = std::env::var_os("RUSTKEYBASE_TEST_SAVE_PATH") {
         return Task::done(wrap(AttachMsg::SaveTo(
-            conv,
-            id,
+            context,
             Some(PathBuf::from(p)),
             SaveMode::Replace,
         )));
     }
-    Task::perform(picker::choose_save(conv, id, dir, name), wrap)
+    Task::perform(picker::choose_save(context, dir, name), wrap)
 }
 
 impl App {
+    /// Capture the current session, recipient and dialog before any asynchronous chooser work.
+    pub(super) fn file_context(&mut self, mode: PickMode) -> Option<FileContext> {
+        let session = self.session.as_ref()?.generation;
+        if self.secret_clip.closing || !matches!(self.screen, Screen::Main) {
+            return None;
+        }
+        let conv = self.selected.clone()?;
+        let dialog = match &mode {
+            PickMode::Open => Some(self.files.dialog.as_ref().filter(|d| d.conv == conv)?.epoch),
+            PickMode::Save(target, _) if *target == conv => None,
+            _ => return None,
+        };
+        let context = FileContext { session, request: self.req(), conv, mode, dialog };
+        self.native_picker_finished();
+        self.files.picker = None;
+        self.files.picking = Some(context.clone());
+        Some(context)
+    }
+
+    fn watch_file_picker(&mut self, task: Task<Msg>) -> Task<Msg> {
+        let (task, handle) = task.abortable();
+        self.files.picking_handle = Some(handle.abort_on_drop());
+        task
+    }
+
+    pub(super) fn native_picker_finished(&mut self) {
+        if let Some(handle) = self.files.picking_handle.take() {
+            handle.abort();
+        }
+    }
+
+    pub(super) fn current_file_context(&self, context: &FileContext) -> bool {
+        !self.secret_clip.closing && matches!(self.screen, Screen::Main)
+            && self.session.as_ref().is_some_and(|s| s.generation == context.session)
+            && self.files.picking.as_ref() == Some(context)
+            && context.dialog.is_none_or(|epoch| self.files.dialog.as_ref().is_some_and(|d| d.epoch == epoch && d.conv == context.conv))
+    }
+
+    /// Cancel only attachment dialogs, preserving active uploads and downloads.
+    pub(super) fn close_file_picker(&mut self) -> bool {
+        let was_open = self.files.picker.take().is_some()
+            || self.files.picking.as_ref().is_some_and(|c| matches!(c.mode, PickMode::Save(..)));
+        if was_open {
+            self.files.picking = None;
+            self.native_picker_finished();
+        }
+        was_open
+    }
+
+    pub(super) fn close_attach_dialog(&mut self) -> bool {
+        let was_open = self.files.dialog.take().is_some();
+        if was_open {
+            self.files.picker = None;
+            self.files.picking = None;
+            self.native_picker_finished();
+        }
+        was_open
+    }
+
+    pub(super) fn close_attachment_dialogs(&mut self) {
+        self.files.dialog = None;
+        self.files.picker = None;
+        self.files.picking = None;
+        self.native_picker_finished();
+    }
+
     /// Run a session-scoped stream (cancelled on lock); the handle aborts it.
     fn spawn_stream<T: Send + 'static>(
         &self,
@@ -346,7 +441,12 @@ impl App {
 
     /// Queue `files` for `conv`'s upload dialog (opening it).
     fn add_files(&mut self, conv: ConvId, paths: Vec<PathBuf>) -> Task<Msg> {
-        let d = self.files.dialog.get_or_insert_with(|| Dialog::new(conv));
+        if self.files.dialog.is_none() {
+            let epoch = self.req();
+            self.files.dialog = Some(Dialog::new(conv, epoch));
+        }
+        let d = self.files.dialog.as_mut().expect("created above");
+        let epoch = d.epoch;
         let mut tasks = vec![operation::focus(CAPTION_ID)];
         for p in paths {
             if p.is_file() {
@@ -361,7 +461,7 @@ impl App {
                                 height,
                                 rgba,
                             });
-                            wrap(AttachMsg::LocalPreview(q.clone(), img))
+                            wrap(AttachMsg::LocalPreview(epoch, q.clone(), img))
                         },
                     ));
                 }
@@ -399,36 +499,49 @@ impl App {
 
     pub(super) fn on_attach(&mut self, m: AttachMsg) -> Task<Msg> {
         match m {
+            AttachMsg::Dialog(context, m) => {
+                let current = self.files.dialog.as_ref().is_some_and(|d| {
+                    d.epoch == context.epoch && d.index == context.index
+                        && (matches!(&*m, AttachMsg::Cancel) || self.selected.as_ref() == Some(&d.conv))
+                });
+                if current && !self.secret_clip.closing && self.session.is_some() && matches!(self.screen, Screen::Main) {
+                    return self.on_attach(*m);
+                }
+            }
             AttachMsg::Open => {
                 let Some(conv) = self.selected.clone() else {
                     return Task::none();
                 };
-                if self.files.dialog.is_none() {
-                    self.files.dialog = Some(Dialog::new(conv));
+                if self.secret_clip.closing || self.session.is_none() || !matches!(self.screen, Screen::Main) {
+                    return Task::none();
                 }
-                return pick_files(self.files.last_dir.clone().unwrap_or_else(picker::home_dir));
+                if self.files.dialog.is_none() {
+                    let epoch = self.req();
+                    self.files.dialog = Some(Dialog::new(conv, epoch));
+                }
+                let Some(context) = self.file_context(PickMode::Open) else { return Task::none() };
+                let task = pick_files(context, self.files.last_dir.clone().unwrap_or_else(picker::home_dir));
+                return self.watch_file_picker(task);
             }
             AttachMsg::Browse => {
-                return pick_files(self.files.last_dir.clone().unwrap_or_else(picker::home_dir));
+                let Some(context) = self.file_context(PickMode::Open) else { return Task::none() };
+                let task = pick_files(context, self.files.last_dir.clone().unwrap_or_else(picker::home_dir));
+                return self.watch_file_picker(task);
             }
-            AttachMsg::ShowPicker(mode) => return self.show_picker(mode),
-            AttachMsg::Picker(m) => return self.on_picker(m),
-            AttachMsg::Picked(paths) => {
-                let Some(conv) = self
-                    .files
-                    .dialog
-                    .as_ref()
-                    .map(|d| d.conv.clone())
-                    .or(self.selected.clone())
-                else {
+            AttachMsg::ShowPicker(context) => return self.show_picker(context),
+            AttachMsg::Picker(context, request, m) => return self.on_picker(context, request, m),
+            AttachMsg::Picked(context, paths) => {
+                if !self.current_file_context(&context) || context.mode != PickMode::Open {
                     return Task::none();
-                };
-                if !paths.is_empty() {
-                    return self.add_files(conv, paths);
+                }
+                self.files.picking = None;
+                self.native_picker_finished();
+                if self.selected.as_ref() == Some(&context.conv) && !paths.is_empty() {
+                    return self.add_files(context.conv, paths);
                 }
             }
             AttachMsg::Dropped(p) => {
-                if !matches!(self.screen, Screen::Main) || self.session.is_none() {
+                if self.secret_clip.closing || !matches!(self.screen, Screen::Main) || self.session.is_none() {
                     return Task::none();
                 }
                 let Some(conv) = self
@@ -487,18 +600,20 @@ impl App {
                     self.files.dialog = Some(d);
                     return Task::batch([task, operation::focus(CAPTION_ID)]);
                 }
+                self.close_attachment_dialogs();
                 return Task::batch([task, operation::focus(COMPOSER_ID)]);
             }
             AttachMsg::SendAll => {
                 let Some(d) = self.files.dialog.take() else {
                     return Task::none();
                 };
+                self.close_attachment_dialogs();
                 let tasks: Vec<_> = (d.index..d.files.len())
                     .map(|i| self.send_file(&d, i))
                     .collect();
                 return Task::batch(tasks);
             }
-            AttachMsg::Cancel => self.files.dialog = None,
+            AttachMsg::Cancel => self.close_attachment_dialogs(),
             AttachMsg::Download(id) => {
                 let Some(conv) = self.selected.clone() else {
                     return Task::none();
@@ -528,14 +643,25 @@ impl App {
                 };
                 let name = safe_filename(&a.filename);
                 let dir = self.files.last_save_dir.clone().unwrap_or_else(downloads_dir);
-                return pick_save(conv, id, dir, name);
+                let Some(context) = self.file_context(PickMode::Save(conv, id)) else { return Task::none() };
+                let task = pick_save(context, dir, name);
+                return self.watch_file_picker(task);
             }
-            // The user chose (and confirmed) this path in the save dialog.
-            AttachMsg::SaveTo(conv, id, Some(dest), mode) => {
-                return self.start_download(conv, id, dest, mode);
+            // The user chose (and confirmed) this path in this exact save dialog.
+            AttachMsg::SaveTo(context, dest, mode) => {
+                if !self.current_file_context(&context) {
+                    return Task::none();
+                }
+                self.files.picking = None;
+                self.native_picker_finished();
+                if self.selected.as_ref() == Some(&context.conv)
+                    && let (PickMode::Save(conv, id), Some(dest)) = (context.mode, dest)
+                {
+                    return self.start_download(conv, id, dest, mode);
+                }
             }
-            AttachMsg::LocalPreview(p, img) => {
-                if let Some(d) = &mut self.files.dialog {
+            AttachMsg::LocalPreview(epoch, p, img) => {
+                if let Some(d) = self.files.dialog.as_mut().filter(|d| d.epoch == epoch) {
                     match img {
                         Some(i) => {
                             if let Some(slot) = d.previews.get_mut(&p) {
@@ -549,7 +675,6 @@ impl App {
                     }
                 }
             }
-            AttachMsg::SaveTo(_, _, None, _) => {}
             AttachMsg::CancelDownload(conv, id) => {
                 if let Some(Download::Running { handle, .. }) =
                     self.files.downloads.remove(&(conv, id))
@@ -706,6 +831,7 @@ impl App {
 
     /// Drop everything of the attachment UI (on lock): decrypted previews included.
     pub(super) fn clear_files(&mut self) {
+        self.native_picker_finished();
         self.files = Files::default();
     }
 }
@@ -729,4 +855,165 @@ mod tests {
         assert_eq!(safe_filename("COM1"), "_COM1");
         assert_eq!(safe_filename("a?b*.png "), "a_b_.png");
     }
+
+    fn app(account: &str, conv: &str) -> App {
+        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        let _ = a.enter_main(Account { username: account.into() });
+        a.selected = Some(ConvId(conv.into()));
+        a
+    }
+
+    fn open(a: &mut App) -> FileContext {
+        let _ = a.on_attach(AttachMsg::Open);
+        a.files.picking.clone().unwrap()
+    }
+
+    struct TempFile(PathBuf);
+    impl TempFile {
+        fn new() -> Self {
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random).unwrap();
+            let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            let path = std::env::temp_dir().join(format!("rustkeybase-picker-{suffix}.txt"));
+            std::fs::write(&path, "synthetic private file").unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempFile {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+
+    #[test]
+    fn native_picker_results_are_bound_to_the_session_and_dialog() {
+        let mut a = app("first_account", "first_conversation");
+        let path = TempFile::new();
+        let old = open(&mut a);
+        let old_path = a.files.dialog.as_ref().unwrap().message(AttachMsg::Path("old dialog path".into()));
+        a.end_session();
+        let _ = a.enter_main(Account { username: "different_account".into() });
+        a.selected = Some(ConvId("different_conversation".into()));
+        let _ = a.update(Msg::Attach(AttachMsg::Picked(old.clone(), vec![path.0.clone()])));
+        let _ = a.update(Msg::Attach(AttachMsg::ShowPicker(old.clone())));
+        assert!(a.files.dialog.is_none() && a.files.picker.is_none());
+        let current = open(&mut a);
+        let _ = a.update(Msg::Attach(AttachMsg::Picked(old, vec![path.0.clone()])));
+        let _ = a.update(old_path);
+        let d = a.files.dialog.as_ref().unwrap();
+        assert!(d.files.is_empty() && d.path.is_empty());
+        assert_eq!(a.files.picking.as_ref(), Some(&current));
+        let _ = a.update(Msg::Attach(AttachMsg::Picked(current, vec![path.0.clone()])));
+        assert_eq!(a.files.dialog.as_ref().unwrap().files[0].0, path.0);
+    }
+
+    #[test]
+    fn cancelled_picker_and_preview_cannot_affect_a_reopened_dialog() {
+        let mut a = app("me", "c");
+        let path = TempFile::new();
+        let old = open(&mut a);
+        let epoch = a.files.dialog.as_ref().unwrap().epoch;
+        let close = a.files.dialog.as_ref().unwrap().message(AttachMsg::Cancel);
+        let _ = a.update(close.clone());
+        let current = open(&mut a);
+        let _ = a.update(close);
+        let _ = a.update(Msg::Attach(AttachMsg::Picked(old, vec![path.0.clone()])));
+        assert!(a.files.dialog.as_ref().unwrap().files.is_empty());
+        assert_eq!(a.files.picking.as_ref(), Some(&current));
+        let d = a.files.dialog.as_mut().unwrap();
+        d.previews.insert(path.0.clone(), None);
+        let current_epoch = d.epoch;
+        let image = Image { width: 1, height: 1, rgba: vec![1, 2, 3, 255] };
+        let _ = a.update(Msg::Attach(AttachMsg::LocalPreview(epoch, path.0.clone(), Some(image.clone()))));
+        assert!(a.files.dialog.as_ref().unwrap().previews[&path.0].is_none());
+        let _ = a.update(Msg::Attach(AttachMsg::LocalPreview(current_epoch, path.0.clone(), Some(image))));
+        assert!(a.files.dialog.as_ref().unwrap().previews[&path.0].is_some());
+    }
+
+    #[test]
+    fn a_late_save_cannot_download_in_a_new_session_or_replace_a_new_request() {
+        let mut a = app("me", "c");
+        let mode = PickMode::Save(ConvId("c".into()), 7);
+        let old = a.file_context(mode.clone()).unwrap();
+        a.end_session();
+        let _ = a.enter_main(Account { username: "other_account".into() });
+        a.selected = Some(ConvId("c".into()));
+        let current = a.file_context(mode).unwrap();
+        let path = std::env::temp_dir().join("rustkeybase-stale-save-must-not-be-written");
+        let _ = a.update(Msg::Attach(AttachMsg::SaveTo(old.clone(), Some(path.clone()), SaveMode::Replace)));
+        let _ = a.update(Msg::Attach(AttachMsg::SaveTo(old, None, SaveMode::Replace)));
+        assert!(a.files.downloads.is_empty());
+        assert_eq!(a.files.picking.as_ref(), Some(&current));
+        let _ = a.update(Msg::Attach(AttachMsg::SaveTo(current, Some(path), SaveMode::New)));
+        assert!(matches!(a.files.downloads.get(&(ConvId("c".into()), 7)), Some(Download::Running { .. })));
+    }
+
+    #[test]
+    fn queued_attachment_controls_belong_to_their_original_caption_and_recipient() {
+        let mut a = app("me", "c");
+        let path = TempFile::new();
+        let context = open(&mut a);
+        let _ = a.update(Msg::Attach(AttachMsg::Picked(context, vec![path.0.clone(), path.0.clone()])));
+        let d = a.files.dialog.as_ref().unwrap();
+        let old_caption = d.message(AttachMsg::Caption("caption of the first file".into()));
+        let next = d.message(AttachMsg::Next);
+        let _ = a.update(next.clone());
+        let _ = a.update(old_caption);
+        let _ = a.update(next);
+        let d = a.files.dialog.as_ref().unwrap();
+        assert_eq!(d.index, 1);
+        assert!(d.files[1].1.is_empty());
+        assert_eq!(a.files.uploads[&ConvId("c".into())].len(), 1);
+        let context = open(&mut a);
+        let _ = a.update(Msg::Select(ConvId("different".into())));
+        let _ = a.update(Msg::Attach(AttachMsg::Picked(context, vec![path.0.clone()])));
+        assert!(a.files.dialog.is_none() && a.files.picking.is_none());
+    }
+
+
+    #[test]
+    fn closing_or_replacing_picker_intent_aborts_its_native_future() {
+        let mut a = app("me", "c");
+        let _ = open(&mut a);
+        let first = a.files.picking_handle.as_ref().unwrap().clone();
+        let _ = a.on_attach(AttachMsg::Browse);
+        assert!(first.is_aborted(), "a superseded chooser stops running");
+        let second = a.files.picking_handle.as_ref().unwrap().clone();
+        let _ = a.update(Msg::CancelCompose);
+        assert!(second.is_aborted(), "Esc dismisses the attach dialog and its chooser intent");
+        assert!(a.files.dialog.is_none() && a.files.picking.is_none());
+        let _ = open(&mut a);
+        let third = a.files.picking_handle.as_ref().unwrap().clone();
+        let _ = a.update(Msg::Lock);
+        assert!(third.is_aborted(), "locking cancels the chooser future");
+    }
+
+
+    #[test]
+    fn escape_cancels_a_native_save_even_before_a_fallback_picker_exists() {
+        let mut a = app("me", "c");
+        let context = a.file_context(PickMode::Save(ConvId("c".into()), 7)).unwrap();
+        let _ = a.watch_file_picker(Task::future(std::future::pending::<Msg>()));
+        let handle = a.files.picking_handle.as_ref().unwrap().clone();
+        assert!(a.files.dialog.is_none() && a.files.picker.is_none());
+        let _ = a.update(Msg::CancelCompose);
+        assert!(handle.is_aborted());
+        assert!(a.files.picking.is_none());
+        let _ = a.update(Msg::Attach(AttachMsg::SaveTo(
+            context, Some(std::env::temp_dir().join("stale-native-save")), SaveMode::Replace,
+        )));
+        assert!(a.files.downloads.is_empty());
+    }
+
+
+    #[test]
+    fn chooser_callbacks_cannot_start_work_during_orderly_quit() {
+        let mut a = app("me", "c");
+        let context = a.file_context(PickMode::Save(ConvId("c".into()), 7)).unwrap();
+        a.secret_clip.closing = true;
+        let _ = a.update(Msg::Attach(AttachMsg::SaveTo(
+            context, Some(std::env::temp_dir().join("stale-save-during-quit")), SaveMode::Replace,
+        )));
+        assert!(a.files.downloads.is_empty());
+        assert!(a.file_context(PickMode::Save(ConvId("c".into()), 8)).is_none());
+    }
+
 }

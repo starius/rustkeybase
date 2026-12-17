@@ -19,7 +19,7 @@ const MAX_ENTRIES: usize = 2000;
 /// Directory entries examined at most (hidden ones included).
 const MAX_SCAN: usize = 20_000;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickMode {
     /// Files to attach (any number).
     Open,
@@ -56,6 +56,7 @@ pub struct Listing {
 #[derive(Debug)]
 pub struct FilePicker {
     pub mode: PickMode,
+    pub context: FileContext,
     pub dir: PathBuf,
     pub listing: Option<Result<Listing, String>>,
     pub show_hidden: bool,
@@ -68,6 +69,8 @@ pub struct FilePicker {
     pub error: Option<String>,
     /// The existing file the user is asked to replace.
     pub confirm: Option<PathBuf>,
+    /// Number of this exact overwrite question, never reused after cancellation.
+    confirmation: u64,
     /// The current listing request, unique across all pickers: late listings of a directory we
     /// left, or of a picker that was closed, are dropped.
     request: u64,
@@ -88,14 +91,10 @@ pub enum PickerMsg {
     /// Attach the selection / save under the file name.
     Accept,
     /// Replace the existing file (save mode).
-    Replace,
-    KeepFile,
+    ConfirmReplace(u64, PathBuf, bool),
     Cancel,
 }
 
-fn wrap(m: PickerMsg) -> Msg {
-    Msg::Attach(AttachMsg::Picker(m))
-}
 
 /// Which file dialog to use.
 async fn use_portal() -> bool {
@@ -150,9 +149,9 @@ async fn portal_running() -> bool {
 }
 
 /// "Open file(s)": the portal's dialog, or ours.
-pub(super) async fn choose_files(start: PathBuf) -> AttachMsg {
+pub(super) async fn choose_files(context: FileContext, start: PathBuf) -> AttachMsg {
     if !use_portal().await {
-        return AttachMsg::ShowPicker(PickMode::Open);
+        return AttachMsg::ShowPicker(context);
     }
     let files = rfd::AsyncFileDialog::new()
         .set_title("Attach files")
@@ -163,6 +162,7 @@ pub(super) async fn choose_files(start: PathBuf) -> AttachMsg {
         kbcore::log_info!("the portal file dialog returned nothing (cancelled or failed)");
     }
     AttachMsg::Picked(
+        context,
         files
             .unwrap_or_default()
             .iter()
@@ -172,9 +172,9 @@ pub(super) async fn choose_files(start: PathBuf) -> AttachMsg {
 }
 
 /// "Save as": the portal's dialog, or ours.
-pub(super) async fn choose_save(conv: ConvId, id: MsgId, dir: PathBuf, name: String) -> AttachMsg {
+pub(super) async fn choose_save(context: FileContext, dir: PathBuf, name: String) -> AttachMsg {
     if !use_portal().await {
-        return AttachMsg::ShowPicker(PickMode::Save(conv, id));
+        return AttachMsg::ShowPicker(context);
     }
     let f = rfd::AsyncFileDialog::new()
         .set_title("Save attachment")
@@ -186,7 +186,7 @@ pub(super) async fn choose_save(conv: ConvId, id: MsgId, dir: PathBuf, name: Str
         kbcore::log_info!("the portal save dialog returned nothing (cancelled or failed)");
     }
     // The portal's dialog asked before replacing an existing file.
-    AttachMsg::SaveTo(conv, id, f.map(|f| f.path().to_path_buf()), SaveMode::Replace)
+    AttachMsg::SaveTo(context, f.map(|f| f.path().to_path_buf()), SaveMode::Replace)
 }
 
 /// Read `dir` (on the blocking pool): at most [`MAX_ENTRIES`] entries, hidden ones only with
@@ -274,9 +274,10 @@ pub fn home_dir() -> PathBuf {
 }
 
 impl FilePicker {
-    fn new(mode: PickMode, dir: PathBuf, filename: String) -> FilePicker {
+    fn new(context: FileContext, dir: PathBuf, filename: String) -> FilePicker {
         FilePicker {
-            mode,
+            mode: context.mode.clone(),
+            context,
             location: dir.display().to_string(),
             dir,
             listing: None,
@@ -285,8 +286,25 @@ impl FilePicker {
             selected: vec![],
             error: None,
             confirm: None,
+            confirmation: 0,
             request: 0,
         }
+    }
+
+    /// Bind every picker callback to this opening and directory listing.
+    pub fn message(&self, m: PickerMsg) -> Msg {
+        Msg::Attach(AttachMsg::Picker(self.context.clone(), self.request, m))
+    }
+
+    /// Confirm only the exact destination and overwrite question currently shown.
+    pub fn overwrite_message(&self, replace: bool) -> Option<Msg> {
+        Some(self.message(PickerMsg::ConfirmReplace(self.confirmation, self.confirm.clone()?, replace)))
+    }
+
+    fn ask_replace(&mut self, destination: PathBuf) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.confirmation = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.confirm = Some(destination);
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -307,13 +325,14 @@ impl FilePicker {
         self.error = None;
         self.confirm = None;
         let (req, hidden) = (self.request, self.show_hidden);
+        let context = self.context.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || list(&dir, hidden))
                     .await
                     .unwrap_or_else(|e| Err(format!("Listing failed: {e}")))
             },
-            move |r| wrap(PickerMsg::Listed(req, r)),
+            move |r| Msg::Attach(AttachMsg::Picker(context.clone(), req, PickerMsg::Listed(req, r))),
         )
     }
 
@@ -324,8 +343,12 @@ impl FilePicker {
 
 impl App {
     /// Open the built-in browser.
-    pub(super) fn show_picker(&mut self, mode: PickMode) -> Task<Msg> {
-        let (dir, name) = match &mode {
+    pub(super) fn show_picker(&mut self, context: FileContext) -> Task<Msg> {
+        if !self.current_file_context(&context) || self.selected.as_ref() != Some(&context.conv) {
+            return Task::none();
+        }
+        self.native_picker_finished();
+        let (dir, name) = match &context.mode {
             PickMode::Open => (
                 self.files.last_dir.clone().unwrap_or_else(home_dir),
                 String::new(),
@@ -344,8 +367,8 @@ impl App {
             }
         };
         let dir = if dir.is_dir() { dir } else { home_dir() };
-        let save = matches!(mode, PickMode::Save(..));
-        let mut p = FilePicker::new(mode, dir, name);
+        let save = matches!(context.mode, PickMode::Save(..));
+        let mut p = FilePicker::new(context, dir, name);
         p.show_hidden = self.ui.show_hidden_files;
         let task = p.reload();
         self.files.picker = Some(p);
@@ -355,8 +378,13 @@ impl App {
         ])
     }
 
-    pub(super) fn on_picker(&mut self, m: PickerMsg) -> Task<Msg> {
-        let Some(p) = &mut self.files.picker else {
+    pub(super) fn on_picker(&mut self, context: FileContext, request: u64, m: PickerMsg) -> Task<Msg> {
+        if !self.current_file_context(&context)
+            || (self.selected.as_ref() != Some(&context.conv) && !matches!(&m, PickerMsg::Cancel))
+        {
+            return Task::none();
+        }
+        let Some(p) = self.files.picker.as_mut().filter(|p| p.context == context && p.request == request) else {
             return Task::none();
         };
         match m {
@@ -408,7 +436,7 @@ impl App {
                     Ok(m) if m.is_file() && p.mode == PickMode::Open => {
                         self.files.last_dir = target.parent().map(Path::to_path_buf);
                         self.files.picker = None;
-                        return Task::done(Msg::Attach(AttachMsg::Picked(vec![target])));
+                        return Task::done(Msg::Attach(AttachMsg::Picked(context, vec![target])));
                     }
                     Ok(_) => p.error = Some("Not a folder.".into()),
                     Err(e) => p.error = Some(format!("Can't open it: {}", io_reason(&e))),
@@ -434,9 +462,9 @@ impl App {
                     let files = std::mem::take(&mut p.selected);
                     self.files.last_dir = Some(p.dir.clone());
                     self.files.picker = None;
-                    return Task::done(Msg::Attach(AttachMsg::Picked(files)));
+                    return Task::done(Msg::Attach(AttachMsg::Picked(context, files)));
                 }
-                PickMode::Save(conv, id) => {
+                PickMode::Save(_, _) => {
                     let name = match valid_filename(&p.filename) {
                         Ok(n) => n.to_string(),
                         Err(e) => {
@@ -452,7 +480,7 @@ impl App {
                             return Task::none();
                         }
                         Ok(_) => {
-                            p.confirm = Some(dest);
+                            p.ask_replace(dest);
                             return Task::none();
                         }
                         Err(e) => {
@@ -461,24 +489,27 @@ impl App {
                         }
                     }
                     // Created atomically: never overwrites a file that appeared since.
-                    return self.picker_save(conv, id, dest, SaveMode::New);
+                    return self.picker_save(context, dest, SaveMode::New);
                 }
             },
-            PickerMsg::Replace => {
-                if let (Some(dest), PickMode::Save(conv, id)) = (p.confirm.take(), p.mode.clone()) {
-                    return self.picker_save(conv, id, dest, SaveMode::Replace);
+            PickerMsg::ConfirmReplace(id, destination, replace) => {
+                if p.confirmation != id || p.confirm.as_ref() != Some(&destination) {
+                    return Task::none();
+                }
+                p.confirm = None;
+                if replace && matches!(p.mode, PickMode::Save(..)) {
+                    return self.picker_save(context, destination, SaveMode::Replace);
                 }
             }
-            PickerMsg::KeepFile => p.confirm = None,
-            PickerMsg::Cancel => self.files.picker = None,
+            PickerMsg::Cancel => { self.close_file_picker(); }
         }
         Task::none()
     }
 
-    fn picker_save(&mut self, conv: ConvId, id: MsgId, dest: PathBuf, mode: SaveMode) -> Task<Msg> {
+    fn picker_save(&mut self, context: FileContext, dest: PathBuf, mode: SaveMode) -> Task<Msg> {
         self.files.last_save_dir = dest.parent().map(Path::to_path_buf);
         self.files.picker = None;
-        Task::done(Msg::Attach(AttachMsg::SaveTo(conv, id, Some(dest), mode)))
+        Task::done(Msg::Attach(AttachMsg::SaveTo(context, Some(dest), mode)))
     }
 }
 
@@ -526,73 +557,131 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    fn app() -> App {
+        let (mut a, _) = App::new(crate::backend::Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        let _ = a.enter_main(Account { username: "me".into() });
+        a.selected = Some(ConvId("c".into()));
+        a
+    }
+
+    fn install(a: &mut App, mode: PickMode, dir: PathBuf, name: String) {
+        if mode == PickMode::Open && a.files.dialog.is_none() {
+            let _ = a.on_attach(AttachMsg::Open);
+        }
+        let context = a.file_context(mode).unwrap();
+        let mut p = FilePicker::new(context, dir, name);
+        let _ = p.reload();
+        a.files.picker = Some(p);
+    }
+
+    fn send(a: &mut App, m: PickerMsg) {
+        let message = a.files.picker.as_ref().unwrap().message(m);
+        let _ = a.update(message);
+    }
+
+    fn confirm(a: &mut App, replace: bool) {
+        let message = a.files.picker.as_ref().unwrap().overwrite_message(replace).unwrap();
+        let _ = a.update(message);
+    }
+
     #[test]
     fn save_asks_before_replacing_and_open_toggles_files() {
         let d = std::env::temp_dir().join(format!("kbgui-picker-app-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("taken.txt"), b"old").unwrap();
-        let (mut a, _) = App::new(crate::backend::Handle(std::sync::Arc::new(
-            crate::mock::MockBackend::new(),
-        )));
-        let conv = ConvId("c".into());
-        let save = PickMode::Save(conv.clone(), 7);
-        a.files.picker = Some(FilePicker::new(save.clone(), d.clone(), "new.txt".into()));
-        // A free name saves at once.
-        let _ = a.on_picker(PickerMsg::Accept);
+        let mut a = app();
+        let save = PickMode::Save(ConvId("c".into()), 7);
+        install(&mut a, save.clone(), d.clone(), "new.txt".into());
+        send(&mut a, PickerMsg::Accept);
         assert!(a.files.picker.is_none());
         assert_eq!(a.files.last_save_dir.as_deref(), Some(d.as_path()));
-        // An existing file asks first; keeping it saves nothing.
-        a.files.picker = Some(FilePicker::new(save.clone(), d.clone(), "taken.txt".into()));
-        let _ = a.on_picker(PickerMsg::Accept);
-        let p = a.files.picker.as_ref().unwrap();
-        assert_eq!(p.confirm.as_deref(), Some(d.join("taken.txt").as_path()));
-        let _ = a.on_picker(PickerMsg::KeepFile);
+        install(&mut a, save.clone(), d.clone(), "taken.txt".into());
+        send(&mut a, PickerMsg::Accept);
+        assert_eq!(a.files.picker.as_ref().unwrap().confirm.as_deref(), Some(d.join("taken.txt").as_path()));
+        confirm(&mut a, false);
         assert!(a.files.picker.as_ref().unwrap().confirm.is_none());
-        let _ = a.on_picker(PickerMsg::Accept);
-        let _ = a.on_picker(PickerMsg::Replace);
+        send(&mut a, PickerMsg::Accept);
+        confirm(&mut a, true);
         assert!(a.files.picker.is_none());
-        // Folders and bad names are refused.
         for name in ["sub", "a/b", ""] {
-            a.files.picker = Some(FilePicker::new(save.clone(), d.clone(), name.into()));
-            let _ = a.on_picker(PickerMsg::Accept);
+            install(&mut a, save.clone(), d.clone(), name.into());
+            send(&mut a, PickerMsg::Accept);
             let p = a.files.picker.as_ref().unwrap();
             assert!(p.error.is_some() && p.confirm.is_none(), "{name}");
         }
-        // Open: clicking a file toggles it; nothing chosen, nothing attached.
-        let mut p = FilePicker::new(PickMode::Open, d.clone(), String::new());
-        p.listing = Some(list(&d, false));
-        a.files.picker = Some(p);
-        let file = a.files.picker.as_ref().unwrap().entries().iter().position(|e| e.kind == Kind::File);
-        let _ = a.on_picker(PickerMsg::Accept);
+        install(&mut a, PickMode::Open, d.clone(), String::new());
+        a.files.picker.as_mut().unwrap().listing = Some(list(&d, false));
+        let file = a.files.picker.as_ref().unwrap().entries().iter().position(|e| e.kind == Kind::File).unwrap();
+        send(&mut a, PickerMsg::Accept);
         assert!(a.files.picker.as_ref().unwrap().error.is_some());
-        let _ = a.on_picker(PickerMsg::Entry(file.unwrap()));
+        send(&mut a, PickerMsg::Entry(file));
         assert_eq!(a.files.picker.as_ref().unwrap().selected, [d.join("taken.txt")]);
-        let _ = a.on_picker(PickerMsg::Entry(file.unwrap()));
+        send(&mut a, PickerMsg::Entry(file));
         assert!(a.files.picker.as_ref().unwrap().selected.is_empty());
-        let _ = a.on_picker(PickerMsg::Entry(file.unwrap()));
-        let _ = a.on_picker(PickerMsg::Accept);
+        send(&mut a, PickerMsg::Entry(file));
+        send(&mut a, PickerMsg::Accept);
         assert!(a.files.picker.is_none());
         assert_eq!(a.files.last_dir.as_deref(), Some(d.as_path()));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
-    fn a_closed_pickers_late_listing_is_dropped() {
-        let (mut a, _) = App::new(crate::backend::Handle(std::sync::Arc::new(
-            crate::mock::MockBackend::new(),
-        )));
+    fn overwrite_answers_only_authorize_the_exact_question_shown() {
+        let dir = std::env::temp_dir().join(format!("kbgui-picker-overwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("first.txt"), b"first").unwrap();
+        std::fs::write(dir.join("second.txt"), b"second").unwrap();
+        let mut a = app();
+        install(&mut a, PickMode::Save(ConvId("c".into()), 7), dir.clone(), "first.txt".into());
+        send(&mut a, PickerMsg::Accept);
+        let first = a.files.picker.as_ref().unwrap().overwrite_message(true).unwrap();
+        let first_keep = a.files.picker.as_ref().unwrap().overwrite_message(false).unwrap();
+        send(&mut a, PickerMsg::Filename("second.txt".into()));
+        send(&mut a, PickerMsg::Accept);
+        let _ = a.update(first.clone());
+        let _ = a.update(first_keep);
+        assert_eq!(a.files.picker.as_ref().unwrap().confirm.as_deref(), Some(dir.join("second.txt").as_path()));
+        assert!(a.files.downloads.is_empty());
+        // Cancel and ask for the first path again: the old consent still does not apply.
+        confirm(&mut a, false);
+        send(&mut a, PickerMsg::Filename("first.txt".into()));
+        send(&mut a, PickerMsg::Accept);
+        let _ = a.update(first);
+        assert!(a.files.picker.is_some());
+        assert_eq!(a.files.picker.as_ref().unwrap().confirm.as_deref(), Some(dir.join("first.txt").as_path()));
+        confirm(&mut a, true);
+        assert!(a.files.picker.is_none(), "fresh consent still accepts the chosen destination");
+        assert_eq!(std::fs::read(dir.join("first.txt")).unwrap(), b"first");
+        assert_eq!(std::fs::read(dir.join("second.txt")).unwrap(), b"second");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stale_picker_callbacks_cannot_change_a_new_opening_or_directory() {
+        let mut a = app();
         let dir = std::env::temp_dir();
-        let mut old = FilePicker::new(PickMode::Open, dir.clone(), String::new());
-        let _ = old.reload();
-        let stale = old.request;
-        let mut new = FilePicker::new(PickMode::Open, dir.clone(), String::new());
-        let _ = new.reload();
-        assert_ne!(stale, new.request);
-        a.files.picker = Some(new);
-        let other = Listing { entries: vec![], more: 7 };
-        let _ = a.on_picker(PickerMsg::Listed(stale, Ok(other)));
-        assert!(a.files.picker.as_ref().unwrap().listing.is_none());
+        install(&mut a, PickMode::Open, dir.clone(), String::new());
+        let old = a.files.picker.as_ref().unwrap().message(PickerMsg::Listed(
+            a.files.picker.as_ref().unwrap().request, Ok(Listing { entries: vec![], more: 7 }),
+        ));
+        let close = a.files.picker.as_ref().unwrap().message(PickerMsg::Cancel);
+        let _ = a.update(close.clone());
+        install(&mut a, PickMode::Open, dir.clone(), String::new());
+        let _ = a.update(old);
+        let _ = a.update(close);
+        assert!(a.files.picker.as_ref().unwrap().listing.is_none(), "late listing ignored and late close does not close the new picker");
+        let entry = Entry { name: "sensitive.txt".into(), path: dir.join("sensitive.txt"), kind: Kind::File, symlink: false, hidden: false, size: 0 };
+        let p = a.files.picker.as_mut().unwrap();
+        p.listing = Some(Ok(Listing { entries: vec![entry.clone()], more: 0 }));
+        let old_click = p.message(PickerMsg::Entry(0));
+        let old_accept = p.message(PickerMsg::Accept);
+        let _ = p.go(dir.clone());
+        p.listing = Some(Ok(Listing { entries: vec![entry], more: 0 }));
+        let _ = a.update(old_click);
+        let _ = a.update(old_accept);
+        assert!(a.files.picker.as_ref().unwrap().selected.is_empty(), "a click from an older listing cannot select a new file at the same row");
     }
 
     #[test]

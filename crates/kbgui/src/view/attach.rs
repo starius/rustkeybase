@@ -370,8 +370,8 @@ impl App {
                 col = col.push(
                     text_input("Add a caption...", caption)
                         .id(CAPTION_ID)
-                        .on_input(|s| Msg::Attach(AttachMsg::Caption(s)))
-                        .on_submit(Msg::Attach(AttachMsg::Next))
+                        .on_input(move |s| d.message(AttachMsg::Caption(s)))
+                        .on_submit(d.message(AttachMsg::Next))
                         .size(14)
                         .font(style::REGULAR)
                         .padding([8, 8])
@@ -389,15 +389,15 @@ impl App {
                     row![
                         text_input("/path/to/file", &d.path)
                             .id(CAPTION_ID)
-                            .on_input(|s| Msg::Attach(AttachMsg::Path(s)))
-                            .on_submit(Msg::Attach(AttachMsg::AddPath))
+                            .on_input(move |s| d.message(AttachMsg::Path(s)))
+                            .on_submit(d.message(AttachMsg::AddPath))
                             .size(14)
                             .font(style::REGULAR)
                             .padding([8, 8])
                             .style(style::input(p)),
                         button(t("Browse…", 14.0, style::SEMIBOLD, p.blue_dark))
                             .padding([8, 16])
-                            .on_press(Msg::Attach(AttachMsg::Browse))
+                            .on_press(d.message(AttachMsg::Browse))
                             .style(style::btn(p, Btn::Secondary)),
                     ]
                     .spacing(8),
@@ -412,7 +412,7 @@ impl App {
             space::horizontal(),
             button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark))
                 .padding([8, 24])
-                .on_press(Msg::Attach(AttachMsg::Cancel))
+                .on_press(d.message(AttachMsg::Cancel))
                 .style(style::btn(p, Btn::Secondary)),
         ]
         .spacing(8);
@@ -426,14 +426,14 @@ impl App {
         buttons = buttons.push(
             button(t(primary, 14.0, style::SEMIBOLD, Color::WHITE))
                 .padding([8, 24])
-                .on_press(Msg::Attach(AttachMsg::Next))
+                .on_press(d.message(AttachMsg::Next))
                 .style(style::btn(p, Btn::Primary)),
         );
         if d.files.len() > 1 && !last {
             buttons = buttons.push(
                 button(t("Send all", 14.0, style::SEMIBOLD, Color::WHITE))
                     .padding([8, 24])
-                    .on_press(Msg::Attach(AttachMsg::SendAll))
+                    .on_press(d.message(AttachMsg::SendAll))
                     .style(style::btn(p, Btn::Primary)),
             );
         }

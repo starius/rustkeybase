@@ -640,10 +640,10 @@ impl App {
             return self.modal(self.new_chat_view(n), Msg::NewChat(false));
         }
         if let Some(f) = &self.files.picker {
-            return self.modal(self.file_picker(f), Msg::Attach(AttachMsg::Picker(PickerMsg::Cancel)));
+            return self.modal(self.file_picker(f), f.message(PickerMsg::Cancel));
         }
         if let Some(d) = &self.files.dialog {
-            return self.modal(self.attach_dialog(d), Msg::Attach(AttachMsg::Cancel));
+            return self.modal(self.attach_dialog(d), d.message(AttachMsg::Cancel));
         }
         if !self.about {
             return space().into();

@@ -35,7 +35,7 @@ mod search_all;
 mod window;
 pub use window::{Row, TAIL_ID};
 pub use popup::{Popup, PopupMsg};
-pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, Files, Preview};
+pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, FileContext, Files, Preview};
 pub use picker::{FILENAME_ID, FilePicker, Kind, LOCATION_ID, PickMode, PickerMsg};
 pub use commands::{CommandDone, SuggestMsg, Suggestion};
 pub use add_device::{ADD_PASSWORD_ID, ADD_PHRASE_ID, AddFlow, AddMsg, AddStage, kind as add_kind};
@@ -1489,6 +1489,7 @@ impl App {
                 if self.selected.as_ref() == Some(&id) {
                     return Task::none();
                 }
+                self.close_attachment_dialogs();
                 // The thread left keeps only its newest messages.
                 let left = self.selected.replace(id.clone()).map(|old| self.background(old)).unwrap_or_else(Task::none);
                 self.confirm_delete = None;
@@ -1643,11 +1644,11 @@ impl App {
             }
             Msg::CancelCompose => {
                 if self.picker.take().is_some()
-                    || self.files.picker.take().is_some()
+                    || self.close_file_picker()
                     || std::mem::take(&mut self.explode_menu)
                     || self.confirm_delete.take().is_some()
                     || self.new_chat.take_if(|n| !n.starting).is_some()
-                    || self.files.dialog.take().is_some()
+                    || self.close_attach_dialog()
                     || (!self.people.devices.busy && self.people.devices.confirm.take().is_some())
                     || self.people.profile.take_if(|p| !p.busy).is_some()
                 {

@@ -8,8 +8,8 @@ use super::{El, t};
 use crate::app::*;
 use crate::style::{self, Btn, Icon, icon};
 
-fn wrap(m: PickerMsg) -> Msg {
-    Msg::Attach(AttachMsg::Picker(m))
+fn wrap(f: &FilePicker, m: PickerMsg) -> Msg {
+    f.message(m)
 }
 
 impl App {
@@ -23,7 +23,7 @@ impl App {
                     .align_y(Alignment::Center),
             )
             .padding([6, 10])
-            .on_press(wrap(m))
+            .on_press(wrap(f, m))
             .style(style::btn(p, Btn::Secondary))
             .into()
         };
@@ -41,7 +41,7 @@ impl App {
                 space::horizontal(),
                 checkbox(f.show_hidden)
                     .label("Hidden files")
-                    .on_toggle(|on| wrap(PickerMsg::Hidden(on)))
+                    .on_toggle(move |on| wrap(f, PickerMsg::Hidden(on)))
                     .size(14)
                     .text_size(12),
             ]
@@ -49,8 +49,8 @@ impl App {
             .align_y(Alignment::Center),
             text_input("Folder or file path; Enter to go there", &f.location)
                 .id(LOCATION_ID)
-                .on_input(|s| wrap(PickerMsg::Location(s)))
-                .on_submit(wrap(PickerMsg::GoLocation))
+                .on_input(move |s| wrap(f, PickerMsg::Location(s)))
+                .on_submit(wrap(f, PickerMsg::GoLocation))
                 .size(13)
                 .font(style::REGULAR)
                 .padding([6, 8])
@@ -103,7 +103,7 @@ impl App {
                         button(r)
                             .width(Fill)
                             .padding([4, 8])
-                            .on_press(wrap(PickerMsg::Entry(i)))
+                            .on_press(wrap(f, PickerMsg::Entry(i)))
                             .style(style::choice(selected.then_some(p.blue_lighter), p.black_05)),
                     );
                 }
@@ -134,8 +134,8 @@ impl App {
                     t("Save as", 13.0, style::SEMIBOLD, p.black_50),
                     text_input("File name", &f.filename)
                         .id(FILENAME_ID)
-                        .on_input(|s| wrap(PickerMsg::Filename(s)))
-                        .on_submit(wrap(PickerMsg::Accept))
+                        .on_input(move |s| wrap(f, PickerMsg::Filename(s)))
+                        .on_submit(wrap(f, PickerMsg::Accept))
                         .size(14)
                         .font(style::REGULAR)
                         .padding([6, 8])
@@ -166,11 +166,11 @@ impl App {
                     .width(Fill),
                 button(t("Keep it", 14.0, style::SEMIBOLD, p.blue_dark))
                     .padding([8, 20])
-                    .on_press(wrap(PickerMsg::KeepFile))
+                    .on_press_maybe(f.overwrite_message(false))
                     .style(style::btn(p, Btn::Secondary)),
                 button(t("Replace", 14.0, style::SEMIBOLD, Color::WHITE))
                     .padding([8, 20])
-                    .on_press(wrap(PickerMsg::Replace))
+                    .on_press_maybe(f.overwrite_message(true))
                     .style(style::btn(p, Btn::Danger)),
             ]
             .spacing(8)
@@ -181,7 +181,7 @@ impl App {
                 space::horizontal(),
                 button(t("Cancel", 14.0, style::SEMIBOLD, p.blue_dark))
                     .padding([8, 24])
-                    .on_press(wrap(PickerMsg::Cancel))
+                    .on_press(wrap(f, PickerMsg::Cancel))
                     .style(style::btn(p, Btn::Secondary)),
                 button(t(
                     if save { "Save" } else { "Attach" },
@@ -191,7 +191,7 @@ impl App {
                 ))
                 .padding([8, 24])
                 .on_press_maybe(
-                    (save || !f.selected.is_empty()).then_some(wrap(PickerMsg::Accept))
+                    (save || !f.selected.is_empty()).then_some(wrap(f, PickerMsg::Accept))
                 )
                 .style(style::btn(p, Btn::Primary)),
             ]
