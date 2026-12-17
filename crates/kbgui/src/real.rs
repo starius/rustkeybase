@@ -793,10 +793,6 @@ impl Backend for RealBackend {
         })
     }
 
-    fn change_password(&self, current: Secret, new: Secret) -> BoxFuture<()> {
-        self.with(move |c| async move { c.change_password_checked(&current, &new).await })
-    }
-
     fn events(&self) -> EventStream {
         let Ok(c) = &self.client else { return Box::pin(stream::empty()) };
         Box::pin(stream::unfold(c.subscribe(), |mut rx| async move {

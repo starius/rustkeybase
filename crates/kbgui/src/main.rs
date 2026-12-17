@@ -1,4 +1,5 @@
 mod accounts;
+mod global_vault;
 mod app;
 mod backend;
 mod emoji;

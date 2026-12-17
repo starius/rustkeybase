@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+mod keyring;
+pub use keyring::{KeyVault, KeyVaultState, PasswordChange};
+
 const MAGIC: &[u8; 8] = b"RKBVAULT";
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = 8 + 1 + 12 + 16;
@@ -477,8 +480,12 @@ pub fn default_path() -> Option<PathBuf> {
 }
 
 fn header(params: KdfParams, salt: &[u8; 16]) -> [u8; HEADER_LEN] {
+    header_for(MAGIC, params, salt)
+}
+
+fn header_for(magic: &[u8; 8], params: KdfParams, salt: &[u8; 16]) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
-    h[..8].copy_from_slice(MAGIC);
+    h[..8].copy_from_slice(magic);
     h[8] = VERSION;
     h[9..13].copy_from_slice(&params.m_cost_kib.to_le_bytes());
     h[13..17].copy_from_slice(&params.t_cost.to_le_bytes());
@@ -488,7 +495,11 @@ fn header(params: KdfParams, salt: &[u8; 16]) -> [u8; HEADER_LEN] {
 }
 
 fn parse_header(h: &[u8; HEADER_LEN]) -> Result<KdfParams> {
-    if &h[..8] != MAGIC || h[8] != VERSION {
+    parse_header_for(MAGIC, h)
+}
+
+fn parse_header_for(magic: &[u8; 8], h: &[u8; HEADER_LEN]) -> Result<KdfParams> {
+    if &h[..8] != magic || h[8] != VERSION {
         return Err(Error::Vault(
             "not a rustkeybase vault (bad magic or version)".into(),
         ));
@@ -620,14 +631,7 @@ impl Vault {
     }
 
     fn decrypt(&self, data: &[u8]) -> Result<VaultState> {
-        let (aad, ct) = data.split_at(HEADER_LEN + NONCE_LEN);
-        let nonce = &aad[HEADER_LEN..];
-        let plain = Zeroizing::new(
-            XChaCha20Poly1305::new(self.key.as_ref().into())
-                .decrypt(nonce.into(), Payload { msg: ct, aad })
-                .map_err(|_| Error::VaultAuth)?,
-        );
-        rmp_serde::from_slice(&plain).map_err(|e| Error::Vault(format!("state decode: {e}")))
+        decrypt_payload(&self.key, data)
     }
 
     /// Encrypt `state` with a fresh nonce and atomically replace the file.
@@ -679,7 +683,7 @@ impl Vault {
 }
 
 /// `header || nonce || XChaCha20-Poly1305(msgpack(state))`, fresh nonce, `header || nonce` as AAD.
-fn seal(header: &[u8; HEADER_LEN], key: &[u8; 32], state: &VaultState) -> Result<Vec<u8>> {
+fn seal<T: Serialize>(header: &[u8; HEADER_LEN], key: &[u8; 32], state: &T) -> Result<Vec<u8>> {
     let plain =
         Zeroizing::new(rmp_serde::to_vec_named(state).map_err(|e| Error::Vault(e.to_string()))?);
     let nonce = random_bytes::<NONCE_LEN>();
@@ -697,6 +701,17 @@ fn seal(header: &[u8; HEADER_LEN], key: &[u8; 32], state: &VaultState) -> Result
         .map_err(|_| Error::Vault("encryption failed".into()))?;
     out.extend_from_slice(&ct);
     Ok(out)
+}
+
+fn decrypt_payload<T: serde::de::DeserializeOwned>(key: &[u8; 32], data: &[u8]) -> Result<T> {
+    let (aad, ct) = data.split_at(HEADER_LEN + NONCE_LEN);
+    let nonce = &aad[HEADER_LEN..];
+    let plain = Zeroizing::new(
+        XChaCha20Poly1305::new(key.into())
+            .decrypt(nonce.into(), Payload { msg: ct, aad })
+            .map_err(|_| Error::VaultAuth)?,
+    );
+    rmp_serde::from_slice(&plain).map_err(|e| Error::Vault(format!("state decode: {e}")))
 }
 
 fn parent_dir(path: &Path) -> &Path {

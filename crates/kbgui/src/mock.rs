@@ -286,6 +286,12 @@ impl MockBackend {
         Self { st: Arc::new(Mutex::new(st)) }
     }
 
+    pub fn for_global_app(initial: bool) -> Self {
+        let backend = if initial { Self::new() } else { Self::new_account() };
+        backend.st.lock().unwrap().password = None;
+        backend
+    }
+
     /// Apply `f` to message `id` (our own only if `own`) and return its new state.
     fn change(
         &self,
@@ -1292,16 +1298,6 @@ impl Backend for MockBackend {
             let t = kbcore::kex2::SecretType::for_devices(phone);
             let (state, _) = tokio::sync::watch::channel(None);
             Ok(AddDevice(Arc::new(MockAddDevice { st, phone, phrase: kbcore::kex2::generate_phrase(t), state })))
-        })
-    }
-
-    fn change_password(&self, current: Secret, new: Secret) -> BoxFuture<()> {
-        self.call(move |st| {
-            if st.password.as_deref() != Some(current.as_str()) {
-                return fail("wrong password or corrupted vault");
-            }
-            st.password = Some(new.to_string());
-            Ok(())
         })
     }
 

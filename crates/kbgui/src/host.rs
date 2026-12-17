@@ -18,6 +18,12 @@ use crate::backend::Handle;
 use crate::settings::UiSettings;
 use crate::style::{self, Pal};
 
+mod auth;
+mod auth_view;
+#[cfg(test)]
+mod auth_tests;
+use auth::AuthMsg;
+
 const MAX_POPUPS: usize = 3;
 
 struct Entry {
@@ -61,6 +67,8 @@ impl std::fmt::Debug for Effect {
 
 #[derive(Clone)]
 pub enum Msg {
+    Global(AuthMsg),
+    ToggleTheme,
     Ui(AccountId, u64, AppMsg),
     Background(AccountId, AppMsg),
     Effect(AccountId, u64, Effect),
@@ -82,6 +90,7 @@ pub enum Msg {
 impl Msg {
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::Global(_) => "global authentication",
             Self::Ui(_, _, msg) | Self::Background(_, msg) | Self::Popup(_, _, msg) => msg.kind(),
             Self::Effect(..) => "effect",
             Self::Switch(..) | Self::AddAccount(_) | Self::DismissMenu(_) => "account menu",
@@ -99,6 +108,7 @@ impl std::fmt::Debug for Msg {
 pub struct Host {
     pub main_window: window::Id,
     pub dark: bool,
+    auth: auth::State,
     store: Option<AccountStore>,
     entries: Vec<Entry>,
     active: Option<AccountId>,
@@ -138,6 +148,7 @@ impl Host {
         Self {
             main_window,
             dark: if cfg!(test) { false } else { crate::settings::load().dark_for(std::env::var("RUSTKEYBASE_THEME").ok().as_deref()) },
+            auth: auth::State::default(),
             store: None,
             entries: Vec::new(),
             active: None,
@@ -212,39 +223,52 @@ impl Host {
             tasks.push(scoped(entry.id, self.epoch, entry.app.set_foreground(Some(entry.id) == active, self.focused)));
         }
         self.refresh_activity();
+        tasks.push(self.load_global_password());
         Task::batch(tasks)
     }
 
     fn make_entry(&self, record: &AccountRecord, initial_mock: bool) -> std::io::Result<(Entry, Task<AppMsg>)> {
         let (backend, ui_dir) = if self.mock {
-            let backend = if initial_mock { crate::mock::MockBackend::new() } else { crate::mock::MockBackend::new_account() };
+            let backend = crate::mock::MockBackend::for_global_app(initial_mock);
             (Handle(Arc::new(backend)), None)
         } else {
             let paths = self.store.as_ref().expect("store exists while creating entries").paths(record.id)?;
             (Handle(Arc::new(crate::real::RealBackend::for_vault(paths.vault))), Some(paths.directory))
         };
-        let (mut app, task) = App::new_embedded(backend, self.main_window, ui_dir);
+        let (mut app, initial_task) = App::new_embedded(backend, self.main_window, ui_dir);
+        drop(initial_task);
         app.dark = self.dark;
         app.ui.dark = self.dark;
         app.account_label = record.username.clone();
         app.foreground = Some(record.id) == self.active;
-        Ok((Entry { id: record.id, app, activity: false, retired: false, pending_username: None, collision: None }, task))
+        Ok((Entry { id: record.id, app, activity: false, retired: false, pending_username: None, collision: None }, Task::none()))
     }
 
     fn index(&self, id: AccountId) -> Option<usize> { self.entries.iter().position(|entry| entry.id == id) }
     fn current(&self, id: AccountId, epoch: u64) -> bool {
-        !self.closing && self.active == Some(id) && self.epoch == epoch
+        !self.closing && self.auth.ready() && self.auth.password.is_none() && self.active == Some(id) && self.epoch == epoch
             && self.index(id).is_some_and(|i| !self.entries[i].retired)
     }
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
         let task = match msg {
+            Msg::Global(message) => self.global_auth(message),
+            Msg::ToggleTheme if !self.closing => {
+                self.dark = !self.dark;
+                for entry in &mut self.entries { entry.app.dark = self.dark; entry.app.ui.dark = self.dark; }
+                crate::settings::save(UiSettings { dark: self.dark, ..UiSettings::default() });
+                Task::none()
+            }
             Msg::Ui(id, epoch, msg) if self.current(id, epoch) => {
                 if self.cancel_pending.contains(&id) && !matches!(unwrapped(&msg), AppMsg::AccountMenu) { return Task::none() }
                 if self.index(id).is_some_and(|i| self.entries[i].collision.is_some()) && !collision_control(&msg) {
                     return Task::none();
                 }
                 match unwrapped(&msg) {
+                    AppMsg::GlobalPassword => self.open_global_password(),
+                    AppMsg::Lock => self.global_auth(AuthMsg::Lock),
+                    AppMsg::RetryVault => self.enqueue_account(id),
+                    AppMsg::Submit if self.index(id).is_some_and(|i|matches!(self.entries[i].app.screen, Screen::Setup(_) | Screen::Unlock(_))) => self.enqueue_account(id),
                     AppMsg::AccountMenu => { self.menu = !self.menu; Task::none() }
                     AppMsg::CancelCompose if self.menu => { self.menu = false; Task::none() }
                     AppMsg::Submit => {
@@ -262,6 +286,7 @@ impl Host {
                 // A popup can be clicked while another account is selected. Its body and
                 // controls remain bound to the owner, and opening it selects that owner.
                 if self.closing || self.window_owners.get(&window) != Some(&id)
+                    || self.auth.password.is_some() && matches!(unwrapped(&msg), AppMsg::Popup(PopupMsg::Open(_)))
                     || self.index(id).is_none_or(|i| self.entries[i].app.popup_of(window).is_none()) {
                     Task::none()
                 } else {
@@ -273,14 +298,16 @@ impl Host {
                 }
             }
             Msg::Effect(id, epoch, effect) => self.effect(id, epoch, effect),
-            Msg::Switch(epoch, id) if !self.closing && self.menu && epoch == self.epoch => self.switch(id),
-            Msg::AddAccount(epoch) if !self.closing && self.menu && epoch == self.epoch => self.add_account(),
+            Msg::Switch(epoch, id) if !self.closing && self.auth.ready() && self.auth.password.is_none() && self.menu && epoch == self.epoch => self.switch(id),
+            Msg::AddAccount(epoch) if !self.closing && self.auth.ready() && self.auth.password.is_none() && self.menu && epoch == self.epoch => self.add_account(),
             Msg::DismissMenu(epoch) if epoch == self.epoch => { self.menu = false; Task::none() }
             Msg::DismissError if self.retire_pending.is_empty() && self.cancel_pending.is_empty() => { self.error = None; Task::none() }
             Msg::Retry if !self.closing => {
                 if let Some(id) = self.cancel_pending.iter().next().copied() { self.cancel_retirement(id) }
                 else if let Some(id) = self.retire_pending.keys().next().copied() { self.retire(id) }
                 else if self.store.is_none() { self.load() }
+                else if self.auth.phase == auth::Phase::Failed && self.auth.lock_failed { self.lock_every_account() }
+                else if !self.auth.ready() && !self.auth.has_pending_work() { self.load_global_password() }
                 else if self.live_count() == 0 { self.add_account() }
                 else { Task::none() }
             }
@@ -296,7 +323,7 @@ impl Host {
                 if let Some(index) = self.index(id) && let Some(collision) = &mut self.entries[index].collision {
                     collision.cleanup = true;
                 }
-                Task::none()
+                self.enqueue_account(id)
             }
             Msg::Window(id, event) => self.window_event(id, event),
             Msg::Quit => self.quit(),
@@ -304,7 +331,7 @@ impl Host {
             _ => Task::none(),
         };
         if self.clipboard_writes == 0 { self.entries.retain(|entry| !entry.retired || !entry.app.close_ready); }
-        if self.closing && self.clipboard_writes == 0 && self.entries.iter().all(|entry| entry.app.close_ready) {
+        if self.closing && !self.auth.has_pending_work() && self.clipboard_writes == 0 && self.entries.iter().all(|entry| entry.app.close_ready) {
             return iced::exit();
         }
         task
@@ -364,7 +391,7 @@ impl Host {
             && matches!(unwrapped(&msg), AppMsg::LoggedOut(_, _, Err(_)));
         let opened = match unwrapped(&msg) { AppMsg::Popup(PopupMsg::Opened(window)) => Some(*window), _ => None };
         let completing_logout = matches!(unwrapped(&msg), AppMsg::LoggedOut(_, _, Ok(())));
-        let unlocked_username = match unwrapped(&msg) { AppMsg::Unlocked(Ok(Some(account))) => Some(account.username.clone()), _ => None };
+        let unlocked_username = match unwrapped(&msg) { AppMsg::Unlocked(Ok(Some(account))) | AppMsg::ManagedVault(_, Ok(app::ManagedVaultResult::Ready(Some(account)))) => Some(account.username.clone()), _ => None };
         let before = self.entries[index].app.account_unread_count();
         let task = self.entries[index].app.update(msg);
         if let Some(username) = unlocked_username && previous_screen != std::mem::discriminant(&self.entries[index].app.screen)
@@ -459,7 +486,9 @@ impl Host {
         }
         let broker = self.sync_popups_opened(opened);
         self.refresh_activity();
-        Task::batch([scoped(id, self.epoch, task), scoped(id, self.epoch, identity), broker, cancellation])
+        let prepared = self.managed_account_finished(id);
+        let reset = if completing_logout && matches!(self.entries[index].app.screen, Screen::Setup(_)) { self.enqueue_account(id) } else { Task::none() };
+        Task::batch([scoped(id, self.epoch, task), scoped(id, self.epoch, identity), broker, cancellation, prepared, reset])
     }
 
     fn remember_identity(&mut self, index: usize) -> Task<AppMsg> {
@@ -535,7 +564,7 @@ impl Host {
         self.active = Some(id);
         let mut tasks = Vec::new();
         for entry in &mut self.entries {
-            let active = entry.id == id && !entry.retired;
+            let active = entry.id == id && !entry.retired && self.auth.password.is_none();
             if active { entry.activity = false; }
             let task = entry.app.set_foreground(active, self.focused);
             tasks.push(scoped(entry.id, if active { self.epoch } else { previous_epoch }, task));
@@ -565,7 +594,8 @@ impl Host {
             Ok((entry, init)) => {
                 self.entries.push(entry);
                 let switch = self.switch(record.id);
-                Task::batch([scoped(record.id, self.epoch, init), switch])
+                let prepare = self.enqueue_account(record.id);
+                Task::batch([scoped(record.id, self.epoch, init), switch, prepare])
             }
             Err(error) => {
                 // The freshly allocated ID stays retired on disk. Existing accounts and
@@ -618,10 +648,12 @@ impl Host {
                 error: Some("The local vault was removed. Retry saving the account list above.".into()),
             });
             self.error = Some(format!("Could not retire the forgotten account: {error}"));
-            return Task::none();
+            return self.managed_account_finished(id);
         }
         self.retire_pending.remove(&id);
+        let key = self.discard_account_key(id);
         self.entries[index].retired = true;
+        let prepared = self.managed_account_finished(id);
         let hide = self.entries[index].app.set_foreground(false, false);
         let close = self.entries[index].app.update(AppMsg::CloseRequested);
         let cleanup = scoped(id, self.epoch, Task::batch([hide, close]));
@@ -636,7 +668,7 @@ impl Host {
         } else { Task::none() };
         self.refresh_activity();
         let broker = self.sync_popups();
-        Task::batch([cleanup, next, broker])
+        Task::batch([cleanup, next, broker, key, prepared])
     }
 
     fn sync_popups(&mut self) -> Task<Msg> {
@@ -696,10 +728,12 @@ impl Host {
 
     fn quit(&mut self) -> Task<Msg> {
         if self.closing { return Task::none() }
+        if self.auth.changing_password() { self.auth.deferred_quit = true; return Task::none(); }
+        let lock = self.lock_every_account();
         self.closing = true;
         self.menu = false;
         self.epoch = self.epoch.wrapping_add(1);
-        let mut tasks = Vec::new();
+        let mut tasks = vec![lock];
         for entry in &mut self.entries {
             let hidden = entry.app.set_foreground(false, false);
             let close = entry.app.update(AppMsg::CloseRequested);
@@ -811,9 +845,23 @@ impl Host {
     pub fn subscription(&self) -> Subscription<Msg> {
         let mut subs: Vec<_> = self.entries.iter().filter(|entry| !entry.retired).map(|entry| entry.app.subscription_for(false).with(entry.id)
             .map(|(id, msg)| Msg::Background(id, msg))).collect();
-        if !self.closing && let Some(id) = self.active && let Some(index) = self.index(id) {
+        if !self.closing && self.auth.ready() && self.auth.password.is_none() && let Some(id) = self.active && let Some(index) = self.index(id) {
             subs.push(self.entries[index].app.ui_subscription().with((id, self.epoch))
                 .map(|((id, epoch), msg)| Msg::Ui(id, epoch, msg)));
+        }
+        if !self.closing && (!self.auth.ready() || self.auth.password.is_some()) {
+            subs.push(iced::event::listen_with(|event, status, window| {
+                use iced::keyboard::{Key, key::Named};
+                match event {
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Named(Named::Tab), modifiers, .. })
+                        if status == iced::event::Status::Ignored => Some((window, Some(modifiers.shift()))),
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), .. }) => Some((window, None)),
+                    _ => None,
+                }
+            }).with(self.auth.modal_nonce).map(|(nonce, (window, back))| Msg::Global(match back {
+                Some(back) => AuthMsg::Tab(nonce, window, back),
+                None => AuthMsg::Escape(nonce, window),
+            })));
         }
         // This subscription is independent of the selected account and display epoch.
         subs.push(window::events().map(|(window, event)| Msg::Window(window, event)));
@@ -827,6 +875,7 @@ impl Host {
             }
             return space().into();
         }
+        if !self.auth.ready() || self.store.is_none() { return self.global_gate(); }
         let p = Pal::new(self.dark);
         let body = if let Some(id) = self.active && let Some(index) = self.index(id) {
             let epoch = self.epoch;
@@ -859,6 +908,7 @@ impl Host {
                 .padding(12).width(Fill).style(style::bg(p.blue_grey)));
         }
         page = page.push(body);
+        if self.auth.password.is_some() { return stack![page, self.global_password_modal()].into(); }
         if !self.menu || self.closing { return page.into() }
         let dismiss = mouse_area(container(space()).width(Fill).height(Fill)).on_press(Msg::DismissMenu(self.epoch));
         let menu = container(self.account_menu()).padding(iced::Padding { top: 60.0, right: 0.0, bottom: 0.0, left: 12.0 });
@@ -944,6 +994,7 @@ mod tests {
 
     fn host() -> Host {
         let mut host = Host::empty(window::Id::unique(), true);
+        host.auth = auth::State::testing_ready();
         let mut store = AccountStore::in_memory();
         let first = store.create_account().unwrap();
         let second = store.create_account().unwrap();
@@ -1095,8 +1146,13 @@ mod tests {
         let mut host = host();
         let a = host.entries[0].id;
         assert!(actions(host.update(Msg::Effect(a, host.epoch, Effect::new(Action::Exit)))).await.is_empty());
-        drop(host.update(Msg::Quit));
+        let quitting = host.update(Msg::Quit);
         assert!(host.closing);
+        let completions: Vec<_> = iced_runtime::task::into_stream(quitting).unwrap()
+            .filter_map(|action| async move { match action { Action::Output(Msg::Global(msg)) => Some(msg), _ => None } })
+            .take(3).collect().await;
+        for msg in completions { drop(host.update(Msg::Global(msg))); }
+        assert!(!host.auth.has_pending_work());
         assert!(host.entries.iter().all(|entry| entry.app.secret_clip.closing && !entry.app.foreground));
         host.entries[0].app.close_ready = true;
         assert!(actions(host.update(Msg::Background(a, AppMsg::Ignore))).await.is_empty());
@@ -1389,6 +1445,7 @@ mod tests {
             std::fs::write(&vault, b"synthetic intact vault").unwrap();
             let mut host = Host::empty(window::Id::unique(), true);
             drop(host.load_store(store));
+            host.auth = auth::State::testing_ready();
             let backend = Arc::new(crate::mock::MockBackend::new_account());
             backend.revoke_for_test(71);
             host.entries[0].app.backend = Handle(backend);

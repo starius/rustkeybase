@@ -789,8 +789,6 @@ pub trait Backend: Send + Sync + 'static {
     fn has_random_password(&self) -> BoxFuture<bool>;
     /// Start adding a new computer (or phone, `phone`).
     fn add_device(&self, phone: bool) -> BoxFuture<AddDevice>;
-    /// Re-encrypt the vault under `new` after checking `current`.
-    fn change_password(&self, current: Secret, new: Secret) -> BoxFuture<()>;
     /// Push events. Called once after login; the stream should live forever.
     fn events(&self) -> EventStream;
 }

@@ -2,7 +2,7 @@
 //! shared/tracker, shared/devices, shared/settings).
 
 use iced::widget::{
-    Column, Row, button, checkbox, column, container, mouse_area, radio, row, scrollable, space, text_input,
+    Column, Row, button, checkbox, column, container, mouse_area, radio, row, scrollable, space,
 };
 use iced::{Alignment, Color, Fill, Length, Padding};
 
@@ -775,43 +775,23 @@ impl App {
         c
     }
 
-    /// Changing the password of this computer's vault (local encryption, not the account).
-    fn settings_vault_password<'a>(&'a self, p: Pal) -> Column<'a, Msg> {
-        let small = |s: String| t(s, 13.0, style::REGULAR, p.black_50);
-        let pw = &self.people.password;
-        let field = |ph: &'static str, v: &str, f: fn(String) -> PeopleMsg| -> El<'a> {
-            text_input(ph, v)
-                .secure(true)
-                .on_input(move |s| Msg::People(f(s)))
-                .on_submit(Msg::People(PeopleMsg::PwSubmit))
-                .padding([8, 10])
-                .size(14)
-                .font(style::REGULAR)
-                .style(style::input(p))
-                .into()
-        };
-        let mut col = Column::new()
-            .spacing(12)
-            .push(t("Vault password", 15.0, style::SEMIBOLD, p.black))
-            .push(small("The password that unlocks this app's encrypted vault on this computer (your Keybase account has no password here).".into()))
-            .push(field("Current password", &pw.current, PeopleMsg::PwCurrent))
-            .push(field("New password", &pw.new, PeopleMsg::PwNew))
-            .push(field("Confirm new password", &pw.confirm, PeopleMsg::PwConfirm));
-        if let Some(e) = &pw.error {
-            col = col.push(t(e.clone(), 13.0, style::SEMIBOLD, p.red_dark));
-        }
-        if pw.done {
-            col = col.push(t("Password changed.", 13.0, style::SEMIBOLD, p.green_dark));
-        }
-        let ready = !pw.busy && !pw.current.is_empty() && !pw.new.is_empty();
-        // The label fades with the button (in dark mode a faded blue alone still looks active).
-        let label = if ready { Color::WHITE } else { Color { a: 0.45, ..Color::WHITE } };
-        col.push(
-            button(t(if pw.busy { "Changing…" } else { "Change password" }, 14.0, style::SEMIBOLD, label))
+    /// App-wide local encryption settings, shared by every account.
+    fn settings_security(&self, p: Pal) -> Column<'_, Msg> {
+        column![
+            t("App security", 17.0, style::BOLD, p.black),
+            t("One app password unlocks all your accounts on this computer. Each account keeps its own encrypted vault and message cache. This is separate from your Keybase account password.", 13.0, style::REGULAR, p.black_50),
+            button(t("Change app password…", 14.0, style::SEMIBOLD, Color::WHITE))
                 .padding([8, 16])
-                .on_press_maybe(ready.then_some(Msg::People(PeopleMsg::PwSubmit)))
+                .on_press(Msg::GlobalPassword)
                 .style(style::btn(p, Btn::Primary)),
-        )
+            hline(p.black_10),
+            t("Locking the app locks every account and stops their notifications and scheduled deliveries until you unlock it again.", 13.0, style::REGULAR, p.black_50),
+            button(t("Lock app", 14.0, style::SEMIBOLD, p.blue_dark))
+                .padding([8, 16])
+                .on_press(Msg::Lock)
+                .style(style::btn(p, Btn::Secondary)),
+        ]
+        .spacing(12)
     }
 
     /// A path as inline code: monospace on a light box, wrapped (never shortened), selectable;
@@ -930,11 +910,11 @@ impl App {
         }
         let mut col = column![
             t("This computer", 17.0, style::BOLD, p.black),
-            small("Everything this app keeps on this computer is encrypted: your account and keys in a password-protected vault, and (unless turned off) a copy of your messages.".into()),
+            small("This account's keys, private settings and scheduled messages are kept in its encrypted vault. Its message cache is encrypted too. Your app password unlocks all accounts; App security changes that shared password.".into()),
             hline(p.black_10),
             heading("Vault"),
             tight(
-                t("Your vault (account, keys and settings, encrypted with your password) is stored at:", 13.0, style::REGULAR, p.black_50).into(),
+                t("This account's encrypted vault is stored at:", 13.0, style::REGULAR, p.black_50).into(),
                 match &self.cache {
                     Some(c) => self.path_box(p, 0, &c.vault),
                     None => pending(),
@@ -942,7 +922,7 @@ impl App {
             ),
         ]
         .spacing(12);
-        col = col.push(self.settings_vault_password(p)).push(hline(p.black_10));
+        col = col.push(hline(p.black_10));
         col = col
             .push(heading("Profile pictures"))
             .push(
@@ -1049,6 +1029,7 @@ impl App {
                 item("Your account", Section::Account),
                 item("Notifications", Section::Notifications),
                 item("Display", Section::Display),
+                item("App security", Section::Security),
                 item("This computer", Section::Storage),
                 space::vertical(),
                 item("Sign out", Section::SignOut),
@@ -1106,6 +1087,7 @@ impl App {
                 .text_size(14),
             ]
             .spacing(12),
+            Section::Security => self.settings_security(p),
             Section::Storage => self.settings_storage(p),
             Section::SignOut => self.settings_sign_out(p),
         };

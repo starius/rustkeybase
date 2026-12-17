@@ -333,7 +333,7 @@ impl AccountStore {
 
     pub fn open_default() -> io::Result<Self> {
         let root = dirs::data_dir().ok_or_else(|| io::Error::other("No application data directory is available."))?
-            .join("rustkeybase");
+            .join("rustkeybase").join("gui-v2");
         Self::open_at(root)
     }
 
@@ -343,6 +343,14 @@ impl AccountStore {
         let registry = disk.load()?;
         for entry in &registry.entries { disk.paths(entry.id)?; disk.retiring(entry.id)?; }
         Ok(Self { disk: Some(disk), registry, retired: HashSet::new(), retiring: HashSet::new(), #[cfg(test)] retirement_faults: (false, false) })
+    }
+
+    pub fn global_vault_path(&self) -> io::Result<PathBuf> {
+        let disk = self.disk.as_ref().ok_or_else(|| io::Error::other("An in-memory account list has no vault path."))?;
+        disk.check()?;
+        let path = disk.root.join("app.vault");
+        regular_file(&path)?;
+        Ok(path)
     }
 
     pub fn entries(&self) -> &[AccountRecord] { &self.registry.entries }

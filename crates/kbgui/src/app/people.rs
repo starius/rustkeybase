@@ -7,7 +7,6 @@
 use std::collections::{HashMap, HashSet};
 
 use iced::Task;
-use zeroize::Zeroize;
 
 use super::*;
 
@@ -31,6 +30,7 @@ pub enum Section {
     Account,
     Notifications,
     Display,
+    Security,
     Storage,
     SignOut,
 }
@@ -75,31 +75,6 @@ impl Devices {
     }
 }
 
-/// Change the vault password: current, new, confirm. Wiped on drop.
-#[derive(Debug, Default)]
-pub struct Password {
-    pub current: String,
-    pub new: String,
-    pub confirm: String,
-    pub busy: bool,
-    pub error: Option<String>,
-    pub done: bool,
-}
-
-impl Password {
-    fn clear(&mut self) {
-        self.current.zeroize();
-        self.new.zeroize();
-        self.confirm.zeroize();
-    }
-}
-
-impl Drop for Password {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct People {
     pub tab: Tab,
@@ -113,7 +88,6 @@ pub struct People {
     /// is merged into it (see [`merge_background`]) rather than replacing it.
     full: HashSet<String>,
     pub devices: Devices,
-    pub password: Password,
 }
 
 impl People {
@@ -147,10 +121,6 @@ pub enum PeopleMsg {
     /// Ask to revoke a device (by id), or cancel.
     AskRevoke(Option<String>),
     ConfirmRevoke,
-    PwCurrent(String),
-    PwNew(String),
-    PwConfirm(String),
-    PwSubmit,
 }
 
 #[derive(Debug, Clone)]
@@ -162,12 +132,6 @@ pub enum PeopleData {
     RandomPw(Res<bool>),
     Readiness(Res<AddReadiness>),
     Revoked(String, Res<()>),
-    Password(Res<()>),
-}
-
-fn set(field: &mut String, new: String) {
-    field.zeroize();
-    *field = new;
 }
 
 impl App {
@@ -342,42 +306,6 @@ impl App {
                 let name = dev.name;
                 return self.spawn(fut, move |r| Data::People(PeopleData::Revoked(name, r)));
             }
-            PeopleMsg::PwCurrent(s) => {
-                set(&mut self.people.password.current, s);
-                self.people.password.error = None;
-                self.people.password.done = false;
-            }
-            PeopleMsg::PwNew(s) => {
-                set(&mut self.people.password.new, s);
-                self.people.password.error = None;
-                self.people.password.done = false;
-            }
-            PeopleMsg::PwConfirm(s) => {
-                set(&mut self.people.password.confirm, s);
-                self.people.password.error = None;
-                self.people.password.done = false;
-            }
-            PeopleMsg::PwSubmit => {
-                let pw = &mut self.people.password;
-                if pw.busy {
-                    return Task::none();
-                }
-                if pw.new.chars().count() < MIN_PASSWORD {
-                    pw.error = Some(format!(
-                        "The new password must be at least {MIN_PASSWORD} characters."
-                    ));
-                    return Task::none();
-                }
-                if pw.new != pw.confirm {
-                    pw.error = Some("The new passwords don't match.".into());
-                    return Task::none();
-                }
-                pw.busy = true;
-                pw.error = None;
-                let (cur, new) = (Secret::new(pw.current.clone()), Secret::new(pw.new.clone()));
-                let fut = self.backend.change_password(cur, new);
-                return self.spawn(fut, |r| Data::People(PeopleData::Password(r)));
-            }
         }
         Task::none()
     }
@@ -454,17 +382,6 @@ impl App {
                         return self.load_devices();
                     }
                     Err(e) => d.revoke_error = Some(e.0),
-                }
-            }
-            PeopleData::Password(r) => {
-                let pw = &mut self.people.password;
-                pw.busy = false;
-                match r {
-                    Ok(()) => {
-                        pw.clear();
-                        pw.done = true;
-                    }
-                    Err(e) => pw.error = Some(e.0),
                 }
             }
         }

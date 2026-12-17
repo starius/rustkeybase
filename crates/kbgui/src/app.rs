@@ -457,6 +457,7 @@ pub struct App {
     pub other_activity: bool,
     pub account_label: Option<String>,
     ui_dir: Option<std::path::PathBuf>,
+    managed_vault_request: Option<u64>,
     pub schedules: Schedules,
     pub backend: Handle,
     pub dark: bool,
@@ -672,9 +673,18 @@ pub enum Data {
     All(u64, Option<AllEvent>),
 }
 
+/// A managed open can discover that a previously confirmed removal finished while its
+/// GUI completion was interrupted. Only the accepted auth callback may retire that slot.
+#[derive(Debug, Clone)]
+pub enum ManagedVaultResult {
+    Ready(Option<Account>),
+    MissingRetiring,
+}
+
 #[derive(Debug, Clone)]
 pub enum Msg {
     Vault(Res<VaultState>),
+    ManagedVault(u64, Res<ManagedVaultResult>),
     /// Authentication/lifecycle completions, retained even after a terminal page is forgotten.
     Auth(u64, Box<Msg>),
     RetryVault,
@@ -786,6 +796,8 @@ pub enum Msg {
     ToggleAbout,
     /// Handled by the multi-account host.
     AccountMenu,
+    /// Open the shared app-password dialog, handled by the multi-account host.
+    GlobalPassword,
     Join(JoinMsg),
     Lock,
     DismissBanner,
@@ -830,7 +842,7 @@ pub enum Msg {
 impl Msg {
     /// Scope every asynchronous credential-flow callback, including nested signup/link steps.
     fn auth_scoped(self, epoch: u64) -> Self {
-        if matches!(&self, Msg::Vault(_) | Msg::SetupDone(_) | Msg::Unlocked(_) | Msg::LoggedIn(_)
+        if matches!(&self, Msg::ManagedVault(..) | Msg::Vault(_) | Msg::SetupDone(_) | Msg::Unlocked(_) | Msg::LoggedIn(_)
             | Msg::LockDone(_) | Msg::Link(_) | Msg::Signup(_)) {
             Msg::Auth(epoch, Box::new(self))
         } else { self }
@@ -935,6 +947,7 @@ impl App {
             other_activity: false,
             account_label: None,
             ui_dir,
+            managed_vault_request: None,
             schedules: Schedules::default(),
             backend,
             dark,
@@ -1091,6 +1104,35 @@ impl App {
             };
             m.map(|m| Msg::OnWindow(window, Box::new(m)))
         })
+    }
+
+    /// The host supplies a wrapped account key; embedded account forms never accept a password.
+    pub fn begin_managed_vault(&mut self, request: u64, future: BoxFuture<ManagedVaultResult>) -> Task<Msg> {
+        self.end_session();
+        self.managed_vault_request = Some(request);
+        self.screen = Screen::Loading;
+        let closing = Task::batch(self.popups_closing.drain(..).map(iced::window::close));
+        Task::batch([closing, self.credential(future, move |result| Msg::ManagedVault(request, result))])
+    }
+
+    pub fn managed_vault_pending(&self, request: u64) -> bool {
+        self.managed_vault_request == Some(request)
+    }
+
+    /// Invalidate credentials synchronously, including on a terminal revoked page. The host
+    /// owns the uncancellable backend-lock barrier for the whole application.
+    pub fn begin_global_lock(&mut self) -> Task<Msg> {
+        self.end_session();
+        self.managed_vault_request = None;
+        if !matches!(self.screen, Screen::Revoked(_)) { self.screen = Screen::Loading; }
+        let closing = Task::batch(self.popups_closing.drain(..).map(iced::window::close));
+        Task::batch([self.bump_notify_fence(), closing, self.secret_clip_check()])
+    }
+
+    /// The host waits for the desktop worker as well as the backend before admitting
+    /// another global unlock. In-flight notification delivery may outlive session work.
+    pub fn global_notification_fence(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.notifier.fence()
     }
 
     pub fn is_signed_in(&self) -> bool {
@@ -1610,6 +1652,15 @@ impl App {
             Msg::Auth(epoch, m) if epoch == self.auth_epoch => return self.update_inner(*m),
             Msg::Auth(..) => {},
             Msg::Revoked(m) => return self.on_revoked(m),
+            Msg::ManagedVault(request, _) if self.managed_vault_request != Some(request) => {},
+            Msg::ManagedVault(_, result) => {
+                self.managed_vault_request = None;
+                return match result {
+                    Ok(ManagedVaultResult::Ready(account)) => self.update_inner(Msg::Unlocked(Ok(account))),
+                    Ok(ManagedVaultResult::MissingRetiring) => self.update_inner(Msg::Vault(Ok(VaultState::Missing))),
+                    Err(error) => { self.screen = Screen::VaultError(error.0); Task::none() }
+                };
+            }
             Msg::Vault(Ok(state)) => {
                 self.screen = match state {
                     VaultState::Missing => Screen::Setup(Form::default()),
@@ -2163,7 +2214,7 @@ impl App {
                 self.save_ui();
             }
             Msg::ToggleAbout => self.about = !self.about,
-            Msg::AccountMenu => {},
+            Msg::AccountMenu | Msg::GlobalPassword => {},
             Msg::Join(m) => return self.join_update(m),
             Msg::Lock => {
                 self.end_session();
@@ -2597,6 +2648,7 @@ impl App {
     }
 
     fn submit(&mut self) -> Task<Msg> {
+        if self.embedded && matches!(self.screen, Screen::Setup(_) | Screen::Unlock(_)) { return Task::none(); }
         let b = self.backend.clone();
         match &mut self.screen {
             Screen::Setup(f) if !f.busy => {
