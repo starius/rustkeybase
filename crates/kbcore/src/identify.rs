@@ -24,8 +24,30 @@ fn id_err(m: impl std::fmt::Display) -> Error {
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// One proof check, all steps included.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Shared across profiles and across HTTP/DNS proof types, including custom proof services.
+const MAX_PARALLEL_PROOFS: usize = 4;
+static PROOF_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_PARALLEL_PROOFS);
 /// Bodies larger than this are refused.
 const MAX_BODY: usize = 8 << 20;
+
+async fn admitted_proof(
+    check: impl std::future::Future<Output = std::result::Result<(), ProofError>>,
+) -> std::result::Result<(), ProofError> {
+    let _slot = PROOF_SLOTS
+        .acquire()
+        .await
+        .expect("proof admission is never closed");
+    // Queueing is covered by the caller's identify deadline. Each admitted check still
+    // gets its full timeout; cancellation drops both its network future and its permit.
+    tokio::time::timeout(CHECK_TIMEOUT, check)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ProofError::new(
+                ProofStatus::TIMEOUT,
+                "timed out checking the proof",
+            ))
+        })
+}
 
 /// `keybase1.ProofState`.
 pub mod state {
@@ -1050,12 +1072,6 @@ impl<N: Net> CheckEnv<'_, N> {
         let tracked = tracked_state.is_some_and(|s| s != state::NONE && s != state::UNCHECKED);
         let self_hosted = matches!(p.kind, ProofKind::Web { .. } | ProofKind::Dns { .. });
         let fut = async {
-            if self_hosted && !(self.active || tracked) {
-                return Err(ProofError::new(
-                    ProofStatus::UNCHECKED,
-                    "Proof unchecked due to privacy concerns",
-                ));
-            }
             if let Some(c) = generic {
                 return c
                     .check(self.net, self.username, p.kind.value(), &sig_id)
@@ -1097,14 +1113,14 @@ impl<N: Net> CheckEnv<'_, N> {
             };
             pvl::check_proof(pvl, service, &info, self.net).await
         };
-        let result = tokio::time::timeout(CHECK_TIMEOUT, fut)
-            .await
-            .unwrap_or_else(|_| {
-                Err(ProofError::new(
-                    ProofStatus::TIMEOUT,
-                    "timed out checking the proof",
-                ))
-            });
+        let result = if self_hosted && !(self.active || tracked) {
+            Err(ProofError::new(
+                ProofStatus::UNCHECKED,
+                "Proof unchecked due to privacy concerns",
+            ))
+        } else {
+            admitted_proof(fut).await
+        };
         if let Err(e) = &result
             && e.status.is_soft()
             && let Some(c) = &cached
@@ -2210,5 +2226,121 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert!(r[0].is_array());
         assert!(select_json(&doc, &[json!("nope")]).is_empty());
+    }
+    /// Exercise the actual table/PVL path for two concurrent profiles without network I/O.
+    #[tokio::test]
+    async fn proof_admission_is_shared_across_concurrent_profiles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const COUNT: usize = 64;
+        #[derive(Default)]
+        struct CountingNet {
+            active: AtomicUsize,
+            peak: AtomicUsize,
+        }
+        impl Net for CountingNet {
+            async fn get(&self, _: &str) -> std::result::Result<String, ProofError> {
+                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(String::new())
+            }
+            async fn txt(&self, _: &str) -> std::result::Result<Vec<String>, String> {
+                unreachable!("only web proofs are used")
+            }
+        }
+
+        let links: Vec<_> = (0..COUNT).map(|i| view(
+            i as u64 + 1,
+            "web_service_binding",
+            json!({"service": {"protocol": "https:", "hostname": format!("proof-{i}.example")}}),
+            i as u8,
+        )).collect();
+        let table = IdTable::build(&links);
+        assert_eq!(
+            table.proofs.len(),
+            COUNT,
+            "all distinct web proofs survive the real table builder"
+        );
+        let hints = table
+            .proofs
+            .iter()
+            .map(|p| {
+                (
+                    hex::encode(p.sig_id()),
+                    Hint {
+                        api_url: format!("https://{}/keybase.txt", p.kind.value()),
+                        human_url: String::new(),
+                        remote_id: String::new(),
+                    },
+                )
+            })
+            .collect();
+        let reply: Json =
+            serde_json::from_str(include_str!("../tests/data/pvl/kit_reply.json")).unwrap();
+        let entry = pvl::open_kit(&reply, reply["hash"].as_str().unwrap()).unwrap();
+        let kits = KitSet {
+            pvl: Some(("review-kit".into(), Arc::new(Pvl::parse(&entry)))),
+            params: Arc::default(),
+        };
+        let cache = ProofCache::default();
+        let net = CountingNet::default();
+        let env = CheckEnv {
+            net: &net,
+            kits: &kits,
+            hints: &hints,
+            cache: &cache,
+            username: "review",
+            active: true,
+            now: 1_000,
+        };
+        let them = Loaded {
+            user: User::default(),
+            table,
+            basis: TrackBasis {
+                uid: String::new(),
+                username: "review".into(),
+                eldest: None,
+                eldest_fingerprint: None,
+                pgp: BTreeMap::new(),
+                tail: None,
+                last_id_change: None,
+                id_version: None,
+            },
+        };
+        let (first, second) = tokio::join!(
+            identify(&them, Profile::default(), None, Some(&env)),
+            identify(&them, Profile::default(), None, Some(&env)),
+        );
+        assert!(net.peak.load(Ordering::SeqCst) > 0);
+        assert!(net.peak.load(Ordering::SeqCst) <= MAX_PARALLEL_PROOFS);
+        assert_eq!(net.active.load(Ordering::SeqCst), 0);
+        assert_eq!(first.proofs.len(), COUNT);
+        assert_eq!(second.proofs.len(), COUNT);
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_admitted_proof_releases_its_slot() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let pending = tokio::spawn(admitted_proof(async move {
+            let _ = started.send(());
+            std::future::pending().await
+        }));
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        // Acquiring every slot catches a leaked permit even when the remaining three work.
+        let all = tokio::time::timeout(
+            Duration::from_secs(5),
+            PROOF_SLOTS.acquire_many(MAX_PARALLEL_PROOFS as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(all);
     }
 }
