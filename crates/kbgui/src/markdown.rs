@@ -2,9 +2,9 @@
 //! `*bold*`, `_italic_`, `~strike~`, `` `code` ``, fenced ```` ``` ```` blocks,
 //! `> quotes`, links, @mentions, #channels, `:emoji:` shortcodes and typed emoji.
 //!
-//! Like simple-markdown there, inline styles open only after a boundary
-//! (not inside a word), close at the first matching marker on the same line,
-//! and `\` escapes a marker.
+//! Matching runs of `*`, `_` and `~` style text on one line. Underscores
+//! inside ASCII words stay literal; code and escaped markers remain literal.
+//! Inline nesting and rendered work are bounded even for untrusted messages.
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Style {
@@ -296,7 +296,77 @@ fn url_at(s: &str) -> Option<usize> {
     (end > scheme).then_some(end)
 }
 
+/// A matched emphasis run. Offsets are UTF-8 bytes in the original input.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EmphasisPair {
+    pub open: usize,
+    pub close: usize,
+    pub len: usize,
+    pub marker: u8,
+}
+
+/// The official client pairs equal-length marker runs, with whitespace and underscore
+/// word guards. A stack prevents crossing pairs; a closed outer pair retires unmatched
+/// openers inside it. Each marker is pushed/popped once, without repeated suffix scans.
+pub(crate) fn emphasis_pairs(text: &str) -> Vec<EmphasisPair> {
+    use std::collections::BTreeMap;
+    let mut pending: Vec<(usize, (u8, usize))> = Vec::new();
+    let mut by_kind: BTreeMap<(u8, usize), Vec<usize>> = BTreeMap::new();
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i..].chars().next().unwrap();
+        if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            pending.clear(); by_kind.clear();
+        }
+        if c == '\\' && let Some(next) = text[i + 1..].chars().next()
+            && !next.is_ascii_alphanumeric() && !next.is_whitespace() {
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        if c == '`' && let Some(end) = inline_code_end(&text[i..]) {
+            i += end;
+            continue;
+        }
+        if !matches!(c, '*' | '_' | '~') { i += c.len_utf8(); continue; }
+        let start = i;
+        while text.as_bytes().get(i) == Some(&(c as u8)) { i += 1; }
+        let key = (c as u8, i - start);
+        let before = text[..start].chars().next_back();
+        let after = text[i..].chars().next();
+        let can_close = before.is_some_and(|c| !c.is_whitespace())
+            && (c != '_' || after.is_none_or(|c| !c.is_ascii_alphanumeric()));
+        if can_close && let Some(&index) = by_kind.get(&key).and_then(|v| v.last()) {
+            let open = pending[index].0;
+            while pending.len() > index {
+                let (_, key) = pending.pop().unwrap();
+                by_kind.get_mut(&key).unwrap().pop();
+            }
+            pairs.push(EmphasisPair { open, close: start, len: key.1, marker: key.0 });
+        } else if after.is_some_and(|c| !c.is_whitespace())
+            && (c != '_' || before.is_none_or(|c| !c.is_ascii_alphanumeric())) {
+            by_kind.entry(key).or_default().push(pending.len());
+            pending.push((start, key));
+        }
+    }
+    pairs.sort_unstable_by_key(|pair| pair.open);
+    pairs
+}
+
+/// Source length of the existing single-backtick code syntax, including its delimiters.
+fn inline_code_end(text: &str) -> Option<usize> {
+    if !text.starts_with('`') || text.starts_with("``") { return None; }
+    let end = text[1..].find(['`', '\n'])?;
+    (text.as_bytes()[1 + end] == b'`' && !text[1..1 + end].trim().is_empty()).then_some(end + 2)
+}
+
 fn parse_inline(input: Input<'_>, st: Style, channels: bool, out: &mut Inlines) {
+    let pairs = emphasis_pairs(input.text);
+    parse_inline_level(input, st, channels, out, &pairs, 0, 0);
+}
+
+fn parse_inline_level(input: Input<'_>, st: Style, channels: bool, out: &mut Inlines,
+    pairs: &[EmphasisPair], offset: usize, depth: usize) {
     let text = input.text;
     let mut i = 0;
     let mut plain = 0; // start of pending plain text
@@ -311,7 +381,7 @@ fn parse_inline(input: Input<'_>, st: Style, channels: bool, out: &mut Inlines) 
         // Escaped marker: drop the backslash.
         if c == '\\'
             && let Some(n) = rest[1..].chars().next()
-            && "*_~`>:@#\\".contains(n)
+            && !n.is_ascii_alphanumeric() && !n.is_whitespace()
         {
             push_text(out, input.slice(plain..i), st);
             push_text(out, input.slice(i + 1..i + 1 + n.len_utf8()), st);
@@ -324,35 +394,23 @@ fn parse_inline(input: Input<'_>, st: Style, channels: bool, out: &mut Inlines) 
             i += 1;
             continue;
         }
-        if c == '`'
-            && !rest.starts_with("``")
-            && let Some(end) = rest[1..].find(['`', '\n'])
-            && rest.as_bytes()[1 + end] == b'`'
-            && !rest[1..1 + end].trim().is_empty()
-        {
-            let code = input.slice(i + 1..i + 1 + end).trim();
-            emit(out, Inline::Code(code.text.to_string()), &mut plain, i..i + end + 2, code, false);
-            i += end + 2;
+        if c == '`' && let Some(consumed) = inline_code_end(rest) {
+            let code = input.slice(i + 1..i + consumed - 1).trim();
+            emit(out, Inline::Code(code.text.to_string()), &mut plain, i..i + consumed, code, false);
+            i += consumed;
             continue;
         }
-        if matches!(c, '*' | '_' | '~') && boundary_before(text, i) {
-            let inner = &rest[1..];
-            // Content up to the first same marker on this line, not starting with a space.
-            if let Some(end) = inner.find([c, '\n'])
-                && inner.as_bytes()[end] == c as u8
-                && end > 0
-                && !inner.starts_with(' ')
-                && !inner[end + 1..].starts_with(c)
-            {
-                let mut s2 = st;
-                match c {
-                    '*' => s2.bold = true,
-                    '_' => s2.italic = true,
-                    _ => s2.strike = true,
-                }
+        if depth < 16 && matches!(c, '*' | '_' | '~')
+            && let Ok(index) = pairs.binary_search_by_key(&(offset + i), |pair| pair.open) {
+            let pair = pairs[index];
+            let end = pair.close - offset;
+            if end + pair.len <= text.len() {
+                let mut nested = st;
+                match c { '*' => nested.bold = true, '_' => nested.italic = true, _ => nested.strike = true }
                 push_text(out, input.slice(plain..i), st);
-                parse_inline(input.slice(i + 1..i + 1 + end), s2, channels, out);
-                i += end + 2;
+                parse_inline_level(input.slice(i + pair.len..end), nested, channels, out,
+                    pairs, offset + i + pair.len, depth + 1);
+                i = end + pair.len;
                 plain = i;
                 continue;
             }
@@ -583,8 +641,8 @@ mod tests {
     #[test]
     fn styles_and_boundaries() {
         assert_eq!(inlines("a *b* c", false), vec![t("a ", N), t("b", B), t(" c", N)]);
-        // Not inside words, not with a leading space, not across lines.
-        assert_eq!(inlines("2*3*4", false), vec![t("2*3*4", N)]);
+        // Stars may occur inside words; underscores preserve ASCII identifiers.
+        assert_eq!(inlines("2*3*4", false), vec![t("2", N), t("3", B), t("4", N)]);
         assert_eq!(inlines("* a*", false), vec![t("* a*", N)]);
         assert_eq!(inlines("*a\nb*", false), vec![t("*a", N), Inline::LineBreak, t("b*", N)]);
         assert_eq!(inlines("snake_case_name", false), vec![t("snake_case_name", N)]);
@@ -643,5 +701,69 @@ mod tests {
         assert!(emoji_only(&parse(":tada: :+1:", false)));
         assert!(emoji_only(&parse("👍", false)));
         assert!(!emoji_only(&parse("ok :tada:", false)));
+    }
+}
+
+#[cfg(test)]
+mod emphasis_tests {
+    use super::*;
+
+    fn plain(text: &str) -> String {
+        inlines(text,false).iter().map(Inline::display_text).collect()
+    }
+
+    #[test]
+    fn matching_runs_render_instead_of_showing_common_markdown_verbatim() {
+        for (marker, attr) in [('*',0),('_',1),('~',2)] {
+            for run in 1..=4 {
+                let m = marker.to_string().repeat(run);
+                let parts = inlines(&format!("{m}formatted{m}"),false);
+                assert_eq!(parts.len(),1);
+                let Inline::Text(text,style) = &parts[0] else { panic!("expected formatted prose"); };
+                assert_eq!(text,"formatted");
+                assert!([style.bold,style.italic,style.strike][attr]);
+            }
+        }
+        assert_eq!(plain("test**bold** and~~gone~~"),"testbold andgone");
+        assert_eq!(plain("snake_case_name and snake__case__name"),"snake_case_name and snake__case__name");
+        assert_eq!(plain("猫_斜体_猫"),"猫斜体猫");
+    }
+
+    #[test]
+    fn nested_runs_preserve_all_styles_and_do_not_pair_through_code_or_escapes() {
+        let parts = inlines("**_~all three~_**",false);
+        assert!(matches!(parts.as_slice(),[Inline::Text(text,Style {bold:true,italic:true,strike:true})] if text=="all three"));
+        assert_eq!(plain("*a **b** c*"),"a b c");
+        assert_eq!(plain(r"\*literal\* and `**code**`"),"*literal* and **code**");
+        assert_eq!(plain("*before `*inside` after*"),"before *inside after");
+        assert_eq!(plain("* a * and _ b _ and ~ c ~"),"* a * and _ b _ and ~ c ~");
+        assert_eq!(plain("**one\ntwo**"),"**one\ntwo**");
+        assert_eq!(plain("**x* and _y__"),"**x* and _y__");
+    }
+
+    #[test]
+    fn highlighted_markup_tracks_original_utf8_after_run_delimiters_are_removed() {
+        let source = "**café** _猫_ ~~gone~~";
+        let ranges = [(4,7),(11,14),(18,22)];
+        let (blocks,truncated) = parse_bounded_highlighted(source,false,&ranges);
+        assert!(!truncated);
+        let Block::Para(inlines) = &blocks[0].block else { panic!("expected prose"); };
+        assert_eq!(inlines.iter().map(Inline::display_text).collect::<String>(),"café 猫 gone");
+        assert!(blocks[0].highlights.iter().any(|ranges|!ranges.is_empty()));
+        for (inline,ranges) in inlines.iter().zip(&blocks[0].highlights) {
+            let text = inline.display_text();
+            assert!(ranges.iter().all(|&(s,e)|s<e && e<=text.len() && text.is_char_boundary(s) && text.is_char_boundary(e)));
+        }
+    }
+
+    #[test]
+    fn unmatched_runs_and_deep_nesting_are_bounded() {
+        let started = std::time::Instant::now();
+        let text = "*_~".repeat(5000);
+        let (_,cut) = parse_bounded(&text,false);
+        assert!(cut || parse(&text,false).len() == 1);
+        let nested = (1..=200).map(|n|format!("{}x","*".repeat(n))).collect::<String>();
+        let _ = parse_bounded(&nested,false);
+        assert!(started.elapsed()<std::time::Duration::from_secs(5));
     }
 }

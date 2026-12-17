@@ -30,6 +30,8 @@ mod search;
 mod secret;
 mod signup;
 mod team_join;
+#[cfg(test)]
+mod formatting_tests;
 use people::to_profile;
 
 pub(crate) type El<'a> = Element<'a, Msg>;
@@ -1862,7 +1864,8 @@ impl App {
             .style(style::rounded(p.white, 4.0, Some(border)));
         let typers: Vec<String> = self.typing.get(id).map(|v| v.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default();
         let hints: El<'a> = if typers.is_empty() {
-            t("*bold*  _italics_  `code`  >quote    Shift+Enter for a new line", 11.0, style::REGULAR, p.black_35).into()
+            let modifier = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+            t(format!("*bold* {modifier}+B  _italic_ {modifier}+I  ~strike~ {modifier}+S  `code`  >quote  Shift+Enter newline"), 11.0, style::REGULAR, p.black_35).into()
         } else {
             t(typing_text(&typers), 11.0, style::SEMIBOLD, p.black_50).into()
         };
@@ -1874,11 +1877,20 @@ impl App {
     }
 }
 
+fn markdown_font(style: markdown::Style) -> iced::Font {
+    match (style.bold, style.italic) {
+        (true,true) => style::BOLD_ITALIC,
+        (true,false) => style::BOLD,
+        (false,true) => style::ITALIC,
+        (false,false) => style::REGULAR,
+    }
+}
+
 /// A non-text inline of a message (code, link, mention, channel, emoji, line break).
 fn inline_span(p: Pal, me: &str, big: bool, color: Color, i: &Inline) -> Span<'static, String> {
     match i {
         Inline::Text(t, st) => span(t.clone())
-            .font(if st.bold { style::BOLD } else if st.italic { style::ITALIC } else { style::REGULAR })
+            .font(markdown_font(*st))
             .color(color).strikethrough(st.strike).size(if big { 32.0 } else { 14.0 }),
         Inline::Code(c) => span(c.clone())
             .font(style::MONO)
@@ -1888,7 +1900,8 @@ fn inline_span(p: Pal, me: &str, big: bool, color: Color, i: &Inline) -> Span<'s
             .border(iced::Border { radius: 2.0.into(), width: 1.0, color: p.black_10 })
             .padding([0, 3]),
         Inline::Link(u, st) => span(u.clone())
-            .font(if st.bold { style::BOLD } else { style::REGULAR })
+            .font(markdown_font(*st))
+            .strikethrough(st.strike)
             .color(p.blue_dark)
             .underline(true)
             .link(u.clone()),

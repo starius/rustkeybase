@@ -6,11 +6,15 @@ use iced::{Background, Border, Color, Font, color, font};
 
 pub use crate::icons::{Icon, icon};
 
-pub const FONTS: [&[u8]; 5] = [
+pub const FONTS: [&[u8]; 6] = [
     include_bytes!("../assets/fonts/Figtree-Medium.ttf"),
     include_bytes!("../assets/fonts/Figtree-MediumItalic.ttf"),
     include_bytes!("../assets/fonts/Figtree-SemiBold.ttf"),
     include_bytes!("../assets/fonts/Figtree-Bold.ttf"),
+    // Figtree upstream 032dfa7fe219ef3a02890d6d3add84eacc9aebfe/fonts/ttf;
+    // SHA-256 a79c6930ff01245bc1c809acfe80e8defe55cbd21086f12b148e382548f220e2.
+    // Covered by the bundled Figtree-OFL.txt, like the other Figtree faces.
+    include_bytes!("../assets/fonts/Figtree-BoldItalic.ttf"),
     include_bytes!("../assets/fonts/SourceCodePro-Regular.otf"),
 ];
 
@@ -21,6 +25,7 @@ pub const REGULAR: Font = kb(font::Weight::Medium);
 pub const SEMIBOLD: Font = kb(font::Weight::Semibold);
 pub const BOLD: Font = kb(font::Weight::Bold);
 pub const ITALIC: Font = Font { style: font::Style::Italic, ..REGULAR };
+pub const BOLD_ITALIC: Font = Font { style: font::Style::Italic, ..BOLD };
 /// Code, as the official client's fontTerminal.
 pub const MONO: Font = Font::with_name("Source Code Pro");
 /// Noto Color Emoji v2.051 (Unicode 17.0; SIL OFL, `NotoColorEmoji-OFL.txt`), built in so emoji

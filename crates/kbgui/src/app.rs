@@ -38,6 +38,8 @@ mod search;
 mod search_all;
 mod window;
 mod escape;
+mod formatting;
+pub use formatting::Format;
 #[cfg(test)]
 mod escape_tests;
 #[cfg(test)]
@@ -728,6 +730,7 @@ pub enum Msg {
     /// Back to the newest messages.
     JumpRecent(ConvId),
     Edit(text_editor::Action),
+    Format(Format),
     Send,
     Hover(MsgId),
     Unhover(MsgId),
@@ -1815,6 +1818,7 @@ impl App {
                 return self.jump_to(id, msg, None);
             }
             Msg::JumpRecent(id) => return self.go_recent(id),
+            Msg::Format(format) => return self.format_selection(format),
             Msg::Edit(action) => {
                 self.filter_active = false;
                 let Some(id) = self.selected.clone() else { return Task::none() };
@@ -2786,6 +2790,15 @@ fn to_bottom<T>() -> Task<T> {
 pub fn composer_keys(empty: bool, composing: bool, suggesting: bool) -> impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
     move |kp| {
         let focused = matches!(kp.status, text_editor::Status::Focused { .. });
+        if focused && kp.modifiers.command() && !kp.modifiers.alt() {
+            let format = match &kp.key {
+                Key::Character(key) if key.eq_ignore_ascii_case("b") => Some(Format::Bold),
+                Key::Character(key) if key.eq_ignore_ascii_case("i") => Some(Format::Italic),
+                Key::Character(key) if key.eq_ignore_ascii_case("s") => Some(Format::Strike),
+                _ => None,
+            };
+            if let Some(format) = format { return Some(text_editor::Binding::Custom(Msg::Format(format))); }
+        }
         if focused && suggesting && let Some(b) = commands::suggest_binding(&kp) {
             return Some(b);
         }
