@@ -271,6 +271,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deferred_normal_lock_cannot_reach_a_replacement_account() {
+        let backend = Arc::new(MockBackend::new());
+        let (mut a, _) = App::new(Handle(backend.clone()));
+        let _ = a.enter_main(Account { username: "retired".into() });
+        // This is the same transition and exact future returned by Msg::Lock.
+        a.end_session();
+        a.screen = Screen::Unlock(Form::default());
+        let deferred = a.lock_future();
+        backend.revoke_for_test(7);
+        let _ = a.update(Msg::Revoked(RevokedMsg::Detected(7)));
+        ask(&mut a, true);
+        let _ = forget(&mut a);
+        let (token, nonce) = context(&a);
+        let result = backend.forget_revoked_device(token).await;
+        let _ = a.update(Msg::Revoked(RevokedMsg::Forgotten(token, nonce, result)));
+        let _ = a.enter_main(Account { username: "successor".into() });
+        assert!(matches!(deferred.await, Msg::Ignore));
+        assert_eq!(backend.lock_polls(), 0, "an obsolete request must never poll the shared client's lock");
+        assert_eq!(a.me, "successor");
+        assert!(matches!(a.screen, Screen::Main));
+        // A fresh user lock still runs, and its completion unlocks the form.
+        a.end_session();
+        let mut form = Form::default();
+        form.busy = true;
+        a.screen = Screen::Unlock(form);
+        let completed = a.lock_future().await;
+        assert_eq!(backend.lock_polls(), 1);
+        let _ = a.update(completed);
+        assert!(matches!(&a.screen, Screen::Unlock(f) if !f.busy && !f.lock_failed));
+    }
+
+    #[tokio::test]
     async fn retiring_credentials_drops_an_inflight_request_without_aborting_cleanup() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         struct Request(Arc<AtomicBool>);

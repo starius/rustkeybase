@@ -73,6 +73,8 @@ struct MockTeam {
 #[derive(Default)]
 struct State {
     terminal_revocation: Option<u64>,
+    #[cfg(test)]
+    lock_polls: u64,
     /// Calls initiated by GUI actions, before polling their futures.
     #[cfg(test)]
     reaction_requests: Vec<(ConvId, MsgId, String)>,
@@ -217,6 +219,9 @@ fn fail<T>(msg: &str) -> Result<T, BackendError> {
 impl MockBackend {
     #[cfg(test)]
     pub(crate) fn revoke_for_test(&self, token: u64) { self.st.lock().unwrap().terminal_revocation = Some(token); }
+
+    #[cfg(test)]
+    pub(crate) fn lock_polls(&self) -> u64 { self.st.lock().unwrap().lock_polls }
 
     #[cfg(test)]
     pub(crate) fn send_requests(&self) -> Vec<SendRequest> {
@@ -453,7 +458,13 @@ impl Backend for MockBackend {
     }
 
     fn lock(&self) -> BoxFuture<()> {
-        Box::pin(async { Ok(()) })
+        #[cfg(test)]
+        let state = self.st.clone();
+        Box::pin(async move {
+            #[cfg(test)]
+            { state.lock().unwrap().lock_polls += 1; }
+            Ok(())
+        })
     }
 
     fn team_info(&self, team: String) -> BoxFuture<TeamInfo> {

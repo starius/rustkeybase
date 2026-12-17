@@ -1217,6 +1217,20 @@ impl App {
         })
     }
 
+    /// The notification fence is unconditional; only the backend lock is admitted
+    /// under the current credential epoch. A deferred old lock must not reach a
+    /// replacement account after terminal recovery.
+    fn lock_future(&self) -> std::pin::Pin<Box<dyn Future<Output = Msg> + Send>> {
+        let fenced = self.notifier.fence();
+        let lock = self.credential_future(self.backend.lock(), Msg::LockDone);
+        Box::pin(async move {
+            // Start the core lock concurrently, then wait for notification delivery
+            // to finish before allowing the unlock screen to accept credentials.
+            let (_, locked) = tokio::join!(fenced, lock);
+            locked
+        })
+    }
+
     fn enter_main(&mut self, acct: Account) -> Task<Msg> {
         self.retire_auth();
         self.generation += 1;
@@ -2049,18 +2063,7 @@ impl App {
                 let mut form = Form::default();
                 form.busy = true;
                 self.screen = Screen::Unlock(form);
-                // Lock completes only once no notification of this session is being delivered.
-                let fenced = self.notifier.fence();
-                let lock = self.backend.lock();
-                return Task::perform(
-                    async move {
-                        // Lock the core concurrently, so a slow notification
-                        // proxy never delays cancellation and key cleanup.
-                        let (_, locked) = tokio::join!(fenced, lock);
-                        locked
-                    },
-                    Msg::LockDone,
-                );
+                return Task::future(self.lock_future());
             }
             Msg::DismissBanner => self.banner = None,
             Msg::Failed(e) => {
