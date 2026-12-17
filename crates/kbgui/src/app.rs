@@ -24,6 +24,7 @@ mod device_login;
 mod signup;
 mod links;
 mod notify;
+mod outbox;
 mod secret_clip;
 mod people;
 mod picker;
@@ -36,6 +37,7 @@ mod search_all;
 mod window;
 pub use window::{Row, TAIL_ID};
 pub use popup::{Popup, PopupMsg};
+pub use outbox::{DeadlineQuery, Outgoing};
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, FileContext, Files, Preview};
 pub use picker::{FILENAME_ID, FilePicker, Kind, LOCATION_ID, PickMode, PickerMsg};
 pub use commands::{CommandDone, PendingMessageRoute, ResolvedMessage, SuggestMsg, Suggestion};
@@ -125,16 +127,6 @@ pub enum Screen {
     /// After unlocking: finishing an interrupted login (busy), or why it is not finished yet.
     Finishing { busy: bool, error: Option<String> },
     Main,
-}
-
-#[derive(Debug)]
-pub struct Outgoing {
-    pub id: OutboxId,
-    pub text: String,
-    pub reply_to: Option<MsgId>,
-    /// Exploding: the lifetime (seconds).
-    pub explode: Option<u64>,
-    pub error: Option<String>,
 }
 
 /// What the composer is doing besides writing a new message.
@@ -465,6 +457,7 @@ pub struct App {
     pub outboxes: HashMap<ConvId, Vec<Outgoing>>,
     /// A /msg recipient lookup keeps its source draft until a normal outbox can own it.
     message_routes: HashMap<ConvId, PendingMessageRoute>,
+    outbox_state: outbox::OutboxState,
     pub drafts: HashMap<ConvId, text_editor::Content>,
     pub connection: Connection,
     /// Whether this session has been connected before (reconnects resync).
@@ -616,6 +609,7 @@ pub enum Data {
     /// or not it succeeded (a failed change may have saved part of it).
     CacheChanged(u64, Res<()>, Res<CacheStatus>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
+    OutgoingDeadlines(DeadlineQuery, Res<Vec<OutgoingDeadline>>),
     Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     Newer(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     /// The page around a message jumped to, with the older and newer cursors.
@@ -901,6 +895,7 @@ impl App {
             threads: HashMap::new(),
             outboxes: HashMap::new(),
             message_routes: HashMap::new(),
+            outbox_state: outbox::OutboxState::default(),
             drafts: HashMap::new(),
             connection: Connection::Connecting,
             was_connected: false,
@@ -1031,7 +1026,7 @@ impl App {
             subs.push(iced::time::every(cache::REFRESH).map(|_| Msg::Cache(CacheMsg::Refresh)));
         }
         // Typing indicators expire; exploding messages count down and explode.
-        if !self.typing.is_empty() || self.any_live_exploding() || !self.edit_deadlines.is_empty() {
+        if !self.typing.is_empty() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
         Subscription::batch(subs)
@@ -1115,11 +1110,18 @@ impl App {
     fn purge_exploded(&mut self, conv: &ConvId, id: MsgId) {
         self.search_gone(conv, id);
         self.all_gone(conv, id);
-        // Every copy the thread keeps aside (the shown one is replaced by the caller).
+        // An expired result may belong to a page that is no longer current: clear the
+        // shown copy too, without depending on that result being installed.
         if let Some(t) = self.threads.get_mut(conv) {
+            let mut shown_changed = false;
+            for m in t.msgs.data.iter_mut().flatten().filter(|m| m.id == id && !matches!(m.body, Body::Exploded { .. })) {
+                explode(m);
+                shown_changed = true;
+            }
             for m in t.other_copies().filter(|m| m.id == id && !matches!(m.body, Body::Exploded { .. })) {
                 explode(m);
             }
+            if shown_changed { t.msgs.touch(); }
         }
         self.edit_deadlines.remove(&(conv.clone(), id));
         self.exploded.insert((conv.clone(), id));
@@ -1319,15 +1321,6 @@ impl App {
         }
     }
 
-    fn send(&self, conv: ConvId, out: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>) -> Task<Msg> {
-        // (In paper-key-only mode the core refuses exploding sends, with the reason.)
-        let fut = match explode {
-            Some(l) => self.backend.send_exploding(conv.clone(), out, text, reply_to, l),
-            None => self.backend.send(conv.clone(), out, text, reply_to),
-        };
-        self.spawn(fut, move |r| Data::Sent(conv, out, r))
-    }
-
     /// Queue `text` in the outbox of `conv` and send it (a reply if composing one).
     fn send_text(&mut self, id: ConvId, text: String, compose: Option<Compose>) -> Task<Msg> {
         self.send_text_with_id(id, OutboxId::random(), text, compose, None)
@@ -1342,7 +1335,8 @@ impl App {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        self.outboxes.entry(id.clone()).or_default().push(Outgoing { id: out, text: text.clone(), reply_to, explode, error: None });
+        let serial = self.req();
+        self.outboxes.entry(id.clone()).or_default().push(Outgoing::new(out, text.clone(), reply_to, explode, serial));
         let recent = self.go_recent(id.clone());
         Task::batch([self.send(id, out, text, reply_to, explode), recent])
     }
@@ -1487,7 +1481,8 @@ impl App {
         let closing: Vec<_> = self.popups_closing.drain(..).map(iced::window::close).collect();
         let seen = self.drop_seen_popups();
         let rescan = self.all_rescan();
-        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan])
+        let outbox = self.flush_outbox_metadata();
+        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan, outbox])
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
@@ -1699,6 +1694,7 @@ impl App {
             }
             Msg::CancelMessageRoute(id, request) => self.cancel_message_route(&id, request),
             Msg::Resend(id, out) => {
+                self.expire_outgoing(Instant::now());
                 let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) else {
                     return Task::none();
                 };
@@ -1865,6 +1861,8 @@ impl App {
                 }
                 self.typing.retain(|_, v| !v.is_empty());
                 self.explode_due();
+                self.expire_outgoing(Instant::now());
+                return self.poll_outbox_metadata();
             }
             Msg::ExplodeMenu(open) => self.explode_menu = open,
             Msg::ExplodePolicy => {
@@ -2108,8 +2106,11 @@ impl App {
         Task::none()
     }
 
-    fn on_data(&mut self, d: Data) -> Task<Msg> {
+    fn on_data(&mut self, mut d: Data) -> Task<Msg> {
+        self.expire_outgoing(Instant::now());
+        self.normalize_outbox_data(&mut d);
         match d {
+            Data::OutgoingDeadlines(query, result) => self.outgoing_deadlines(query, result),
             Data::Search(conv, scan, page) => return self.search_page(conv, scan, page),
             Data::All(id, ev) => self.all_event(id, ev),
             Data::SearchDue(req) => {
@@ -2209,9 +2210,7 @@ impl App {
             }
             Data::Sent(id, out, r) => match r {
                 Ok(m) => {
-                    if let Some(v) = self.outboxes.get_mut(&id) {
-                        v.retain(|o| o.id != out);
-                    }
+                    self.acknowledge_outgoing(&id, out);
                     if let Some(c) = self.conv_mut(&id) {
                         // Exploding content stays in the thread (as the core's snippets).
                         if m.explode.is_some() {
@@ -2444,6 +2443,7 @@ impl App {
         self.threads.clear();
         self.outboxes.clear();
         self.message_routes.clear();
+        self.outbox_state = outbox::OutboxState::default();
         self.clear_files();
         self.drafts.clear();
         self.search = None;
@@ -2753,6 +2753,7 @@ pub(crate) mod tests {
             id: 5,
             sender: "alice".into(),
             sender_device: "phone".into(),
+            outbox_id: None,
             ts: 0,
             body: Body::Text("pay to 1234".into()),
             edited: false,
@@ -2802,6 +2803,7 @@ pub(crate) mod tests {
             id: 5,
             sender: "me".into(),
             sender_device: "d".into(),
+            outbox_id: None,
             ts: 1,
             body: Body::Text("secret plan".into()),
             edited: false,
@@ -2851,6 +2853,7 @@ pub(crate) mod tests {
             id,
             sender: sender.into(),
             sender_device: "d".into(),
+            outbox_id: None,
             ts: id as i64,
             body: Body::Text(format!("m{id}")),
             edited: false,

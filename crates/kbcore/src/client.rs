@@ -14,6 +14,7 @@ mod add_device;
 mod attach;
 mod cached;
 mod kex2;
+mod outbox;
 mod profile;
 mod scan;
 mod signup;
@@ -23,6 +24,7 @@ pub use add_device::{
 pub use scan::{Scan, ScanPage};
 pub use signup::{Availability, PaperKey};
 pub use attach::SaveMode;
+pub use outbox::OutgoingDeadline;
 pub use cached::CacheStatus;
 pub use kex2::{DeviceLogin, OtherDevice};
 pub use profile::{IdentifyMode, LOGOUT_BLOCKED, LOGOUT_FAILED, LOGOUT_UNCHECKED};
@@ -352,6 +354,8 @@ pub enum Verification {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: u64,
+    /// The sender-authenticated outbox id, empty if the message could not be authenticated.
+    pub outbox_id: Vec<u8>,
     pub sender: String,
     pub sender_device: String,
     /// Server time (ms).
@@ -1260,6 +1264,8 @@ struct Online {
     /// retry never explodes later than an earlier attempt, even if the policy relaxed meanwhile.
     /// Removed once posted.
     send_lifetimes: Mutex<HashMap<Vec<u8>, u64>>,
+    /// Effective preparation deadlines of GUI-style sends, without any message plaintext.
+    pending_sends: Mutex<outbox::PendingSends>,
     /// Subteam ids by name (`team/get lookup_only`; server data, checked against the loaded
     /// team's computed name).
     subteam_ids: Mutex<HashMap<String, String>>,
@@ -2247,7 +2253,8 @@ impl Online {
         reply_to: Option<u64>,
         lifetime: Option<u64>,
     ) -> Result<ChatMessage> {
-        match self
+        self.pending_sends.lock().unwrap().begin(conv_id, *outbox_id);
+        let result = match self
             .send_once(conv_id, outbox_id, text, reply_to, lifetime)
             .await
         {
@@ -2265,7 +2272,11 @@ impl Online {
                     .await
             }
             r => r,
+        };
+        if result.is_ok() {
+            self.pending_sends.lock().unwrap().forget(conv_id, *outbox_id);
         }
+        result
     }
 
     async fn send_once(
@@ -2365,6 +2376,7 @@ impl Online {
             }));
         }
         if let Some(l) = lifetime {
+            self.pending_sends.lock().unwrap().prepared(conv.id.as_slice(), outbox_id, l, Instant::now());
             let mut m = self.send_lifetimes.lock().unwrap();
             let e = m.entry(outbox_id.to_vec()).or_insert(l);
             *e = (*e).min(l);
@@ -2737,6 +2749,7 @@ impl Online {
                     id: *t,
                     sender: m.sender_name.clone(),
                     sender_device: m.device_name.clone(),
+                    outbox_id: Vec::new(),
                     ts: m.ctime,
                     body: MsgBody::Deleted,
                     edited: false,
@@ -2979,6 +2992,7 @@ fn to_chat_message(s: chat::Shown) -> ChatMessage {
     }
     ChatMessage {
         id: s.id,
+        outbox_id: s.outbox_id,
         sender: s.sender,
         sender_device: s.device,
         ts: s.ctime,
@@ -3343,6 +3357,7 @@ async fn open_session(
         teams: Cache::new(),
         convs: Default::default(),
         send_lifetimes: Default::default(),
+        pending_sends: Default::default(),
         tlf_teams: Default::default(),
         subteam_ids: Default::default(),
         auditor: Default::default(),

@@ -192,7 +192,7 @@ mod tests {
             api: Api::for_test("http://127.0.0.1:9/".into()), device_id, keys,
             merkle: store.merkle(), me: Mutex::new(Arc::new(Me { user, puks: PukRing::default() })),
             me_refreshed: Default::default(), store: store.clone(), conn: ChatConn::disconnected_for_test(),
-            users: Cache::new(), teams: Cache::new(), convs: Default::default(), send_lifetimes: Default::default(),
+            users: Cache::new(), teams: Cache::new(), convs: Default::default(), send_lifetimes: Default::default(), pending_sends: Default::default(),
             subteam_ids: Default::default(), auditor: Default::default(), rotations: Default::default(),
             tlf_teams: Default::default(), index: Default::default(), loaded: Default::default(), prefetch: Default::default(),
             unread: Default::default(), team_locks: Default::default(), bot_commands: Default::default(),

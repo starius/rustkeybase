@@ -232,6 +232,7 @@ mod tests {
             id: 1,
             sender: sender.into(),
             sender_device: String::new(),
+            outbox_id: Vec::new(),
             ts,
             body: MsgBody::Text(text.into()),
             edited: false,

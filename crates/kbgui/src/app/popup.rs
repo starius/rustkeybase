@@ -211,6 +211,7 @@ mod tests {
             id,
             sender: "alice".into(),
             sender_device: String::new(),
+            outbox_id: None,
             ts: 1,
             body: Body::Text(text.into()),
             edited: false,

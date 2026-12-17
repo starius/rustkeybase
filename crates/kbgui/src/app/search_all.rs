@@ -469,6 +469,7 @@ mod tests {
             id,
             sender: "alice".into(),
             sender_device: String::new(),
+            outbox_id: None,
             ts: id as i64 * 1000,
             body: Body::Text(text.into()),
             edited: false,

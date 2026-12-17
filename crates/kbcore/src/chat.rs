@@ -3228,6 +3228,8 @@ fn team_ids_of(body: &[u8]) -> Vec<String> {
 #[derive(Clone, Debug)]
 pub struct Shown {
     pub id: u64,
+    /// Copied only from a successfully authenticated message header.
+    pub outbox_id: Vec<u8>,
     pub ctime: i64,
     pub sender: String,
     pub device: String,
@@ -3336,6 +3338,7 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
             let (sender, device) = who(it, m);
             out.push(Shown {
                 id: it.id,
+                outbox_id: m.map(|m| m.outbox_id.clone()).unwrap_or_default(),
                 ctime: it.ctime,
                 sender,
                 device,
@@ -3382,6 +3385,7 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
         let (sender, device) = who(it, m);
         out.push(Shown {
             id: it.id,
+            outbox_id: m.map(|m| m.outbox_id.clone()).unwrap_or_default(),
             ctime: it.ctime,
             sender,
             device,
@@ -3805,6 +3809,7 @@ mod tests {
             ("tlfName", Value::from("alice")),
             ("tlfPublic", Value::from(f.conv.public())),
             ("messageType", Value::from(typ)),
+            ("outboxID", msgpack::bin(vec![id as u8; 16])),
             ("prev", Value::Nil),
             ("sender", msgpack::bin(hex::decode(&u.uid).unwrap())),
             (
@@ -5465,4 +5470,26 @@ mod tests {
         }
         assert!(parse_oobm(&oobm("chat.teamretention", map([("x", Value::Nil)]))).is_empty());
     }
+
+    #[test]
+    fn shown_outbox_ids_come_only_from_authenticated_original_headers() {
+        let f = fixture();
+        let b = boxed(&f, 19, text("signed outbox metadata"), MT_TEXT);
+        let item = unbox(&b, &f.conv, &Keys::Public, &f.users);
+        assert_eq!(item.msg.as_ref().unwrap().outbox_id, vec![19; 16]);
+        let shown = render(std::slice::from_ref(&item), None, &f.users);
+        assert_eq!(shown[0].outbox_id, vec![19; 16]);
+        let mut tampered = b;
+        let Value::Map(outer) = &mut tampered else { unreachable!() };
+        let (_, Value::Map(header)) = outer.iter_mut().find(|(k, _)| k.as_str() == Some("clientHeader")).unwrap() else { unreachable!() };
+        header.iter_mut().find(|(k, _)| k.as_str() == Some("outboxID")).unwrap().1 = msgpack::bin(vec![20; 16]);
+        let rejected = unbox(&tampered, &f.conv, &Keys::Public, &f.users);
+        assert!(rejected.msg.is_err());
+        assert!(render(&[rejected], None, &f.users)[0].outbox_id.is_empty());
+        let mut failed = item;
+        failed.wipe();
+        failed.msg = Err("synthetic authentication failure".into());
+        assert!(render(&[failed], None, &f.users)[0].outbox_id.is_empty());
+    }
+
 }

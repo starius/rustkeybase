@@ -801,6 +801,10 @@ impl Backend for MockBackend {
         all_stream(MockAll(self.st.clone()), query, plan, limit)
     }
 
+    fn outgoing_deadlines(&self, _requested: Vec<(ConvId, OutboxId)>, _forget: Vec<(ConvId, OutboxId)>) -> BoxFuture<Vec<OutgoingDeadline>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>> {
         // Lets the failed-edit path be exercised by hand.
         if text.starts_with("/fail") {
@@ -1078,6 +1082,7 @@ impl Backend for MockBackend {
                 id: st.next_id,
                 sender: me,
                 sender_device: "paperkey".into(),
+                outbox_id: Some(outbox_id),
                 ts: now(),
                 body: Body::Attachment(Attachment {
                     filename,
@@ -1335,6 +1340,7 @@ fn text_msg(id: MsgId, sender: &str, ts: Timestamp, text: &str) -> ChatMessage {
         id,
         sender: sender.into(),
         sender_device: format!("{sender}-laptop"),
+        outbox_id: None,
         ts,
         body: Body::Text(text.into()),
         edited: false,
@@ -1695,6 +1701,7 @@ impl MockBackend {
                 id: st.next_id,
                 sender: me,
                 sender_device: "paperkey".into(),
+                outbox_id: Some(outbox_id),
                 ts: now(),
                 body: Body::Text(text.clone()),
                 edited: false,

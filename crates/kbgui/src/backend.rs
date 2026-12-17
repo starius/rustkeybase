@@ -196,6 +196,8 @@ pub enum Verification {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: MsgId,
+    /// Present only when the original message header was authenticated.
+    pub outbox_id: Option<OutboxId>,
     pub sender: String,
     pub sender_device: String,
     pub ts: Timestamp,
@@ -583,6 +585,8 @@ impl fmt::Debug for AddDevice {
     }
 }
 
+pub type OutgoingDeadline = (ConvId, OutboxId, std::time::Instant);
+
 pub trait Backend: Send + Sync + 'static {
     fn vault_state(&self) -> BoxFuture<VaultState>;
     /// First run: create the vault encrypted under `password`.
@@ -677,6 +681,9 @@ pub trait Backend: Send + Sync + 'static {
         reply_to: Option<MsgId>,
         lifetime: u64,
     ) -> BoxFuture<ChatMessage>;
+    /// Effective local deadlines learned while preparing sends (including tighter retention
+    /// first seen by the core). This reads an initialized session only, without networking.
+    fn outgoing_deadlines(&self, requested: Vec<(ConvId, OutboxId)>, forget: Vec<(ConvId, OutboxId)>) -> BoxFuture<Vec<OutgoingDeadline>>;
     /// Edit our message; returns its new state.
     fn edit(&self, conv: ConvId, id: MsgId, text: String) -> BoxFuture<Vec<ChatMessage>>;
     /// Delete our message; returns the messages that changed.

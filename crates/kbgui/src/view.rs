@@ -1234,9 +1234,9 @@ impl App {
             }
             let oid = u64::from_le_bytes(o.id.0[..8].try_into().unwrap_or_default());
             c = c.push(self.markdown(&o.text, self.channels(), p.black_35, false, None, (1, oid)));
-            if let Some(l) = o.explode {
+            if let Some(left) = o.remaining() {
                 c = c.push(
-                    row![icon(Icon::Timer, 11.0, p.black_35), t(kbcore::ephemeral::format_short(l as i64 * 1000), 10.0, style::BOLD, p.black_35)]
+                    row![icon(Icon::Timer, 11.0, p.black_35), t(format!("Unconfirmed · local copy clears in {}", kbcore::ephemeral::format_short(left)), 10.0, style::BOLD, p.black_35)]
                         .spacing(4)
                         .align_y(Alignment::Center),
                 );
@@ -1436,6 +1436,7 @@ impl App {
         ReplyRef {
             id: r,
             parent: m.and_then(|m| match &m.body {
+                Body::Text(_) | Body::Attachment(_) if m.explode.is_some() => Some((m.sender.clone(), "[exploding message]".into())),
                 Body::Text(t) => Some((m.sender.clone(), t.clone())),
                 Body::Attachment(a) => {
                     Some((m.sender.clone(), format!("[attachment: {}]", if a.title.is_empty() { &a.filename } else { &a.title })))

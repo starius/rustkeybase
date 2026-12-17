@@ -1,0 +1,353 @@
+//! Expiry and delivery reconciliation of uncertain outgoing plaintext copies.
+
+use super::*;
+
+#[derive(Debug)]
+pub struct Outgoing {
+    pub id: OutboxId,
+    pub text: String,
+    pub reply_to: Option<MsgId>,
+    /// Protocol lifetime, unchanged on retry; the local copy's deadline is independent.
+    pub explode: Option<u64>,
+    pub error: Option<String>,
+    serial: u64,
+    deadline: Option<Instant>,
+    handle: Option<iced::task::Handle>,
+}
+
+impl Outgoing {
+    pub(super) fn new(id: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>, serial: u64) -> Self {
+        let now = Instant::now();
+        let deadline = explode.map(|l| now.checked_add(Duration::from_secs(l)).unwrap_or(now));
+        Self { id, text, reply_to, explode, error: None, serial, deadline, handle: None }
+    }
+
+    pub fn remaining(&self) -> Option<i64> {
+        self.deadline.map(|d| d.saturating_duration_since(Instant::now()).as_millis().min(i64::MAX as u128) as i64)
+    }
+}
+
+impl Drop for Outgoing {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() { handle.abort(); }
+        self.text.zeroize();
+        if let Some(error) = &mut self.error { error.zeroize(); }
+        self.reply_to = None;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OutboxState {
+    query: Option<u64>,
+    forget: Vec<(ConvId, OutboxId)>,
+}
+
+/// The exact entries present when a local metadata query was issued.
+#[derive(Debug, Clone)]
+pub struct DeadlineQuery {
+    request: u64,
+    entries: Vec<(ConvId, OutboxId, u64)>,
+}
+
+impl App {
+    pub(super) fn has_outgoing(&self) -> bool {
+        self.outboxes.values().any(|v| !v.is_empty())
+    }
+
+    pub(super) fn send(&mut self, conv: ConvId, out: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>) -> Task<Msg> {
+        self.expire_outgoing(Instant::now());
+        let Some(o) = self.outboxes.get_mut(&conv).and_then(|v| v.iter_mut().find(|o| o.id == out)) else {
+            let mut text = text;
+            text.zeroize();
+            return Task::none();
+        };
+        if let Some(handle) = o.handle.take() { handle.abort(); }
+        let deadline = o.deadline;
+        let future = match explode {
+            Some(l) => self.backend.send_exploding(conv.clone(), out, text, reply_to, l),
+            None => self.backend.send(conv.clone(), out, text, reply_to),
+        };
+        let future = async move {
+            match deadline {
+                Some(d) => tokio::time::timeout_at(d.into(), future).await.unwrap_or_else(|_| Err(BackendError("Outgoing local copy expired before delivery was confirmed.".into()))),
+                None => future.await,
+            }
+        };
+        let c = conv.clone();
+        let (task, handle) = self.spawn(future, move |r| Data::Sent(c, out, r)).abortable();
+        if let Some(o) = self.outboxes.get_mut(&conv).and_then(|v| v.iter_mut().find(|o| o.id == out)) {
+            o.handle = Some(handle.abort_on_drop());
+        }
+        task
+    }
+
+    pub(super) fn expire_outgoing(&mut self, now: Instant) {
+        for (conv, outgoing) in &mut self.outboxes {
+            outgoing.retain(|o| {
+                let expired = o.deadline.is_some_and(|deadline| deadline <= now);
+                if expired { self.outbox_state.forget.push((conv.clone(), o.id)); }
+                !expired
+            });
+        }
+    }
+
+    pub(super) fn acknowledge_outgoing(&mut self, conv: &ConvId, out: OutboxId) {
+        if let Some(outgoing) = self.outboxes.get_mut(conv) {
+            let before = outgoing.len();
+            outgoing.retain(|o| o.id != out);
+            if outgoing.len() != before { self.outbox_state.forget.push((conv.clone(), out)); }
+        }
+    }
+
+    pub(super) fn poll_outbox_metadata(&mut self) -> Task<Msg> {
+        if self.outbox_state.query.is_some() || (!self.has_outgoing() && self.outbox_state.forget.is_empty()) || self.secret_clip.closing {
+            return Task::none();
+        }
+        let entries: Vec<_> = self.outboxes.iter().flat_map(|(conv, entries)| entries.iter().map(|o| (conv.clone(), o.id, o.serial))).collect();
+        let requested = entries.iter().map(|(conv, id, _)| (conv.clone(), *id)).collect();
+        let forget = std::mem::take(&mut self.outbox_state.forget);
+        let request = self.req();
+        self.outbox_state.query = Some(request);
+        let query = DeadlineQuery { request, entries };
+        self.spawn(self.backend.outgoing_deadlines(requested, forget), move |r| Data::OutgoingDeadlines(query, r))
+    }
+
+    /// Completion/expiry cleanup is flushed promptly; ongoing deadlines are polled only on
+    /// Tick, never in a feedback loop of immediate local query responses.
+    pub(super) fn flush_outbox_metadata(&mut self) -> Task<Msg> {
+        if self.outbox_state.forget.is_empty() { Task::none() } else { self.poll_outbox_metadata() }
+    }
+
+    pub(super) fn outgoing_deadlines(&mut self, query: DeadlineQuery, result: Res<Vec<OutgoingDeadline>>) {
+        if self.outbox_state.query != Some(query.request) { return; }
+        self.outbox_state.query = None;
+        if let Ok(deadlines) = result {
+            for (conv, id, deadline) in deadlines {
+                let Some((_, _, serial)) = query.entries.iter().find(|(c, o, _)| *c == conv && *o == id) else { continue };
+                if let Some(o) = self.outboxes.get_mut(&conv).and_then(|v| v.iter_mut().find(|o| o.id == id && o.serial == *serial)) {
+                    o.deadline = Some(o.deadline.map_or(deadline, |old| old.min(deadline)));
+                    // A shorter deadline learned after the send future started must cancel
+                    // that future too once Tick expires this copy.
+                }
+            }
+        }
+        self.expire_outgoing(Instant::now());
+    }
+
+    fn accept_outgoing_message(&mut self, conv: &ConvId, message: &mut ChatMessage) {
+        // Metadata is forwarded only from an authenticated original header. Never use an
+        // unsigned outer-header id, another sender's id, or a request's guessed message id.
+        if message.sender == self.me && let Some(id) = message.outbox_id {
+            self.acknowledge_outgoing(conv, id);
+        }
+        let expired = message.explode.is_some_and(|at| at <= crate::view::now_ms());
+        if expired || matches!(message.body, Body::Exploded { .. }) || self.exploded.contains(&(conv.clone(), message.id)) {
+            if !matches!(message.body, Body::Exploded { .. }) { explode(message); }
+            self.purge_exploded(conv, message.id);
+        } else if self.deleted.contains(&(conv.clone(), message.id)) && !matches!(message.body, Body::Deleted) {
+            window::wipe(message);
+            message.body = Body::Deleted;
+            message.reactions.clear();
+        }
+    }
+
+    pub(super) fn normalize_outbox_data(&mut self, data: &mut Data) {
+        match data {
+            Data::Thread(conv, _, Ok((messages, _))) | Data::Older(conv, _, Ok((messages, _)))
+                | Data::Newer(conv, _, Ok((messages, _))) | Data::ThreadCached(conv, _, Ok(Some((messages, _))))
+                | Data::Around(conv, _, Ok((messages, _, _))) | Data::Changed(conv, Ok(messages))
+                | Data::Edited(conv, _, _, _, Ok(messages)) => {
+                    for message in messages { self.accept_outgoing_message(conv, message); }
+                }
+            Data::Sent(conv, _, Ok(message)) | Data::Event(Event::NewMessage(conv, message) | Event::Changed(conv, message)) => {
+                self.accept_outgoing_message(conv, message);
+            }
+            Data::Search(conv, _, Some(Ok(page))) => {
+                for message in &mut page.hits { self.accept_outgoing_message(conv, message); }
+            }
+            Data::All(_, Some(AllEvent::Conv { state, hits, .. })) => {
+                let conv = ConvId(state.conv.clone());
+                for message in hits { self.accept_outgoing_message(&conv, message); }
+            }
+            Data::Attach(attach::AttachData::Upload(conv, _, transfer)) => {
+                if let Transfer::Done(Ok(message)) = &mut **transfer { self.accept_outgoing_message(conv, message); }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> (App, ConvId) {
+        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        let _ = a.enter_main(Account { username: "me".into() });
+        let conv = ConvId("c1".into());
+        a.selected = Some(conv.clone());
+        let mut thread = Thread::default();
+        thread.msgs.data = Some(Vec::new());
+        a.threads.insert(conv.clone(), thread);
+        (a, conv)
+    }
+
+    fn queue(a: &mut App, conv: &ConvId, lifetime: Option<u64>) -> OutboxId {
+        if let Some(l) = lifetime { a.explode.insert(conv.clone(), l); }
+        let _ = a.send_text(conv.clone(), "private outgoing text".into(), Some(Compose::Reply(7)));
+        a.outboxes[conv].last().unwrap().id
+    }
+
+    fn message(id: MsgId, outbox_id: OutboxId, expiry: i64) -> ChatMessage {
+        ChatMessage {
+            id, outbox_id: Some(outbox_id), sender: "me".into(), sender_device: "test".into(), ts: crate::view::now_ms(),
+            body: Body::Text("accepted private text".into()), edited: false, verification: Verification::Verified,
+            reactions: vec![], reply_to: None, explode: Some(expiry), sender_is_bot: false, bot: None,
+        }
+    }
+
+    fn query(a: &mut App) -> DeadlineQuery {
+        let _ = a.poll_outbox_metadata();
+        DeadlineQuery {
+            request: a.outbox_state.query.unwrap(),
+            entries: a.outboxes.iter().flat_map(|(conv, entries)| entries.iter().map(|o| (conv.clone(), o.id, o.serial))).collect(),
+        }
+    }
+
+    #[test]
+    fn uncertain_expiring_copies_stop_their_send_and_cannot_be_retried_after_expiry() {
+        let (mut a, conv) = app();
+        let out = queue(&mut a, &conv, Some(30));
+        let original = &a.outboxes[&conv][0];
+        let handle = original.handle.as_ref().unwrap().clone();
+        let deadline = original.deadline.unwrap();
+        let _ = a.on_data(Data::Sent(conv.clone(), out, Err(BackendError("reply timed out".into()))));
+        assert_eq!(a.outboxes[&conv][0].text, "private outgoing text");
+        a.expire_outgoing(deadline);
+        assert!(a.outboxes[&conv].is_empty());
+        assert!(handle.is_aborted(), "the actual pending future is cancelled with its plaintext copy");
+        assert_eq!(a.update_inner(Msg::Resend(conv.clone(), out)).units(), 0);
+        let fresh = queue(&mut a, &conv, Some(30));
+        assert_ne!(fresh, out, "an explicit new message receives a new id");
+        assert!(a.outbox_state.forget.contains(&(conv, out)));
+    }
+
+    #[test]
+    fn retry_keeps_original_protocol_lifetime_and_local_deadline() {
+        let (mut a, conv) = app();
+        let out = queue(&mut a, &conv, Some(30));
+        let deadline = a.outboxes[&conv][0].deadline;
+        let _ = a.on_data(Data::Sent(conv.clone(), out, Err(BackendError("temporary failure".into()))));
+        let _ = a.update_inner(Msg::Resend(conv.clone(), out));
+        let pending = &a.outboxes[&conv][0];
+        assert_eq!((pending.id, pending.explode, pending.deadline), (out, Some(30), deadline));
+    }
+
+    #[test]
+    fn signed_own_push_reconciles_an_ambiguous_send_without_trusting_other_senders() {
+        let (mut a, conv) = app();
+        let out = queue(&mut a, &conv, Some(30));
+        let mut forged = message(40, out, crate::view::now_ms() + 60_000);
+        forged.sender = "someone_else".into();
+        let _ = a.on_data(Data::Event(Event::NewMessage(conv.clone(), forged)));
+        assert_eq!(a.outboxes[&conv].len(), 1);
+        let mut unsigned = message(41, out, crate::view::now_ms() + 60_000);
+        unsigned.outbox_id = None;
+        let _ = a.on_data(Data::Event(Event::NewMessage(conv.clone(), unsigned)));
+        assert_eq!(a.outboxes[&conv].len(), 1);
+        let _ = a.on_data(Data::Event(Event::NewMessage(conv.clone(), message(42, out, crate::view::now_ms() + 60_000))));
+        assert!(a.outboxes[&conv].is_empty());
+        let _ = a.on_data(Data::Sent(conv.clone(), out, Err(BackendError("lost reply".into()))));
+        assert!(a.outboxes[&conv].is_empty());
+    }
+
+    #[test]
+    fn local_copy_expiry_does_not_falsely_explode_a_verified_still_live_message() {
+        let (mut a, conv) = app();
+        let out = queue(&mut a, &conv, Some(30));
+        a.expire_outgoing(a.outboxes[&conv][0].deadline.unwrap());
+        let accepted = message(40, out, crate::view::now_ms() + 60_000);
+        let _ = a.on_data(Data::Event(Event::NewMessage(conv.clone(), accepted.clone())));
+        assert!(matches!(a.threads[&conv].msgs.data.as_ref().unwrap().last().unwrap().body, Body::Text(_)));
+        assert!(!a.exploded.contains(&(conv.clone(), 40)));
+        a.compose.insert(conv.clone(), Compose::Reply(40));
+        let mut expired = accepted.clone();
+        expired.explode = Some(crate::view::now_ms() - 1);
+        let _ = a.on_data(Data::Event(Event::Changed(conv.clone(), expired)));
+        assert!(matches!(a.threads[&conv].msgs.data.as_ref().unwrap().last().unwrap().body, Body::Exploded { .. }));
+        assert!(!a.compose.contains_key(&conv));
+        let _ = a.on_data(Data::Sent(conv.clone(), out, Ok(accepted)));
+        assert!(matches!(a.threads[&conv].msgs.data.as_ref().unwrap().last().unwrap().body, Body::Exploded { .. }), "late results cannot revive an observed explosion");
+    }
+
+    #[test]
+    fn core_retention_hints_shorten_only_the_exact_queried_entry() {
+        let (mut a, conv) = app();
+        let out = queue(&mut a, &conv, None);
+        let q = query(&mut a);
+        let earlier = Instant::now() + Duration::from_secs(20);
+        a.outgoing_deadlines(q.clone(), Ok(vec![(conv.clone(), out, earlier)]));
+        assert_eq!(a.outboxes[&conv][0].deadline, Some(earlier));
+        let current = query(&mut a);
+        a.outgoing_deadlines(q, Ok(vec![(conv.clone(), out, Instant::now() - Duration::from_secs(1))]));
+        assert_eq!(a.outbox_state.query, Some(current.request), "an old response cannot finish a newer query");
+        a.outgoing_deadlines(current, Ok(vec![(conv.clone(), out, earlier + Duration::from_secs(50))]));
+        assert_eq!(a.outboxes[&conv][0].deadline, Some(earlier), "retry hints never extend the copy's deadline");
+        let old_entry = query(&mut a);
+        let serial = a.req();
+        a.outboxes.get_mut(&conv).unwrap()[0] = Outgoing::new(out, "replacement".into(), None, None, serial);
+        a.outgoing_deadlines(old_entry, Ok(vec![(conv.clone(), out, Instant::now() - Duration::from_secs(1))]));
+        assert_eq!(a.outboxes[&conv][0].text, "replacement");
+        assert!(a.outboxes[&conv][0].deadline.is_none());
+    }
+
+    #[test]
+    fn all_incoming_pages_clear_already_expired_body_text_before_display() {
+        let (mut a, conv) = app();
+        let expired = message(40, OutboxId([8; 16]), crate::view::now_ms() - 1);
+        let mut incoming = vec![
+            Data::Thread(conv.clone(), 1, Ok((vec![expired.clone()], None))),
+            Data::ThreadCached(conv.clone(), 1, Ok(Some((vec![expired.clone()], None)))),
+            Data::Older(conv.clone(), 1, Ok((vec![expired.clone()], None))),
+            Data::Newer(conv.clone(), 1, Ok((vec![expired.clone()], None))),
+            Data::Around(conv.clone(), 1, Ok((vec![expired.clone()], None, None))),
+            Data::Changed(conv.clone(), Ok(vec![expired.clone()])),
+            Data::Sent(conv.clone(), OutboxId([8; 16]), Ok(expired.clone())),
+        ];
+        for data in &mut incoming { a.normalize_outbox_data(data); }
+        for data in incoming {
+            let m = match data {
+                Data::Thread(_, _, Ok((mut m, _))) | Data::Older(_, _, Ok((mut m, _))) | Data::Newer(_, _, Ok((mut m, _)))
+                    | Data::Around(_, _, Ok((mut m, _, _))) | Data::ThreadCached(_, _, Ok(Some((mut m, _)))) | Data::Changed(_, Ok(mut m)) => m.remove(0),
+                Data::Sent(_, _, Ok(m)) => m,
+                _ => panic!("the fixture only contains message results"),
+            };
+            assert!(matches!(m.body, Body::Exploded { .. }));
+        }
+    }
+    #[test]
+    fn expiry_seen_in_a_stale_page_clears_the_current_thread_and_reply() {
+        let (mut a, conv) = app();
+        let out = OutboxId([8; 16]);
+        a.threads.get_mut(&conv).unwrap().msgs.data = Some(vec![message(40, out, crate::view::now_ms() + 60_000)]);
+        a.compose.insert(conv.clone(), Compose::Reply(40));
+        // Request 0 is not the active thread load, but an authenticated explosion is final.
+        let expired = message(40, out, crate::view::now_ms() - 1);
+        let _ = a.on_data(Data::Thread(conv.clone(), 0, Ok((vec![expired], None))));
+        assert!(matches!(a.threads[&conv].msgs.data.as_ref().unwrap()[0].body, Body::Exploded { .. }));
+        assert!(!a.compose.contains_key(&conv));
+    }
+
+    #[test]
+    fn an_elapsed_core_retention_hint_aborts_the_original_send() {
+        let (mut a, conv) = app();
+        let out = queue(&mut a, &conv, None);
+        let handle = a.outboxes[&conv][0].handle.as_ref().unwrap().clone();
+        let query = query(&mut a);
+        a.outgoing_deadlines(query, Ok(vec![(conv.clone(), out, Instant::now() - Duration::from_secs(1))]));
+        assert!(a.outboxes[&conv].is_empty());
+        assert!(handle.is_aborted());
+        assert!(a.outbox_state.forget.contains(&(conv, out)));
+    }
+
+}

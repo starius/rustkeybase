@@ -88,6 +88,7 @@ fn message(m: kc::ChatMessage) -> ChatMessage {
         id: m.id,
         sender: m.sender,
         sender_device: m.sender_device,
+        outbox_id: <[u8; 16]>::try_from(m.outbox_id.as_slice()).ok().map(OutboxId),
         ts: m.ts,
         body: match m.body {
             kc::MsgBody::Text(t) => Body::Text(t),
@@ -435,6 +436,7 @@ impl Backend for RealBackend {
     }
 
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
+        let text = Secret::new(text);
         self.with(move |c| async move { Ok(message(c.send(&conv.0, outbox_id.0, &text, reply_to).await?)) })
     }
 
@@ -446,8 +448,17 @@ impl Backend for RealBackend {
         reply_to: Option<MsgId>,
         lifetime: u64,
     ) -> BoxFuture<ChatMessage> {
+        let text = Secret::new(text);
         self.with(move |c| async move {
             Ok(message(c.send_exploding(&conv.0, outbox_id.0, &text, reply_to, lifetime).await?))
+        })
+    }
+
+    fn outgoing_deadlines(&self, requested: Vec<(ConvId, OutboxId)>, forget: Vec<(ConvId, OutboxId)>) -> BoxFuture<Vec<OutgoingDeadline>> {
+        self.with(move |c| async move {
+            let requested: Vec<_> = requested.into_iter().map(|(conv, id)| (conv.0, id.0)).collect();
+            let forget: Vec<_> = forget.into_iter().map(|(conv, id)| (conv.0, id.0)).collect();
+            Ok(c.outgoing_deadlines(&requested, &forget).await?.into_iter().map(|(conv, id, deadline)| (ConvId(conv), OutboxId(id), deadline)).collect())
         })
     }
 

@@ -13,6 +13,7 @@ fn msg(id: u64, text: &str) -> ChatMessage {
         id,
         sender: "alice".into(),
         sender_device: String::new(),
+        outbox_id: Vec::new(),
         ts: id as i64 * 1000,
         body: MsgBody::Text(text.into()),
         edited: false,

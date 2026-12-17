@@ -205,6 +205,7 @@ pub(crate) mod tests {
             id,
             sender: "bob".into(),
             sender_device: String::new(),
+            outbox_id: None,
             ts: id as i64 * 1000,
             body: crate::backend::Body::Text("x".into()),
             edited: false,
