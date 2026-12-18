@@ -559,8 +559,7 @@ impl App {
                 let current = self.finish_panel(&operation);
                 match r {
                     Ok(()) => {
-                        let gone = |c: &ConvSummary| c.is_team && c.name == team && c.channel.is_some();
-                        self.inbox.remove(gone);
+                        self.remove_inbox_team(&team);
                         if self.selected.as_ref().and_then(|s| self.conv(s)).is_none() {
                             self.selected = None;
                         }
@@ -595,7 +594,7 @@ impl App {
                 let current = self.finish_panel(&operation);
                 match r {
                     Ok(()) => {
-                        self.inbox.remove(|c| c.id == conv);
+                        self.remove_inbox_chat(&conv);
                         if self.selected.as_ref() == Some(&conv) {
                             self.selected = None;
                             // Keep browsing the originating team's channels.
@@ -637,7 +636,7 @@ impl App {
     pub fn apply_summary(&mut self, s: ConvSummary) {
         self.chat_notification_policy_changed(&s);
         if s.left {
-            self.inbox.remove(|c| c.id == s.id);
+            self.remove_inbox_chat(&s.id);
         } else {
             let id = s.id.clone();
             self.inbox.push(s);

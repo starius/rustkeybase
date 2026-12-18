@@ -462,7 +462,7 @@ impl App {
                 return self.update(Msg::Select(id));
             }
             Ok(CommandDone::Left(id)) => {
-                self.inbox.remove(|c| c.id == id);
+                self.remove_inbox_chat(&id);
                 if self.selected.as_ref() == Some(&id) {
                     self.selected = None;
                     self.search = None;

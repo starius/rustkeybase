@@ -42,6 +42,7 @@ mod revoked;
 mod read;
 pub mod scheduled;
 mod search;
+mod inbox;
 mod search_all;
 mod window;
 mod chat_keys;
@@ -489,6 +490,7 @@ pub struct App {
     pub screen: Screen,
     pub me: String,
     pub inbox: Loadable<ConvSummary>,
+    inbox_removals: inbox::Removals,
     pub filter: String,
     pub selected: Option<ConvId>,
     pub threads: HashMap<ConvId, Thread>,
@@ -991,6 +993,7 @@ impl App {
             screen: Screen::Loading,
             me: String::new(),
             inbox: Loadable::default(),
+            inbox_removals: Default::default(),
             filter: String::new(),
             selected: None,
             threads: HashMap::new(),
@@ -1450,6 +1453,7 @@ impl App {
 
     fn load_inbox(&mut self) -> Task<Msg> {
         let req = self.req();
+        self.inbox_removals.clear();
         self.inbox.start(req);
         self.spawn(self.backend.inbox(), move |r| Data::Inbox(req, r))
     }
@@ -2405,12 +2409,17 @@ impl App {
                 }
             }
             Data::Attention(request, result) => return self.attention_done(request, result),
-            Data::Inbox(req, r) => {
+            Data::Inbox(req, mut r) => {
+                if self.inbox.is_current(req) && let Ok(summaries) = &mut r {
+                    self.inbox_removals.filter(summaries);
+                }
                 if self.inbox.is_current(req) && let Ok(summaries) = &r {
                     for summary in summaries { self.chat_notification_policy_changed(summary); }
                     self.attention_snapshot(req, summaries);
                 }
-                if self.inbox.finish(req, r) && self.inbox.error.is_none() {
+                let accepted = self.inbox.finish(req, r);
+                if accepted { self.inbox_removals.clear(); }
+                if accepted && self.inbox.error.is_none() {
                     for id in self.reads.keys().cloned().collect::<Vec<_>>() {
                         self.read_summary(&id, Some(req));
                     }
@@ -2702,6 +2711,7 @@ impl App {
         self.people = People::default();
         self.hovered = None;
         self.inbox = Loadable::default();
+        self.inbox_removals.clear();
         self.threads.clear();
         self.outboxes.clear();
         self.message_routes.clear();
