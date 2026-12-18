@@ -89,9 +89,6 @@ pub enum AddMsg {
     Wrote(bool),
 }
 
-/// Add-device attempts, numbered from 1.
-static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 fn clean(e: BackendError) -> String {
     let s = e.0;
     ["device: ", "login: ", "client: "].iter().fold(s, |s, p| s.trim_start_matches(p).to_string())
@@ -131,7 +128,7 @@ impl App {
         match m {
             AddMsg::Open | AddMsg::OpenPaper => {
                 if self.people.devices.add.is_none() {
-                    let attempt = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let attempt = self.req();
                     let paper = matches!(m, AddMsg::OpenPaper);
                     self.people.devices.add = Some(AddFlow { attempt, stage: AddStage::Checking, error: None, paper });
                     self.people.devices.added = None;
@@ -169,12 +166,14 @@ impl App {
                 return self.add_start(n, phone);
             }
             AddMsg::Readiness(n, r) => {
-                if let Ok(r) = &r {
-                    self.people.devices.readiness = Some(r.clone());
-                }
-                let Some(f) = self.add_flow(n) else { return Task::none() };
+                let devices = &mut self.people.devices;
+                let Some(f) = devices.add.as_mut().filter(|f| f.attempt == n) else { return Task::none() };
                 if !matches!(f.stage, AddStage::Checking) {
                     return Task::none();
+                }
+                if n > devices.readiness_req && let Ok(r) = &r {
+                    devices.readiness_req = n;
+                    devices.readiness = Some(r.clone());
                 }
                 match r {
                     Ok(AddReadiness::Ready) => return self.add_ready(n),
@@ -218,6 +217,7 @@ impl App {
                 match r {
                     Ok(()) => {
                         // The password is wiped by the stage's drop.
+                        self.people.devices.readiness_req = self.req();
                         self.people.devices.readiness = Some(AddReadiness::Ready);
                         return self.add_ready(n);
                     }
@@ -480,6 +480,7 @@ mod tests {
         assert_ne!(n, m);
         let _ = a.add_update(AddMsg::Readiness(n, Ok(AddReadiness::Ready)));
         assert!(matches!(stage(&a), AddStage::Checking));
+        assert!(matches!(a.people.devices.readiness, Some(AddReadiness::NeedSecret { .. })));
         let _ = a.add_update(AddMsg::Readiness(m, Ok(AddReadiness::Ready)));
         assert!(matches!(stage(&a), AddStage::Choose));
         let _ = a.add_update(AddMsg::Choose(false));

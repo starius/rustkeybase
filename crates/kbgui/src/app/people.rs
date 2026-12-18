@@ -51,6 +51,10 @@ pub struct ProfilePanel {
 
 #[derive(Debug, Default)]
 pub struct Devices {
+    /// The latest refresh, including any refresh after adding or revoking a device.
+    refresh: u64,
+    /// The Add dialog also checks readiness and can restore the missing secret.
+    pub(super) readiness_req: u64,
     pub list: Option<Vec<DeviceRow>>,
     pub loading: bool,
     pub error: Option<String>,
@@ -135,9 +139,9 @@ pub enum PeopleData {
     Profile(String, u64, Res<Profile>),
     BackgroundProfile(String, u64, Res<Profile>),
     Followed(String, Res<Profile>),
-    Devices(Res<Vec<DeviceRow>>),
-    RandomPw(Res<bool>),
-    Readiness(Res<AddReadiness>),
+    Devices(u64, Res<Vec<DeviceRow>>),
+    RandomPw(u64, Res<bool>),
+    Readiness(u64, Res<AddReadiness>),
     Revoked(String, Res<()>),
 }
 
@@ -188,15 +192,18 @@ impl App {
     }
 
     fn load_devices(&mut self) -> Task<Msg> {
+        let req = self.req();
+        self.people.devices.refresh = req;
         self.people.devices.loading = true;
         self.people.devices.error = None;
         let fut = self.backend.devices();
-        let mut tasks = vec![self.spawn(fut, |r| Data::People(PeopleData::Devices(r)))];
+        let mut tasks = vec![self.spawn(fut, move |r| Data::People(PeopleData::Devices(req, r)))];
         let fut = self.backend.has_random_password();
-        tasks.push(self.spawn(fut, |r| Data::People(PeopleData::RandomPw(r))));
+        tasks.push(self.spawn(fut, move |r| Data::People(PeopleData::RandomPw(req, r))));
         if self.device.as_ref().is_some_and(|d| !d.paper_only) {
+            self.people.devices.readiness_req = req;
             let fut = self.backend.add_device_readiness();
-            tasks.push(self.spawn(fut, |r| Data::People(PeopleData::Readiness(r))));
+            tasks.push(self.spawn(fut, move |r| Data::People(PeopleData::Readiness(req, r))));
         }
         Task::batch(tasks)
     }
@@ -367,7 +374,9 @@ impl App {
                     return self.load_follow_counts();
                 }
             }
-            PeopleData::Devices(r) => {
+            PeopleData::Devices(req, _) | PeopleData::RandomPw(req, _) if req != self.people.devices.refresh => {}
+            PeopleData::Readiness(req, _) if req != self.people.devices.readiness_req => {}
+            PeopleData::Devices(_, r) => {
                 let d = &mut self.people.devices;
                 d.loading = false;
                 match r {
@@ -376,8 +385,8 @@ impl App {
                 }
             }
             // Unknown on failure: no notice rather than a wrong one.
-            PeopleData::RandomPw(r) => self.people.devices.random_pw = r.ok(),
-            PeopleData::Readiness(r) => self.people.devices.readiness = r.ok(),
+            PeopleData::RandomPw(_, r) => self.people.devices.random_pw = r.ok(),
+            PeopleData::Readiness(_, r) => self.people.devices.readiness = r.ok(),
             PeopleData::Revoked(name, r) => {
                 let d = &mut self.people.devices;
                 d.busy = false;
@@ -654,10 +663,8 @@ mod tests {
         assert_eq!(a.people.broken_in(&c, "you").count(), 0);
     }
 
-    #[test]
-    fn revoke_needs_an_active_listed_device() {
-        let mut a = app();
-        let row = |id: &str, active: bool| DeviceRow {
+    fn row(id: &str, active: bool) -> DeviceRow {
+        DeviceRow {
             id: id.into(),
             name: id.into(),
             typ: "desktop".into(),
@@ -666,7 +673,58 @@ mod tests {
             revoked: None,
             last_used: None,
             current: false,
-        };
+        }
+    }
+
+    #[test]
+    fn refresh_before_revocation_cannot_restore_an_active_device_or_old_warnings() {
+        let mut a = app();
+        drop(a.enter_main(Account { username: "me".into() }));
+        a.device = Some(DeviceInfo { name: "me".into(), paper_only: false, pending: false });
+        drop(a.load_devices());
+        let old = a.people.devices.refresh;
+        drop(a.on_people_data(PeopleData::Revoked("phone".into(), Ok(()))));
+        let new = a.people.devices.refresh;
+        assert_ne!(old, new);
+        drop(a.on_people_data(PeopleData::Devices(old, Err(BackendError("old error".into())))));
+        assert!(a.people.devices.loading && a.people.devices.error.is_none());
+        drop(a.on_people_data(PeopleData::Devices(new, Ok(vec![row("phone", false)]))));
+        drop(a.on_people_data(PeopleData::RandomPw(new, Ok(false))));
+        drop(a.on_people_data(PeopleData::Readiness(new, Ok(AddReadiness::Ready))));
+        drop(a.on_people_data(PeopleData::Devices(old, Ok(vec![row("phone", true)]))));
+        drop(a.on_people_data(PeopleData::RandomPw(old, Ok(true))));
+        drop(a.on_people_data(PeopleData::Readiness(old, Err(BackendError("offline".into())))));
+        let d = &a.people.devices;
+        assert!(!d.loading && !d.list.as_ref().unwrap()[0].active);
+        assert_eq!(d.random_pw, Some(false));
+        assert_eq!(d.readiness, Some(AddReadiness::Ready));
+    }
+
+    #[test]
+    fn readiness_refresh_cannot_undo_a_later_add_check_or_password_success() {
+        let mut a = app();
+        drop(a.enter_main(Account { username: "me".into() }));
+        a.device = Some(DeviceInfo { name: "me".into(), paper_only: false, pending: false });
+        drop(a.load_devices());
+        let old = a.people.devices.refresh;
+        drop(a.add_update(AddMsg::Open));
+        let n = a.people.devices.add.as_ref().unwrap().attempt;
+        let need = AddReadiness::NeedSecret { changed: true, random_password: false, fetch_failed: false };
+        drop(a.add_update(AddMsg::Readiness(n, Ok(need.clone()))));
+        drop(a.on_people_data(PeopleData::Readiness(old, Ok(AddReadiness::Ready))));
+        assert_eq!(a.people.devices.readiness.as_ref(), Some(&need));
+        drop(a.add_update(AddMsg::PwInput("secret".into())));
+        drop(a.add_update(AddMsg::PwSubmit));
+        drop(a.load_devices());
+        let during = a.people.devices.refresh;
+        drop(a.add_update(AddMsg::PwDone(n, Ok(()))));
+        drop(a.on_people_data(PeopleData::Readiness(during, Ok(need))));
+        assert_eq!(a.people.devices.readiness, Some(AddReadiness::Ready));
+    }
+
+    #[test]
+    fn revoke_needs_an_active_listed_device() {
+        let mut a = app();
         let mut me = row("me", true);
         me.current = true;
         a.people.devices.list = Some(vec![row("a", true), row("b", false), me]);
