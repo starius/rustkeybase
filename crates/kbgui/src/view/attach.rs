@@ -138,7 +138,7 @@ impl App {
             return col.into();
         }
         let status: El<'a> = match self.files.downloads.get(&key) {
-            Some(Download::Running { done, total, .. }) => {
+            Some(Download::Running { request, done, total, .. }) => {
                 let frac = if *total == 0 {
                     0.0
                 } else {
@@ -154,7 +154,7 @@ impl App {
                     ),
                     self.link(
                         "Cancel",
-                        Msg::Attach(AttachMsg::CancelDownload(conv.clone(), id))
+                        Msg::Attach(AttachMsg::CancelDownload(conv.clone(), id, *request))
                     ),
                 ]
                 .spacing(8)
@@ -183,9 +183,9 @@ impl App {
             .align_y(Alignment::Center)
             .wrap()
             .into(),
-            Some(Download::Failed(e)) => row![
+            Some(Download::Failed { request, error }) => row![
                 t(
-                    format!("Download failed: {e}"),
+                    format!("Download failed: {error}"),
                     11.0,
                     style::SEMIBOLD,
                     p.red_dark
@@ -193,7 +193,7 @@ impl App {
                 self.link("Retry", Msg::Attach(AttachMsg::Download(id))),
                 self.link(
                     "Dismiss",
-                    Msg::Attach(AttachMsg::DismissDownload(conv.clone(), id))
+                    Msg::Attach(AttachMsg::DismissDownload(conv.clone(), id, *request))
                 ),
             ]
             .spacing(8)

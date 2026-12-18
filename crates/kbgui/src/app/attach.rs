@@ -35,12 +35,13 @@ pub enum Preview {
 #[derive(Debug)]
 pub enum Download {
     Running {
+        request: u64,
         done: u64,
         total: u64,
         handle: iced::task::Handle,
     },
     Saved(PathBuf),
-    Failed(String),
+    Failed { request: u64, error: String },
 }
 
 #[derive(Debug)]
@@ -141,8 +142,8 @@ pub enum AttachMsg {
     /// overwrite (the portal's dialog asks itself; ours asks when the file exists).
     SaveTo(FileContext, Option<PathBuf>, SaveMode),
     LocalPreview(u64, PathBuf, Option<Image>),
-    CancelDownload(ConvId, MsgId),
-    DismissDownload(ConvId, MsgId),
+    CancelDownload(ConvId, MsgId, u64),
+    DismissDownload(ConvId, MsgId, u64),
     ShowInFolder(PathBuf),
     CancelUpload(ConvId, OutboxId),
     RetryUpload(ConvId, OutboxId),
@@ -151,7 +152,7 @@ pub enum AttachMsg {
 #[derive(Debug, Clone)]
 pub enum AttachData {
     Preview(ConvId, MsgId, Res<Image>),
-    Download(ConvId, MsgId, Transfer<PathBuf>),
+    Download(ConvId, MsgId, u64, Transfer<PathBuf>),
     Upload(ConvId, OutboxId, Box<Transfer<ChatMessage>>),
 }
 
@@ -386,17 +387,19 @@ impl App {
         ) {
             return Task::none();
         }
+        let request = self.req();
         let total = self.attachment(&conv, id).map_or(0, |a| a.size);
         let s = self.backend.download(conv.clone(), id, dest, mode);
         let c = conv.clone();
-        let (task, handle) = self.spawn_stream(s, move |t| AttachData::Download(c.clone(), id, t));
+        let (task, handle) = self.spawn_stream(s, move |t| AttachData::Download(c.clone(), id, request, t));
         if let Some(handle) = handle {
             self.files.downloads.insert(
                 (conv, id),
                 Download::Running {
+                    request,
                     done: 0,
                     total,
-                    handle,
+                    handle: handle.abort_on_drop(),
                 },
             );
         }
@@ -620,9 +623,10 @@ impl App {
                 let dir = downloads_dir();
                 if let Err(e) = std::fs::create_dir_all(&dir) {
                     kbcore::log_warn!("creating the downloads folder failed: io: {:?}", e.kind());
+                    let request = self.req();
                     self.files.downloads.insert(
                         (conv, id),
-                        Download::Failed(format!("{}: {e}", dir.display())),
+                        Download::Failed { request, error: format!("{}: {e}", dir.display()) },
                     );
                     return Task::none();
                 }
@@ -671,7 +675,11 @@ impl App {
                     }
                 }
             }
-            AttachMsg::CancelDownload(conv, id) => {
+            AttachMsg::CancelDownload(conv, id, request) => {
+                if !matches!(self.files.downloads.get(&(conv.clone(), id)),
+                    Some(Download::Running { request: current, .. }) if *current == request) {
+                    return Task::none();
+                }
                 if let Some(Download::Running { handle, .. }) =
                     self.files.downloads.remove(&(conv, id))
                 {
@@ -679,8 +687,11 @@ impl App {
                     handle.abort();
                 }
             }
-            AttachMsg::DismissDownload(conv, id) => {
-                self.files.downloads.remove(&(conv, id));
+            AttachMsg::DismissDownload(conv, id, request) => {
+                if matches!(self.files.downloads.get(&(conv.clone(), id)),
+                    Some(Download::Failed { request: current, .. }) if *current == request) {
+                    self.files.downloads.remove(&(conv, id));
+                }
             }
             // Downloaded files are never opened from here: they are untrusted.
             AttachMsg::ShowInFolder(p) => {
@@ -739,20 +750,21 @@ impl App {
                 };
                 self.files.previews.insert(key, p);
             }
-            AttachData::Download(conv, id, t) => {
+            AttachData::Download(conv, id, request, t) => {
                 let key = (conv, id);
-                let Some(Download::Running { done, total, .. }) =
+                let Some(Download::Running { request: current, done, total, .. }) =
                     self.files.downloads.get_mut(&key)
                 else {
                     return Task::none();
                 };
+                if *current != request { return Task::none(); }
                 match t {
                     Transfer::Progress(d, t) => (*done, *total) = (d, t),
                     Transfer::Done(Ok(path)) => {
                         self.files.downloads.insert(key, Download::Saved(path));
                     }
                     Transfer::Done(Err(e)) => {
-                        self.files.downloads.insert(key, Download::Failed(e.0));
+                        self.files.downloads.insert(key, Download::Failed { request, error: e.0 });
                     }
                 }
             }
@@ -921,6 +933,40 @@ mod tests {
         assert!(handle.is_aborted(), "Cancel must still own the first retry's handle");
         assert!(a.files.uploads[&conv].is_empty());
         drop(retry); // No transfer was polled or posted.
+    }
+
+    #[test]
+    fn cancelled_download_cannot_complete_or_cancel_its_replacement() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        let first = PathBuf::from("first-destination");
+        let second = PathBuf::from("second-destination");
+        let old_task = a.start_download(conv.clone(), 7, first.clone(), SaveMode::New);
+        let (old, old_handle) = match &a.files.downloads[&(conv.clone(), 7)] {
+            Download::Running { request, handle, .. } => (*request, handle.clone()),
+            _ => panic!("first download"),
+        };
+        drop(a.on_attach(AttachMsg::CancelDownload(conv.clone(), 7, old)));
+        assert!(old_handle.is_aborted());
+        let current_task = a.start_download(conv.clone(), 7, second, SaveMode::New);
+        let (current, handle) = match &a.files.downloads[&(conv.clone(), 7)] {
+            Download::Running { request, handle, .. } => (*request, handle.clone()),
+            _ => panic!("replacement download"),
+        };
+        assert_ne!(old, current);
+        for stale in [Transfer::Progress(50, 100), Transfer::Done(Ok(first)),
+            Transfer::Done(Err(BackendError("old failure".into())))] {
+            drop(a.on_attach_data(AttachData::Download(conv.clone(), 7, old, stale)));
+            assert!(matches!(a.files.downloads.get(&(conv.clone(), 7)),
+                Some(Download::Running { request, done: 0, .. }) if *request == current));
+        }
+        drop(a.on_attach(AttachMsg::CancelDownload(conv.clone(), 7, old)));
+        drop(a.on_attach(AttachMsg::DismissDownload(conv.clone(), 7, old)));
+        assert!(!handle.is_aborted(), "old controls cannot abort the replacement");
+        drop(a.on_attach(AttachMsg::CancelDownload(conv.clone(), 7, current)));
+        assert!(handle.is_aborted(), "the current Cancel still aborts its transfer");
+        assert!(!a.files.downloads.contains_key(&(conv, 7)));
+        drop((old_task, current_task)); // No stream was polled and no file was written.
     }
 
     #[test]
