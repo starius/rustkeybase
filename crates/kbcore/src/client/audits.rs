@@ -5,7 +5,7 @@
 
 use super::{Event, OP_TIMEOUT, Online};
 use crate::audit::{self, AuditFailure, AuditHistory, BoxAuditLog, BoxResult};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::team::{Role, Team};
 use crate::user::{User, UserSource};
 use serde::{Deserialize, Serialize};
@@ -47,10 +47,29 @@ impl TeamAudits {
 /// A team's chain lengths (visible, hidden) when it was queued, and when.
 type Queued = ((usize, usize), Instant);
 
+/// Reload through the main team that authorized this audit. An ancestor may only be
+/// readable through that descendant, so it cannot be reloaded directly by its own id.
+#[derive(Debug)]
+struct AuditJob {
+    team: String,
+    source: String,
+}
+
+impl AuditJob {
+    fn resolve(&self, source: Arc<Team>) -> Result<Arc<Team>> {
+        if source.id != self.source {
+            return Err(Error::Team("audit reloaded a different source team".into()));
+        }
+        if source.id == self.team { return Ok(source); }
+        source.ancestors.iter().find(|team| team.id == self.team).cloned()
+            .ok_or_else(|| Error::Team("audit target is no longer an ancestor of the reloaded team".into()))
+    }
+}
+
 /// Session state: the queue, and what was queued this session (team id -> chain lengths, when).
 #[derive(Default)]
 pub(super) struct Auditor {
-    tx: std::sync::OnceLock<mpsc::UnboundedSender<Arc<Team>>>,
+    tx: std::sync::OnceLock<mpsc::UnboundedSender<AuditJob>>,
     seen: std::sync::Mutex<HashMap<String, Queued>>,
     /// Per team: held for a whole audit (read state, audit, write state), so background and
     /// on-demand audits never overwrite each other's results with stale snapshots.
@@ -62,6 +81,7 @@ impl Online {
     pub(super) fn queue_audit(&self, t: &Arc<Team>) {
         let Some(tx) = self.auditor.tx.get() else { return };
         let mut seen = self.auditor.seen.lock().unwrap();
+        let source = t.id.clone();
         let teams = std::iter::once(t).chain(&t.ancestors);
         for t in teams {
             let len = (t.links.len(), t.hidden_links.len());
@@ -71,7 +91,7 @@ impl Online {
                 .is_none_or(|(l, at)| *l != len || at.elapsed() > REQUEUE);
             if again {
                 seen.insert(t.id.clone(), (len, Instant::now()));
-                let _ = tx.send(t.clone());
+                let _ = tx.send(AuditJob { team: t.id.clone(), source: source.clone() });
             }
         }
     }
@@ -86,25 +106,32 @@ impl Online {
     /// Audit `t` now (`force`: as if never audited before, keeping the history) and return
     /// the stored state.
     pub(super) async fn audit_now(&self, t: &Team, force: bool) -> Result<TeamAudits> {
-        self.audit_one(t, force).await?;
+        self.audit_one(&AuditJob { team: t.id.clone(), source: t.id.clone() }, force).await?;
         Ok(self
             .store
             .read(|d| d.team_audits.get(&t.id).cloned())
             .unwrap_or_default())
     }
 
-    async fn audit_one(&self, t: &Team, force: bool) -> Result<()> {
+    async fn audit_one(&self, job: &AuditJob, force: bool) -> Result<()> {
         let lock = self
             .auditor
             .locks
             .lock()
             .unwrap()
-            .entry(t.id.clone())
+            .entry(job.team.clone())
             .or_default()
             .clone();
         // Owned: the vault write below finishes even if this audit is cancelled, and the
         // team's next audit waits for it.
         let held = Arc::new(lock.lock_owned().await);
+        // A queue entry may predate a key rotation or a membership change. Compare current
+        // member PUKs with a freshly verified chain, never with the old queued snapshot.
+        // Reloading the source also preserves an ancestor's subteam-reader context, pins,
+        // pending-link reconciliation and the normal retry for refreshed own keys.
+        self.invalidate_team(&job.source);
+        self.merkle.expire();
+        let t = job.resolve(self.team(&job.source).await?)?;
         let now = crate::provision::unix_now();
         let state = self
             .store
@@ -117,13 +144,13 @@ impl Online {
         // Restricted bots and teams seen only as an ancestor are audited without their hidden
         // chain (`AuditMode_STANDARD_NO_HIDDEN`).
         let hidden = !t.subteam_reader && t.role(&my_uv) != Role::RestrictedBot;
-        if let Some(input) = audit::audit_input(t, hidden, now) {
+        if let Some(input) = audit::audit_input(&t, hidden, now) {
             let due = audit::merkle_audit_due(state.merkle.as_ref(), &input);
             match due.map(|d| d || force) {
                 Ok(false) => {}
                 Ok(true) => {
                     let (h, r) =
-                        audit::audit_team(&self.merkle, &self.api, t, state.merkle.as_ref(), &input)
+                        audit::audit_team(&self.merkle, &self.api, &t, state.merkle.as_ref(), &input)
                             .await;
                     if let Some(h) = h {
                         next.merkle = Some(h);
@@ -141,7 +168,7 @@ impl Online {
         // Box audits need our keys in the team: not for teams seen only as an ancestor.
         if !t.subteam_reader && (force || state.boxes.due(now)) {
             let fresh = Fresh(self);
-            let mut r = audit::box_audit(&self.api, &self.merkle, t, &my_uv, &fresh).await;
+            let mut r = audit::box_audit(&self.api, &self.merkle, &t, &my_uv, &fresh).await;
             // A retry that fails again rotates the team's key and audits once more (Go's
             // `boxAuditTeamLocked`: `attemptLocked(rotateBeforeAudit)`), so a member's old
             // per-user key (e.g. a revoked device's) stops reaching the team's key.
@@ -216,22 +243,22 @@ impl UserSource for Fresh<'_> {
 
 /// The session's auditor task: audits queued teams one at a time until the session closes.
 pub(super) fn spawn_auditor(o: &Arc<Online>) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Arc<Team>>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<AuditJob>();
     let _ = o.auditor.tx.set(tx);
     let weak = Arc::downgrade(o);
     let mut closed = o.closed.subscribe();
     tokio::spawn(async move {
         loop {
-            let t = tokio::select! {
+            let job = tokio::select! {
                 _ = closed.wait_for(|c| *c) => return,
-                t = rx.recv() => match t {
-                    Some(t) => t,
+                job = rx.recv() => match job {
+                    Some(job) => job,
                     None => return,
                 },
             };
             let Some(o) = weak.upgrade() else { return };
             // Several minutes at most: an audit is many Merkle lookups.
-            let r = tokio::time::timeout(4 * OP_TIMEOUT, o.guard(o.audit_one(&t, false))).await;
+            let r = tokio::time::timeout(4 * OP_TIMEOUT, o.guard(o.audit_one(&job, false))).await;
             o.outcome(module_path!(), "team audit", &r);
         }
     });
@@ -240,6 +267,69 @@ pub(super) fn spawn_auditor(o: &Arc<Online>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_ancestor_audits_use_the_fresh_descendant_context() {
+        let (directory, client, store, online) = super::super::revoked::tests::fixture().await;
+        let mut ancestor = Team::default();
+        ancestor.id = "ancestor".into();
+        ancestor.subteam_reader = true;
+        ancestor.links = vec![[1; 32]];
+        let mut child = Team::default();
+        child.id = "child".into();
+        child.ancestors.push(Arc::new(ancestor));
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        online.auditor.tx.set(sender).unwrap();
+        online.queue_audit(&Arc::new(child));
+        let direct = receiver.recv().await.unwrap();
+        let inherited = receiver.recv().await.unwrap();
+        assert_eq!((inherited.source.as_str(), inherited.team.as_str()), ("child", "ancestor"));
+        let mut current_ancestor = Team::default();
+        current_ancestor.id = "ancestor".into();
+        current_ancestor.subteam_reader = true;
+        current_ancestor.links = vec![[1; 32], [2; 32]];
+        let current_ancestor = Arc::new(current_ancestor);
+        let mut current_child = Team::default();
+        current_child.id = "child".into();
+        current_child.ancestors.push(current_ancestor.clone());
+        let current_child = Arc::new(current_child);
+        assert!(Arc::ptr_eq(&direct.resolve(current_child.clone()).unwrap(), &current_child));
+        let audited = inherited.resolve(current_child).unwrap();
+        assert!(Arc::ptr_eq(&audited, &current_ancestor));
+        assert!(audited.subteam_reader && audited.links.len() == 2);
+        let mut no_ancestor = Team::default();
+        no_ancestor.id = "child".into();
+        assert!(inherited.resolve(Arc::new(no_ancestor)).is_err(), "never fall back to the queued ancestor");
+        assert!(inherited.resolve(current_ancestor).is_err(), "never reload an ancestor outside its authorized descendant context");
+        client.lock().await;
+        drop(online); drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_fresh_audit_load_does_not_accept_cached_team_or_clear_warning() {
+        let (directory, client, store, online) = super::super::revoked::tests::fixture().await;
+        let id = format!("{}24", "99".repeat(15));
+        let mut cached = Team::default();
+        cached.id = id.clone();
+        cached.name = "cached snapshot".into();
+        let cached = Arc::new(cached);
+        online.teams.get(&id, || async { Ok(cached.clone()) }).await.unwrap();
+        let mut failed = TeamAudits::default();
+        failed.boxes.failed_attempts = audit::MAX_BOX_ATTEMPTS;
+        failed.boxes.last_error = Some("box summary hash mismatch".into());
+        let before = failed.clone();
+        let saved_id = id.clone();
+        store.update(move |state| { state.team_audits.insert(saved_id, failed); Ok(true) }).await.unwrap();
+        let mut events = client.subscribe();
+        let result = online.audit_one(&AuditJob { team: id.clone(), source: id.clone() }, false).await;
+        assert!(result.is_err(), "loopback port 9 cannot supply a fresh verified team");
+        assert_eq!(store.read(|state| state.team_audits.get(&id).cloned()).unwrap(), before);
+        assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+        client.lock().await;
+        drop(online); drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn a_recovered_audit_retracts_its_exact_warning_and_new_failures_are_reported() {

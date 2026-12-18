@@ -882,6 +882,11 @@ that fails again rotates the team (visible `rotate_key`) and audits once more; a
 official client live (`keybase audit box --attempt`: FAILURE_RETRYABLE / OK_VERIFIED on the same
 teams).
 
+Queued audits reload the verified team before comparing member keys. An ancestor is taken
+from the fresh descendant load that authorized access, preserving subteam-reader context;
+failed reloads never fall back to the queued snapshot. Recovery retracts the exact warning
+previously reported to the GUI, without dismissing a newer or unrelated error.
+
 ### 5.6 Hidden-chain ratchets and blind tree - ratchets implemented (`merkle.md` §4.2); blind tree not served
 Parse `hidden` (mandatory) but skip ratchet cross-checks and blind-tree commitment checks. Deferring:
 the server can withhold the newest hidden rotation(s)/links: you stay on an older generation (key

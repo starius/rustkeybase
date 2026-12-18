@@ -178,11 +178,11 @@ impl Client {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::user::{Device, KeyInfo, KeyStatus};
 
-    async fn fixture() -> (PathBuf, Client, Arc<Store>, Arc<Online>) {
+    pub(in crate::client) async fn fixture() -> (PathBuf, Client, Arc<Store>, Arc<Online>) {
         let dir = std::env::temp_dir().join(format!("kb-revoked-{}", hex::encode(crate::crypto::random_bytes::<8>())));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("vault.bin");
