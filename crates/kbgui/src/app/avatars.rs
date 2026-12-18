@@ -176,8 +176,9 @@ impl App {
             let mut y = 0.0;
             for c in small {
                 if near(y, SMALL_ROW) {
-                    let (team, name) = self.row_avatar(c);
+                    let (team, name, second) = self.row_avatar(c);
                     add(team, name);
+                    if let Some(name) = second { add(false, name); }
                 }
                 y += SMALL_ROW;
             }
@@ -421,6 +422,44 @@ mod tests {
     }
 
     #[test]
+    fn conversation_pictures_use_distinct_other_members_and_preserve_single_and_team_avatars() {
+        let a = app();
+        let mut conversation = dm(0);
+        assert_eq!(a.row_avatar(&conversation), (false, "u0", None));
+        conversation.participants = vec!["ME".into(), "alice".into(), "ALICE".into(), "bob".into(), "carol".into()];
+        assert_eq!(a.row_avatar(&conversation), (false, "alice", Some("bob")));
+        conversation.participants = vec!["me".into()];
+        conversation.name = "me".into();
+        assert_eq!(a.row_avatar(&conversation), (false, "me", None));
+        conversation.is_team = true;
+        conversation.name = "the_team".into();
+        conversation.participants = vec!["alice".into(), "bob".into()];
+        assert_eq!(a.row_avatar(&conversation), (true, "the_team", None));
+    }
+
+    #[test]
+    fn group_avatar_requests_include_both_visible_people_but_no_third_or_distant_member() {
+        let mut a = app();
+        a.inbox.data = Some((0..5000).map(|i| {
+            let mut conversation = dm(i);
+            conversation.participants = vec!["me".into(), format!("u{i}a"), format!("u{i}b"), format!("u{i}c")];
+            conversation
+        }).collect());
+        a.inbox_view = (56.0 * 1000.0, 560.0);
+        let wanted = a.wanted_avatars();
+        for name in ["u1000a", "u1000b"] { assert!(wanted.contains(&(false, name.into()))); }
+        for name in ["u1000c", "u0a", "u0b"] { assert!(!wanted.contains(&(false, name.into()))); }
+        assert!(wanted.len() <= 1 + 2 * 32, "only the existing near-viewport rows are requested");
+        a.avatars.shown = Some(false);
+        assert_eq!(a.want_avatars().units(), 0);
+        assert_eq!(pending(&a), 0);
+        a.avatars.shown = Some(true);
+        drop(a.want_avatars());
+        assert_eq!(pending(&a), wanted.len());
+        assert!(a.avatars.in_flight <= MAX_IN_FLIGHT);
+    }
+
+    #[test]
     fn hidden_accounts_wait_until_selected_before_fetching_pictures() {
         let mut a = app();
         a.avatars.shown = Some(true);
@@ -525,43 +564,43 @@ mod tests {
         a.selected = Some(id.clone());
         drop(a.search_update(crate::app::SearchMsg::Toggle));
         let search = a.search.as_mut().unwrap();
-        search.from = "u00001".into();
+        search.from = "u00002".into();
         search.from_open = true;
         search.from_scroll = 32.0 * 1000.0;
-        let window = a.search_sender_window(Some(&id), "u00001", 32.0 * 1000.0);
+        let window = a.search_sender_window(Some(&id), "u00002", 32.0 * 1000.0);
         assert!(!window.is_empty() && window.len() <= 10);
         let wanted = a.wanted_avatars();
-        assert!(wanted.contains(&(false, "u00001".into())));
+        assert!(wanted.contains(&(false, "u00002".into())));
         for name in &window {
             assert!(wanted.contains(&(false, name.clone())), "{name}");
         }
         assert!(!wanted.contains(&(false, "u04000".into())));
-        // The menu window, selected chip, ourselves and the one visible inbox row.
-        assert!(wanted.len() <= window.len() + 3, "{}", wanted.len());
+        // The menu window, selected chip, ourselves and both people in the group avatar.
+        assert!(wanted.len() <= window.len() + 4, "{}", wanted.len());
         a.avatars.shown = Some(true);
         drop(a.want_avatars());
         assert_eq!(pending(&a), wanted.len());
 
         a.search.as_mut().unwrap().from_open = false;
         let wanted = a.wanted_avatars();
-        assert!(wanted.contains(&(false, "u00001".into())));
+        assert!(wanted.contains(&(false, "u00002".into())));
         assert!(window.iter().all(|n| !wanted.contains(&(false, n.clone()))));
         a.selected = None;
-        assert!(!a.wanted_avatars().contains(&(false, "u00001".into())));
+        assert!(!a.wanted_avatars().contains(&(false, "u00002".into())));
     }
 
     #[test]
     fn global_sender_pictures_follow_full_text_controls_visibility_and_scroll() {
         let (mut a, _) = sender_picker_app();
-        a.all_from = "u00001".into();
+        a.all_from = "u00002".into();
         a.all_from_open = true;
         a.all_from_scroll = 32.0 * 1000.0;
-        assert!(!a.wanted_avatars().contains(&(false, "u00001".into())),
+        assert!(!a.wanted_avatars().contains(&(false, "u00002".into())),
             "conversation-name search does not show message filters");
         a.all_options_open = true;
         let first = a.search_sender_window(None, &a.all_from, a.all_from_scroll);
         let wanted = a.wanted_avatars();
-        assert!(wanted.contains(&(false, "u00001".into())));
+        assert!(wanted.contains(&(false, "u00002".into())));
         assert!(first.iter().all(|n| wanted.contains(&(false, n.clone()))));
         a.all_from_scroll = 32.0 * 2000.0;
         let next = a.search_sender_window(None, &a.all_from, a.all_from_scroll);
@@ -570,7 +609,7 @@ mod tests {
         assert!(first.iter().all(|n| !wanted.contains(&(false, n.clone()))));
         assert!(!wanted.contains(&(false, "u04000".into())));
         a.all_options_open = false;
-        assert!(!a.wanted_avatars().contains(&(false, "u00001".into())));
+        assert!(!a.wanted_avatars().contains(&(false, "u00002".into())));
     }
 
     #[test]

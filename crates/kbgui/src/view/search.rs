@@ -426,9 +426,9 @@ impl App {
         }
         for g in &a.groups {
             let name = self.conv(&g.conv).map_or_else(|| "(conversation not in the inbox)".to_string(), display_name);
-            let (team, pic) = match self.conv(&g.conv) {
-                Some(c) => self.row_avatar(c),
-                None => (false, ""),
+            let picture = match self.conv(&g.conv) {
+                Some(c) => self.conversation_avatar(c, 24.0),
+                None => self.avatar("", 24.0, false),
             };
             let count = match g.hits.len() {
                 0 => String::new(),
@@ -439,7 +439,7 @@ impl App {
             col = col.push(
                 container(
                     row![
-                        self.avatar(pic, 24.0, team),
+                        picture,
                         container(t(name, 13.0, style::BOLD, p.black).wrapping(Wrapping::None)).width(Fill).clip(true),
                         t(count, 11.0, style::REGULAR, p.black_35),
                     ]

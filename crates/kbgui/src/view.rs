@@ -897,12 +897,33 @@ impl App {
         (small, teams)
     }
 
-    /// The picture of an inbox row of a 1:1 or group chat: (team?, name).
-    pub(crate) fn row_avatar<'a>(&'a self, c: &'a ConvSummary) -> (bool, &'a str) {
+    /// An inbox/search conversation picture: a team, one person, or the first two
+    /// distinct other members of a group, in the conversation's participant order.
+    pub(crate) fn row_avatar<'a>(&'a self, c: &'a ConvSummary) -> (bool, &'a str, Option<&'a str>) {
         if c.is_team {
-            (true, &c.name)
+            (true, &c.name, None)
         } else {
-            (false, c.participants.iter().find(|u| **u != self.me).map_or(c.name.as_str(), |s| s.as_str()))
+            let mut members = c.participants.iter().map(String::as_str)
+                .filter(|user| !user.is_empty() && !user.eq_ignore_ascii_case(&self.me));
+            let first = members.next().unwrap_or(&c.name);
+            let second = members.find(|user| !user.eq_ignore_ascii_case(first));
+            (false, first, second)
+        }
+    }
+
+    /// Keep the usual avatar footprint while overlapping two smaller circles for groups.
+    pub(crate) fn conversation_avatar<'a>(&self, c: &ConvSummary, size: f32) -> El<'a> {
+        let (team, first, second) = self.row_avatar(c);
+        match second {
+            Some(second) => {
+                let small = size * (2.0 / 3.0);
+                stack![
+                    container(self.avatar(first, small, false)).width(size).height(size),
+                    container(self.avatar(second, small, false)).width(size).height(size)
+                        .align_x(Alignment::End).align_y(Alignment::End),
+                ].width(size).height(size).into()
+            }
+            None => self.avatar(first, size, team),
         }
     }
 
@@ -1007,8 +1028,7 @@ impl App {
             }
         };
         let snippet = container(snippet).width(Fill).clip(true);
-        let (team, name) = self.row_avatar(c);
-        let ava = self.avatar(name, 48.0, team);
+        let ava = self.conversation_avatar(c, 48.0);
         let content = row![ava, column![top, snippet].spacing(2).width(Fill)]
             .spacing(12)
             .align_y(Alignment::Center)
