@@ -185,7 +185,9 @@ impl App {
 
     /// Read the clipboard back and clear it if it still holds `fp`'s text and nothing was
     /// written since now; [`SecretClipMsg::Checked`] when done.
-    fn check_clipboard(&mut self, fp: Fingerprint) -> Task<Msg> {
+    pub(crate) fn check_clipboard(&mut self, fp: Fingerprint) -> Task<Msg> {
+        // A widget's copy report can arrive while the host is waiting for other accounts.
+        self.close_ready = false;
         self.secret_clip.checking += 1;
         let start = WRITES.load(Ordering::SeqCst);
         iced::clipboard::read()

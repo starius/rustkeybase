@@ -270,6 +270,15 @@ impl Host {
                 crate::settings::save(UiSettings { dark: self.dark, ..UiSettings::default() });
                 Task::none()
             }
+            // Selectable wrote the selection before publishing this callback. If the
+            // original view is gone, check that fingerprint immediately, without
+            // associating it with a replacement phrase or accepting a stale Copy click.
+            Msg::Ui(id, epoch, AppMsg::SecretClip(app::SecretClipMsg::SelectionCopied(fp)))
+                if !self.current(id, epoch) || self.cancel_pending.contains(&id) => {
+                if let Some(index) = self.index(id) {
+                    scoped(id, epoch, self.entries[index].app.check_clipboard(fp))
+                } else { Task::none() }
+            }
             Msg::Ui(id, epoch, msg) if self.current(id, epoch) => {
                 if self.cancel_pending.contains(&id) && !matches!(unwrapped(&msg), AppMsg::AccountMenu) { return Task::none() }
                 if self.index(id).is_some_and(|i| self.entries[i].collision.is_some()) && !collision_control(&msg) {
@@ -1510,6 +1519,55 @@ mod tests {
         assert!(host.entries[1].app.selected.is_none());
         assert_eq!(host.entries[1].app.people.tab, app::Tab::Settings);
         assert_eq!(host.store.as_ref().unwrap().entries().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stale_secret_selection_still_checks_the_clipboard_after_a_switch_or_quit() {
+        use app::SecretClipMsg::{Checked, Copy, ExitIfIdle, SelectionCopied};
+        for quitting in [false, true] {
+            let mut host = host();
+            let id = host.entries[0].id;
+            let epoch = host.epoch;
+            if quitting {
+                drop(host.update(Msg::Quit));
+                // This account finished first while the host waited for the other one.
+                drop(host.update(Msg::Background(id, AppMsg::SecretClip(ExitIfIdle))));
+                assert!(host.entries[0].app.close_ready);
+            } else {
+                drop(host.switch(host.entries[1].id));
+                drop(host.switch(id));
+                host.entries[0].app.people.devices.add = Some(app::AddFlow {
+                    attempt: 9, stage: app::AddStage::PaperShown { phrase: "replacement phrase".to_owned().into(), wrote: false },
+                    error: None, paper: true,
+                });
+            }
+            assert_ne!(host.epoch, epoch);
+            assert_eq!(host.update(Msg::Ui(id, epoch, AppMsg::SecretClip(Copy))).units(), 0);
+            let copied = SelectionCopied(app::Fingerprint::of("synthetic selection"));
+            let task = host.update(Msg::Ui(id, epoch, AppMsg::SecretClip(copied)));
+            assert!(host.entries[0].app.secret_clip.shown.is_none());
+            if quitting {
+                drop(host.update(Msg::Background(id, AppMsg::SecretClip(ExitIfIdle))));
+                assert!(!host.entries[0].app.close_ready);
+            }
+            let mut stream = iced_runtime::task::into_stream(task).expect("selection cleanup");
+            let Some(Action::Output(Msg::Effect(owner, original, effect))) = stream.next().await else {
+                panic!("expected clipboard check");
+            };
+            assert_eq!((owner, original), (id, epoch));
+            let read = actions(host.update(Msg::Effect(owner, original, effect))).await;
+            let Some(Action::Clipboard(clipboard::Action::Read { channel, .. })) = read.into_iter().next() else {
+                panic!("stale selection check must be admitted");
+            };
+            channel.send(Some("unrelated text".to_owned())).unwrap();
+            assert!(matches!(stream.next().await, Some(Action::Output(Msg::Background(owner, AppMsg::SecretClip(Checked)))) if owner == id));
+            assert!(stream.next().await.is_none());
+            drop(host.update(Msg::Background(id, AppMsg::SecretClip(Checked))));
+            if quitting {
+                drop(host.update(Msg::Background(id, AppMsg::SecretClip(ExitIfIdle))));
+                assert!(host.entries[0].app.close_ready);
+            }
+        }
     }
 
     #[tokio::test]
