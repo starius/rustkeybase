@@ -2310,7 +2310,7 @@ impl App {
                 .size(16)
                 .text_size(14),
         );
-        if crate::teams::notification_settings_available(c) {
+        if !c.muted && crate::teams::notification_settings_available(c) {
             let modes = [
                 ("On any activity", NotificationMode::AnyActivity),
                 ("Only when @mentioned", NotificationMode::Mentions),
@@ -2333,7 +2333,7 @@ impl App {
                     );
                 }
             }
-            if c.notifications.desktop != NotificationMode::AnyActivity || c.notifications.mobile != NotificationMode::AnyActivity {
+            if c.notifications.desktop == NotificationMode::Mentions || c.notifications.mobile == NotificationMode::Mentions {
                 col = col.push(
                     checkbox(!c.notifications.channel_wide)
                         .label("Ignore @here and @channel mentions")
