@@ -1109,7 +1109,18 @@ impl App {
             .into(),
             _ => t(truncate(&subtitle, 120), 12.0, style::REGULAR, p.black_50).wrapping(Wrapping::None).into(),
         };
-        let mut title_row = row![t(title, 15.0, style::BOLD, p.black)].spacing(8).align_y(Alignment::Center);
+        let title_user = conv.filter(|c| !c.is_team).and_then(|c| match c.participants.as_slice() {
+            [user] => Some(user.as_str()),
+            [first, second] if first == &self.me => Some(second.as_str()),
+            [first, second] if second == &self.me => Some(first.as_str()),
+            _ => None,
+        });
+        let title = t(title, 15.0, style::BOLD, p.black);
+        let title: El<'_> = match title_user {
+            Some(user) => to_profile(title, user),
+            None => title.into(),
+        };
+        let mut title_row = row![title].spacing(8).align_y(Alignment::Center);
         if conv.is_some_and(|c| c.muted) {
             title_row = title_row.push(t("muted", 11.0, style::SEMIBOLD, p.black_50));
         }
