@@ -491,6 +491,7 @@ pub struct App {
     pub me: String,
     pub inbox: Loadable<ConvSummary>,
     inbox_removals: inbox::Removals,
+    inbox_badges: inbox::Badges,
     pub filter: String,
     pub selected: Option<ConvId>,
     pub threads: HashMap<ConvId, Thread>,
@@ -994,6 +995,7 @@ impl App {
             me: String::new(),
             inbox: Loadable::default(),
             inbox_removals: Default::default(),
+            inbox_badges: Default::default(),
             filter: String::new(),
             selected: None,
             threads: HashMap::new(),
@@ -1454,6 +1456,7 @@ impl App {
     fn load_inbox(&mut self) -> Task<Msg> {
         let req = self.req();
         self.inbox_removals.clear();
+        self.inbox_badges.clear();
         self.inbox.start(req);
         self.spawn(self.backend.inbox(), move |r| Data::Inbox(req, r))
     }
@@ -2401,7 +2404,7 @@ impl App {
                     Ok(s) => {
                         self.new_chat = None;
                         let id = s.id.clone();
-                        self.inbox.push(s);
+                        self.apply_summary(s);
                         return self.update(Msg::Select(id));
                     }
                     Err(e) => n.error = Some(e.0),
@@ -2412,6 +2415,10 @@ impl App {
                 let mut previous = std::collections::HashSet::new();
                 if self.inbox.is_current(req) && let Ok(summaries) = &mut r {
                     self.inbox_removals.filter(summaries);
+                    // A count-only push is newer than this snapshot, and may also
+                    // postdate a full summary waiting in Loadable's pending merge.
+                    self.inbox_badges.apply(summaries);
+                    self.inbox_badges.apply(&mut self.inbox.pending);
                 }
                 if self.inbox.is_current(req) && let Ok(summaries) = &r {
                     previous.extend(self.inbox.data.iter().flatten().map(|s| s.id.clone()));
@@ -2419,7 +2426,7 @@ impl App {
                     self.attention_snapshot(req, summaries);
                 }
                 let accepted = self.inbox.finish(req, r);
-                if accepted { self.inbox_removals.clear(); }
+                if accepted { self.inbox_removals.clear(); self.inbox_badges.clear(); }
                 if accepted && self.inbox.error.is_none() {
                     // A missed leave can appear as an omission. Check after pending rejoins merge.
                     for summary in self.inbox.data.iter().flatten() { previous.remove(&summary.id); }
@@ -2718,6 +2725,7 @@ impl App {
         self.hovered = None;
         self.inbox = Loadable::default();
         self.inbox_removals.clear();
+        self.inbox_badges.clear();
         self.threads.clear();
         self.outboxes.clear();
         self.message_routes.clear();
@@ -2817,10 +2825,12 @@ impl App {
                 }
             }
             Event::UnreadTotal(id, total) => {
+                self.record_inbox_total(&id, total);
                 self.attention_total(&id, total);
                 self.unread_total_update(&id, total);
             }
             Event::Unread(id, n) => {
+                self.record_inbox_count(&id, n);
                 self.attention_badge(&id);
                 if let Some(c) = self.conv_mut(&id) {
                     c.unread_count = n;

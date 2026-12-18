@@ -218,6 +218,8 @@ impl App {
             let (desktop, total) = counts
                 .get(&id)
                 .map_or((0, Some(0)), |count| (count.desktop, count.total));
+            self.record_inbox_count(&id, desktop);
+            self.record_inbox_total(&id, total);
             self.attention_badge(&id);
             if let Some(chat) = self.conv_mut(&id) {
                 chat.unread_count = desktop;

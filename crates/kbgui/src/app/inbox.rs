@@ -22,7 +22,46 @@ impl Removals {
     }
 }
 
+/// Field-only updates received after an inbox request began. Never snapshot the shown
+/// summary here: its read marker/counts may include an optimistic local read intent.
+#[derive(Default)]
+pub(super) struct Badges {
+    desktop: HashMap<ConvId, u32>,
+    total: HashMap<ConvId, Option<u32>>,
+}
+
+impl Badges {
+    pub(super) fn clear(&mut self) {
+        self.desktop.clear();
+        self.total.clear();
+    }
+
+    pub(super) fn remove(&mut self, id: &ConvId) {
+        self.desktop.remove(id);
+        self.total.remove(id);
+    }
+
+    pub(super) fn apply(&self, summaries: &mut [ConvSummary]) {
+        for summary in summaries {
+            if let Some(count) = self.desktop.get(&summary.id) { summary.unread_count = *count; }
+            if let Some(total) = self.total.get(&summary.id) { summary.unread_total = *total; }
+        }
+    }
+}
+
 impl App {
+    pub(crate) fn record_inbox_summary(&mut self, id: &ConvId) {
+        self.inbox_badges.remove(id);
+    }
+
+    pub(super) fn record_inbox_count(&mut self, id: &ConvId, count: u32) {
+        if self.inbox.loading() { self.inbox_badges.desktop.insert(id.clone(), count); }
+    }
+
+    pub(super) fn record_inbox_total(&mut self, id: &ConvId, total: Option<u32>) {
+        if self.inbox.loading() { self.inbox_badges.total.insert(id.clone(), total); }
+    }
+
     pub(crate) fn remove_inbox_chat(&mut self, conversation: &ConvId) {
         if self.inbox.loading() { self.inbox_removals.conversations.insert(conversation.clone()); }
         self.inbox.remove(|summary| summary.id == *conversation);
@@ -299,3 +338,6 @@ mod tests {
         assert!(app.inbox_removals.conversations.is_empty() && app.inbox_removals.teams.is_empty());
     }
 }
+
+#[cfg(test)]
+mod badge_tests;

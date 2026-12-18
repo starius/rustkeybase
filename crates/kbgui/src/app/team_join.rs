@@ -223,7 +223,7 @@ impl App {
                         && c.name == o.name
                 }) {
                     let id = c.id.clone();
-                    self.inbox.push(c);
+                    self.apply_summary(c);
                     self.team_join = None;
                     return self.update(Msg::Select(id));
                 }

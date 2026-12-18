@@ -612,7 +612,7 @@ impl App {
                 match r {
                     Ok(s) => {
                         let id = s.id.clone();
-                        self.inbox.push(s);
+                        self.apply_summary(s);
                         if !current { return Task::none(); }
                         self.dialog = None;
                         let select = self.update(Msg::Select(id.clone()));
@@ -634,6 +634,7 @@ impl App {
 
     /// A pushed or returned conversation summary: channels we left leave the inbox.
     pub fn apply_summary(&mut self, s: ConvSummary) {
+        self.record_inbox_summary(&s.id);
         if s.left {
             self.remove_inbox_chat(&s.id);
         } else {
