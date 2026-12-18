@@ -739,6 +739,8 @@ pub trait Backend: Send + Sync + 'static {
     fn bot_commands(&self, conv: ConvId) -> BoxFuture<BotCommands>;
     /// Search Keybase users by name.
     fn search_users(&self, query: String) -> BoxFuture<Vec<UserHit>>;
+    /// Self-reported display names for a bounded set of known usernames, without proof checks.
+    fn user_display_names(&self, usernames: Vec<String>) -> BoxFuture<Vec<UserHit>>;
     /// Open the 1:1 or group chat with `usernames` (and us), creating it if needed.
     fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary>;
     /// The decrypted and verified preview of an attachment, decoded. Memory only.

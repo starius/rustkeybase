@@ -273,12 +273,14 @@ impl App {
                     (self.suggest_sel + n - 1) % n
                 };
                 if self.mention_token(&conv).is_some() {
-                    return operation::snap_to(mention_list_id(&conv), scrollable::RelativeOffset {
+                    let snap = operation::snap_to(mention_list_id(&conv), scrollable::RelativeOffset {
                         x: 0.0, y: self.suggest_sel as f32 / n.saturating_sub(1).max(1) as f32,
                     });
+                    return Task::batch([snap, self.mention_names_selection(n)]);
                 }
             }
             SuggestMsg::Move(_) => {}
+            SuggestMsg::Scrolled(offset) => return self.mention_names_scrolled(offset),
             SuggestMsg::Pick(i) | SuggestMsg::Enter(i) => {
                 let enter = matches!(m, SuggestMsg::Enter(_));
                 let Some(s) = self
@@ -521,6 +523,7 @@ pub enum CommandDone {
 pub enum SuggestMsg {
     /// Down (`true`) or up in the list.
     Move(bool),
+    Scrolled(f32),
     /// Insert the selected (or the given) suggestion.
     Pick(Option<usize>),
     /// A mouse choice retains the token and username actually shown in that row.

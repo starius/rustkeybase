@@ -626,6 +626,14 @@ impl Backend for RealBackend {
         self.with(move |c| async move { Ok(summary(c.new_conversation(&usernames).await?)) })
     }
 
+    fn user_display_names(&self, usernames: Vec<String>) -> BoxFuture<Vec<UserHit>> {
+        self.with(move |c| async move {
+            Ok(c.user_display_names(&usernames).await?.into_iter().map(|(username, name)| UserHit {
+                username, full_name: (!name.is_empty()).then_some(name),
+            }).collect())
+        })
+    }
+
     fn attachment_preview(&self, conv: ConvId, id: MsgId) -> BoxFuture<Image> {
         self.with(move |c| async move {
             let data = c.attachment_preview(&conv.0, id).await?;

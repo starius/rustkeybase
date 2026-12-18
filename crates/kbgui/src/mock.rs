@@ -1107,6 +1107,14 @@ impl Backend for MockBackend {
         })
     }
 
+    fn user_display_names(&self, usernames: Vec<String>) -> BoxFuture<Vec<UserHit>> {
+        self.call(move |state| {
+            Ok(usernames.into_iter().filter_map(|username| mock_profile(state, &username).ok().map(|profile| UserHit {
+                username, full_name: (!profile.full_name.is_empty()).then_some(profile.full_name),
+            })).collect())
+        })
+    }
+
     fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary> {
         self.call(move |st| {
             let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();

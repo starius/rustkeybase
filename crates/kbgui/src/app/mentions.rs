@@ -6,6 +6,9 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod names;
+pub(super) use names::NameState;
+
 pub fn mention_list_id(conv: &ConvId) -> iced::widget::Id {
     format!("mention-suggestions:{}", conv.0).into()
 }
@@ -179,7 +182,7 @@ impl App {
 mod tests {
     use super::*;
 
-    fn fixture(team: bool, text: &str) -> (App, ConvId) {
+    pub(super) fn fixture(team: bool, text: &str) -> (App, ConvId) {
         let (mut app, initial) = App::new(Handle(Arc::new(crate::mock::MockBackend::new())));
         drop(initial);
         drop(app.enter_main(Account { username: "me".into() }));

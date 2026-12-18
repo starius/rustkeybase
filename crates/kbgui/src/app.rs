@@ -624,6 +624,7 @@ pub struct App {
     pub suggest_sel: usize,
     /// Lazy channel-member lists for @ completion, cleared with the account session.
     mention_members: HashMap<ConvId, mentions::Members>,
+    mention_names: mentions::NameState,
     /// Suggestions dismissed (Esc) until this conversation's text or mention token changes.
     suggest_closed: Option<ConvId>,
     pub(crate) session: Option<Session>,
@@ -676,6 +677,7 @@ pub enum Data {
     Attach(attach::AttachData),
     BotCommands(ConvId, Res<BotCommands>),
     MentionMembers(ConvId, u64, Res<Vec<TeamMember>>),
+    MentionNames(u64, Res<Vec<UserHit>>),
     /// A built-in `/command` finished.
     Command(Res<CommandDone>),
     Join(JoinData),
@@ -1057,6 +1059,7 @@ impl App {
             bot_cmds_req: Default::default(),
             suggest_sel: 0,
             mention_members: HashMap::new(),
+            mention_names: Default::default(),
             suggest_closed: None,
             session: None,
             generation: 0,
@@ -1194,8 +1197,9 @@ impl App {
         let scheduled = self.selected.clone().filter(|conv| self.viewing_chat(conv)).map_or_else(Task::none, |conv| self.read_scheduled(&conv));
         let popups = self.drop_seen_popups();
         let pictures = self.want_avatars();
+        let names = self.load_mention_names();
         let previews = self.fetch_previews();
-        Task::batch([typing, clipboard, read, popups, pictures, previews, scheduled])
+        Task::batch([typing, clipboard, read, popups, pictures, names, previews, scheduled])
     }
 
     /// Restore typing after an explicit account switch, only when its chat has a
@@ -1471,6 +1475,7 @@ impl App {
         self.threads.retain(|id, _| Some(id) == selected.as_ref());
         self.bot_cmds_req.clear();
         self.mention_members.clear();
+        self.reset_mention_names(true);
         let mut tasks = vec![self.load_inbox()];
         if let Some(id) = selected {
             tasks.push(self.load_bot_commands(&id));
@@ -1779,10 +1784,11 @@ impl App {
                     let task = self.on_data(*d);
                     // What came in may show new names (inbox, thread, members, a profile).
                     let pics = self.want_avatars();
+                    let names = self.load_mention_names();
                     if self.pending_jump.is_some() {
-                        return Task::batch([task, pics, self.try_pending_jump()]);
+                        return Task::batch([task, pics, names, self.try_pending_jump()]);
                     }
-                    return Task::batch([task, pics]);
+                    return Task::batch([task, pics, names]);
                 }
             }
             Msg::Resync => return self.resync(),
@@ -1806,6 +1812,7 @@ impl App {
                 self.search.take_if(|s| s.conv != id);
                 self.suggest_sel = 0;
                 self.mention_members.remove(&id);
+                self.reset_mention_names(false);
                 let bots = self.load_bot_commands(&id);
                 // The info panel follows the selection.
                 let info = match self.info.as_ref().map(|i| (i.conv != id, i.tab)) {
@@ -1825,6 +1832,7 @@ impl App {
                 let ids = self.identify_members(&id);
                 let mentions = Task::batch([
                     self.load_mention_members(&id),
+                    self.load_mention_names(),
                     operation::snap_to(mention_list_id(&id), scrollable::RelativeOffset::START),
                 ]);
                 // A chat link's jump scrolls instead: a snap to the bottom batched with it could
@@ -1877,17 +1885,19 @@ impl App {
                 if is_edit || before != after {
                     self.suggest_sel = 0;
                     self.suggest_closed = None;
+                    self.reset_mention_names(false);
                 }
                 // Edits of an existing message are not "typing" (as the official client).
                 let typing = if is_edit && !matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
                     self.typing_update(&id, !empty)
                 } else { Task::none() };
                 let members = self.load_mention_members(&id);
+                let names = self.load_mention_names();
                 let pictures = if self.mention_token(&id).is_some() { self.want_avatars() } else { Task::none() };
                 let list_top = if self.mention_token(&id).is_some() && (is_edit || before != after) {
                     operation::snap_to(mention_list_id(&id), scrollable::RelativeOffset::START)
                 } else { Task::none() };
-                return Task::batch([typing, members, pictures, list_top]);
+                return Task::batch([typing, members, names, pictures, list_top]);
             }
             Msg::Send => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
@@ -2586,6 +2596,7 @@ impl App {
             }
             Data::Attach(d) => return self.on_attach_data(d),
             Data::MentionMembers(conv, request, result) => self.mention_members_ready(conv, request, result),
+            Data::MentionNames(request, result) => self.mention_names_ready(request, result),
             Data::BotCommands(id, r) => match r {
                 Ok(b) => {
                     self.bot_cmds.insert(id, b);
@@ -2689,6 +2700,7 @@ impl App {
         self.suggest_sel = 0;
         self.suggest_closed = None;
         self.mention_members.clear();
+        self.reset_mention_names(true);
         self.selected = None;
         self.me.clear();
         self.device = None;

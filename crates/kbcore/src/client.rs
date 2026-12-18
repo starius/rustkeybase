@@ -22,6 +22,7 @@ pub use unread::UnreadBadge;
 mod outbox;
 mod profile;
 mod full_name;
+mod display_names;
 mod scan;
 mod scheduled;
 mod signup;

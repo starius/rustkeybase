@@ -512,19 +512,23 @@ impl App {
                 Suggestion::Mention(username) => self.mention_token(conv).map(|token| Msg::Suggest(SuggestMsg::MentionPick(token, username.clone()))),
                 _ => Some(Msg::Suggest(SuggestMsg::Pick(Some(i)))),
             };
-            let (lead, title, desc): (El<'a>, String, El<'a>) = match s {
+            let (lead, title, desc): (El<'a>, El<'a>, El<'a>) = match s {
                 Suggestion::Builtin(b) => (
                     container(icon(Icon::Chat, 14.0, p.black_50))
                         .center(24)
                         .into(),
-                    format!("/{} {}", b.name, b.usage),
+                    t(format!("/{} {}", b.name, b.usage).trim_end().to_string(), 13.0, style::SEMIBOLD, p.black).into(),
                     t(b.description, 12.0, style::REGULAR, p.black_50).into(),
                 ),
-                Suggestion::Mention(username) => (
-                    self.avatar(&username, 24.0, false),
-                    format!("@{username}"),
-                    space().into(),
-                ),
+                Suggestion::Mention(username) => {
+                    let mut title = row![t(format!("@{username}"), 13.0, style::SEMIBOLD, p.black)]
+                        .spacing(8).align_y(Alignment::Center);
+                    if let Some(name) = self.mention_real_name(&username) {
+                        title = title.push(container(t(name, 12.0, style::REGULAR, p.black_50).wrapping(Wrapping::None))
+                            .width(Fill).clip(true));
+                    }
+                    (self.avatar(&username, 24.0, false), title.into(), space().into())
+                },
                 Suggestion::Bot(c) => {
                     let who = alias(&c.bot)
                         .map_or(format!("@{}", c.bot), |a| format!("{a} (@{})", c.bot));
@@ -536,7 +540,7 @@ impl App {
                     let color = if c.listening { p.black_50 } else { p.red };
                     (
                         self.avatar(&c.bot, 24.0, false),
-                        format!("!{} {}", c.name, c.usage),
+                        t(format!("!{} {}", c.name, c.usage).trim_end().to_string(), 13.0, style::SEMIBOLD, p.black).into(),
                         t(desc, 12.0, style::REGULAR, color).into(),
                     )
                 }
@@ -544,7 +548,7 @@ impl App {
             let line = row![
                 lead,
                 column![
-                    t(title.trim_end().to_string(), 13.0, style::SEMIBOLD, p.black),
+                    title,
                     desc
                 ]
                 .width(Fill)
@@ -571,7 +575,8 @@ impl App {
         container(
             column![
                 container(thin_scroll(
-                    scrollable(Column::with_children(rows)).id(mention_list_id(conv)).width(Fill),
+                    scrollable(Column::with_children(rows)).id(mention_list_id(conv)).width(Fill)
+                        .on_scroll(|viewport| Msg::Suggest(SuggestMsg::Scrolled(viewport.absolute_offset().y))),
                     p
                 ))
                 .max_height(SUGGESTIONS_HEIGHT),
