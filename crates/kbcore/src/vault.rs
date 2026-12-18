@@ -360,6 +360,8 @@ pub struct Vault {
     key: Zeroizing<[u8; 32]>,
     /// `None` once [`Vault::release`]d: no more writes.
     lock: Option<VaultLock>,
+    #[cfg(test)]
+    fail_next_directory_sync: std::sync::atomic::AtomicBool,
 }
 
 /// An exclusive advisory lock (`flock`) on `<vault>.lock`, held while the vault is unlocked.
@@ -379,6 +381,12 @@ struct LockInner {
 }
 
 pub(crate) type FileId = (u64, u64);
+
+/// A replacement was published. A failed directory sync does not undo that replacement.
+pub(crate) struct WriteOutcome {
+    id: Option<FileId>,
+    pub(crate) durability: Result<()>,
+}
 
 #[cfg(unix)]
 fn file_id(m: &std::fs::Metadata) -> Option<FileId> {
@@ -587,6 +595,8 @@ impl Vault {
             header: header(params, &salt),
             key: derive_key(password, params, &salt)?,
             lock: Some(lock),
+            #[cfg(test)]
+            fail_next_directory_sync: false.into(),
         };
         v.save(state)?;
         Ok(v)
@@ -624,6 +634,8 @@ impl Vault {
             header,
             key: derive_key(password, params, &header[21..])?,
             lock: Some(lock.clone()),
+            #[cfg(test)]
+            fail_next_directory_sync: false.into(),
         };
         let state = v.decrypt(&data)?;
         lock.record(id);
@@ -636,23 +648,49 @@ impl Vault {
 
     /// Encrypt `state` with a fresh nonce and atomically replace the file.
     pub fn save(&self, state: &VaultState) -> Result<()> {
-        let lock = self.held()?;
-        lock.record(write_atomic(&self.path, &seal(&self.header, &self.key, state)?)?);
-        Ok(())
+        self.save_outcome(state)?.durability
     }
 
-    /// Re-encrypt under a new password (and a new salt). The unlocked key and header only change
-    /// once the new file is safely on disk.
+    pub(crate) fn save_outcome(&self, state: &VaultState) -> Result<WriteOutcome> {
+        self.write(&seal(&self.header, &self.key, state)?)
+    }
+
+    fn write(&self, data: &[u8]) -> Result<WriteOutcome> {
+        let lock = self.held()?;
+        let outcome = write_atomic_outcome(&self.path, data)?;
+        #[cfg(test)]
+        let outcome = {
+            let mut outcome = outcome;
+            if self.fail_next_directory_sync.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                outcome.durability = Err(std::io::Error::other("synthetic directory sync failure after rename").into());
+            }
+            outcome
+        };
+        lock.record(outcome.id);
+        Ok(outcome)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_directory_sync_once(&self) {
+        self.fail_next_directory_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Re-encrypt under a new password (and a new salt). Once the file is replaced, the
+    /// unlocked key/header follow it even if the final directory sync reports an error.
     pub fn change_password(&mut self, new_password: &str, state: &VaultState) -> Result<()> {
+        self.change_password_outcome(new_password, state)?.durability
+    }
+
+    pub(crate) fn change_password_outcome(&mut self, new_password: &str, state: &VaultState) -> Result<WriteOutcome> {
         check_password(new_password)?;
-        let lock = self.held()?.clone();
+        self.held()?;
         let params = parse_header(&self.header)?;
         let salt = random_bytes::<16>();
         let key = derive_key(new_password, params, &salt)?;
         let header = header(params, &salt);
-        lock.record(write_atomic(&self.path, &seal(&header, &key, state)?)?);
+        let outcome = self.write(&seal(&header, &key, state)?)?;
         (self.key, self.header) = (key, header);
-        Ok(())
+        Ok(outcome)
     }
 
     /// Give up the process lock (on lock or logout): no more writes through this handle.
@@ -738,6 +776,12 @@ fn ensure_dir(path: &Path) -> Result<()> {
 /// file (possibly with other permissions) is never reused. The temp file is removed on failure.
 /// Returns the identity of the file written.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<Option<FileId>> {
+    let outcome = write_atomic_outcome(path, data)?;
+    outcome.durability?;
+    Ok(outcome.id)
+}
+
+fn write_atomic_outcome(path: &Path, data: &[u8]) -> Result<WriteOutcome> {
     let dir = parent_dir(path);
     ensure_dir(path)?;
     let name = path
@@ -761,8 +805,10 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<Option<FileId>> {
         return Err(e.into());
     }
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(id)
+    let durability = std::fs::File::open(dir).and_then(|directory| directory.sync_all()).map_err(Error::from);
+    #[cfg(not(unix))]
+    let durability = Ok(());
+    Ok(WriteOutcome { id, durability })
 }
 
 #[cfg(test)]
@@ -780,6 +826,41 @@ mod tests {
             std::env::temp_dir().join(format!("kbcore-vault-{}", hex::encode(random_bytes::<8>())));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_published_save_with_a_sync_error_keeps_its_own_file_identity() {
+        let directory = tmpdir();
+        let path = directory.join("vault.bin");
+        let vault = Vault::create_with(&path, "password1", &sample(), CHEAP).unwrap();
+        vault.fail_directory_sync_once();
+        let mut next = sample();
+        next.username = "published_account".into();
+        assert!(vault.save(&next).is_err());
+
+        // A failed sync cannot make our own replacement look like an unrelated vault.
+        vault.lock_handle().unwrap().delete_vault().unwrap();
+        assert!(!path.exists());
+        drop(vault);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_published_password_rewrite_keeps_the_new_header_after_a_sync_error() {
+        let directory = tmpdir();
+        let path = directory.join("vault.bin");
+        let mut vault = Vault::create_with(&path, "password1", &sample(), CHEAP).unwrap();
+        vault.fail_directory_sync_once();
+        assert!(vault.change_password("password2", &sample()).is_err());
+        let mut next = sample();
+        next.username = "new_password_account".into();
+        vault.save(&next).unwrap();
+        let held = vault.lock_handle();
+        assert!(matches!(Vault::open_with(&path, "password1", held.clone()), Err(Error::VaultAuth)));
+        let (reopened, state) = Vault::open_with(&path, "password2", held).unwrap();
+        assert_eq!(state, next);
+        drop((reopened, vault));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     fn sample() -> VaultState {

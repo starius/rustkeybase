@@ -145,6 +145,7 @@ impl KeyVault {
             header: header_for(KEYRING_MAGIC, params, &salt),
             key: derive_key(password, params, &salt)?,
             lock: Some(lock),
+            #[cfg(test)] fail_next_directory_sync: false.into(),
         }, directory, directory_id, #[cfg(test)] fail_next_directory_sync: false.into() };
         result.save(state)?;
         Ok(result)
@@ -155,7 +156,8 @@ impl KeyVault {
         let canonical_path = directory.join(path.file_name().unwrap());
         let Opened { header, key, state, id } = Self::read(&canonical_path, password)?;
         lock.record(id);
-        let result = Self { vault: Vault { path: canonical_path, header, key, lock: Some(lock) }, directory, directory_id,
+        let result = Self { vault: Vault { path: canonical_path, header, key, lock: Some(lock),
+            #[cfg(test)] fail_next_directory_sync: false.into() }, directory, directory_id,
             #[cfg(test)] fail_next_directory_sync: false.into() };
         result.check()?;
         Ok((result, state))

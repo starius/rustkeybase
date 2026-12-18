@@ -1169,6 +1169,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_published_schedule_with_a_sync_error_pauses_retries_until_reopened() {
+        let f = Fixture::new().await;
+        let store = f.store().await;
+        store.vault.lock().unwrap().fail_directory_sync_once();
+        let at = chat::now_ms() + 3_600_000;
+        let error = f.client.schedule_message(CONV, &draft("one saved schedule"), at).await.unwrap_err();
+        assert!(error.to_string().contains("lock and unlock"), "{error}");
+        assert!(store.closed() && f.client.vault_write_failed());
+        assert_eq!(store.read(|d| d.scheduled.messages.len()), 1);
+        let saved = std::fs::read(&f.client.path).unwrap();
+
+        // Neither the failed Create's retry nor a queued cache-closing write can
+        // duplicate or overwrite the already published queue.
+        assert!(f.client.schedule_message(CONV, &draft("duplicate retry"), at).await.is_err());
+        assert!(f.client.send(CONV, [7; 16], "blocked send", None).await.is_err());
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        assert!(store.update_closing(|d| {
+            changed.store(true, Ordering::SeqCst);
+            d.scheduled = Default::default();
+            Ok(true)
+        }).await.is_err());
+        assert!(!changed.load(Ordering::SeqCst));
+        assert!(store.guard(async { Ok(()) }).await.unwrap_err().to_string().contains("lock and unlock"));
+        assert_eq!(std::fs::read(&f.client.path).unwrap(), saved);
+
+        f.restart().await;
+        assert!(!f.client.vault_write_failed());
+        let messages = f.client.scheduled_messages().await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].draft.text.expose(), "one saved schedule");
+        let current = f.store().await;
+        assert_ne!(store.id, current.id);
+        // A detached old state may still observe its failure; it cannot poison this one.
+        store.write_durability_failed();
+        assert!(!f.client.vault_write_failed());
+        current.update(|d| { d.hints.insert("reopened".into(), "yes".into()); Ok(true) }).await.unwrap();
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_save_refused_before_replacement_keeps_the_old_state_and_can_be_retried() {
+        let f = Fixture::new().await;
+        let store = f.store().await;
+        let backup = f.dir.join("original-vault");
+        std::fs::rename(&f.client.path, &backup).unwrap();
+        // A directory cannot be replaced by the file rename; nothing is published.
+        std::fs::create_dir(&f.client.path).unwrap();
+        let result = store.update(|d| { d.hints.insert("change".into(), "failed".into()); Ok(true) }).await;
+        assert!(result.is_err());
+        assert!(!f.client.vault_write_failed() && !store.closed());
+        assert!(store.read(|d| !d.hints.contains_key("change")));
+        std::fs::remove_dir(&f.client.path).unwrap();
+        std::fs::rename(backup, &f.client.path).unwrap();
+        store.update(|d| { d.hints.insert("change".into(), "saved".into()); Ok(true) }).await.unwrap();
+        assert_eq!(store.read(|d| d.hints.get("change").cloned()).as_deref(), Some("saved"));
+        f.finish().await;
+    }
+
+    #[tokio::test]
     async fn encrypted_restart_edit_and_stale_editor_fences() {
         let f = Fixture::new().await;
         let body = "unique scheduled plaintext never stored outside the synthetic vault";

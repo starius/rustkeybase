@@ -260,7 +260,21 @@ impl Host {
             && self.index(id).is_some_and(|i| !self.entries[i].retired)
     }
 
+    fn vault_write_failed(&self) -> bool {
+        self.entries.iter().any(|entry| !entry.retired && entry.app.backend.vault_write_failed())
+    }
+
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
+        // A background account may have stopped its store after a failed directory sync.
+        // Retire all account views before any more actions. A password rewrite must first
+        // finish, and pending clipboard/window completions must still reach their handlers.
+        if !self.closing && self.auth.ready() && self.vault_write_failed() {
+            if self.auth.changing_password() {
+                self.auth.deferred_lock = true;
+            } else {
+                return Task::batch([self.lock_every_account(), Task::done(msg)]);
+            }
+        }
         let task = match msg {
             Msg::Global(message) => self.global_auth(message),
             Msg::RevocationShown(id, epoch, token, window) => { self.observe_revocation(id, epoch, token, window); Task::none() }

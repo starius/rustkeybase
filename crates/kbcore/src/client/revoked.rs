@@ -14,6 +14,7 @@ pub(super) fn next_store_id() -> u64 {
 pub(super) struct Lifecycle {
     current: Option<u64>,
     revoked: Option<RevokedVault>,
+    storage_failed: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -27,6 +28,7 @@ struct RevokedVault {
 /// revocation against state replacement, so a late old event cannot target a new account.
 pub(super) fn replacing(shared: &Arc<Shared>, new: &Lock) {
     let mut lifecycle = shared.lifecycle.lock().unwrap();
+    lifecycle.storage_failed = None;
     lifecycle.current = match new {
         Lock::Unlocked { store, .. } => {
             let _ = store.owner.set(Arc::downgrade(shared));
@@ -40,8 +42,20 @@ pub(super) fn replacing(shared: &Arc<Shared>, new: &Lock) {
 }
 
 impl Store {
+    pub(super) fn write_durability_failed(&self) {
+        self.write_failed.store(true, SeqCst);
+        if let Some(shared) = self.owner.get().and_then(std::sync::Weak::upgrade) {
+            let mut lifecycle = shared.lifecycle.lock().unwrap();
+            if lifecycle.current == Some(self.id) { lifecycle.storage_failed = Some(self.id); }
+        }
+        self.cancel.send_replace(true);
+    }
+
     pub(super) fn closed_error(&self) -> Error {
-        if self.revoked.load(SeqCst) { Error::DeviceRevoked } else { locked() }
+        if self.revoked.load(SeqCst) { Error::DeviceRevoked }
+        else if self.write_failed.load(SeqCst) {
+            Error::Vault("Storage could not confirm a recent local change. This account is paused. Check your disk, lock and unlock the app, then review scheduled messages before retrying; the change may already be saved.".into())
+        } else { locked() }
     }
 
     /// Only call after a Merkle-verified snapshot no longer authorizes our stored device.
@@ -122,6 +136,13 @@ impl Online {
 }
 
 impl Client {
+    /// A published account change needs a fresh disk read before any further operation.
+    /// A late failure from a replaced store cannot pause a new unlocked account.
+    pub fn vault_write_failed(&self) -> bool {
+        let lifecycle = self.shared.lifecycle.lock().unwrap();
+        lifecycle.current.is_some() && lifecycle.storage_failed == lifecycle.current
+    }
+
     /// The current known-revoked vault's opaque identity. This also replays terminal state
     /// after a lagged event receiver, and lets the GUI reject stale terminal messages.
     pub fn device_revocation(&self) -> Option<u64> {

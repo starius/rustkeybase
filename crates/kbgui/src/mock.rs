@@ -93,6 +93,8 @@ struct State {
     team_join_requests: Vec<String>,
     terminal_revocation: Option<u64>,
     #[cfg(test)]
+    vault_write_failed: bool,
+    #[cfg(test)]
     lock_polls: u64,
     /// Calls initiated by GUI actions, before polling their futures.
     #[cfg(test)]
@@ -249,6 +251,9 @@ impl MockBackend {
     pub(crate) fn team_join_requests(&self) -> Vec<String> { self.st.lock().unwrap().team_join_requests.clone() }
     #[cfg(test)]
     pub(crate) fn revoke_for_test(&self, token: u64) { self.st.lock().unwrap().terminal_revocation = Some(token); }
+
+    #[cfg(test)]
+    pub(crate) fn fail_vault_write_for_test(&self) { self.st.lock().unwrap().vault_write_failed = true; }
 
     #[cfg(test)]
     pub(crate) fn lock_polls(&self) -> u64 { self.st.lock().unwrap().lock_polls }
@@ -553,7 +558,11 @@ impl Backend for MockBackend {
         Box::pin(async move {
             state.lock().unwrap().scheduled.lock();
             #[cfg(test)]
-            { state.lock().unwrap().lock_polls += 1; }
+            {
+                let mut state = state.lock().unwrap();
+                state.lock_polls += 1;
+                state.vault_write_failed = false;
+            }
             Ok(())
         })
     }
@@ -755,6 +764,9 @@ impl Backend for MockBackend {
             Ok(c.summary())
         })
     }
+
+    #[cfg(test)]
+    fn vault_write_failed(&self) -> bool { self.st.lock().unwrap().vault_write_failed }
 
     fn device_revocation(&self) -> Option<u64> { self.st.lock().unwrap().terminal_revocation }
 

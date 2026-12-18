@@ -536,6 +536,8 @@ struct Store {
     id: u64,
     owner: OnceLock<std::sync::Weak<Shared>>,
     revoked: std::sync::atomic::AtomicBool,
+    /// A published write could not be made durable. Pause this state until it is reopened.
+    write_failed: std::sync::atomic::AtomicBool,
     closed_once: OnceCell<()>,
     /// A cheap separately retained handle; only close releases it (terminal state keeps a clone).
     process_lock: Mutex<Option<VaultLock>>,
@@ -592,6 +594,7 @@ impl Store {
             id: revoked::next_store_id(),
             owner: OnceLock::new(),
             revoked: Default::default(),
+            write_failed: Default::default(),
             closed_once: OnceCell::new(),
             process_lock,
             vault: Arc::new(Mutex::new(vault)),
@@ -688,8 +691,8 @@ impl Store {
         closing: bool,
     ) -> Result<()> {
         let w = self.writer.clone().lock_owned().await;
-        if self.closed() && !closing {
-            return Err(locked());
+        if self.write_failed.load(SeqCst) || self.closed() && !closing {
+            return Err(self.closed_error());
         }
         let mut next = self.read(Clone::clone);
         if !f(&mut next)? {
@@ -702,12 +705,23 @@ impl Store {
             let _w = w;
             let _hold = hold;
             let (vault, snapshot) = (s.vault.clone(), next.clone());
-            blocking(move || vault.lock().unwrap().save(&snapshot)).await?;
+            let outcome = blocking(move || vault.lock().unwrap().save_outcome(&snapshot)).await?;
             *s.data.lock().unwrap() = next;
-            Ok(())
+            s.finish_write(outcome)
         })
         .await
         .map_err(client_err)?
+    }
+
+    fn finish_write(&self, outcome: crate::vault::WriteOutcome) -> Result<()> {
+        if let Err(error) = outcome.durability {
+            // The renamed file is already authoritative. Retain its state and forbid
+            // retries/closing writes from overwriting it with an older snapshot.
+            self.write_durability_failed();
+            crate::log::failed(module_path!(), "syncing a published account vault", &error);
+            return Err(self.closed_error());
+        }
+        Ok(())
     }
 
     /// Take the vault's provisioning lock: logins (both modes), provisioning and resuming a
@@ -3855,17 +3869,22 @@ impl Client {
         };
         let w = store.writer.clone().lock_owned().await;
         if store.closed() {
-            return Err(locked());
+            return Err(store.closed_error());
         }
         self.shared.epoch.fetch_add(1, SeqCst);
         let (vault, data) = (store.vault.clone(), store.read(Clone::clone));
+        let store = store.clone();
         let pw = Zeroizing::new(new_password.to_string());
         let shared = self.shared.clone();
         // Runs to completion even if the caller is cancelled. The epoch advances again after
         // the rewrite, so an unlock that read the old file is discarded.
         tokio::spawn(async move {
             let (_st, _w) = (st, w);
-            let r = blocking(move || vault.lock().unwrap().change_password(&pw, &data)).await;
+            let r = blocking(move || vault.lock().unwrap().change_password_outcome(&pw, &data)).await
+                .and_then(|outcome| store.finish_write(outcome).map_err(|error| match error {
+                    Error::Vault(_) => Error::Vault("The new vault password is active on disk, but its durability could not be confirmed. This account is paused. Check your disk, then lock and unlock using the new password before continuing.".into()),
+                    error => error,
+                }));
             shared.epoch.fetch_add(1, SeqCst);
             r
         })
@@ -4245,6 +4264,32 @@ pub fn unread_marker(from: u64) -> Result<u64> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn a_published_password_change_pauses_the_store_until_reopened_with_the_new_password() {
+        let directory = std::env::temp_dir().join(format!("kb-password-sync-{}", hex::encode(crate::crypto::random_bytes::<8>())));
+        let path = directory.join("vault.bin");
+        drop(Vault::create_with(&path, "password1", &VaultState::default(),
+            crate::vault::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 }).unwrap());
+        let client = Client::new(path);
+        client.unlock("password1").await.unwrap();
+        let store = client.current().await.unwrap().0;
+        store.vault.lock().unwrap().fail_directory_sync_once();
+
+        let error = client.change_password("password2").await.unwrap_err();
+
+        assert!(error.to_string().contains("lock and unlock"), "{error}");
+        assert!(error.to_string().contains("new vault password is active"), "{error}");
+        assert!(client.vault_write_failed() && store.closed());
+        assert!(client.current().await.is_err());
+        client.lock().await;
+        assert!(!client.vault_write_failed());
+        assert!(matches!(client.unlock("password1").await, Err(Error::VaultAuth)));
+        client.unlock("password2").await.unwrap();
+        assert!(client.current().await.is_ok());
+        client.lock().await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[tokio::test]
     async fn dispatcher_reaps_completed_typing_tasks_while_idle_and_stops_its_workers() {

@@ -371,6 +371,10 @@ impl Backend for RealBackend {
         })
     }
 
+    fn vault_write_failed(&self) -> bool {
+        self.client.as_ref().is_ok_and(kc::Client::vault_write_failed)
+    }
+
     fn device_revocation(&self) -> Option<u64> {
         self.client.as_ref().ok().and_then(kc::Client::device_revocation)
     }

@@ -486,6 +486,12 @@ impl Host {
         self.auth.lock_failed = false;
         self.auth.phase = Phase::Locking;
         self.auth.form = Form::default();
+        if self.vault_write_failed() {
+            let unlock = if self.auth.password.as_ref().is_some_and(|form| form.done) {
+                "unlock with your new app password"
+            } else { "unlock again" };
+            self.auth.form.error = Some(format!("Storage could not confirm a recent local change. Check your disk, {unlock}, and review scheduled messages before retrying."));
+        }
         self.auth.password = None;
         self.auth.modal_nonce = self.auth.modal_nonce.wrapping_add(1);
         self.auth.queue.clear();

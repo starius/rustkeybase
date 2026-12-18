@@ -649,6 +649,8 @@ pub trait Backend: Send + Sync + 'static {
     /// Drop all secrets from memory and stop pushing events; `unlock` is needed
     /// again. The GUI waits for this before allowing a new unlock.
     fn lock(&self) -> BoxFuture<()>;
+    /// The current unlocked account published a change whose durability is unknown.
+    fn vault_write_failed(&self) -> bool { false }
     /// A known-revoked local vault, if any. Used to reject stale terminal UI messages.
     fn device_revocation(&self) -> Option<u64> { None }
     fn revocations(&self) -> RevocationStream { Box::pin(iced::futures::stream::empty()) }

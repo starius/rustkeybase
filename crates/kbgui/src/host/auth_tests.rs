@@ -92,7 +92,7 @@ pub(super) async fn drive(host: &mut Host, task: Task<Msg>) {
             };
             let actions: Vec<_> = stream.collect().await;
             for action in actions {
-                if let Action::Output(message @ (Msg::Global(_) | Msg::Background(..))) = action {
+                if let Action::Output(message @ (Msg::Global(_) | Msg::Background(..) | Msg::ClipboardDone)) = action {
                     pending.push_back(host.update(message));
                 }
             }
@@ -208,6 +208,49 @@ async fn one_unlock_opens_all_accounts_and_add_account_never_needs_another_passw
             .iter()
             .all(|entry| entry.app.is_signed_in())
     );
+}
+
+#[tokio::test]
+async fn a_background_storage_failure_locks_all_accounts_and_keeps_their_keys_for_review() {
+    let (mut host, backends) = profiles(&["authalice", "authbob"]).await;
+    open_profiles(&mut host).await;
+    let id = host.entries[1].id;
+    assert_ne!(host.active, Some(id));
+    let original = host.auth.session.as_ref().unwrap().get_account_key(id).unwrap().unwrap();
+    backends[1].fail_vault_write_for_test();
+    host.clipboard_writes = 1;
+    let lock = host.update(Msg::ClipboardDone);
+    assert!(matches!(host.auth.phase, auth::Phase::Locking));
+    assert!(host.entries.iter().all(|entry| !entry.app.is_signed_in()));
+    drive(&mut host, lock).await;
+    assert!(matches!(host.auth.phase, auth::Phase::Locked));
+    assert_eq!(host.clipboard_writes, 0, "the completion triggering the lock still runs");
+    assert!(host.auth.form.error.as_deref().is_some_and(|error| error.contains("review scheduled messages")));
+    assert!(!host.vault_write_failed());
+    let unlock = submit_password(&mut host, PASSWORD);
+    drive(&mut host, unlock).await;
+    assert!(host.entries.iter().all(|entry| entry.app.is_signed_in()));
+    assert!(*host.auth.session.as_ref().unwrap().get_account_key(id).unwrap().unwrap() == *original);
+}
+
+#[tokio::test]
+async fn a_storage_failure_allows_the_password_rewrite_to_finish_before_locking() {
+    let (mut host, backends) = profiles(&["authalice"]).await;
+    open_profiles(&mut host).await;
+    drop(host.open_global_password());
+    let nonce = host.auth.modal_nonce;
+    drop(host.update(Msg::Global(AuthMsg::Current(nonce, PASSWORD.into()))));
+    drop(host.update(Msg::Global(AuthMsg::New(nonce, NEW_PASSWORD.into()))));
+    drop(host.update(Msg::Global(AuthMsg::Confirm(nonce, NEW_PASSWORD.into()))));
+    let change = host.update(Msg::Global(AuthMsg::Change(nonce)));
+    assert!(host.auth.changing_password());
+    backends[0].fail_vault_write_for_test();
+    drive(&mut host, change).await;
+    assert!(matches!(host.auth.phase, auth::Phase::Locked));
+    assert!(host.auth.form.error.as_deref().is_some_and(|error| error.contains("new app password")));
+    let unlock = submit_password(&mut host, NEW_PASSWORD);
+    drive(&mut host, unlock).await;
+    assert!(host.entries[0].app.is_signed_in());
 }
 
 #[tokio::test]
