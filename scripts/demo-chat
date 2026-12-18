@@ -1,0 +1,34 @@
+#!/bin/sh
+# Open a separate in-memory account with a rich scrolling/search playground.
+set -eu
+
+if [ "$#" -gt 2 ]; then
+    printf 'Usage: %s [path-to-rustkeybase] [message-count]\n' "$0" >&2
+    exit 2
+fi
+binary=${1:-./result/bin/rustkeybase}
+count=${2:-10000}
+case "$count" in
+    ''|*[!0-9]*) printf 'Message count must be a positive integer.\n' >&2; exit 2 ;;
+esac
+if [ "${#count}" -gt 6 ] || [ "$count" -lt 50 ] || [ "$count" -gt 100000 ]; then
+    printf 'Choose between 50 and 100000 messages.\n' >&2
+    exit 2
+fi
+if [ ! -x "$binary" ]; then
+    printf 'Cannot run %s. Pass the path to a built rustkeybase binary.\n' "$binary" >&2
+    exit 2
+fi
+
+demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/rustkeybase-demo.XXXXXXXX")
+trap 'rm -rf -- "$demo_dir"' 0
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export XDG_CONFIG_HOME="$demo_dir/config" XDG_DATA_HOME="$demo_dir/data"
+export XDG_CACHE_HOME="$demo_dir/cache" XDG_STATE_HOME="$demo_dir/state"
+export RUSTKEYBASE_MOCK=locked RUSTKEYBASE_MOCK_BIG="$count"
+export RUSTKEYBASE_MOCK_LATENCY_MS=0 RUSTKEYBASE_MOCK_INCOMING_S=86400
+unset RUSTKEYBASE_MOCK_CACHE_FULL RUSTKEYBASE_MOCK_RANDOM_PW RUSTKEYBASE_MOCK_OLD_DEVICE
+printf 'Synthetic account: you; password: password123\n'
+printf 'Open alice,bob,carol (%s messages). Search: needle, codesample, revokedsample, scrolltest\n' "$count"
+"$binary"

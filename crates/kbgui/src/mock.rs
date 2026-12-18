@@ -2,6 +2,7 @@
 //!
 //! `RUSTKEYBASE_MOCK=locked` starts with an existing vault (password
 //! `password123`, user `you`) instead of the first-run flow.
+//! `RUSTKEYBASE_MOCK_BIG=10000` adds a long mixed-content conversation, `alice,bob,carol`.
 //! `RUSTKEYBASE_MOCK_CACHE_FULL=1` starts with a full message cache (as if filled up to its
 //! 1 GiB cap); raising the size in Settings ends it, lowering it evicts.
 //! `RUSTKEYBASE_MOCK_RANDOM_PW=1`: the account has a random password (no password exists).
@@ -19,6 +20,7 @@ use crate::backend::*;
 use crate::scheduled::*;
 
 mod scheduled;
+mod history;
 
 /// Simulated network latency of every call (`RUSTKEYBASE_MOCK_LATENCY_MS` overrides it, e.g.
 /// for benchmarks).
@@ -1722,9 +1724,6 @@ fn seed(st: &mut State) {
     st.next_id = 1000;
 }
 
-/// A conversation of `n` messages over many months for performance work: mixed lengths,
-/// markdown, attachments (some with previews), reactions, edits and replies. Every 400th
-/// message mentions "needle" (for search).
 /// Generated pictures for a few users and a team (the rest keep their letters): concentric
 /// rings for alice, diagonal stripes for bob, a checkerboard for the team keybasefriends.
 fn mock_avatar(team: bool, name: &str) -> Option<Image> {
@@ -1756,6 +1755,8 @@ fn mock_avatar(team: bool, name: &str) -> Option<Image> {
     Some(Image { width: S, height: S, rgba })
 }
 
+/// Opt-in scrolling/search playground. Mixed random lengths plus a repeating set of
+/// message kinds keep every page useful, including the newest page.
 fn seed_big(st: &mut State, n: u64) {
     let me = st.me();
     let t = now();
@@ -1771,7 +1772,7 @@ fn seed_big(st: &mut State, n: u64) {
         "paper", "sigchain", "team", "ok", "maybe", "tomorrow", "server", "verify", "fast", "slow", "scroll",
     ];
     let people = [me.as_str(), "alice", "bob", "carol"];
-    let mut msgs = Vec::with_capacity(n as usize);
+    let mut msgs: Vec<ChatMessage> = Vec::with_capacity(n as usize);
     for id in 1..=n {
         let r = next();
         let sender = people[(r % 4) as usize];
@@ -1793,7 +1794,7 @@ fn seed_big(st: &mut State, n: u64) {
             text.push_str("\n```\nfn main() {\n    println!(\"hi\");\n}\n```");
         }
         if r >> 36 & 15 == 0 {
-            text = format!("**{text}**\n> quoted line\nand a second paragraph");
+            text = format!("*{text}*\n> quoted line\nand a second paragraph");
         }
         let mut m = text_msg(id, sender, ts, &text);
         m.edited = r >> 40 & 31 == 0;
@@ -1816,13 +1817,31 @@ fn seed_big(st: &mut State, n: u64) {
             let p = id - 1 - (r >> 4) % 9;
             m.reply_to = Some(ReplyRef { id: p, parent: Some(("alice".into(), "an earlier message".into())), warnings: vec![] });
         }
+        history::vary(&mut m, &me, t);
+        if let Some(reply) = &mut m.reply_to
+            && let Some(parent) = msgs.get(reply.id.saturating_sub(1) as usize)
+        {
+            reply.parent = if parent.explode.is_some() {
+                None
+            } else {
+                match &parent.body {
+                    Body::Text(text) => Some((parent.sender.clone(), text.chars().take(160).collect())),
+                    Body::Attachment(attachment) => Some((parent.sender.clone(), attachment.filename.clone())),
+                    _ => None,
+                }
+            };
+            reply.warnings = match &parent.verification {
+                Verification::Verified => vec![],
+                Verification::Warning(warning) => vec![warning.clone()],
+            };
+        }
         msgs.push(m);
     }
     let last = msgs.last().cloned();
     let summary = ConvSummary {
         id: ConvId(BIG_CONV.into()),
         name: "alice,bob,carol".into(),
-        snippet: "a long conversation".into(),
+        snippet: format!("Scrolling/search playground: {n} synthetic messages"),
         snippet_warning: None,
         unread: true,
         unread_count: 30,

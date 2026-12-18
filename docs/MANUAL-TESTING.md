@@ -58,6 +58,34 @@ across all conversations (type in the inbox's *Search* box, then Enter), the tea
 Devices, Settings, light/dark theme, and Lock. `RUSTKEYBASE_MOCK_CACHE_FULL=1` starts with a
 full message cache: the bar at the bottom, Settings → *This computer* → *Cache size*.
 
+For a long scrolling/search playground, run a separate synthetic account:
+
+```sh
+./scripts/demo-chat ./result/bin/rustkeybase 10000
+```
+
+Unlock with `password123`, then open **alice,bob,carol** (the snippet says
+“Scrolling/search playground”). This chat exists only in the synthetic **you** account,
+not in any real Keybase account. The launcher uses temporary data/settings directories,
+removes those directories when the app exits, and starts the mock without simulated
+request delays or frequent incoming messages. Its history is recreated on every launch. The mock also simulates a five-second connection
+interruption every minute; history stays available locally during it.
+
+The newest page and every older page mix short and long paragraphs, Keybase formatting,
+quotes, code blocks, clickable mentions, Unicode/emoji, image previews, PDF/video/audio
+attachments, revoked-device warnings, edited/deleted/unavailable rows, reactions, replies,
+and live/expired/early-exploded messages. Video/audio appear as downloadable attachments;
+the app does not play them. Downloads contain mock data, not real media/documents.
+Try `needle` for sparse hits (one per 400 messages), or `codesample`, `revokedsample`, and
+`scrolltest` for specific kinds; test both chat search and the global Messages search,
+including sender filters and regular expressions. Exploding messages are excluded from
+search just as they are for real accounts. Pass a larger message count (up to 100000) to
+increase the history.
+
+The equivalent environment switches are `RUSTKEYBASE_MOCK=locked`,
+`RUSTKEYBASE_MOCK_BIG=10000`, `RUSTKEYBASE_MOCK_LATENCY_MS=0`, and
+`RUSTKEYBASE_MOCK_INCOMING_S=86400`.
+
 ## Stage 2: the password vault, still no account
 
 Start without the mock and with a scratch data directory:
