@@ -1288,7 +1288,7 @@ impl App {
             let rows = range.filter_map(|i| Some((th.rows.get(i)?.id, self.row_view(id, th.rows.get(i)?, th.row_msg(i)?))));
             col = col
                 .push(space().height(top_gap))
-                .push(iced::widget::keyed_column(rows).width(Fill))
+                .push(crate::thread_rows::column(rows))
                 .push(space().height(bottom_gap));
             first = n.checked_sub(1).and_then(|i| th.row_msg(i)).is_none_or(|m| m.sender != self.me);
             // A window that stops short of the newest messages pages down.

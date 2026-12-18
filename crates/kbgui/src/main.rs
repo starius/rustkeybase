@@ -14,6 +14,7 @@ mod scheduled;
 mod selectable;
 mod settings;
 mod style;
+mod thread_rows;
 mod teams;
 mod view;
 
