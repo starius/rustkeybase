@@ -82,6 +82,12 @@ including sender filters and regular expressions. Exploding messages are exclude
 search just as they are for real accounts. Pass a larger message count (up to 100000) to
 increase the history.
 
+With the chat history active, or an empty composer focused, **Page Up/Page Down** move
+by a screen with a small overlap. **Home** shows the oldest loaded history and fetches
+one older page if available; press it again to continue back. **End** returns to the
+newest messages, including from a detached search result. Drafts, search boxes and modal
+fields retain their normal editing/navigation keys.
+
 The equivalent environment switches are `RUSTKEYBASE_MOCK=locked`,
 `RUSTKEYBASE_MOCK_BIG=10000`, `RUSTKEYBASE_MOCK_LATENCY_MS=0`, and
 `RUSTKEYBASE_MOCK_INCOMING_S=86400`.

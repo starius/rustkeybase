@@ -805,7 +805,7 @@ impl App {
                             t.msgs.push(m);
                         }
                         return if self.people.tab == Tab::Chat && self.selected.as_ref() == Some(&conv) {
-                            to_bottom()
+                            to_bottom(&conv)
                         } else { Task::none() };
                     }
                 }

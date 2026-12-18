@@ -276,6 +276,7 @@ impl Host {
                     return Task::none();
                 }
                 match unwrapped(&msg) {
+                    AppMsg::ChatScroll(_) if self.menu => Task::none(),
                     AppMsg::GlobalPassword => self.open_global_password(),
                     AppMsg::Lock => self.global_auth(AuthMsg::Lock),
                     AppMsg::RetryVault => self.enqueue_account(id),
@@ -995,6 +996,9 @@ impl Host {
 fn scoped(id: AccountId, epoch: u64, task: Task<AppMsg>) -> Task<Msg> {
     match iced_runtime::task::into_stream(task) {
         Some(stream) => Task::stream(stream.map(move |action| match action {
+            // Focus-query continuations are still input from this displayed account,
+            // not background service results. Preserve the menu and display-epoch guards.
+            Action::Output(msg) if matches!(unwrapped(&msg), AppMsg::ChatScroll(_)) => Msg::Ui(id, epoch, msg),
             Action::Output(msg) => Msg::Background(id, msg),
             action => Msg::Effect(id, epoch, Effect::new(action)),
         })),
@@ -1085,6 +1089,64 @@ mod tests {
             Some(stream) => stream.collect().await,
             None => Vec::new(),
         }
+    }
+
+    #[test]
+    fn reading_keys_do_not_scroll_the_chat_behind_the_account_menu() {
+        let mut host = host();
+        let id = host.active.unwrap();
+        let conv = conversation();
+        let app = &mut host.entries[0].app;
+        app.foreground = true;
+        app.selected = Some(conv.id.clone());
+        app.inbox.data = Some(vec![conv.clone()]);
+        app.drafts.insert(conv.id.clone(), iced::widget::text_editor::Content::new());
+        let mut thread = app::Thread::default();
+        thread.msgs.data = Some(Vec::new());
+        thread.from_bottom = 200.0;
+        app.threads.insert(conv.id.clone(), thread);
+        host.menu = true;
+        let key = AppMsg::ChatScroll(app::ChatScrollMsg::Composer(app::ScrollKey::PageDown));
+        drop(host.update(Msg::Ui(id, host.epoch, key.clone())));
+        assert_eq!(host.entries[0].app.threads[&conv.id].from_bottom, 200.0);
+        host.menu = false;
+        drop(host.update(Msg::Ui(id, host.epoch, key)));
+        assert_eq!(host.entries[0].app.threads[&conv.id].from_bottom, 0.0);
+    }
+
+    #[tokio::test]
+    async fn delayed_reading_key_continuations_keep_the_menu_and_account_epoch_guards() {
+        let mut host = host();
+        let id = host.active.unwrap();
+        let other = host.entries[1].id;
+        let conv = conversation();
+        let app = &mut host.entries[0].app;
+        app.foreground = true;
+        app.selected = Some(conv.id.clone());
+        app.inbox.data = Some(vec![conv.clone()]);
+        let mut thread = app::Thread::default();
+        thread.msgs.data = Some(Vec::new());
+        thread.from_bottom = 200.0;
+        app.threads.insert(conv.id.clone(), thread);
+        let key = app.conversation_context(&conv.id).wrap(AppMsg::ChatScroll(app::ChatScrollMsg::Apply(app::ScrollKey::PageDown)));
+        let epoch = host.epoch;
+        let mut queued = actions(scoped(id, epoch, Task::done(key.clone()))).await;
+        let Action::Output(continuation) = queued.remove(0) else { panic!("queued key") };
+        assert!(matches!(&continuation, Msg::Ui(owner, original, _) if *owner == id && *original == epoch));
+        host.menu = true;
+        drop(host.update(continuation.clone()));
+        assert_eq!(host.entries[0].app.threads[&conv.id].from_bottom, 200.0);
+        host.menu = false;
+        drop(host.switch(other));
+        drop(host.switch(id));
+        drop(host.update(continuation));
+        assert_eq!(host.entries[0].app.threads[&conv.id].from_bottom, 200.0);
+        let mut fresh = actions(scoped(id, host.epoch, Task::done(key))).await;
+        let Action::Output(continuation) = fresh.remove(0) else { panic!("current key") };
+        drop(host.update(continuation));
+        assert_eq!(host.entries[0].app.threads[&conv.id].from_bottom, 0.0);
+        assert!(matches!(actions(scoped(id, epoch, Task::done(AppMsg::Ignore))).await.as_slice(),
+            [Action::Output(Msg::Background(owner, AppMsg::Ignore))] if *owner == id));
     }
 
     #[test]

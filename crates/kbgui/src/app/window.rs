@@ -19,7 +19,7 @@ use iced::Task;
 use iced::widget::{operation, scrollable};
 use zeroize::Zeroize;
 
-use super::{App, Data, Merge, Msg, PAGE_AT_PX, Res, STICK_PX, THREAD_ID, Tab, Thread, to_bottom};
+use super::{App, Data, Merge, Msg, PAGE_AT_PX, Res, STICK_PX, thread_id, Tab, Thread, to_bottom};
 use crate::backend::{Body, ChatMessage, ConvId, MsgId};
 
 /// Rows this far above and below the viewport are laid out too (measured before they show).
@@ -261,14 +261,14 @@ pub fn estimate(m: &ChatMessage, r: &Row, width: f32) -> f32 {
     h
 }
 
-fn scroll_to(from_bottom: f32) -> Task<Msg> {
-    operation::scroll_to(THREAD_ID, scrollable::AbsoluteOffset { x: None, y: Some(from_bottom) })
+fn scroll_to(conv: &ConvId, from_bottom: f32) -> Task<Msg> {
+    operation::scroll_to(thread_id(conv), scrollable::AbsoluteOffset { x: None, y: Some(from_bottom) })
 }
 
 /// Move the view up by `dy` (down if negative). Relative, so it composes with a wheel scroll
 /// not reported yet (an absolute offset would undo it).
-fn scroll_by(dy: f32) -> Task<Msg> {
-    operation::scroll_by(THREAD_ID, scrollable::AbsoluteOffset { x: 0.0, y: dy })
+fn scroll_by(conv: &ConvId, dy: f32) -> Task<Msg> {
+    operation::scroll_by(thread_id(conv), scrollable::AbsoluteOffset { x: 0.0, y: dy })
 }
 
 /// Wipe the plaintext of a message dropped from memory.
@@ -326,7 +326,7 @@ impl Thread {
     }
 
     /// Scroll (again) to the message being jumped to, as positioned now.
-    fn aim(&mut self) -> Task<Msg> {
+    fn aim(&mut self, conv: &ConvId) -> Task<Msg> {
         let Some(j) = self.jump else { return Task::none() };
         if self.rows.is_empty() {
             return Task::none();
@@ -339,7 +339,7 @@ impl Thread {
         }
         self.jump = Some(Jump { at, ..j });
         self.from_bottom = at;
-        scroll_to(at)
+        scroll_to(conv, at)
     }
 
     /// Drop messages (wiping them); returns their ids.
@@ -419,11 +419,11 @@ impl App {
             return Task::none();
         }
         if t.jump.is_some() {
-            return t.aim();
+            return t.aim(&id);
         }
         if below && t.from_bottom > STICK_PX {
             t.from_bottom += delta;
-            return scroll_by(delta);
+            return scroll_by(&id, delta);
         }
         Task::none()
     }
@@ -439,7 +439,7 @@ impl App {
         if loaded {
             t.sync_rows(&me);
             t.jump = Some(Jump { id: msg, from_top, at: -1.0 });
-            return t.aim();
+            return t.aim(&conv);
         }
         if t.msgs.loading() || t.around.is_some_and(|(_, m)| m == msg) {
             return Task::none();
@@ -495,7 +495,7 @@ impl App {
         // Aim at the message, or where it would be (it may be gone): never fetch again.
         t.sync_rows(&me);
         t.jump = Some(Jump { id: msg, from_top: None, at: -1.0 });
-        let aim = t.aim();
+        let aim = t.aim(&conv);
         for id in gone {
             self.drop_preview(&conv, id);
         }
@@ -566,7 +566,7 @@ impl App {
         if let Some(j) = &mut t.jump {
             j.at += added;
         }
-        let keep = scroll_by(added);
+        let keep = scroll_by(&conv, added);
         Task::batch([keep, self.cap_window(&conv, true)])
     }
 
@@ -615,7 +615,7 @@ impl App {
             if let Some(j) = &mut t.jump {
                 j.at -= removed;
             }
-            task = scroll_by(-removed);
+            task = scroll_by(conv, -removed);
             gone
         };
         kbcore::log_debug!("thread window: dropped {} messages", gone.len());
@@ -675,13 +675,13 @@ impl App {
 
     /// Show the newest messages: reload them if the window does not hold them.
     pub(super) fn go_recent(&mut self, conv: ConvId) -> Task<Msg> {
-        let Some(t) = self.threads.get_mut(&conv) else { return to_bottom() };
+        let Some(t) = self.threads.get_mut(&conv) else { return to_bottom(&conv) };
         t.jump = None;
         t.from_bottom = 0.0;
         if t.newer || t.around.is_some() {
-            return Task::batch([self.load_thread(conv), to_bottom()]);
+            return Task::batch([self.load_thread(conv.clone()), to_bottom(&conv)]);
         }
-        to_bottom()
+        to_bottom(&conv)
     }
 
     /// A thread just loaded: show its first unread message near the top (or the bottom if
@@ -693,7 +693,7 @@ impl App {
         let quarter = t.viewport_h() / 4.0;
         match t.rows.iter().find(|r| r.orange).map(|r| r.id) {
             Some(id) => self.jump_to(conv.clone(), id, Some(quarter)),
-            None => to_bottom(),
+            None => to_bottom(conv),
         }
     }
 
@@ -708,7 +708,7 @@ impl App {
         if let Some(j) = &mut t.jump {
             j.at += h;
         }
-        scroll_by(h)
+        scroll_by(conv, h)
     }
 }
 

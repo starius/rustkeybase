@@ -1378,7 +1378,7 @@ impl App {
         // Bottom-anchored: offset 0 is the newest message, and older pages
         // prepended at the top do not move the view.
         let conv = id.clone();
-        let list: El<'a> = thin_scroll(scrollable(col).id(THREAD_ID).height(Fill).width(Fill), p)
+        let list: El<'a> = thin_scroll(scrollable(col).id(thread_id(id)).height(Fill).width(Fill), p)
             .anchor_bottom()
             .on_scroll(move |vp| Msg::Scrolled(conv.clone(), vp))
             .into();
@@ -1832,7 +1832,7 @@ impl App {
         let editor = text_editor(content)
             .id(COMPOSER_ID)
             .placeholder(hint)
-            .key_binding(composer_keys(empty, compose.is_some(), !suggestions.is_empty(), mentioning))
+            .key_binding(composer_keys(content.is_empty(), compose.is_some(), !suggestions.is_empty(), mentioning))
             .font(style::REGULAR)
             .size(14)
             .padding(Padding { top: 6.0, bottom: 4.0, left: 6.0, right: 6.0 })

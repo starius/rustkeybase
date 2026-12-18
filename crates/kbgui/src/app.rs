@@ -44,6 +44,8 @@ pub mod scheduled;
 mod search;
 mod search_all;
 mod window;
+mod chat_keys;
+pub use chat_keys::{ChatScrollMsg, ScrollKey};
 mod escape;
 mod formatting;
 #[cfg(test)]
@@ -76,7 +78,10 @@ pub use full_name::{FULL_NAME_INPUT, FullName, FullNameData, FullNameMsg};
 
 pub const MIN_PASSWORD: usize = 8;
 pub const COMPOSER_ID: &str = "composer";
-pub const THREAD_ID: &str = "thread";
+/// Different conversations must not share queued keyboard/layout scroll effects.
+pub(crate) fn thread_id(conv: &ConvId) -> iced::widget::Id {
+    format!("thread:{}", conv.0).into()
+}
 pub const PICKER_ID: &str = "emoji-search";
 pub const FIRST_FIELD: &str = "field-a";
 pub const NEW_CHAT_ID: &str = "new-chat-search";
@@ -750,6 +755,7 @@ pub enum Msg {
     JumpTo(MsgId),
     /// Back to the newest messages.
     JumpRecent(ConvId),
+    ChatScroll(ChatScrollMsg),
     Edit(text_editor::Action),
     Format(Format),
     Send,
@@ -1110,6 +1116,11 @@ impl App {
                 if status == iced::event::Status::Ignored =>
             {
                 Some(Msg::Tab(modifiers.shift()))
+            }
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Named(key), modifiers, .. })
+                if status == iced::event::Status::Ignored && modifiers.is_empty() && ScrollKey::from_named(key).is_some() =>
+            {
+                ScrollKey::from_named(key).map(|key| Msg::ChatScroll(ChatScrollMsg::Check(key)))
             }
             // Also when a text field has it: Esc closes the emoji picker from its search box.
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), .. }) => {
@@ -1837,7 +1848,7 @@ impl App {
                 ]);
                 // A chat link's jump scrolls instead: a snap to the bottom batched with it could
                 // run after it and undo it.
-                let snap = if self.link_jump_to(&id) { Task::none() } else { to_bottom() };
+                let snap = if self.link_jump_to(&id) { Task::none() } else { to_bottom(&id) };
                 let focus_id = if search_selection { SEARCH_ID } else { COMPOSER_ID };
                 let scheduled = if self.viewing_chat(&id) { self.read_scheduled(&id) } else { Task::none() };
                 let focus = Task::batch([operation::focus(focus_id), snap, info, bots, ids, mentions, left, scheduled]);
@@ -1871,6 +1882,7 @@ impl App {
                 return self.jump_to(id, msg, None);
             }
             Msg::JumpRecent(id) => return self.go_recent(id),
+            Msg::ChatScroll(message) => return self.chat_scroll_update(message),
             Msg::Format(format) => return self.format_selection(format),
             Msg::Edit(action) => {
                 self.filter_active = false;
@@ -2874,8 +2886,8 @@ pub(crate) fn settle(
 }
 
 /// The thread is bottom-anchored, so offset 0 is the newest message.
-fn to_bottom<T>() -> Task<T> {
-    operation::snap_to(THREAD_ID, scrollable::RelativeOffset::START)
+fn to_bottom<T>(conv: &ConvId) -> Task<T> {
+    operation::snap_to(thread_id(conv), scrollable::RelativeOffset::START)
 }
 
 /// Composer keys: Enter sends, Shift+Enter inserts a newline; Up in an empty
@@ -2891,6 +2903,12 @@ pub fn composer_keys(empty: bool, composing: bool, suggesting: bool, mentioning:
                 _ => None,
             };
             if let Some(format) = format { return Some(text_editor::Binding::Custom(Msg::Format(format))); }
+        }
+        if focused && empty && kp.modifiers.is_empty()
+            && let Key::Named(key) = kp.key
+            && let Some(key) = ScrollKey::from_named(key)
+        {
+            return Some(text_editor::Binding::Custom(Msg::ChatScroll(ChatScrollMsg::Composer(key))));
         }
         if focused && (suggesting || mentioning) && let Some(b) = commands::suggest_binding(&kp, mentioning) {
             return Some(b);
