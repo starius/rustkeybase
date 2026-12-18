@@ -2825,6 +2825,9 @@ impl App {
             // Events were lost: refetch.
             Event::Resync => return self.resync(),
             Event::TeamWarning(w) => self.banner = Some(w),
+            Event::TeamWarningCleared(w) => {
+                if self.banner.as_ref() == Some(&w) { self.banner = None; }
+            }
             Event::DeviceRevoked(token) => return self.on_revoked(RevokedMsg::Detected(token)),
         }
         self.mark_read()
@@ -2928,6 +2931,28 @@ fn notification_text(m: &ChatMessage) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_team_audits_clear_only_the_warning_they_reported_in_this_session() {
+        let mut a = app();
+        drop(a.enter_main(Account { username: "me".into() }));
+        let generation = a.session.as_ref().unwrap().generation;
+        let warning = "test-team: box summary hash mismatch".to_string();
+        let event = |generation, event| Msg::Data(generation, Box::new(Data::Event(event)));
+        drop(a.update(event(generation, Event::TeamWarning(warning.clone()))));
+        assert_eq!(a.banner.as_ref(), Some(&warning));
+        drop(a.update(event(generation, Event::TeamWarningCleared("another-team: old warning".into()))));
+        assert_eq!(a.banner.as_ref(), Some(&warning));
+        drop(a.update(event(generation, Event::TeamWarningCleared(warning.clone()))));
+        assert!(a.banner.is_none());
+        a.banner = Some("A more recent operation failed".into());
+        drop(a.update(event(generation, Event::TeamWarningCleared(warning.clone()))));
+        assert_eq!(a.banner.as_deref(), Some("A more recent operation failed"));
+        drop(a.enter_main(Account { username: "another_account".into() }));
+        a.banner = Some(warning.clone());
+        drop(a.update(event(generation, Event::TeamWarningCleared(warning.clone()))));
+        assert_eq!(a.banner.as_ref(), Some(&warning), "an old session cannot dismiss the new account's warning");
+    }
 
     #[test]
     fn a_cancelled_session_never_first_polls_its_backend_call() {

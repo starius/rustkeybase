@@ -833,6 +833,7 @@ impl Backend for RealBackend {
                 Ok(kc::Event::ConvUpdated(s)) => Event::ConvUpdated(summary(s)),
                 Ok(kc::Event::Connection(s)) => Event::Connection(conn(s)),
                 Ok(kc::Event::TeamWarning { team, message }) => Event::TeamWarning(format!("{team}: {message}")),
+                Ok(kc::Event::TeamWarningCleared { team, message }) => Event::TeamWarningCleared(format!("{team}: {message}")),
                 Ok(kc::Event::DeviceRevoked { store_id }) => Event::DeviceRevoked(store_id),
                 Err(RecvError::Lagged(_)) => Event::Resync,
                 Err(RecvError::Closed) => return None,

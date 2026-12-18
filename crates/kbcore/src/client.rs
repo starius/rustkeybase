@@ -431,6 +431,9 @@ pub enum Event {
     },
     /// A team audit failed (S4): the message to show (team name, message).
     TeamWarning { team: String, message: String },
+    /// A previously reported audit warning recovered. The old message identifies exactly
+    /// which warning to remove; it must not dismiss a different error shown since then.
+    TeamWarningCleared { team: String, message: String },
     /// This exact local vault state lost authorization. Replayed separately by the GUI.
     DeviceRevoked { store_id: u64 },
 }

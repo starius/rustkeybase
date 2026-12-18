@@ -536,6 +536,8 @@ pub enum Event {
     Resync,
     /// A team audit failed: a warning to show.
     TeamWarning(String),
+    /// The exact team-audit warning that has recovered.
+    TeamWarningCleared(String),
     DeviceRevoked(u64),
 }
 

@@ -104,7 +104,7 @@ impl Online {
             .clone();
         // Owned: the vault write below finishes even if this audit is cancelled, and the
         // team's next audit waits for it.
-        let held = lock.lock_owned().await;
+        let held = Arc::new(lock.lock_owned().await);
         let now = crate::provision::unix_now();
         let state = self
             .store
@@ -182,20 +182,26 @@ impl Online {
         if next != state {
             let id = t.id.clone();
             self.store
-                .update_holding(held, move |d| {
+                .update_holding(held.clone(), move |d| {
                     d.team_audits.insert(id, next);
                     Ok(true)
                 })
                 .await?;
         }
         let after = self.audit_warning(&t.id);
-        if let Some(w) = after.filter(|w| before.as_ref() != Some(w)) {
-            let _ = self.events.send(Event::TeamWarning {
-                team: t.name.clone(),
-                message: w,
-            });
+        if let Some(event) = warning_change(&t.name, before, after) {
+            let _ = self.events.send(event);
         }
         Ok(())
+    }
+}
+
+/// Report recovery as well as failure, while the per-team lock still orders the events.
+fn warning_change(team: &str, before: Option<String>, after: Option<String>) -> Option<Event> {
+    if before == after { return None; }
+    match after {
+        Some(message) => Some(Event::TeamWarning { team: team.into(), message }),
+        None => before.map(|message| Event::TeamWarningCleared { team: team.into(), message }),
     }
 }
 
@@ -229,4 +235,29 @@ pub(super) fn spawn_auditor(o: &Arc<Online>) {
             o.outcome(module_path!(), "team audit", &r);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recovered_audit_retracts_its_exact_warning_and_new_failures_are_reported() {
+        let mut state = TeamAudits::default();
+        state.boxes.failed_attempts = audit::MAX_BOX_ATTEMPTS;
+        state.boxes.last_error = Some("box summary hash mismatch".into());
+        let old = state.warning();
+        assert!(matches!(warning_change("team", None, old.clone()), Some(Event::TeamWarning { team, message })
+            if team == "team" && old.as_deref() == Some(message.as_str())));
+        assert!(warning_change("team", old.clone(), old.clone()).is_none());
+        state.boxes.failed_attempts = 0;
+        state.boxes.last_error = None;
+        assert!(matches!(warning_change("team", old.clone(), state.warning()), Some(Event::TeamWarningCleared { team, message })
+            if team == "team" && old.as_deref() == Some(message.as_str())));
+        // A remaining Merkle failure stays visible even when the box audit recovers.
+        state.merkle_failure = Some("tree contradicts the chain".into());
+        assert!(matches!(warning_change("team", old, state.warning()), Some(Event::TeamWarning { message, .. })
+            if message.contains("tree contradicts the chain")));
+        assert!(warning_change("team", None, None).is_none());
+    }
 }
