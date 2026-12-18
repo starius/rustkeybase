@@ -365,7 +365,7 @@ impl Host {
             }
             AuthMsg::KeyRemoved(Err(error)) if self.auth.ready() => {
                 self.error = Some(format!(
-                    "The account was removed, but its unused encryption key could not be pruned. It will be retried on unlock: {error}"
+                    "The account was removed, but its unused encryption key could not be pruned: {error}"
                 ))
             }
             AuthMsg::Closed => {
@@ -583,14 +583,11 @@ impl Host {
             return self.prepare_next_account();
         }
         let session = self.auth.session.as_ref().unwrap().clone();
-        let valid: Vec<_> = self
+        let retired = self
             .store
             .as_ref()
             .unwrap()
-            .entries()
-            .iter()
-            .map(|e| e.id)
-            .collect();
+            .retired_accounts();
         let backend = self.entries[index].app.backend.clone();
         // A confirmed removal can finish in the core while its UI completion is lost.
         // Preserve the retirement marker's guarantee: never create new credentials in
@@ -610,7 +607,7 @@ impl Host {
                 return Ok(app::ManagedVaultResult::MissingRetiring);
             }
             let key = blocking(move|| {
-                session.retain_accounts(&valid)?;
+                session.prune_accounts(&retired)?;
                 match state {
                     VaultState::Missing => session.rotate_account_key(id),
                     VaultState::Locked => session.get_account_key(id)?.ok_or_else(||"The account's encryption key is missing from the app vault. Its files were kept.".into()),

@@ -218,7 +218,12 @@ impl Disk {
     fn load(&self) -> io::Result<Registry> {
         self.check()?;
         let path = self.root.join(REGISTRY);
-        let Some(meta) = regular_file(&path)? else { return Ok(Registry::default()) };
+        let Some(meta) = regular_file(&path)? else {
+            if regular_file(&self.root.join("app.vault"))?.is_some() {
+                return Err(invalid("The account registry is missing while the app vault exists. Restore the account registry before continuing; encrypted account files were preserved."));
+            }
+            return Ok(Registry::default());
+        };
         if meta.len() > MAX_FILE { return Err(invalid("The account registry is too large.")); }
         let file = File::open(&path)?;
         if identity(&file.metadata()?) != identity(&meta) {
@@ -366,6 +371,10 @@ impl AccountStore {
 
     pub fn entries(&self) -> &[AccountRecord] { &self.registry.entries }
     pub fn active(&self) -> Option<AccountId> { self.registry.active }
+
+    /// Only slots retired by this running controller or verified removal recovery.
+    /// An ID absent from a plaintext registry is not evidence that its key is unused.
+    pub fn retired_accounts(&self) -> Vec<AccountId> { self.retired.iter().copied().collect() }
 
     /// Persist before an explicitly confirmed credential removal. This fixed, non-secret
     /// marker is independent of the registry: a crash or failed registry update must never

@@ -280,12 +280,12 @@ impl GlobalVault {
         Ok(())
     }
 
-    /// Cleanup for registry slots already retired by the host. A failed save preserves
-    /// every previous mapping, and no account files are touched.
-    pub fn retain_accounts(&self, ids: &[AccountId]) -> Result<(), String> {
+    /// Remove only slots whose retirement the controller actually confirmed. Missing or
+    /// stale plaintext registry entries can never authorize removal of a wrapped key.
+    pub fn prune_accounts(&self, retired: &[AccountId]) -> Result<(), String> {
         self.with(|session| {
             let mut next = session.state.clone();
-            next.keys.retain(|id, _| ids.iter().any(|valid| valid.to_string() == *id));
+            next.keys.retain(|id, _| !retired.iter().any(|retired| retired.to_string() == *id));
             if next == session.state { return Ok(()); }
             Self::persist(session, &next)?;
             session.state = next;
@@ -394,7 +394,7 @@ mod tests {
         assert!(global.account_key(id(2)).is_err());
         assert!(global.rotate_account_key(id(1)).is_err());
         assert!(global.remove_account(id(1)).is_err());
-        assert!(global.retain_accounts(&[]).is_err());
+        assert!(global.prune_accounts(&[id(1)]).is_err());
         assert!(global.get_account_key(id(2)).unwrap().is_none());
         assert_eq!(*global.get_account_key(id(1)).unwrap().unwrap(), *original);
         std::fs::remove_dir(temp.path()).unwrap();
@@ -412,7 +412,7 @@ mod tests {
         let live = global.account_key(id(1)).unwrap();
         for value in 2..=MAX_STORED_ACCOUNTS { global.account_key(id(value)).unwrap(); }
         assert!(global.account_key(id(MAX_STORED_ACCOUNTS + 1)).is_err());
-        global.retain_accounts(&[id(1)]).unwrap();
+        global.prune_accounts(&(2..=MAX_STORED_ACCOUNTS).map(id).collect::<Vec<_>>()).unwrap();
         assert_eq!(*global.account_key(id(1)).unwrap(), *live);
         assert!(global.get_account_key(id(2)).unwrap().is_none());
         let fresh = global.account_key(id(MAX_STORED_ACCOUNTS + 1)).unwrap();
@@ -426,6 +426,43 @@ mod tests {
         reopened.remove_account(id(1)).unwrap();
         reopened.remove_account(id(1)).unwrap();
         assert!(reopened.get_account_key(id(1)).unwrap().is_none());
+    }
+
+    #[test]
+    fn missing_or_stale_registry_cannot_discard_intact_account_keys() {
+        let temp = Temp::new();
+        let mut accounts = crate::accounts::AccountStore::open_at(temp.0.clone()).unwrap();
+        let alice = accounts.create_account().unwrap();
+        let index = temp.0.join("accounts.index");
+        let stale_index = std::fs::read(&index).unwrap();
+        let bob = accounts.create_account().unwrap();
+        accounts.set_username(bob.id, "bob").unwrap();
+        let complete_index = std::fs::read(&index).unwrap();
+        let path = accounts.paths(bob.id).unwrap().vault;
+        let global = temp.create();
+        let alice_key = global.account_key(alice.id).unwrap();
+        let bob_key = global.account_key(bob.id).unwrap();
+        let state = VaultState { username: "bob".into(), ..Default::default() };
+        drop(Vault::create_with(&path, &bob_key, &state, CHEAP).unwrap());
+        let original = std::fs::read(temp.path()).unwrap();
+        drop(accounts);
+        std::fs::remove_file(&index).unwrap();
+        assert!(crate::accounts::AccountStore::open_at(temp.0.clone()).is_err());
+        assert_eq!(std::fs::read(temp.path()).unwrap(), original);
+        std::fs::write(&index, stale_index).unwrap();
+        let accounts = crate::accounts::AccountStore::open_at(temp.0.clone()).unwrap();
+        assert!(!accounts.entries().iter().any(|entry| entry.id == bob.id));
+        assert!(accounts.retired_accounts().is_empty());
+        global.prune_accounts(&accounts.retired_accounts()).unwrap();
+        assert_eq!(*global.get_account_key(alice.id).unwrap().unwrap(), *alice_key);
+        assert_eq!(*global.get_account_key(bob.id).unwrap().unwrap(), *bob_key);
+        assert_eq!(std::fs::read(temp.path()).unwrap(), original);
+        drop(accounts);
+        std::fs::write(index, complete_index).unwrap();
+        global.close();
+        let reopened = GlobalVault::open(&temp.path(), secret(PASSWORD)).unwrap();
+        let key = reopened.get_account_key(bob.id).unwrap().unwrap();
+        assert_eq!(Vault::open(&path, &key).unwrap().1.username, "bob");
     }
 
     #[test]
