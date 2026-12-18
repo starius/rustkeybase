@@ -445,8 +445,9 @@ impl App {
             PickerMsg::Hidden(on) => {
                 p.show_hidden = on;
                 self.ui.show_hidden_files = on;
-                crate::settings::save(self.ui);
-                return p.reload();
+                let reload = p.reload();
+                self.save_ui();
+                return reload;
             }
             PickerMsg::Filename(s) => {
                 p.filename = s;
@@ -562,6 +563,32 @@ mod tests {
         let _ = a.enter_main(Account { username: "me".into() });
         a.selected = Some(ConvId("c".into()));
         a
+    }
+
+    #[test]
+    fn hidden_files_preference_survives_restart_only_in_its_account() {
+        use crate::settings::UiSettings;
+        use std::os::unix::fs::DirBuilderExt;
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).unwrap();
+        let root = std::env::temp_dir().join(format!("kbgui-picker-settings-{}", u128::from_le_bytes(random)));
+        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let account = root.join("account");
+        let other = root.join("other");
+        let unchanged = UiSettings { search_regex: true, ..Default::default() };
+        unchanged.save_to(&other).unwrap();
+        let backend = crate::backend::Handle(std::sync::Arc::new(crate::mock::MockBackend::new_account()));
+        let (mut a, _) = App::new_embedded(backend.clone(), iced::window::Id::unique(), Some(account.clone()));
+        drop(a.enter_main(Account { username: "me".into() }));
+        a.selected = Some(ConvId("c".into()));
+        install(&mut a, PickMode::Open, root.clone(), String::new());
+        send(&mut a, PickerMsg::Hidden(true));
+        crate::settings::flush();
+        assert!(UiSettings::load_from(&account).show_hidden_files);
+        assert_eq!(UiSettings::load_from(&other), unchanged);
+        let (restarted, _) = App::new_embedded(backend, iced::window::Id::unique(), Some(account));
+        assert!(restarted.ui.show_hidden_files);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn install(a: &mut App, mode: PickMode, dir: PathBuf, name: String) {
