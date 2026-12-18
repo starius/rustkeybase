@@ -497,7 +497,7 @@ impl App {
             .into()
     }
 
-    /// The list above the composer while typing `/…` or `!…`.
+    /// The list above the composer while typing an @mention, `/…`, or `!…`.
     pub(super) fn suggestions_view<'a>(&'a self, conv: &ConvId, list: Vec<Suggestion>) -> El<'a> {
         let p = self.pal();
         let sel = self.suggest_sel.min(list.len().saturating_sub(1));
@@ -508,6 +508,10 @@ impl App {
                 .cloned()
         };
         let rows = list.into_iter().enumerate().map(|(i, s)| -> El<'a> {
+            let pick = match &s {
+                Suggestion::Mention(username) => self.mention_token(conv).map(|token| Msg::Suggest(SuggestMsg::MentionPick(token, username.clone()))),
+                _ => Some(Msg::Suggest(SuggestMsg::Pick(Some(i)))),
+            };
             let (lead, title, desc): (El<'a>, String, El<'a>) = match s {
                 Suggestion::Builtin(b) => (
                     container(icon(Icon::Chat, 14.0, p.black_50))
@@ -515,6 +519,11 @@ impl App {
                         .into(),
                     format!("/{} {}", b.name, b.usage),
                     t(b.description, 12.0, style::REGULAR, p.black_50).into(),
+                ),
+                Suggestion::Mention(username) => (
+                    self.avatar(&username, 24.0, false),
+                    format!("@{username}"),
+                    space().into(),
                 ),
                 Suggestion::Bot(c) => {
                     let who = alias(&c.bot)
@@ -546,7 +555,7 @@ impl App {
             button(line)
                 .padding(0)
                 .width(Fill)
-                .on_press(Msg::Suggest(SuggestMsg::Pick(Some(i))))
+                .on_press_maybe(pick)
                 .style(style::choice(
                     (i == sel).then_some(p.blue_lighter2),
                     p.black_05,
@@ -562,7 +571,7 @@ impl App {
         container(
             column![
                 container(thin_scroll(
-                    scrollable(Column::with_children(rows)).width(Fill),
+                    scrollable(Column::with_children(rows)).id(mention_list_id(conv)).width(Fill),
                     p
                 ))
                 .max_height(SUGGESTIONS_HEIGHT),

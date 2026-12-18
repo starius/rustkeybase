@@ -449,7 +449,7 @@ mod tests {
                 status: text_editor::Status::Focused { is_hovered: false },
             };
             assert!(
-                matches!(composer_keys(false,false,false)(press),Some(text_editor::Binding::Custom(Msg::Format(actual))) if actual==format)
+                matches!(composer_keys(false,false,false,false)(press),Some(text_editor::Binding::Custom(Msg::Format(actual))) if actual==format)
             );
         }
     }

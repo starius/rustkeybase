@@ -1806,12 +1806,13 @@ impl App {
         let compose = self.compose.get(id).copied();
         let empty = content.text().trim().is_empty();
         let suggestions = self.suggestions(id);
+        let mentioning = self.mention_token(id).is_some();
         let route_cancel = self.resolving_message(id);
         let routing = route_cancel.is_some();
         let editor = text_editor(content)
             .id(COMPOSER_ID)
             .placeholder(hint)
-            .key_binding(composer_keys(empty, compose.is_some(), !suggestions.is_empty()))
+            .key_binding(composer_keys(empty, compose.is_some(), !suggestions.is_empty(), mentioning))
             .font(style::REGULAR)
             .size(14)
             .padding(Padding { top: 6.0, bottom: 4.0, left: 6.0, right: 6.0 })
@@ -1850,6 +1851,11 @@ impl App {
         // Always (same-typed) children, so the editor keeps its widget state (and its focus).
         col = col.push(Column::new().push(self.explode_menu.then(|| self.explode_menu(exploding, forced))));
         col = col.push(Column::new().push((!suggestions.is_empty()).then(|| self.suggestions_view(id, suggestions))));
+        col = col.push(Column::new().push(self.mention_status(id).map(|(message, retry)| {
+            let mut line = row![t(message, 12.0, style::REGULAR, p.black_50).width(Fill), t("Esc to close", 11.0, style::REGULAR, p.black_35)].spacing(8).align_y(Alignment::Center);
+            if retry { line = line.push(self.small_btn("Retry", Btn::Secondary, Some(Msg::Suggest(SuggestMsg::RetryMentions)))); }
+            container(line).padding([6, 8]).style(style::rounded(p.white, 4.0, Some(p.black_10)))
+        })));
         let border = if editing {
             p.blue
         } else if exploding.is_some() && !editing {

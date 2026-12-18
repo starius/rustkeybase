@@ -63,6 +63,7 @@ fn canonical(name: &str) -> &str {
 pub enum Suggestion {
     Builtin(Builtin),
     Bot(BotCommand),
+    Mention(String),
 }
 
 impl Suggestion {
@@ -71,6 +72,7 @@ impl Suggestion {
         match self {
             Suggestion::Builtin(b) => format!("/{} ", b.name),
             Suggestion::Bot(c) => format!("!{} ", c.name),
+            Suggestion::Mention(username) => format!("@{username} "),
         }
     }
 }
@@ -207,9 +209,11 @@ impl App {
         }
     }
 
-    /// Suggestions for the composer of `conv`: its text starts with `/` or `!` and the cursor is
-    /// still in the command name.
+    /// The active @mention token, otherwise built-in `/` or bot `!` commands.
     pub fn suggestions(&self, conv: &ConvId) -> Vec<Suggestion> {
+        if let Some(token) = self.mention_token(conv) {
+            return self.mention_suggestions(conv, &token);
+        }
         if self.suggest_closed.as_ref() == Some(conv)
             || self
                 .compose
@@ -268,6 +272,11 @@ impl App {
                 } else {
                     (self.suggest_sel + n - 1) % n
                 };
+                if self.mention_token(&conv).is_some() {
+                    return operation::snap_to(mention_list_id(&conv), scrollable::RelativeOffset {
+                        x: 0.0, y: self.suggest_sel as f32 / n.saturating_sub(1).max(1) as f32,
+                    });
+                }
             }
             SuggestMsg::Move(_) => {}
             SuggestMsg::Pick(i) | SuggestMsg::Enter(i) => {
@@ -275,14 +284,25 @@ impl App {
                 let Some(s) = self
                     .suggestions(&conv)
                     .into_iter()
-                    .nth(i.unwrap_or(self.suggest_sel))
+                    .nth(i.unwrap_or(self.suggest_sel.min(n.saturating_sub(1))))
                 else {
                     // The list closed (Esc) before this Enter's key binding was rebuilt.
                     return if enter { self.update(Msg::Send) } else { Task::none() };
                 };
+                if let Suggestion::Mention(username) = s {
+                    let Some(token) = self.mention_token(&conv) else { return Task::none(); };
+                    return self.complete_mention(&conv, token, username);
+                }
                 self.set_draft(&conv, &s.insert());
                 self.suggest_sel = 0;
                 return operation::focus(COMPOSER_ID);
+            }
+            SuggestMsg::MentionPick(token, username) => return self.complete_mention(&conv, token, username),
+            SuggestMsg::RetryMentions => {
+                if self.mention_token(&conv).is_some() && matches!(self.mention_members.get(&conv), Some(mentions::Members::Failed)) {
+                    self.mention_members.remove(&conv);
+                    return self.load_mention_members(&conv);
+                }
             }
             SuggestMsg::Close => self.suggest_closed = Some(conv),
         }
@@ -503,6 +523,9 @@ pub enum SuggestMsg {
     Move(bool),
     /// Insert the selected (or the given) suggestion.
     Pick(Option<usize>),
+    /// A mouse choice retains the token and username actually shown in that row.
+    MentionPick(MentionToken, String),
+    RetryMentions,
     /// Enter: like `Pick(None)`, but sends the text if the list is gone.
     Enter(Option<usize>),
     /// Esc: hide the list until the text changes.
@@ -511,14 +534,15 @@ pub enum SuggestMsg {
 
 /// Text editor bindings while the suggestion list is open: Up/Down move, Tab/Enter pick, Esc
 /// closes.
-pub fn suggest_binding(kp: &text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
+pub fn suggest_binding(kp: &text_editor::KeyPress, mentioning: bool) -> Option<text_editor::Binding<Msg>> {
     use text_editor::Binding::Custom;
     match kp.key {
         Key::Named(Named::ArrowUp) => Some(Custom(Msg::Suggest(SuggestMsg::Move(false)))),
         Key::Named(Named::ArrowDown) => Some(Custom(Msg::Suggest(SuggestMsg::Move(true)))),
         Key::Named(Named::Tab) => Some(Custom(Msg::Suggest(SuggestMsg::Pick(None)))),
         Key::Named(Named::Enter) if !kp.modifiers.shift() => {
-            Some(Custom(Msg::Suggest(SuggestMsg::Enter(None))))
+            // Completing a mention never falls through to sending after a late dismissal.
+            Some(Custom(Msg::Suggest(if mentioning { SuggestMsg::Pick(None) } else { SuggestMsg::Enter(None) })))
         }
         Key::Named(Named::Escape) => Some(Custom(Msg::Ignore)),
         _ => None,

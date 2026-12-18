@@ -222,6 +222,12 @@ impl App {
                 _ => {}
             }
         }
+        // The first suggestion rows use the same picture preference and letter fallback.
+        if let Some(conv) = self.selected.as_ref().filter(|conv| self.mention_token(conv).is_some()) {
+            for suggestion in self.suggestions(conv).into_iter().take(MEMBERS) {
+                if let super::Suggestion::Mention(username) = suggestion { add(false, &username); }
+            }
+        }
         // The bots whose commands the composer suggests in the open conversation.
         if let Some(b) = self.selected.as_ref().and_then(|s| self.bot_cmds.get(s)) {
             b.commands.iter().for_each(|c| add(false, &c.bot));

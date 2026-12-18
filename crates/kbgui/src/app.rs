@@ -21,6 +21,8 @@ mod cache;
 mod attach;
 mod avatars;
 mod commands;
+mod mentions;
+pub use mentions::{mention_list_id, MentionToken};
 mod device_login;
 mod signup;
 mod team_join;
@@ -620,7 +622,9 @@ pub struct App {
     bot_cmds_req: std::collections::HashSet<ConvId>,
     /// The highlighted composer suggestion.
     pub suggest_sel: usize,
-    /// Suggestions dismissed (Esc) in this conversation until its text changes.
+    /// Lazy channel-member lists for @ completion, cleared with the account session.
+    mention_members: HashMap<ConvId, mentions::Members>,
+    /// Suggestions dismissed (Esc) until this conversation's text or mention token changes.
     suggest_closed: Option<ConvId>,
     pub(crate) session: Option<Session>,
     generation: u64,
@@ -671,6 +675,7 @@ pub enum Data {
     Event(Event),
     Attach(attach::AttachData),
     BotCommands(ConvId, Res<BotCommands>),
+    MentionMembers(ConvId, u64, Res<Vec<TeamMember>>),
     /// A built-in `/command` finished.
     Command(Res<CommandDone>),
     Join(JoinData),
@@ -841,7 +846,7 @@ pub enum Msg {
     InSearch(u64, Box<Msg>),
     /// Search across all conversations.
     All(AllMsg),
-    /// The composer's command suggestions.
+    /// The composer's command and @mention suggestions.
     Suggest(SuggestMsg),
     People(PeopleMsg),
     /// Devices → "Add a device".
@@ -1051,6 +1056,7 @@ impl App {
             bot_cmds: HashMap::new(),
             bot_cmds_req: Default::default(),
             suggest_sel: 0,
+            mention_members: HashMap::new(),
             suggest_closed: None,
             session: None,
             generation: 0,
@@ -1464,9 +1470,11 @@ impl App {
         let selected = self.selected.clone();
         self.threads.retain(|id, _| Some(id) == selected.as_ref());
         self.bot_cmds_req.clear();
+        self.mention_members.clear();
         let mut tasks = vec![self.load_inbox()];
         if let Some(id) = selected {
             tasks.push(self.load_bot_commands(&id));
+            tasks.push(self.load_mention_members(&id));
             tasks.push(self.load_thread(id));
         }
         Task::batch(tasks)
@@ -1797,6 +1805,7 @@ impl App {
                 self.drafts.entry(id.clone()).or_default();
                 self.search.take_if(|s| s.conv != id);
                 self.suggest_sel = 0;
+                self.mention_members.remove(&id);
                 let bots = self.load_bot_commands(&id);
                 // The info panel follows the selection.
                 let info = match self.info.as_ref().map(|i| (i.conv != id, i.tab)) {
@@ -1814,12 +1823,16 @@ impl App {
                 self.people.tab = Tab::Chat;
                 // In the background: never delays the thread.
                 let ids = self.identify_members(&id);
+                let mentions = Task::batch([
+                    self.load_mention_members(&id),
+                    operation::snap_to(mention_list_id(&id), scrollable::RelativeOffset::START),
+                ]);
                 // A chat link's jump scrolls instead: a snap to the bottom batched with it could
                 // run after it and undo it.
                 let snap = if self.link_jump_to(&id) { Task::none() } else { to_bottom() };
                 let focus_id = if search_selection { SEARCH_ID } else { COMPOSER_ID };
                 let scheduled = if self.viewing_chat(&id) { self.read_scheduled(&id) } else { Task::none() };
-                let focus = Task::batch([operation::focus(focus_id), snap, info, bots, ids, left, scheduled]);
+                let focus = Task::batch([operation::focus(focus_id), snap, info, bots, ids, mentions, left, scheduled]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
                     Some(t) if t.msgs.loading() => focus,
@@ -1856,17 +1869,25 @@ impl App {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 if self.message_routes.contains_key(&id) { return Task::none(); }
                 let is_edit = action.is_edit();
+                let before = self.draft_mention_token(&id);
                 let Some(c) = self.drafts.get_mut(&id) else { return Task::none() };
                 c.perform(action);
                 let empty = c.text().trim().is_empty();
-                if is_edit {
+                let after = self.draft_mention_token(&id);
+                if is_edit || before != after {
                     self.suggest_sel = 0;
                     self.suggest_closed = None;
                 }
                 // Edits of an existing message are not "typing" (as the official client).
-                if is_edit && !matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
-                    return self.typing_update(&id, !empty);
-                }
+                let typing = if is_edit && !matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
+                    self.typing_update(&id, !empty)
+                } else { Task::none() };
+                let members = self.load_mention_members(&id);
+                let pictures = if self.mention_token(&id).is_some() { self.want_avatars() } else { Task::none() };
+                let list_top = if self.mention_token(&id).is_some() && (is_edit || before != after) {
+                    operation::snap_to(mention_list_id(&id), scrollable::RelativeOffset::START)
+                } else { Task::none() };
+                return Task::batch([typing, members, pictures, list_top]);
             }
             Msg::Send => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
@@ -1966,7 +1987,7 @@ impl App {
                 }
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 if let Some(cancel) = self.resolving_message(&id) { return self.update_inner(cancel); }
-                if !self.suggestions(&id).is_empty() {
+                if self.mention_token(&id).is_some() || !self.suggestions(&id).is_empty() {
                     return self.on_suggest(SuggestMsg::Close);
                 }
                 match self.compose.get(&id) {
@@ -2564,6 +2585,7 @@ impl App {
                 }
             }
             Data::Attach(d) => return self.on_attach_data(d),
+            Data::MentionMembers(conv, request, result) => self.mention_members_ready(conv, request, result),
             Data::BotCommands(id, r) => match r {
                 Ok(b) => {
                     self.bot_cmds.insert(id, b);
@@ -2666,6 +2688,7 @@ impl App {
         self.bot_cmds_req.clear();
         self.suggest_sel = 0;
         self.suggest_closed = None;
+        self.mention_members.clear();
         self.selected = None;
         self.me.clear();
         self.device = None;
@@ -2842,7 +2865,7 @@ fn to_bottom<T>() -> Task<T> {
 
 /// Composer keys: Enter sends, Shift+Enter inserts a newline; Up in an empty
 /// composer edits our last message, Esc stops editing/replying.
-pub fn composer_keys(empty: bool, composing: bool, suggesting: bool) -> impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
+pub fn composer_keys(empty: bool, composing: bool, suggesting: bool, mentioning: bool) -> impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
     move |kp| {
         let focused = matches!(kp.status, text_editor::Status::Focused { .. });
         if focused && kp.modifiers.command() && !kp.modifiers.alt() {
@@ -2854,7 +2877,7 @@ pub fn composer_keys(empty: bool, composing: bool, suggesting: bool) -> impl Fn(
             };
             if let Some(format) = format { return Some(text_editor::Binding::Custom(Msg::Format(format))); }
         }
-        if focused && suggesting && let Some(b) = commands::suggest_binding(&kp) {
+        if focused && (suggesting || mentioning) && let Some(b) = commands::suggest_binding(&kp, mentioning) {
             return Some(b);
         }
         if focused {

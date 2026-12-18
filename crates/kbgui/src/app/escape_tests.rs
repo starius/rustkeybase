@@ -337,7 +337,7 @@ fn one_escape_is_dispatched_once_even_when_the_covered_composer_is_replying() {
             status: text_editor::Status::Focused { is_hovered: false },
         };
         let Some(text_editor::Binding::Custom(Msg::Ignore)) =
-            composer_keys(false, true, suggesting)(press)
+            composer_keys(false, true, suggesting, false)(press)
         else {
             panic!("the composer must leave Escape to the window subscription");
         };

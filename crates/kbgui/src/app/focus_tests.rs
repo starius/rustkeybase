@@ -154,3 +154,34 @@ async fn a_delayed_first_page_does_not_take_focus_from_a_modal_input() {
     run(&mut ui, &renderer, completed).await;
     assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(NEW_CHAT_ID))]);
 }
+
+#[tokio::test]
+async fn composer_arrow_and_enter_keys_insert_a_mention_without_sending() {
+    use iced::keyboard::{self, key};
+    let (mut app, conv, mut renderer) = fixture();
+    app.inbox.data.as_mut().unwrap()[0].participants = vec!["me".into(), "bob".into(), "alice".into()];
+    drop(app.update(Msg::Select(conv.clone())));
+    drop(deliver_first_page(&mut app, &conv));
+    app.set_draft(&conv, "Hello @");
+    let mut ui = build(&app, Cache::new(), &mut renderer);
+    run(&mut ui, &renderer, operation::focus(COMPOSER_ID)).await;
+    assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(COMPOSER_ID))]);
+    let mut cache = ui.into_cache();
+    for key in [Key::Named(Named::ArrowDown), Key::Named(Named::Enter)] {
+        let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(), modified_key: key,
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(), text: None, repeat: false,
+        });
+        let mut ui = build(&app, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(&[event], mouse::Cursor::Unavailable, &mut renderer,
+            &mut iced::advanced::clipboard::Null, &mut messages);
+        assert_eq!(messages.len(), 1, "the focused editor captures a single mention-list action");
+        cache = ui.into_cache();
+        for message in messages { drop(app.update(message)); }
+    }
+    assert_eq!(app.drafts[&conv].text(), "Hello @bob ");
+    assert!(app.outboxes.is_empty(), "the selection Enter must not send the draft");
+}
