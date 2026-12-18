@@ -464,6 +464,9 @@ impl App {
             AllMsg::More(conv) => {
                 let Some((text, from, query)) = self.all.as_ref().filter(|a| self.all_input_current(a))
                     .map(|a| (a.text.clone(), a.from.clone(), a.query.clone())) else { return Task::none() };
+                if self.conv(&conv).is_none() {
+                    return self.show_toast("Not in your conversations");
+                }
                 let select = self.update(Msg::SelectForSearch(conv.clone()));
                 if self.session.is_none() || !matches!(self.screen, Screen::Main)
                     || self.secret_clip.closing || self.selected.as_ref() != Some(&conv) {
@@ -736,6 +739,33 @@ mod tests {
         assert!(!a.message_search_selected(&x, 1));
         a.all_gone(&y, 2);
         assert!(a.all.as_ref().unwrap().selected.is_none());
+    }
+
+    #[tokio::test]
+    async fn more_cannot_reopen_a_conversation_removed_since_the_global_results() {
+        let mut a = with_threads(app());
+        let run = start(&mut a, "hello");
+        a.all_event(run, Some(plan(&["x"])));
+        a.all_event(run, Some(conv_ev("x", AllCursor::Done, vec![msg(1, "hello first")])));
+        a.all.as_mut().unwrap().plan.convs[0].capped = true;
+        a.all_event(run, Some(AllEvent::End { paused: false }));
+        let (left, current) = (ConvId("x".into()), ConvId("y".into()));
+        a.selected = Some(current.clone());
+        drop(a.search_update(SearchMsg::Toggle));
+        drop(a.search_update(SearchMsg::Input("local draft".into())));
+        let local = a.search.as_ref().unwrap().context();
+        let mut summary = a.conv(&left).unwrap().clone();
+        summary.left = true;
+        a.apply_summary(summary);
+        assert!(a.all.as_ref().unwrap().capped(&left));
+        assert_eq!(a.all.as_ref().unwrap().hits(), 1);
+
+        drop(a.all_update(AllMsg::More(left)));
+
+        assert_eq!(a.selected.as_ref(), Some(&current));
+        assert_eq!(a.search.as_ref().unwrap().context(), local);
+        assert_eq!(a.search.as_ref().unwrap().input, "local draft");
+        assert_eq!(a.toast.as_ref().map(|(text, _)| *text), Some("Not in your conversations"));
     }
 
     #[test]
@@ -1030,6 +1060,7 @@ mod tests {
         let global = a.all.as_ref().unwrap().query.clone();
         let global_context = a.all.as_ref().unwrap().context();
         let conv = ConvId("x".into());
+        a.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
         a.selected = Some(conv.clone());
         let mut thread = Thread::default();
         thread.msgs.data = Some(vec![msg(1, "hello42")]);
@@ -1084,6 +1115,7 @@ mod tests {
         let id = start(&mut a, input);
         let query = a.all.as_ref().unwrap().query.clone();
         let conv = ConvId("x".into());
+        a.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
         a.selected = Some(conv.clone());
         let mut thread = Thread::default();
         thread.msgs.data = Some(vec![msg(3, " hello12 ")]);
