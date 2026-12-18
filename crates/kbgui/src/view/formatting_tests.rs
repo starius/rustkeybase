@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn user_mentions_open_profiles_while_channel_mentions_and_code_remain_plain() {
+    for dark in [false, true] {
+        let p = Pal::new(dark);
+        let blocks = markdown::parse("@Alice @Me @Here @channel @everyone @team.subteam `@bob`", true);
+        let [Block::Para(inlines)] = blocks.as_slice() else { panic!("expected one paragraph") };
+        let links: Vec<_> = inlines.iter().filter_map(|inline| {
+            inline_span(p, "me", false, p.black, inline).link
+        }).collect();
+        assert_eq!(links, ["@Alice", "@Me"]);
+        for (link, user) in [("@Alice", "alice"), ("@Me", "me")] {
+            assert!(matches!(inline_link_message(link.into()), Msg::People(PeopleMsg::OpenProfile(name)) if name == user));
+        }
+        assert!(matches!(inline_link_message("https://example.test/".into()), Msg::OpenUrl(url) if url == "https://example.test/"));
+    }
+}
+
+#[test]
 fn formatted_prose_and_links_keep_combined_font_and_strike_in_both_themes() {
     for dark in [false, true] {
         let p = Pal::new(dark);

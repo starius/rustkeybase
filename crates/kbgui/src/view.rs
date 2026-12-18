@@ -1476,7 +1476,7 @@ impl App {
             if suffix {
                 sp.push(edited_span());
             }
-            selectable(sp, look, key(i), current, Msg::SelectText).suspended(suspended).size(14).on_link(Msg::OpenUrl).on_copy(Msg::Copied).width(Fill).into()
+            selectable(sp, look, key(i), current, Msg::SelectText).suspended(suspended).size(14).on_link(inline_link_message).on_copy(Msg::Copied).width(Fill).into()
         };
         let suffix_inline = edited && matches!(blocks.last().map(|b| &b.block), Some(Block::Para(_)));
         let mut col = Column::new().spacing(4);
@@ -1899,6 +1899,13 @@ fn markdown_font(style: markdown::Style) -> iced::Font {
     }
 }
 
+fn inline_link_message(target: String) -> Msg {
+    match target.strip_prefix('@') {
+        Some(username) => Msg::People(PeopleMsg::OpenProfile(username.to_ascii_lowercase())),
+        None => Msg::OpenUrl(target),
+    }
+}
+
 /// A non-text inline of a message (code, link, mention, channel, emoji, line break).
 fn inline_span(p: Pal, me: &str, big: bool, color: Color, i: &Inline) -> Span<'static, String> {
     match i {
@@ -1919,13 +1926,19 @@ fn inline_span(p: Pal, me: &str, big: bool, color: Color, i: &Inline) -> Span<'s
             .underline(true)
             .link(u.clone()),
         Inline::Mention(n) => {
-            let you = *n == me || n == "here" || n == "channel" || n == "everyone";
-            span(format!("@{n}"))
+            let channel_wide = ["here", "channel", "everyone"].iter().any(|name| n.eq_ignore_ascii_case(name));
+            let you = n.eq_ignore_ascii_case(me) || channel_wide;
+            let mention = span(format!("@{n}"))
                 .font(style::SEMIBOLD)
                 .color(if you { p.black } else { p.blue_dark })
                 .background(if you { p.yellow_alt } else { p.blue_lighter2 })
                 .border(iced::Border { radius: 2.0.into(), ..Default::default() })
-                .padding([0, 2])
+                .padding([0, 2]);
+            if !channel_wide && kbcore::signup::check_username(n).is_ok() {
+                mention.link(format!("@{n}"))
+            } else {
+                mention
+            }
         }
         Inline::Channel(c) => span(format!("#{c}")).font(style::SEMIBOLD).color(p.blue_dark),
         Inline::Emoji(e) => span(e.clone()).font(style::EMOJI).size(if big { 32.0 } else { 15.0 }),
