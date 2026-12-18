@@ -669,3 +669,22 @@ async fn notification_navigation_cannot_reactivate_an_account_beneath_the_passwo
     assert!(host.entries[1].app.popup_of(popup).is_none());
     assert!(host.auth.password.is_some());
 }
+
+#[tokio::test]
+async fn an_unpolled_logout_cannot_delete_a_reopened_account() {
+    let (mut host, backends) = profiles(&["authalice"]).await;
+    open_profiles(&mut host).await;
+    let id = host.entries[0].id;
+    let key = host.auth.session.as_ref().unwrap().get_account_key(id).unwrap().unwrap();
+    host.entries[0].app.logout_check = Some(Ok(crate::backend::LogoutSafety::Safe { other_devices: 1, paper_keys: 0 }));
+    let old_logout = host.update(Msg::Ui(id, host.epoch, AppMsg::Logout));
+    assert!(old_logout.units() > 0);
+    open_profiles(&mut host).await;
+    assert!(host.entries[0].app.is_signed_in());
+    drive(&mut host, old_logout).await;
+    assert!(host.entries[0].app.is_signed_in());
+    assert!(*host.auth.session.as_ref().unwrap().get_account_key(id).unwrap().unwrap() == *key);
+    assert!(matches!(backends[0].vault_state().await.unwrap(), crate::backend::VaultState::Locked));
+    backends[0].lock().await.unwrap();
+    assert_eq!(backends[0].unlock(secret(&key)).await.unwrap().unwrap().username, "authalice");
+}

@@ -2157,12 +2157,21 @@ impl App {
                 let (generation, request) = (self.generation, self.logout_req);
                 let fenced = self.notifier.fence();
                 let logout = self.backend.logout_checked(self.logout_paper_ok);
+                let epoch = self.auth_epoch;
+                let changed = self.auth_changed.subscribe();
                 return Task::perform(
                     async move {
-                        let (_, r) = tokio::join!(fenced, logout);
+                        // A queued request must not begin on replacement credentials.
+                        // Once admitted, let the checked destructive operation finish;
+                        // the core binds it to the original store during replacement.
+                        let guarded = async move {
+                            if changed.has_changed().is_err() || *changed.borrow() != epoch { return None; }
+                            Some(logout.await)
+                        };
+                        let (_, r) = tokio::join!(fenced, guarded);
                         r
                     },
-                    move |result| Msg::LoggedOut(generation, request, result),
+                    move |result| result.map_or(Msg::Ignore, |result| Msg::LoggedOut(generation, request, result)),
                 );
             }
             Msg::LoggedOut(generation, request, _)

@@ -4873,4 +4873,27 @@ mod tests {
         assert_eq!(store.read(|d| d.username.clone()), "b");
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test]
+    async fn an_unpolled_checked_logout_cannot_target_a_reopened_session() {
+        let dir = std::env::temp_dir().join(format!("kbcore-stale-logout-{}", hex::encode(crate::crypto::random_bytes::<8>())));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 };
+        let state = VaultState::default();
+        drop(Vault::create_with(&path, "password1", &state, fast).unwrap());
+        let client = Client::new(path.clone());
+        client.unlock("password1").await.unwrap();
+        let pending = client.logout_checked(false);
+        client.lock().await;
+        client.unlock("password1").await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let error = pending.await.unwrap_err().to_string();
+        assert!(error.contains("unlocked session changed"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(client.vault_state_checked().unwrap(), VaultPresence::Locked);
+        assert!(client.current().await.is_ok());
+        client.lock().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }

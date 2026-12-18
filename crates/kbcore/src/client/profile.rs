@@ -245,11 +245,23 @@ impl Client {
     /// device or a paper key; or the vault's own paper key if `paper_written_down` (the user
     /// confirmed its other copy). If the check fails (offline, a revocation not settled) or
     /// says no, nothing is deleted.
-    pub async fn logout_checked(&self, paper_written_down: bool) -> Result<()> {
+    pub fn logout_checked(&self, paper_written_down: bool) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let client = self.clone();
+        let epoch = self.epoch();
+        async move { client.logout_checked_at(epoch, paper_written_down).await }
+    }
+
+    async fn logout_checked_at(&self, epoch: u64, paper_written_down: bool) -> Result<()> {
+        if self.epoch() != epoch {
+            return Err(client_err(format!("{LOGOUT_UNCHECKED}: the unlocked session changed")));
+        }
         let o = self
             .online()
             .await
             .map_err(|e| client_err(format!("{LOGOUT_UNCHECKED} ({e})")))?;
+        if self.epoch() != epoch {
+            return Err(client_err(format!("{LOGOUT_UNCHECKED}: the unlocked session changed")));
+        }
         // A revocation of ours left unsettled is settled first (outside the lock it may need).
         o.guard(o.revoke_barrier())
             .await
