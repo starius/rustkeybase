@@ -412,6 +412,11 @@ impl App {
         else {
             return Task::none();
         };
+        // A queued Retry click may outlive the failed row that rendered it. Keep the
+        // existing transfer's handle so Cancel always aborts the only running upload.
+        if u.handle.is_some() {
+            return Task::none();
+        }
         let s = self
             .backend
             .upload(conv.clone(), id, u.path.clone(), u.title.clone());
@@ -895,6 +900,27 @@ mod tests {
     }
     impl Drop for TempFile {
         fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+
+    #[test]
+    fn repeated_retry_keeps_one_upload_that_cancel_can_abort() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        let file = TempFile::new();
+        let id = OutboxId([7; 16]);
+        a.files.uploads.insert(conv.clone(), vec![Upload {
+            id, path: file.0.clone(), title: String::new(), done: 0, total: 0,
+            error: Some("synthetic upload failure".into()), handle: None,
+        }]);
+        let retry = a.on_attach(AttachMsg::RetryUpload(conv.clone(), id));
+        assert!(retry.units() > 0);
+        let handle = a.files.uploads[&conv][0].handle.as_ref().unwrap().clone();
+        assert_eq!(a.on_attach(AttachMsg::RetryUpload(conv.clone(), id)).units(), 0);
+        assert!(!handle.is_aborted());
+        drop(a.on_attach(AttachMsg::CancelUpload(conv.clone(), id)));
+        assert!(handle.is_aborted(), "Cancel must still own the first retry's handle");
+        assert!(a.files.uploads[&conv].is_empty());
+        drop(retry); // No transfer was polled or posted.
     }
 
     #[test]
