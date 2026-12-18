@@ -71,6 +71,50 @@ fn labels(app: &App) -> Labels {
 }
 
 #[test]
+fn another_channels_leave_retires_its_rendered_open_action_and_offers_rejoining() {
+    use iced::mouse;
+    use iced_runtime::user_interface::{Cache, UserInterface};
+
+    let mut app = app();
+    drop(app.update(Msg::LoggedIn(Ok(Account { username: "me".into() }))));
+    let selected = app.selected.clone().unwrap();
+    let mut other = app.conv(&selected).unwrap().clone();
+    other.id = ConvId("other-channel".into());
+    other.channel = Some("random".into());
+    app.apply_summary(other.clone());
+    drop(app.open_info(selected.clone(), InfoTab::Channels));
+    app.info.as_mut().unwrap().channels = Some(Ok(vec![ChannelInfo {
+        conv: other.id.clone(), name: "random".into(), headline: String::new(), joined: true,
+    }]));
+    let open = {
+        let info = app.info.as_ref().unwrap();
+        let origin = app.panel_context(info);
+        let panel = app.info_panel(info).map(move |message| origin.wrap(message));
+        let mut renderer = iced::Renderer::new(style::REGULAR, 14.0.into());
+        let mut ui = UserInterface::build(panel, Size::new(INFO_WIDTH, 900.0), Cache::new(), &mut renderer);
+        let mut labels = Labels::default();
+        ui.operate(&renderer, &mut labels);
+        let cursor = mouse::Cursor::Available(labels.0["#random"].center());
+        let events = [iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))];
+        let mut messages = Vec::new();
+        let _ = ui.update(&events, cursor, &mut renderer, &mut iced::advanced::clipboard::Null, &mut messages);
+        messages.into_iter().find(|msg| matches!(msg, Msg::InTeamPanel(_, inner)
+            if matches!(inner.as_ref(), Msg::Team(TeamMsg::Open(id)) if id == &other.id))).unwrap()
+    };
+
+    other.left = true;
+    app.apply_summary(other.clone());
+    drop(app.update(open));
+    assert_eq!(app.selected.as_ref(), Some(&selected));
+    assert_eq!(app.info.as_ref().unwrap().conv, selected);
+    assert!(labels(&app).0.contains_key("Join"));
+    other.left = false;
+    app.apply_summary(other);
+    assert!(labels(&app).0.contains_key("Leave"));
+}
+
+#[test]
 fn saving_keeps_notification_controls_in_place_and_channel_scope_stays_visible() {
     {
         let mut fonts = iced::advanced::graphics::text::font_system()

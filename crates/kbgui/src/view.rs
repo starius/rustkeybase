@@ -2311,18 +2311,23 @@ impl App {
             Some(Err(e)) => return col.push(t(format!("Couldn't load the channels: {e}"), 13.0, style::SEMIBOLD, p.red_dark)).into(),
             Some(Ok(c)) => c,
         };
+        // The channel list can predate a leave. Inbox presence alone does not imply
+        // membership (preview and reset channels are also listed).
+        let listed = self.inbox.data.as_ref().map(|inbox| inbox.iter().filter(|c| !c.left)
+            .map(|c| &c.id).collect::<std::collections::HashSet<_>>());
         for ch in chans {
+            let joined = ch.joined && listed.as_ref().is_none_or(|ids| ids.contains(&ch.conv));
             let selected = self.selected.as_ref() == Some(&ch.conv);
             let mut who = column![t(format!("#{}", ch.name), 14.0, style::SEMIBOLD, if selected { p.blue_dark } else { p.black })];
             if !ch.headline.is_empty() {
                 who = who.push(t(truncate(&ch.headline, 80), 12.0, style::REGULAR, p.black_50));
             }
-            let name: El<'a> = if ch.joined {
+            let name: El<'a> = if joined {
                 button(who).padding(0).width(Fill).on_press(Msg::Team(TeamMsg::Open(ch.conv.clone()))).style(style::plain(None)).into()
             } else {
                 container(who).width(Fill).into()
             };
-            let action: El<'a> = if !ch.joined {
+            let action: El<'a> = if !joined {
                 self.small_btn("Join", Btn::Primary, idle.then(|| Msg::Team(TeamMsg::Join(ch.conv.clone()))))
             } else if ch.name != "general" {
                 self.small_btn(
@@ -2334,7 +2339,7 @@ impl App {
                 t("Joined", 12.0, style::SEMIBOLD, p.black_50).into()
             };
             col = col.push(row![name, action].spacing(8).align_y(Alignment::Center));
-            if info.confirm.as_ref() == Some(&Confirm::LeaveChannel(ch.conv.clone())) {
+            if joined && info.confirm.as_ref() == Some(&Confirm::LeaveChannel(ch.conv.clone())) {
                 col = col.push(self.confirm_box(format!("Leave #{}?", ch.name), "Leave"));
             }
         }

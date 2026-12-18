@@ -450,6 +450,10 @@ impl App {
                 return self.spawn(fut, move |r| team_data(TeamData::Conv(operation, r)));
             }
             TeamMsg::Open(conv) => {
+                // Another device can leave this channel while the team's panel stays open.
+                if self.inbox.data.is_some() && self.conv(&conv).is_none_or(|c| c.left) {
+                    return Task::none();
+                }
                 let tab = self.info.as_ref().map_or(InfoTab::Channels, |i| i.tab);
                 let select = self.update(Msg::Select(conv.clone()));
                 return Task::batch([select, self.open_info(conv, tab)]);
