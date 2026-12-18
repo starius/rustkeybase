@@ -85,8 +85,8 @@ pub struct People {
     pub profile_history: Vec<ProfilePanel>,
     /// The latest identify of each user (profile or background).
     pub ids: HashMap<String, Profile>,
-    /// Background identifies in flight.
-    pending: HashSet<String>,
+    /// Only the latest identify of each user may publish to the shared profile cache.
+    pending: HashMap<String, u64>,
     /// Users whose entry in `ids` is from a full (profile) identify: a later background result
     /// is merged into it (see [`merge_background`]) rather than replacing it.
     full: HashSet<String>,
@@ -131,8 +131,9 @@ pub enum PeopleMsg {
 #[derive(Debug, Clone)]
 pub enum PeopleData {
     Follows(FollowData),
-    /// An identify of a user: request id (0 for background) and result.
+    /// An explicit or background identify, with its per-user request id.
     Profile(String, u64, Res<Profile>),
+    BackgroundProfile(String, u64, Res<Profile>),
     Followed(String, Res<Profile>),
     Devices(Res<Vec<DeviceRow>>),
     RandomPw(Res<bool>),
@@ -160,11 +161,14 @@ impl App {
         }
         let mut tasks = Vec::new();
         for u in others {
-            if !self.people.pending.insert(u.clone()) {
+            // A full identify already in flight covers the background check too.
+            if self.people.pending.contains_key(&u) {
                 continue;
             }
+            let req = self.req();
+            self.people.pending.insert(u.clone(), req);
             let fut = self.backend.profile(u.clone(), true);
-            tasks.push(self.spawn(fut, move |r| Data::People(PeopleData::Profile(u, 0, r))));
+            tasks.push(self.spawn(fut, move |r| Data::People(PeopleData::BackgroundProfile(u, req, r))));
         }
         Task::batch(tasks)
     }
@@ -178,6 +182,7 @@ impl App {
         pp.error = None;
         pp.req = req;
         let u = pp.username.clone();
+        self.people.pending.insert(u.clone(), req);
         let fut = self.backend.profile(u.clone(), false);
         self.spawn(fut, move |r| Data::People(PeopleData::Profile(u, req, r)))
     }
@@ -319,41 +324,28 @@ impl App {
     pub(super) fn on_people_data(&mut self, d: PeopleData) -> Task<Msg> {
         match d {
             PeopleData::Follows(data) => return self.profile_follows_data(data),
-            PeopleData::Profile(u, req, mut r) => {
-                if let Ok(profile) = &mut r { self.settle_own_full_name(req, profile); }
-                if req == 0 {
-                    self.people.pending.remove(&u);
-                }
-                let current = self
-                    .people
-                    .profile
-                    .as_mut()
-                    .filter(|p| p.username == u && (req == 0 || p.req == req));
-                match r {
-                    Ok(p) => {
-                        if let Some(pp) = current
-                            && req != 0
-                        {
-                            pp.loading = false;
-                        }
-                        if req != 0 {
-                            self.people.full.insert(u.clone());
-                        } else if self.people.full.contains(&u)
-                            && let Some(old) = self.people.ids.get_mut(&u)
-                        {
-                            merge_background(old, p);
-                            return Task::none();
-                        }
+            PeopleData::Profile(ref u, req, _) | PeopleData::BackgroundProfile(ref u, req, _)
+                if self.people.pending.get(u) != Some(&req) => {}
+            PeopleData::BackgroundProfile(u, _, r) => {
+                self.people.pending.remove(&u);
+                if let Ok(p) = r {
+                    if self.people.full.contains(&u) && let Some(old) = self.people.ids.get_mut(&u) {
+                        merge_background(old, p);
+                    } else {
                         self.people.ids.insert(u, p);
                     }
-                    Err(e) => {
-                        if let Some(pp) = current
-                            && req != 0
-                        {
-                            pp.loading = false;
-                            pp.error = Some(e.0);
-                        }
-                    }
+                }
+            }
+            PeopleData::Profile(u, req, r) => {
+                self.people.pending.remove(&u);
+                if let Some(pp) = self.people.profile.as_mut().filter(|p| p.username == u && p.req == req) {
+                    pp.loading = false;
+                    pp.error = r.as_ref().err().map(|e| e.0.clone());
+                }
+                if let Ok(mut p) = r {
+                    self.settle_own_full_name(req, &mut p);
+                    self.people.full.insert(u.clone());
+                    self.people.ids.insert(u, p);
                 }
             }
             PeopleData::Followed(u, r) => {
@@ -361,9 +353,14 @@ impl App {
                     pp.busy = false;
                     if let Err(e) = &r {
                         pp.action_error = Some(e.0.clone());
+                    } else {
+                        pp.loading = false;
+                        pp.error = None;
                     }
                 }
                 if let Ok(p) = r {
+                    // This snapshot includes the mutation. Older reads must not undo it.
+                    self.people.pending.remove(&u);
                     self.invalidate_follow_history();
                     self.people.full.insert(u.clone());
                     self.people.ids.insert(u, p);
@@ -510,27 +507,29 @@ mod tests {
         let mut a = app();
         a.people.profile = Some(ProfilePanel {
             username: "bob".into(),
-            req: 7,
-            loading: true,
             ..Default::default()
         });
+        drop(a.load_profile());
+        let req = a.people.pending["bob"];
         let _ = a.on_people_data(PeopleData::Profile(
             "bob".into(),
-            7,
+            req,
             Ok(prof("bob", true, &["twitter: remote failed"])),
         ));
         assert!(!a.people.profile.as_ref().unwrap().loading);
         // A background result arriving later brings its newer warnings (here: fixed again).
-        let _ = a.on_people_data(PeopleData::Profile(
+        a.people.pending.insert("bob".into(), req + 1);
+        let _ = a.on_people_data(PeopleData::BackgroundProfile(
             "bob".into(),
-            0,
+            req + 1,
             Ok(prof("bob", true, &[])),
         ));
         assert!(!a.people.ids["bob"].broken());
         // ... and a newly broken follow is shown, not discarded.
-        let _ = a.on_people_data(PeopleData::Profile(
+        a.people.pending.insert("bob".into(), req + 2);
+        let _ = a.on_people_data(PeopleData::BackgroundProfile(
             "bob".into(),
-            0,
+            req + 2,
             Ok(prof("bob", true, &["github: remote failed"])),
         ));
         assert!(a.people.ids["bob"].broken());
@@ -541,6 +540,34 @@ mod tests {
             Err(BackendError("old".into())),
         ));
         assert!(a.people.profile.as_ref().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn older_identifies_cannot_replace_a_newer_profile_or_follow_change() {
+        let mut a = app();
+        drop(a.enter_main(Account { username: "me".into() }));
+        drop(a.on_people(PeopleMsg::OpenProfile("bob".into())));
+        let old = a.people.pending["bob"];
+        drop(a.on_people(PeopleMsg::ReloadProfile));
+        let current = a.people.pending["bob"];
+        assert_ne!(old, current);
+        let stale = || Ok(prof("bob", true, &[]));
+        drop(a.on_people_data(PeopleData::Profile("bob".into(), old, stale())));
+        assert!(a.people.profile.as_ref().unwrap().loading);
+        assert!(!a.people.ids.contains_key("bob"));
+        drop(a.on_people_data(PeopleData::Profile(
+            "bob".into(), current, Ok(prof("bob", true, &["broken proof"])),
+        )));
+        drop(a.on_people_data(PeopleData::Profile("bob".into(), old, stale())));
+        assert!(a.people.ids["bob"].broken());
+        assert!(!a.people.profile.as_ref().unwrap().loading);
+
+        let background = a.req();
+        a.people.pending.insert("bob".into(), background);
+        drop(a.on_people_data(PeopleData::Followed("bob".into(), Ok(prof("bob", false, &[])))));
+        drop(a.on_people_data(PeopleData::BackgroundProfile("bob".into(), background, stale())));
+        assert!(!a.people.ids["bob"].following);
+        assert!(!a.people.pending.contains_key("bob"));
     }
 
     #[test]
