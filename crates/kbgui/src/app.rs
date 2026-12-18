@@ -2410,16 +2410,21 @@ impl App {
             }
             Data::Attention(request, result) => return self.attention_done(request, result),
             Data::Inbox(req, mut r) => {
+                let mut previous = std::collections::HashSet::new();
                 if self.inbox.is_current(req) && let Ok(summaries) = &mut r {
                     self.inbox_removals.filter(summaries);
                 }
                 if self.inbox.is_current(req) && let Ok(summaries) = &r {
+                    previous.extend(self.inbox.data.iter().flatten().map(|s| s.id.clone()));
                     for summary in summaries { self.chat_notification_policy_changed(summary); }
                     self.attention_snapshot(req, summaries);
                 }
                 let accepted = self.inbox.finish(req, r);
                 if accepted { self.inbox_removals.clear(); }
                 if accepted && self.inbox.error.is_none() {
+                    // A missed leave can appear as an omission. Check after pending rejoins merge.
+                    for summary in self.inbox.data.iter().flatten() { previous.remove(&summary.id); }
+                    if !previous.is_empty() { self.close_left_chats(|id| previous.contains(id)); }
                     for id in self.reads.keys().cloned().collect::<Vec<_>>() {
                         self.read_summary(&id, Some(req));
                     }

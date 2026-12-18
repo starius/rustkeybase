@@ -17,7 +17,7 @@ impl Removals {
     }
 
     pub(super) fn filter(&self, summaries: &mut Vec<ConvSummary>) {
-        summaries.retain(|summary| !self.conversations.contains(&summary.id)
+        summaries.retain(|summary| !summary.left && !self.conversations.contains(&summary.id)
             && !(summary.is_team && summary.channel.is_some() && self.teams.contains(&summary.name)));
     }
 }
@@ -190,6 +190,52 @@ mod tests {
         assert_eq!(app.confirm_delete.as_ref().unwrap().request, confirmation);
         assert_eq!(app.files.picking, file);
         assert_eq!(app.files.dialog.as_ref().unwrap().conv, conv);
+    }
+
+    #[test]
+    fn a_full_inbox_closes_previously_known_missing_chats_after_newer_pushes_merge() {
+        for scenario in ["omitted", "left", "rejoined", "unknown"] {
+            let mut app = app();
+            let conv = ConvId(if scenario == "unknown" { "unlisted" } else { "one" }.into());
+            app.selected = Some(conv.clone());
+            drop(app.open_info(conv.clone(), InfoTab::Settings));
+            drop(app.search_update(SearchMsg::Toggle));
+            drop(app.popup(conv.clone(), "target".into(), "message".into()));
+            let window = app.popup_windows()[0];
+            let request = load(&mut app);
+            let mut snapshot = vec![summary("other", "another")];
+            if matches!(scenario, "left" | "rejoined") {
+                let mut left = summary("one", "team");
+                left.left = true;
+                snapshot.push(left);
+            }
+            if scenario == "rejoined" { app.apply_summary(summary("one", "team")); }
+            drop(app.on_data(Data::Inbox(request, Ok(snapshot))));
+
+            let keep = matches!(scenario, "rejoined" | "unknown");
+            assert_eq!(app.conv(&conv).is_some(), scenario == "rejoined", "{scenario}");
+            assert_eq!(app.selected.as_ref(), keep.then_some(&conv), "{scenario}");
+            assert_eq!(app.info.is_some(), keep, "{scenario}");
+            assert_eq!(app.search.is_some(), keep, "{scenario}");
+            assert_eq!(app.popup_of(window).is_some(), keep, "{scenario}");
+        }
+    }
+
+    #[test]
+    fn stale_or_failed_inbox_loads_leave_current_controls_and_popups_alone() {
+        let mut app = app();
+        let conv = ConvId("one".into());
+        app.selected = Some(conv.clone());
+        drop(app.open_info(conv.clone(), InfoTab::Settings));
+        drop(app.popup(conv.clone(), "target".into(), "message".into()));
+        let window = app.popup_windows()[0];
+        let stale = load(&mut app);
+        let current = load(&mut app);
+        drop(app.on_data(Data::Inbox(stale, Ok(vec![]))));
+        drop(app.on_data(Data::Inbox(current, Err(BackendError("offline".into())))));
+        assert_eq!(app.selected.as_ref(), Some(&conv));
+        assert!(app.info.is_some() && app.popup_of(window).is_some());
+        assert!(app.conv(&conv).is_some());
     }
 
     #[test]
