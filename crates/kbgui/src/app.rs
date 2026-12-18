@@ -1192,6 +1192,20 @@ impl App {
         Task::batch([typing, clipboard, read, popups, pictures, previews, scheduled])
     }
 
+    /// Restore typing after an explicit account switch, only when its chat has a
+    /// visible, enabled composer. Background service updates never request this.
+    pub(crate) fn focus_open_chat(&self) -> Task<Msg> {
+        let Some(id) = self.selected.as_ref() else { return Task::none() };
+        if !self.foreground || !self.is_signed_in() || self.suspended || self.secret_clip.closing
+            || self.people.tab != Tab::Chat || self.has_modal()
+            || !self.drafts.contains_key(id) || self.resolving_message(id).is_some()
+            || !self.threads.get(id).is_some_and(|thread| thread.msgs.data.is_some())
+            || self.conv(id).is_some_and(|conv| conv.error.is_some() || !conv.reset.is_empty() || conv.finalized_by.is_some()) {
+            return Task::none();
+        }
+        operation::focus(COMPOSER_ID)
+    }
+
     /// Show `text` briefly at the bottom of the window.
     pub(crate) fn show_toast(&mut self, text: &'static str) -> Task<Msg> {
         let n = self.toast.map_or(0, |(_, k)| k + 1);

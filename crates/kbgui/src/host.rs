@@ -25,6 +25,8 @@ mod roster;
 mod roster_tests;
 #[cfg(test)]
 mod auth_tests;
+#[cfg(test)]
+mod focus_tests;
 use auth::AuthMsg;
 
 const MAX_POPUPS: usize = 3;
@@ -582,7 +584,8 @@ impl Host {
             let active = entry.id == id && !entry.retired && self.auth.password.is_none();
             if active { entry.activity = false; }
             let task = entry.app.set_foreground(active, self.focused);
-            tasks.push(scoped(entry.id, if active { self.epoch } else { previous_epoch }, task));
+            let focus = if active { entry.app.focus_open_chat() } else { Task::none() };
+            tasks.push(scoped(entry.id, if active { self.epoch } else { previous_epoch }, Task::batch([task, focus])));
         }
         if let Some(previous) = previous { tasks.push(self.dismiss_seen_revocation(previous, false)); }
         self.refresh_activity();
@@ -1038,7 +1041,7 @@ mod tests {
     }
     impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
-    fn host() -> Host {
+    pub(super) fn host() -> Host {
         let mut host = Host::empty(window::Id::unique(), true);
         host.auth = auth::State::testing_ready();
         let mut store = AccountStore::in_memory();
@@ -1059,7 +1062,7 @@ mod tests {
         host
     }
 
-    fn conversation() -> ConvSummary {
+    pub(super) fn conversation() -> ConvSummary {
         ConvSummary {
             id: ConvId("group".into()), name: "group".into(), snippet: String::new(), snippet_warning: None,
             unread: false, unread_count: 0, unread_total: None, muted: false, notifications: Default::default(), hidden: false,
@@ -1077,7 +1080,7 @@ mod tests {
         }
     }
 
-    async fn actions(task: Task<Msg>) -> Vec<Action<Msg>> {
+    pub(super) async fn actions(task: Task<Msg>) -> Vec<Action<Msg>> {
         match iced_runtime::task::into_stream(task) {
             Some(stream) => stream.collect().await,
             None => Vec::new(),
