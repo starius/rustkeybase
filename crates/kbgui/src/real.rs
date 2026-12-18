@@ -279,7 +279,7 @@ impl Backend for RealBackend {
 
     fn vault_state(&self) -> BoxFuture<VaultState> {
         self.with(|c| async move {
-            Ok(match c.vault_state() {
+            Ok(match c.vault_state_checked()? {
                 kc::VaultPresence::Missing => VaultState::Missing,
                 kc::VaultPresence::Locked => VaultState::Locked,
             })

@@ -3498,6 +3498,26 @@ impl Client {
         }
     }
 
+    /// Fallible presence for GUI recovery decisions. Inaccessible paths, symlinks and
+    /// missing or non-directory account paths are not proof that credentials were deleted.
+    pub fn vault_state_checked(&self) -> Result<VaultPresence> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() =>
+                Err(Error::Vault("The account vault is not a regular file.".into())),
+            Ok(_) => Ok(VaultPresence::Locked),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let parent = self.path.parent().filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let meta = std::fs::symlink_metadata(parent)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(Error::Vault("The account storage directory is unavailable.".into()));
+                }
+                Ok(VaultPresence::Missing)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn epoch(&self) -> u64 {
         self.shared.epoch.load(SeqCst)
     }
@@ -4212,6 +4232,34 @@ pub fn unread_marker(from: u64) -> Result<u64> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn checked_vault_presence_never_treats_unsafe_or_unavailable_paths_as_deleted() {
+        use std::os::unix::fs::symlink;
+        let directory = std::env::temp_dir().join(format!("rkb-presence-{}", hex::encode(crate::crypto::random_bytes::<8>())));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("vault.bin");
+        let client = Client::new(path.clone());
+        assert!(matches!(client.vault_state_checked(), Ok(VaultPresence::Missing)));
+        std::fs::write(&path, b"synthetic existing credentials").unwrap();
+        assert!(matches!(client.vault_state_checked(), Ok(VaultPresence::Locked)));
+        let backup = directory.join("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        for target in [&backup, &directory.join("missing")] {
+            symlink(target, &path).unwrap();
+            assert!(client.vault_state_checked().is_err());
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+        assert!(client.vault_state_checked().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        let looped = directory.join("loop");
+        symlink("loop", &looped).unwrap();
+        assert!(Client::new(looped.join("vault.bin")).vault_state_checked().is_err());
+        assert!(Client::new(directory.join("missing-directory/vault.bin")).vault_state_checked().is_err());
+        assert_eq!(std::fs::read(backup).unwrap(), b"synthetic existing credentials");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[tokio::test]
     async fn stale_setup_never_replaces_an_existing_account_vault() {
