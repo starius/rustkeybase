@@ -36,14 +36,38 @@ pub(super) struct Ident {
     kits: identify::Kits,
     cache: OnceLock<identify::ProofCache>,
     net: OnceLock<std::result::Result<identify::Http, String>>,
-    /// username -> (started, result), shared by concurrent identifies of the same user.
-    results: Mutex<HashMap<String, (Instant, IdCell)>>,
+    /// username -> (started, mode, result). Pending requests share only within a mode.
+    results: Mutex<HashMap<String, (Instant, IdentifyMode, IdCell)>>,
     /// Our identity table, by our chain's tail seqno.
     mine: tokio::sync::Mutex<Option<(u64, Arc<IdTable>)>>,
     /// Held while a revocation runs (one at a time; the barrier sees it in flight).
     revoking: tokio::sync::Mutex<()>,
     /// Key publication (read) against revocation (write), see [`Online::publish_fence`].
     publish: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl Ident {
+    fn result_cell(&self, username: &str, mode: IdentifyMode) -> IdCell {
+        let key = username.to_lowercase();
+        let mut results = self.results.lock().unwrap();
+        if let Some((started, pending_mode, cell)) = results.get(&key) {
+            let reuse = match cell.get() {
+                // Any waiter can become the initializer. A passive check must never
+                // fill a profile request with unchecked web and DNS proofs.
+                None => *pending_mode == mode,
+                Some(result) => {
+                    let ttl = if result.broken() { BROKEN_TTL } else { RESULT_TTL };
+                    mode == IdentifyMode::Background && started.elapsed() < ttl
+                }
+            };
+            if reuse {
+                return cell.clone();
+            }
+        }
+        let cell = Arc::new(OnceCell::new());
+        results.insert(key, (Instant::now(), mode, cell.clone()));
+        cell
+    }
 }
 
 impl Online {
@@ -111,29 +135,7 @@ impl Online {
     }
 
     async fn identify(&self, username: &str, mode: IdentifyMode) -> Result<Arc<Identity>> {
-        let key = username.to_lowercase();
-        let cell = {
-            let mut m = self.ident.results.lock().unwrap();
-            let reuse = match m.get(&key) {
-                Some((_, c)) if !c.initialized() => true,
-                Some((t, c)) => {
-                    let ttl = if c.get().is_some_and(|i| i.broken()) {
-                        BROKEN_TTL
-                    } else {
-                        RESULT_TTL
-                    };
-                    mode == IdentifyMode::Background && t.elapsed() < ttl
-                }
-                None => false,
-            };
-            if reuse {
-                m[&key].1.clone()
-            } else {
-                let c: IdCell = Arc::new(OnceCell::new());
-                m.insert(key.clone(), (Instant::now(), c.clone()));
-                c
-            }
-        };
+        let cell = self.ident.result_cell(username, mode);
         let active = mode == IdentifyMode::Profile;
         cell.get_or_try_init(|| self.run_identify(username, active))
             .await
@@ -502,5 +504,19 @@ mod tests {
         send(c.unfollow("x"));
         send(c.devices());
         send(c.revoke_device("x"));
+    }
+
+    #[test]
+    fn pending_identifies_share_only_the_same_proof_check_mode() {
+        use IdentifyMode::{Background, Profile};
+        for (first, second) in [(Background, Profile), (Profile, Background)] {
+            let ident = Ident::default();
+            let pending = ident.result_cell("alice", first);
+            assert!(Arc::ptr_eq(&pending, &ident.result_cell("Alice", first)));
+            let other = ident.result_cell("alice", second);
+            assert!(!Arc::ptr_eq(&pending, &other));
+            assert!(Arc::ptr_eq(&other, &ident.result_cell("alice", second)));
+            assert!(!Arc::ptr_eq(&other, &ident.result_cell("bob", second)));
+        }
     }
 }
