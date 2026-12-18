@@ -301,7 +301,7 @@ impl App {
             let excerpt = s.query.as_ref()?.excerpt(&summary, 200);
             let spans = paint_matches(&excerpt.text, &excerpt.ranges,
                 |piece, _| span(piece.to_string()).color(p.black), p.search_match);
-            let open = Msg::Search(SearchMsg::Select(i));
+            let open = Msg::Search(SearchMsg::Select(m.id));
             let body: El<'a> = selectable(spans, super::selection_look(p),
                 SelKey { kind: 2, id: m.id, block: 0 }, self.text_selection, Msg::SelectText)
                 .suspended(self.has_modal()).size(14).font(style::REGULAR).width(Fill)
@@ -333,7 +333,7 @@ impl App {
                 button(line)
                     .padding(0)
                     .width(Fill)
-                    .on_press(Msg::Search(SearchMsg::Select(i)))
+                    .on_press(Msg::Search(SearchMsg::Select(m.id)))
                     .style(style::choice(
                         selected.then_some(p.blue_lighter2),
                         p.black_05,

@@ -186,7 +186,8 @@ pub enum SearchMsg {
     Stop,
     /// Go on with a stopped or paused search.
     Continue,
-    Select(usize),
+    /// The rendered hit's message id, stable while other hits are added or removed.
+    Select(MsgId),
     /// The next older (`true`) or newer hit, wrapping around.
     Step(bool),
 }
@@ -337,7 +338,12 @@ impl App {
                     return self.search_scan();
                 }
             }
-            SearchMsg::Select(i) => return self.search_select(i),
+            SearchMsg::Select(id) => {
+                let Some(i) = self.search.as_ref().and_then(|s| s.hits.iter().position(|m| m.id == id)) else {
+                    return Task::none();
+                };
+                return self.search_select(i);
+            }
             SearchMsg::Step(older) => {
                 let Some(s) = &self.search else {
                     return Task::none();
@@ -548,6 +554,43 @@ fn shows(q: &Query, m: &ChatMessage) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Capture the message emitted by an actual rendered hit, before the next push arrives.
+    fn click_rendered_hit(app: &App, sender: &str) -> Msg {
+        use iced::advanced::widget::{Id, Operation};
+        use iced::{Rectangle, Renderer, Size, Theme, mouse};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        struct SenderLabel<'a> { sender: &'a str, bounds: Option<Rectangle> }
+        impl Operation for SenderLabel<'_> {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+            fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+                if value == self.sender && self.bounds.is_none_or(|old| bounds.y < old.y) {
+                    self.bounds = Some(bounds);
+                }
+            }
+        }
+        let mut renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+        let mut ui: UserInterface<'_, Msg, Theme, Renderer> = UserInterface::build(
+            app.view(), Size::new(1100.0, 720.0), Cache::new(), &mut renderer,
+        );
+        let mut label = SenderLabel { sender, bounds: None };
+        ui.operate(&renderer, &mut label);
+        let bounds = label.bounds.expect("the hit's author is visible");
+        let events = [iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))];
+        let mut messages = Vec::new();
+        let _ = ui.update(&events, mouse::Cursor::Available(bounds.center()), &mut renderer,
+            &mut iced::advanced::clipboard::Null, &mut messages);
+        fn hit_action(message: &Msg) -> bool {
+            match message {
+                Msg::Search(SearchMsg::Select(_)) => true,
+                Msg::InConversation(_, message) | Msg::InSearch(_, message) => hit_action(message),
+                _ => false,
+            }
+        }
+        messages.into_iter().find(hit_action).expect("clicking a result emits its scoped selection action")
+    }
 
     fn msg(id: MsgId, text: &str) -> ChatMessage {
         ChatMessage {
@@ -862,7 +905,7 @@ mod tests {
     fn new_matching_messages_keep_the_selected_search_hit() {
         let (mut a, conv) = app_with_thread(true);
         search(&mut a, "hello");
-        drop(a.search_update(SearchMsg::Select(1)));
+        drop(a.search_update(SearchMsg::Select(5)));
         assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(5));
         drop(a.on_event(Event::Changed(conv.clone(), msg(8, "hello, new message"))));
         assert_eq!(ids(&a), [8, 7, 5]);
@@ -870,6 +913,33 @@ mod tests {
         drop(a.on_event(Event::Changed(conv, msg(6, "hello, edited to match"))));
         assert_eq!(ids(&a), [8, 7, 6, 5]);
         assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(5));
+    }
+
+    #[test]
+    fn rendered_hit_clicks_keep_their_message_after_insertions_removals_or_target_deletion() {
+        for change in ["insert-before", "remove-before", "delete-target"] {
+            let (mut app, conv) = app_with_thread(false);
+            app.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
+            let mut chosen = msg(7, "hello chosen message");
+            chosen.sender = "chosen_result".into();
+            app.threads.get_mut(&conv).unwrap().msgs.data = Some(vec![
+                msg(5, "hello older message"), chosen, msg(9, "hello newer message"),
+            ]);
+            search(&mut app, "hello");
+            assert_eq!(ids(&app), [9, 7, 5]);
+            let callback = click_rendered_hit(&app, "chosen_result");
+
+            let mut message = match change {
+                "insert-before" => msg(11, "hello inserted match"),
+                "remove-before" => msg(9, ""),
+                _ => msg(7, ""),
+            };
+            if change != "insert-before" { message.body = Body::Deleted; }
+            drop(app.on_event(Event::Changed(conv, message)));
+            let expected = if change == "delete-target" { Some(9) } else { Some(7) };
+            drop(app.update(callback));
+            assert_eq!(app.search.as_ref().unwrap().selected_id(), expected, "{change}");
+        }
     }
 
     #[test]
