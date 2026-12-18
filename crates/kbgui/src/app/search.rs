@@ -127,6 +127,9 @@ impl Search {
         if self.hit_ids.insert(m.id) {
             let at = self.hits.partition_point(|h| h.id > m.id);
             self.hits.insert(at, m);
+            if let Some(selected) = &mut self.selected && at <= *selected {
+                *selected += 1;
+            }
         }
     }
 
@@ -848,6 +851,20 @@ mod tests {
         let s = a.search.as_ref().unwrap();
         assert_eq!(ids(&a), [1]);
         assert_eq!(s.status, SearchStatus::Running);
+    }
+
+    #[test]
+    fn new_matching_messages_keep_the_selected_search_hit() {
+        let (mut a, conv) = app_with_thread(true);
+        search(&mut a, "hello");
+        drop(a.search_update(SearchMsg::Select(1)));
+        assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(5));
+        drop(a.on_event(Event::Changed(conv.clone(), msg(8, "hello, new message"))));
+        assert_eq!(ids(&a), [8, 7, 5]);
+        assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(5));
+        drop(a.on_event(Event::Changed(conv, msg(6, "hello, edited to match"))));
+        assert_eq!(ids(&a), [8, 7, 6, 5]);
+        assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(5));
     }
 
     #[test]
