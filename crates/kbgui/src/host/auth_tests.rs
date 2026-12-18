@@ -117,6 +117,34 @@ pub(super) async fn open_profiles(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn missing_named_vault_never_replaces_its_key_or_creates_blank_credentials() {
+    let (mut host, backends) = profiles(&["recoveralice"]).await;
+    let id = host.entries[0].id;
+    let original = host.auth.session.as_ref().unwrap().get_account_key(id).unwrap().unwrap();
+    // Simulate an absent vault while the registered account and wrapped key survive.
+    backends[0].unlock(secret(&original)).await.unwrap();
+    backends[0].logout_checked(false).await.unwrap();
+    let prepare = host.enqueue_account(id);
+    drive(&mut host, prepare).await;
+    assert!(matches!(host.entries[0].app.screen, Screen::VaultError(_)));
+    assert!(matches!(backends[0].vault_state().await.unwrap(), crate::backend::VaultState::Missing));
+    assert!(*host.auth.session.as_ref().unwrap().get_account_key(id).unwrap().unwrap() == *original);
+}
+
+#[tokio::test]
+async fn an_unnamed_interrupted_slot_reuses_its_already_persisted_key() {
+    let (mut host, _) = profiles(&["recoveralice"]).await;
+    let prepare = host.add_account();
+    let id = host.entries.last().unwrap().id;
+    let backend = host.entries.last().unwrap().app.backend.clone();
+    let original = host.auth.session.as_ref().unwrap().account_key(id).unwrap();
+    drive(&mut host, prepare).await;
+    assert!(matches!(host.entries.last().unwrap().app.screen, Screen::Login(_)));
+    assert!(*host.auth.session.as_ref().unwrap().get_account_key(id).unwrap().unwrap() == *original);
+    assert!(backend.unlock(secret(&original)).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn one_unlock_opens_all_accounts_and_add_account_never_needs_another_password() {
     let (mut host, _) = profiles(&["authalice", "authbob"]).await;
     let ids: Vec<_> = host.entries.iter().map(|entry| entry.id).collect();

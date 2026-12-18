@@ -589,6 +589,8 @@ impl Host {
             .unwrap()
             .retired_accounts();
         let backend = self.entries[index].app.backend.clone();
+        let named = self.store.as_ref().unwrap().entries().iter()
+            .find(|entry| entry.id == id).is_some_and(|entry| entry.username.is_some());
         // A confirmed removal can finish in the core while its UI completion is lost.
         // Preserve the retirement marker's guarantee: never create new credentials in
         // that slot, and only let an accepted managed callback retire the registry ID.
@@ -606,10 +608,13 @@ impl Host {
             if matches!(state, VaultState::Missing) && retiring {
                 return Ok(app::ManagedVaultResult::MissingRetiring);
             }
+            if matches!(state, VaultState::Missing) && named {
+                return Err(BackendError("This account's vault is missing. Restore its vault before unlocking; its encryption key has been preserved.".into()));
+            }
             let key = blocking(move|| {
                 session.prune_accounts(&retired)?;
                 match state {
-                    VaultState::Missing => session.rotate_account_key(id),
+                    VaultState::Missing => session.account_key(id),
                     VaultState::Locked => session.get_account_key(id)?.ok_or_else(||"The account's encryption key is missing from the app vault. Its files were kept.".into()),
                 }
             }).await.map_err(BackendError)?;

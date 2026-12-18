@@ -213,7 +213,6 @@ impl GlobalVault {
     }
 
     /// Ensure a key exists and is durably encrypted before any account vault is created.
-    #[cfg(test)]
     pub fn account_key(&self, id: AccountId) -> Result<Secret, String> {
         self.with(|session| {
             if let Some(key) = session.state.keys.get(&id.to_string()) {
@@ -223,8 +222,9 @@ impl GlobalVault {
         })
     }
 
-    /// Used when an explicitly empty/new account slot creates a new vault. Retrying a
-    /// completed logout can never reuse that slot's old encryption password.
+    /// Explicit replacement for key-vault lifecycle tests. GUI retries use `account_key`
+    /// so an interrupted slot keeps the key needed to recover an older vault copy.
+    #[cfg(test)]
     pub fn rotate_account_key(&self, id: AccountId) -> Result<Secret, String> {
         self.with(|session| Self::replace_key(session, id))
     }
