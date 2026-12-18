@@ -88,6 +88,8 @@ struct State {
     #[cfg(test)]
     notification_requests: Vec<(ConvId, ChatNotifications)>,
     #[cfg(test)]
+    following_requests: u64,
+    #[cfg(test)]
     team_join_requests: Vec<String>,
     terminal_revocation: Option<u64>,
     #[cfg(test)]
@@ -240,6 +242,9 @@ fn fail<T>(msg: &str) -> Result<T, BackendError> {
 }
 
 impl MockBackend {
+    #[cfg(test)]
+    pub(crate) fn following_requests(&self) -> u64 { self.st.lock().unwrap().following_requests }
+
     #[cfg(test)]
     pub(crate) fn team_join_requests(&self) -> Vec<String> { self.st.lock().unwrap().team_join_requests.clone() }
     #[cfg(test)]
@@ -1266,6 +1271,12 @@ impl Backend for MockBackend {
 
     fn follow_list(&self, username: String, direction: FollowDirection) -> BoxFuture<Vec<FollowUser>> {
         self.call(move |state| Ok(mock_follow_list(state, &username, direction)))
+    }
+
+    fn following_usernames(&self) -> BoxFuture<Vec<String>> {
+        #[cfg(test)]
+        { self.st.lock().unwrap().following_requests += 1; }
+        self.call(|state| Ok(state.following.iter().cloned().collect()))
     }
 
     fn own_full_name(&self) -> BoxFuture<String> {

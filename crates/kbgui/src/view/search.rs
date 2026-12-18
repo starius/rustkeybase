@@ -307,7 +307,7 @@ impl App {
                 .suspended(self.has_modal()).size(14).font(style::REGULAR).width(Fill)
                 .on_click(open).on_copy(Msg::Copied).into();
             // A warned message keeps its warning here too (icon, and the warning as tooltip).
-            let mut author = row![t(&m.sender, 12.0, style::BOLD, p.black)]
+            let mut author = row![t(&m.sender, 12.0, style::BOLD, self.chat_username_color(&m.sender))]
                 .spacing(4)
                 .align_y(Alignment::Center);
             if let Verification::Warning(w) = &m.verification {

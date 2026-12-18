@@ -35,6 +35,7 @@ mod people;
 mod profile_follows;
 pub use profile_follows::{FOLLOW_LIST_ID, FOLLOW_PAGE_SIZE, FollowData, FollowPanel, ProfileFollowMsg};
 mod full_name;
+mod following;
 mod picker;
 mod popup;
 mod reacji;
@@ -1450,7 +1451,7 @@ impl App {
         let device = self.spawn(self.backend.device(), Data::Device);
         // For the full bar.
         let cache = self.load_cache_status(true);
-        Task::batch([self.load_inbox(), notify, device, cache, self.load_schedules(None)])
+        Task::batch([self.load_inbox(), notify, device, cache, self.load_schedules(None), self.load_following(false)])
     }
 
     fn load_inbox(&mut self) -> Task<Msg> {
@@ -1493,7 +1494,7 @@ impl App {
         self.bot_cmds_req.clear();
         self.mention_members.clear();
         self.reset_mention_names(true);
-        let mut tasks = vec![self.load_inbox()];
+        let mut tasks = vec![self.load_inbox(), self.load_following(false)];
         if let Some(id) = selected {
             tasks.push(self.load_bot_commands(&id));
             tasks.push(self.load_mention_members(&id));

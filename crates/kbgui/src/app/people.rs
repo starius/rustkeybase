@@ -96,6 +96,7 @@ pub struct People {
     full: HashSet<String>,
     pub devices: Devices,
     pub full_name: FullName,
+    pub(super) following: super::following::Following,
 }
 
 impl People {
@@ -135,6 +136,7 @@ pub enum PeopleMsg {
 #[derive(Debug, Clone)]
 pub enum PeopleData {
     Follows(FollowData),
+    Following(u64, Res<Vec<String>>),
     /// An explicit or background identify, with its per-user request id.
     Profile(String, u64, Res<Profile>),
     BackgroundProfile(String, u64, Res<Profile>),
@@ -331,6 +333,7 @@ impl App {
     pub(super) fn on_people_data(&mut self, d: PeopleData) -> Task<Msg> {
         match d {
             PeopleData::Follows(data) => return self.profile_follows_data(data),
+            PeopleData::Following(request, result) => self.following_ready(request, result),
             PeopleData::Profile(ref u, req, _) | PeopleData::BackgroundProfile(ref u, req, _)
                 if self.people.pending.get(u) != Some(&req) => {}
             PeopleData::BackgroundProfile(u, _, r) => {
@@ -369,9 +372,10 @@ impl App {
                     // This snapshot includes the mutation. Older reads must not undo it.
                     self.people.pending.remove(&u);
                     self.invalidate_follow_history();
+                    let following = self.following_changed(&u, p.following);
                     self.people.full.insert(u.clone());
                     self.people.ids.insert(u, p);
-                    return self.load_follow_counts();
+                    return Task::batch([self.load_follow_counts(), following]);
                 }
             }
             PeopleData::Devices(req, _) | PeopleData::RandomPw(req, _) if req != self.people.devices.refresh => {}

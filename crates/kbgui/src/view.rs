@@ -226,6 +226,14 @@ impl App {
         Pal::new(self.dark)
     }
 
+    /// Chat username styling is a cache lookup; rendering never identifies or fetches users.
+    pub(crate) fn chat_username_color(&self, username: &str) -> Color {
+        let p = self.pal();
+        if username.eq_ignore_ascii_case(&self.me) { p.black }
+        else if self.follows_user(username) { p.followed_username }
+        else { p.blue_dark }
+    }
+
     /// A notification popup's window: the conversation (or "Keybase") and what the privacy
     /// setting allows, two lines at most. A click opens the conversation.
     pub fn popup_view(&self, window: iced::window::Id) -> El<'_> {
@@ -1129,7 +1137,7 @@ impl App {
                 .participants
                 .iter()
                 .filter(|u| **u != self.me)
-                .map(|u| to_profile(t(u.clone(), 12.0, style::SEMIBOLD, p.blue_dark), u)))
+                .map(|u| to_profile(t(u.clone(), 12.0, style::SEMIBOLD, self.chat_username_color(u)), u)))
             .spacing(8)
             .into(),
             _ => t(truncate(&subtitle, 120), 12.0, style::REGULAR, p.black_50).wrapping(Wrapping::None).into(),
@@ -1140,7 +1148,7 @@ impl App {
             [first, second] if second == &self.me => Some(first.as_str()),
             _ => None,
         });
-        let title = t(title, 15.0, style::BOLD, p.black);
+        let title = t(title, 15.0, style::BOLD, title_user.map_or(p.black, |user| self.chat_username_color(user)));
         let title: El<'_> = match title_user {
             Some(user) => to_profile(title, user),
             None => title.into(),
@@ -1438,7 +1446,7 @@ impl App {
     /// A bot sender gets the official bot icon, and its alias as "alias [username]".
     fn with_author<'a>(&self, sender: &str, is_bot: bool, ts: Timestamp, body: El<'a>) -> El<'a> {
         let p = self.pal();
-        let name_c = if sender == self.me { p.black } else { p.blue_dark };
+        let name_c = self.chat_username_color(sender);
         let alias = self.selected.as_ref().and_then(|c| self.bot_cmds.get(c)).and_then(|b| b.aliases.get(sender));
         let shown = match alias {
             Some(a) => format!("{a} [{sender}]"),
@@ -1480,7 +1488,11 @@ impl App {
         let me = self.me.clone();
         let spans = |inl: &[Inline], marks: &[Vec<(usize, usize)>]| -> Vec<Span<'static, String>> {
             inl.iter().enumerate().flat_map(|(i, item)| {
-                let mut base = inline_span(p, &me, big, color, item);
+                let mention_color = match item {
+                    Inline::Mention(username) => self.chat_username_color(username),
+                    _ => p.blue_dark,
+                };
+                let mut base = inline_span(p, &me, big, color, item, mention_color);
                 // Clone only the style; each fragment supplies its own visible text.
                 base.text = String::new().into();
                 highlight::paint_matches(&item.display_text(), marks.get(i).map_or(&[], Vec::as_slice), |piece, _| {
@@ -1561,7 +1573,7 @@ impl App {
         let inner: El<'a> = match &r.parent {
             Some((who, txt)) => {
                 let mut c = column![
-                    row![self.avatar(who, 16.0, false), t(who.clone(), 12.0, style::BOLD, p.black)].spacing(4).align_y(Alignment::Center),
+                    row![self.avatar(who, 16.0, false), t(who.clone(), 12.0, style::BOLD, self.chat_username_color(who))].spacing(4).align_y(Alignment::Center),
                     t(truncate(txt, 120), 13.0, style::REGULAR, p.black_50).wrapping(Wrapping::None),
                 ]
                 .spacing(2);
@@ -1938,7 +1950,7 @@ fn inline_link_message(target: String) -> Msg {
 }
 
 /// A non-text inline of a message (code, link, mention, channel, emoji, line break).
-fn inline_span(p: Pal, me: &str, big: bool, color: Color, i: &Inline) -> Span<'static, String> {
+fn inline_span(p: Pal, me: &str, big: bool, color: Color, i: &Inline, mention_color: Color) -> Span<'static, String> {
     match i {
         Inline::Text(t, st) => span(t.clone())
             .font(markdown_font(*st))
@@ -1961,7 +1973,7 @@ fn inline_span(p: Pal, me: &str, big: bool, color: Color, i: &Inline) -> Span<'s
             let you = n.eq_ignore_ascii_case(me) || channel_wide;
             let mention = span(format!("@{n}"))
                 .font(style::SEMIBOLD)
-                .color(if you { p.black } else { p.blue_dark })
+                .color(if you { p.black } else { mention_color })
                 .background(if you { p.yellow_alt } else { p.blue_lighter2 })
                 .border(iced::Border { radius: 2.0.into(), ..Default::default() })
                 .padding([0, 2]);

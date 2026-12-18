@@ -188,6 +188,17 @@ impl Online {
 }
 
 impl Client {
+    /// The users we follow, from active track/untrack statements on our verified sigchain.
+    /// Reuse the normal self-refresh debounce and identity-table cache; no user identifies
+    /// or server-provided display follower lists are needed.
+    pub async fn following_usernames(&self) -> Result<Vec<String>> {
+        let online = self.online().await?;
+        online.guard(timed("following usernames", async {
+            online.refresh_me().await?;
+            Ok(online.self_table().await?.tracks.keys().cloned().collect())
+        })).await
+    }
+
     /// Identify `username`: verify their sigchain, check their proofs, compare with what we
     /// followed. Bounded by a timeout; run it in the background, never before showing chat.
     pub async fn identify(&self, username: &str, mode: IdentifyMode) -> Result<Arc<Identity>> {

@@ -768,6 +768,10 @@ impl Backend for RealBackend {
         self.with(move |client| async move { client.follow_list(&username, direction).await })
     }
 
+    fn following_usernames(&self) -> BoxFuture<Vec<String>> {
+        self.with(move |client| async move { client.following_usernames().await })
+    }
+
     fn own_full_name(&self) -> BoxFuture<String> {
         self.with(|c| async move { c.own_full_name().await })
     }

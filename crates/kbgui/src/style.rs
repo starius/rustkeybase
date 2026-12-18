@@ -64,6 +64,8 @@ pub struct Pal {
     pub search_selected: Color,
     pub brown_75: Color,
     pub green_dark: Color,
+    /// Followed chat usernames, readable on the conversation's light/dark surfaces.
+    pub followed_username: Color,
     pub tab_bg: Color,
     pub tab_selected: Color,
     pub tab_label: Color,
@@ -99,6 +101,7 @@ impl Pal {
             search_selected: if dark { color!(0x343027) } else { color!(0xFFFFC0) },
             brown_75: Color::from_rgba8(71, 31, 17, 0.75),
             green_dark: color!(0x189E7A),
+            followed_username: if dark { color!(0x64E4B4) } else { color!(0x087B58) },
             // tab-bar.css
             tab_bg: if dark { color!(0x2D2D2D) } else { color!(0x3663EA) },
             tab_selected: if dark { color!(0x1f1f1f) } else { Color::from_rgba8(76, 142, 255, 0.4) },
