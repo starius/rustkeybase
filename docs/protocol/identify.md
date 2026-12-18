@@ -200,8 +200,9 @@ Team keys are not rotated by the revoking client; the server asks team admins to
 
 `user/lookup?uid=..&fields=basics,profile,proofs_summary,pictures` (no session): `profile.{full_name, bio,
 location}`, `pictures.primary.url`, `basics.{last_id_change, id_version}`. Server data: shown, never trusted for
-security decisions. Follower counts: `user/list_followers_for_display` / `user/list_following_for_display`
-(`engine/list_trackers2.go`); only counts are shown.
+security decisions. Follow counts use [`user/card`](https://github.com/keybase/client/blob/master/go/libkb/user_card.go).
+Follower/following lists use [`user/list_followers_for_display`](https://github.com/keybase/client/blob/master/go/libkb/sync_trackers.go)
+(`reverse` selects direction); opening a listed username performs the usual verified profile load.
 
 ## 9. rustkeybase differences
 
@@ -240,7 +241,12 @@ security decisions. Follower counts: `user/list_followers_for_display` / `user/l
   official device until something syncs its keyring (any team load boxed for the new generation does); this is
   the same after a revoke made by an official client on another device. Verified live: after such a sync the
   official device of A decrypts with generation 7 made by rustkeybase.
-- Follower/following counts are not shown (one more request per profile; left out).
+- Profiles show follower/following counts and clickable display lists, loaded independently
+  of proof checks. Lists use the official client's `user/list_followers_for_display` with
+  `reverse=0` for followers and `reverse=1` for following, `autoCamel=1`, and `caller_uid`.
+  Counts come from `user/card`'s `follow_summary`. These are server display data; selecting
+  a person opens their ordinary verified profile. Back/Escape restores the previous list
+  and page. Only the current page's avatars are requested, honoring the account's avatar setting.
 - Proof fetches reach only public addresses: names resolve through a resolver that drops non-public addresses
   (loopback, private, link-local, CGNAT, multicast, documentation, reserved; IPv4 in IPv6 judged as IPv4), IP
   literals are checked on the first request and every redirect, and no proxy is used. DNS TXT lookups use only

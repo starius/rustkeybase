@@ -23,6 +23,7 @@ pub(crate) use attach::{MAX_PREVIEW, fit};
 mod device_login;
 mod highlight;
 mod people;
+mod profile_follows;
 mod picker;
 mod reacji;
 mod scheduled;
@@ -132,7 +133,7 @@ fn truncate(s: &str, max: usize) -> String {
 const ABOUT: [&str; 14] = [
     "At login this computer becomes a new device of your account, signed in by your paper key or by another of your devices after the two exchange a one-time secret phrase (its keys never leave the encrypted vault; the phrase is never kept, and the paper key only until this device is on your sigchain). A device signed in with a paper key is a normal device. The other device must be a current device of your account in Keybase's signed Merkle tree. This app can also approve a new device (Devices → Add a device): nothing is signed before you confirm its name. It never revokes the device you are using; do that from another device after logging out.",
     "Accounts created here (and on phones) have a random password that nobody knows: no password exists, so new devices sign in, and a lost account is recovered, only with a paper key or another of your devices. A paper key is a full key to your account (anyone who has it can add devices and read everything), so this app never keeps it; keep it offline. If you lose a computer, revoke just that device from another device or from a new one signed in with your paper key: the paper key was never on the lost computer, so it stays valid. Revoking a device stops its keys; messages it sent before stay readable, marked as sent from a revoked device.",
-    "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Identity proofs are checked in the background as the official client does (PVL), and followed users whose proofs broke are flagged. Teams are audited in the background against the tree's history and for keys boxed to members' current keys, as the official client does; a failed audit is shown on the team, and keys are rotated when a box audit or the server asks for it. The hidden team chain's length is stated by the server, as in the official client.",
+    "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Identity proofs are checked in the background as the official client does (PVL), and followed users whose proofs broke are flagged. Profiles also show follower/following counts and clickable lists. These are server display data; opening a person runs the usual identity checks. Teams are audited in the background against the tree's history and for keys boxed to members' current keys, as the official client does; a failed audit is shown on the team, and keys are rotated when a box audit or the server asks for it. The hidden team chain's length is stated by the server, as in the official client.",
     "One app password unlocks all your accounts on this computer. It protects an encrypted key vault holding a separate random key for each account's encrypted vault. Each account keeps its own message cache and vault containing its device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root, private settings and cache key. The account selector keeps usernames and random storage identifiers outside the vault; appearance and search preferences are also plaintext. Saved attachments are written to the files you choose.",
     "Click your name at the top left to switch accounts or add one. Accounts stay connected together and deliver notifications while the app is unlocked; an orange dot and unread badges show activity in other accounts. Locking locks every account; signing out affects only the selected account. The theme and app password are shared; Settings → App security changes that password. Notification privacy, cache and avatar fetching are per account. Group-chat notification settings synchronize desktop/mobile choices with Keybase.",
     "Messages of the conversations you open are kept in an encrypted message cache next to the vault (on by default, at most 1 GiB), so they reopen at once and can be searched without downloading them again. Exploding messages are never stored in the message cache. Deleted and edited-away text is removed from it, and text past the conversation's retention is removed at the next sync. Someone who reads the disk learns no message content, only roughly how much is cached per conversation and when it changed. Settings → This computer shows where the vault and the cache are, and turns the cache off (deleting it at once); then messages are kept in memory only.",
@@ -666,8 +667,8 @@ impl App {
             Some(Msg::Add(AddMsg::Close))
         } else if self.people.devices.confirm.is_some() {
             Some(Msg::People(PeopleMsg::AskRevoke(None)))
-        } else if self.people.profile.is_some() {
-            Some(Msg::People(PeopleMsg::CloseProfile))
+        } else if let Some(profile) = &self.people.profile {
+            Some(self.profile_back_message(profile))
         } else if let Some(d) = &self.dialog {
             Some(self.team_dialog_context(d).wrap(Msg::Team(TeamMsg::Dialog(None))))
         } else if let Some(context) = &self.picker {

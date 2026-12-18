@@ -493,6 +493,8 @@ pub struct Profile {
     pub problems: Vec<String>,
 }
 
+pub use kbcore::client::{FollowCounts, FollowDirection, FollowUser};
+
 impl Profile {
     /// We follow them and their identity changed for the worse (the official warning).
     pub fn broken(&self) -> bool {
@@ -778,6 +780,8 @@ pub trait Backend: Send + Sync + 'static {
     /// Identify `username` and load their profile. `background`: a recent result may be reused
     /// and self-hosted proofs are not fetched unless we follow them. Never blocks chat.
     fn profile(&self, username: String, background: bool) -> BoxFuture<Profile>;
+    fn follow_counts(&self, username: String) -> BoxFuture<FollowCounts>;
+    fn follow_list(&self, username: String, direction: FollowDirection) -> BoxFuture<Vec<FollowUser>>;
     /// Follow (true) or unfollow `username`: sign the statement with our device key. Returns
     /// the profile afterwards.
     fn follow(&self, username: String, follow: bool) -> BoxFuture<Profile>;

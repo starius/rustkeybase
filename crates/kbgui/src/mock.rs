@@ -1246,6 +1246,17 @@ impl Backend for MockBackend {
         self.call(move |st| mock_profile(st, &username))
     }
 
+    fn follow_counts(&self, username: String) -> BoxFuture<FollowCounts> {
+        self.call(move |state| Ok(FollowCounts {
+            followers: mock_follow_list(state, &username, FollowDirection::Followers).len() as u32,
+            following: mock_follow_list(state, &username, FollowDirection::Following).len() as u32,
+        }))
+    }
+
+    fn follow_list(&self, username: String, direction: FollowDirection) -> BoxFuture<Vec<FollowUser>> {
+        self.call(move |state| Ok(mock_follow_list(state, &username, direction)))
+    }
+
     fn follow(&self, username: String, follow: bool) -> BoxFuture<Profile> {
         self.call(move |st| {
             if follow {
@@ -1406,6 +1417,26 @@ impl Backend for MockBackend {
         .flatten();
         Box::pin(start.chain(connected).chain(stream::select(incoming, flaky)))
     }
+}
+
+fn mock_follow_list(st: &State, username: &str, direction: FollowDirection) -> Vec<FollowUser> {
+    let me = st.me();
+    let mut names: Vec<String> = match direction {
+        FollowDirection::Following if username == me => st.following.iter().cloned().collect(),
+        FollowDirection::Following => vec!["alice".into(), "bob".into()],
+        FollowDirection::Followers if username == me => vec!["alice".into(), "carol".into()],
+        FollowDirection::Followers => {
+            let mut names = vec!["carol".into()];
+            if st.following.contains(username) { names.push(me); }
+            names
+        }
+    };
+    names.retain(|name| name != username);
+    names.sort(); names.dedup();
+    names.into_iter().map(|username| FollowUser {
+        full_name: MOCK_USERS.iter().find(|(name,_)| *name == username).map_or("",|(_,name)|*name).into(),
+        username,
+    }).collect()
 }
 
 fn mock_profile(st: &State, username: &str) -> Result<Profile, BackendError> {

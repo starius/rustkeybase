@@ -13,6 +13,8 @@ use std::sync::Arc;
 mod add_device;
 mod attach;
 mod cached;
+mod follows;
+pub use follows::{FollowCounts, FollowDirection, FollowUser};
 mod kex2;
 mod notifications;
 mod unread;

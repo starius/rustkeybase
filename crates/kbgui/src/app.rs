@@ -30,6 +30,8 @@ mod attention;
 mod outbox;
 mod secret_clip;
 mod people;
+mod profile_follows;
+pub use profile_follows::{FOLLOW_LIST_ID, FOLLOW_PAGE_SIZE, FollowData, FollowPanel, ProfileFollowMsg};
 mod picker;
 mod popup;
 mod reacji;

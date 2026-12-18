@@ -137,7 +137,7 @@ What is verified:
   validation kit (PVL) named by the signed Merkle root, as Go does, plus the parameterized
   (generic social) proofs. Results are cached in the vault with Go's freshness rules. Following
   a user signs a track statement of their identity; later identifies compare against it, and a
-  followed user whose proofs broke is flagged in the inbox, the conversation and the profile.
+  followed user whose proofs broke is flagged in the inbox, the conversation and the profile. Profiles show follower/following counts; click a count to browse the list and open another profile. Back returns to the same list and page.
   Proof fetches go to the proof sites (twitter, github, DNS, your own web site…) over normal web
   PKI, not the pinned Keybase CAs, like the official client. As their URLs come from other
   people's proofs, they only ever reach public addresses (checked on every redirect; no proxy).
@@ -207,7 +207,6 @@ Known gaps, also shown in the app under *About security*:
     fails twice rotates the team's key, as Go does. Key rotation requests from the server (CLKR,
     e.g. after a member revoked a device) are handled; rotations are always visible links (Go
     uses hidden-chain rotations where supported).
-  - Follower/following counts are not shown on profiles.
 - Exploding messages: the vault file is rewritten in place, so deleted key secrets may linger in
   old disk blocks until overwritten (as with any file deletion). Paper-key-only mode has no
   device EKs: exploding messages can be neither sent nor read there. Bots' ephemeral keys

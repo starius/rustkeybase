@@ -154,6 +154,7 @@ impl App {
     }
 
     pub(super) fn profile_view<'a>(&'a self, pp: &'a ProfilePanel) -> El<'a> {
+        if pp.follows.list.is_some() { return self.profile_follow_list_view(pp); }
         let p = self.pal();
         let u = pp.username.as_str();
         let data = self.people.ids.get(u);
@@ -191,6 +192,7 @@ impl App {
             }
         }
 
+        header = header.push(self.profile_follow_counts_view(pp));
         let mut body = Column::new().spacing(10);
         if let Some(d) = data.filter(|d| d.broken()) {
             let mut warn = column![t(
@@ -331,6 +333,10 @@ impl App {
             }
             None => {
                 actions = actions.push(space::horizontal());
+                if !self.people.profile_history.is_empty() {
+                    actions = actions.push(action_btn("Back", Btn::Secondary,
+                        (!busy).then(|| self.profile_back_message(pp))));
+                }
                 if !is_me {
                     actions = actions.push(action_btn(
                         "Chat",

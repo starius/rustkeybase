@@ -255,6 +255,9 @@ impl App {
         }
         if let Some(p) = &self.people.profile {
             add(false, &p.username);
+            if let Some(list) = &p.follows.list {
+                list.visible().iter().for_each(|user| add(false, &user.username));
+            }
         }
         out
     }
@@ -368,13 +371,35 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Account, Handle};
-    use crate::backend::{ConvId, ConvSummary};
+    use crate::app::{Account, FollowData, Handle, PeopleData, PeopleMsg, ProfileFollowMsg};
+    use crate::backend::{ConvId, ConvSummary, FollowDirection, FollowUser};
 
     fn app() -> App {
         let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
         let _ = a.enter_main(Account { username: "me".into() });
         a
+    }
+
+    #[test]
+    fn follow_list_avatars_are_limited_to_the_visible_page_and_respect_the_picture_setting() {
+        let mut app = app();
+        drop(app.on_people(PeopleMsg::OpenProfile("profile_target".into())));
+        let context = app.people.profile.as_ref().unwrap().context;
+        drop(app.on_people(PeopleMsg::Follows(ProfileFollowMsg::Open(context,FollowDirection::Followers))));
+        let request = app.people.profile.as_ref().unwrap().follows.list.as_ref().unwrap().request;
+        let users = (0..100).map(|n|FollowUser { username:format!("person{n:03}"),full_name:String::new() }).collect();
+        drop(app.on_people_data(PeopleData::Follows(FollowData::List(context,request,FollowDirection::Followers,Ok(users)))));
+        let names = app.wanted_avatars();
+        assert!(names.contains(&(false,"person000".into())) && names.contains(&(false,"person039".into())));
+        assert!(!names.contains(&(false,"person040".into())));
+        app.avatars.shown = Some(false);
+        assert_eq!(app.want_avatars().units(),0);
+        drop(app.on_people(PeopleMsg::Follows(ProfileFollowMsg::Page(context,request,40))));
+        let names = app.wanted_avatars();
+        assert!(!names.contains(&(false,"person000".into())));
+        assert!(names.contains(&(false,"person040".into())) && names.contains(&(false,"person079".into())));
+        assert!(!names.contains(&(false,"person080".into())));
+        assert_eq!(pending(&app),0);
     }
 
     fn dm(i: usize) -> ConvSummary {

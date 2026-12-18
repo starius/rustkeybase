@@ -748,6 +748,14 @@ impl Backend for RealBackend {
         })
     }
 
+    fn follow_counts(&self, username: String) -> BoxFuture<FollowCounts> {
+        self.with(move |client| async move { client.follow_counts(&username).await })
+    }
+
+    fn follow_list(&self, username: String, direction: FollowDirection) -> BoxFuture<Vec<FollowUser>> {
+        self.with(move |client| async move { client.follow_list(&username, direction).await })
+    }
+
     fn follow(&self, username: String, follow: bool) -> BoxFuture<Profile> {
         self.with(move |c| async move {
             let id = if follow { c.follow(&username).await? } else { c.unfollow(&username).await? };

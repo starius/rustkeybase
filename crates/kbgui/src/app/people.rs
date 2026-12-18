@@ -35,8 +35,10 @@ pub enum Section {
     SignOut,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ProfilePanel {
+    pub context: u64,
+    pub follows: FollowPanel,
     pub username: String,
     pub loading: bool,
     pub error: Option<String>,
@@ -44,7 +46,7 @@ pub struct ProfilePanel {
     pub confirm: Option<bool>,
     pub busy: bool,
     pub action_error: Option<String>,
-    req: u64,
+    pub(super) req: u64,
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +82,7 @@ pub struct People {
     pub tab: Tab,
     pub section: Section,
     pub profile: Option<ProfilePanel>,
+    pub profile_history: Vec<ProfilePanel>,
     /// The latest identify of each user (profile or background).
     pub ids: HashMap<String, Profile>,
     /// Background identifies in flight.
@@ -107,6 +110,7 @@ impl People {
 
 #[derive(Debug, Clone)]
 pub enum PeopleMsg {
+    Follows(ProfileFollowMsg),
     OpenProfile(String),
     CloseProfile,
     ReloadProfile,
@@ -125,6 +129,7 @@ pub enum PeopleMsg {
 
 #[derive(Debug, Clone)]
 pub enum PeopleData {
+    Follows(FollowData),
     /// An identify of a user: request id (0 for background) and result.
     Profile(String, u64, Res<Profile>),
     Followed(String, Res<Profile>),
@@ -163,7 +168,7 @@ impl App {
         Task::batch(tasks)
     }
 
-    fn load_profile(&mut self) -> Task<Msg> {
+    pub(super) fn load_profile(&mut self) -> Task<Msg> {
         let req = self.req();
         let Some(pp) = &mut self.people.profile else {
             return Task::none();
@@ -192,18 +197,14 @@ impl App {
 
     pub(super) fn on_people(&mut self, m: PeopleMsg) -> Task<Msg> {
         match m {
+            PeopleMsg::Follows(message) => return self.profile_follows_update(message),
             PeopleMsg::OpenProfile(u) => {
-                if self.session.is_none() || u.is_empty() {
-                    return Task::none();
-                }
-                self.people.profile = Some(ProfilePanel {
-                    username: u,
-                    ..Default::default()
-                });
-                return self.load_profile();
+                return self.open_user_profile(u, false);
             }
             PeopleMsg::CloseProfile => {
-                self.people.profile.take_if(|p| !p.busy);
+                if self.people.profile.take_if(|p| !p.busy).is_some() {
+                    self.people.profile_history.clear();
+                }
             }
             PeopleMsg::ReloadProfile => return self.load_profile(),
             PeopleMsg::AskFollow(ask) => {
@@ -312,6 +313,7 @@ impl App {
 
     pub(super) fn on_people_data(&mut self, d: PeopleData) -> Task<Msg> {
         match d {
+            PeopleData::Follows(data) => return self.profile_follows_data(data),
             PeopleData::Profile(u, req, r) => {
                 if req == 0 {
                     self.people.pending.remove(&u);
@@ -356,8 +358,10 @@ impl App {
                     }
                 }
                 if let Ok(p) = r {
+                    self.invalidate_follow_history();
                     self.people.full.insert(u.clone());
                     self.people.ids.insert(u, p);
+                    return self.load_follow_counts();
                 }
             }
             PeopleData::Devices(r) => {
