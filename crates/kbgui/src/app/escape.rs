@@ -37,6 +37,8 @@ impl App {
         }
         match self.people.tab {
             Tab::Settings => match self.people.section {
+                Section::Account if self.people.full_name.editor.is_some() =>
+                    Some(self.full_name_message(FullNameMsg::Cancel(self.people.full_name.editor.as_ref().unwrap().token))),
                 Section::SignOut if self.confirm_logout => Some(Msg::AskLogout(false)),
                 Section::Storage if self.cache_cap_confirm.is_some() => {
                     Some(Msg::Cache(CacheMsg::ConfirmCap(false)))

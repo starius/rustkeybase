@@ -782,6 +782,9 @@ pub trait Backend: Send + Sync + 'static {
     fn profile(&self, username: String, background: bool) -> BoxFuture<Profile>;
     fn follow_counts(&self, username: String) -> BoxFuture<FollowCounts>;
     fn follow_list(&self, username: String, direction: FollowDirection) -> BoxFuture<Vec<FollowUser>>;
+    /// The current account's public real name; no username can select another account.
+    fn own_full_name(&self) -> BoxFuture<String>;
+    fn set_full_name(&self, name: String) -> BoxFuture<()>;
     /// Follow (true) or unfollow `username`: sign the statement with our device key. Returns
     /// the profile afterwards.
     fn follow(&self, username: String, follow: bool) -> BoxFuture<Profile>;

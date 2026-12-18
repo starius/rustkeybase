@@ -140,7 +140,7 @@ impl Online {
             .cloned()
     }
 
-    fn forget_identify(&self, username: &str) {
+    pub(super) fn forget_identify(&self, username: &str) {
         self.ident
             .results
             .lock()

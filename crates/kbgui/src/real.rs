@@ -756,6 +756,14 @@ impl Backend for RealBackend {
         self.with(move |client| async move { client.follow_list(&username, direction).await })
     }
 
+    fn own_full_name(&self) -> BoxFuture<String> {
+        self.with(|c| async move { c.own_full_name().await })
+    }
+
+    fn set_full_name(&self, name: String) -> BoxFuture<()> {
+        self.with(move |c| async move { c.set_full_name(&name).await })
+    }
+
     fn follow(&self, username: String, follow: bool) -> BoxFuture<Profile> {
         self.with(move |c| async move {
             let id = if follow { c.follow(&username).await? } else { c.unfollow(&username).await? };

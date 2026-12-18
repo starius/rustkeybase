@@ -104,6 +104,7 @@ struct State {
     hide_avatars: bool,
     avatar_requests: u64,
     account: Option<Account>,
+    full_name: Option<String>,
     /// `None`: paper-key-only mode.
     device: Option<String>,
     /// Signed up here and the paper key step is not done.
@@ -1257,6 +1258,25 @@ impl Backend for MockBackend {
         self.call(move |state| Ok(mock_follow_list(state, &username, direction)))
     }
 
+    fn own_full_name(&self) -> BoxFuture<String> {
+        self.call(|st| {
+            if st.terminal_revocation.is_some() { return fail("This account is no longer authorized."); }
+            let account = st.account.as_ref().ok_or_else(|| BackendError("Unlock this account to load its real name.".into()))?;
+            Ok(mock_profile(st, &account.username)?.full_name)
+        })
+    }
+
+    fn set_full_name(&self, name: String) -> BoxFuture<()> {
+        self.call(move |st| {
+            kbcore::client::check_full_name(&name).map_err(BackendError::from)?;
+            if st.account.is_none() || st.terminal_revocation.is_some() {
+                return fail("This account is no longer authorized.");
+            }
+            st.full_name = Some(name);
+            Ok(())
+        })
+    }
+
     fn follow(&self, username: String, follow: bool) -> BoxFuture<Profile> {
         self.call(move |st| {
             if follow {
@@ -1456,7 +1476,8 @@ fn mock_profile(st: &State, username: &str) -> Result<Profile, BackendError> {
     };
     let mut p = Profile {
         username: username.into(),
-        full_name: full_name.into(),
+        full_name: st.full_name.as_ref().filter(|_| st.account.as_ref().is_some_and(|a| a.username == username))
+            .cloned().unwrap_or_else(|| full_name.into()),
         following,
         following_since: following.then(|| now() - 90 * 86_400_000),
         devices: vec![("laptop".into(), "desktop".into()), ("Paper key".into(), "backup".into())],
@@ -2067,5 +2088,27 @@ impl kbcore::search::all::Source for MockAll {
             st.cached.insert(s.conv.clone());
         }
         Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod full_name_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn editing_real_name_changes_only_that_mock_account_and_preserves_other_profile_fields() {
+        let first = MockBackend::new_account();
+        let second = MockBackend::new_account();
+        first.st.lock().unwrap().account = Some(Account { username: "alice".into() });
+        second.st.lock().unwrap().account = Some(Account { username: "bob".into() });
+        let before = mock_profile(&first.st.lock().unwrap(), "alice").unwrap();
+        first.set_full_name("New Public Name".into()).await.unwrap();
+        assert_eq!(first.own_full_name().await.unwrap(), "New Public Name");
+        assert_eq!(second.own_full_name().await.unwrap(), "Bob Builder");
+        let after = mock_profile(&first.st.lock().unwrap(), "alice").unwrap();
+        assert_eq!((after.bio, after.location), (before.bio, before.location));
+        first.revoke_for_test(8);
+        assert!(first.set_full_name("Must not save".into()).await.is_err());
+        assert_eq!(first.st.lock().unwrap().full_name.as_deref(), Some("New Public Name"));
     }
 }

@@ -24,6 +24,7 @@ mod device_login;
 mod highlight;
 mod people;
 mod profile_follows;
+mod full_name;
 mod picker;
 mod reacji;
 mod scheduled;

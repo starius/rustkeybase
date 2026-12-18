@@ -21,6 +21,7 @@ mod unread;
 pub use unread::UnreadBadge;
 mod outbox;
 mod profile;
+mod full_name;
 mod scan;
 mod scheduled;
 mod signup;
@@ -37,6 +38,7 @@ pub use outbox::OutgoingDeadline;
 pub use cached::CacheStatus;
 pub use kex2::{DeviceLogin, OtherDevice};
 pub use profile::{IdentifyMode, LOGOUT_BLOCKED, LOGOUT_FAILED, LOGOUT_UNCHECKED};
+pub use full_name::check_full_name;
 pub use team_join::{TeamJoinInput, TeamJoinOutcome, TeamJoinPreview, TeamJoinState, team_join_input};
 
 /// A logged-in device: our own provisioned device, or the paper key itself (paper-only mode).

@@ -32,6 +32,7 @@ mod secret_clip;
 mod people;
 mod profile_follows;
 pub use profile_follows::{FOLLOW_LIST_ID, FOLLOW_PAGE_SIZE, FollowData, FollowPanel, ProfileFollowMsg};
+mod full_name;
 mod picker;
 mod popup;
 mod reacji;
@@ -69,6 +70,7 @@ pub use reacji::{COLS as REACJI_COLS, GridRow, REACJI_GRID_ID, ROW_H as REACJI_R
 pub use secret_clip::{ClipState, Fingerprint, SecretClipMsg, SecretClips, note_clipboard_write, clipboard_generation};
 pub use cache::{CAP_PRESETS, CacheMsg, SETTINGS_ID};
 pub use people::{People, PeopleData, PeopleMsg, ProfilePanel, Section, Tab};
+pub use full_name::{FULL_NAME_INPUT, FullName, FullNameData, FullNameMsg};
 
 pub const MIN_PASSWORD: usize = 8;
 pub const COMPOSER_ID: &str = "composer";
@@ -632,6 +634,7 @@ pub struct App {
 /// Results of session-scoped backend calls.
 #[derive(Debug, Clone)]
 pub enum Data {
+    FullName(FullNameData),
     Inbox(u64, Res<Vec<ConvSummary>>),
     Attention(u64, Res<Vec<kbcore::client::UnreadBadge>>),
     Thread(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
@@ -700,6 +703,7 @@ pub enum ManagedVaultResult {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
+    FullName(u64, FullNameMsg),
     Vault(Res<VaultState>),
     ManagedVault(u64, Res<ManagedVaultResult>),
     /// Authentication/lifecycle completions, retained even after a terminal page is forgotten.
@@ -2073,6 +2077,8 @@ impl App {
                 }
                 return operation::focus(COMPOSER_ID);
             }
+            Msg::FullName(generation, message) if generation == self.generation => return self.full_name_update(message),
+            Msg::FullName(..) => {},
             Msg::People(m) => return self.on_people(m),
             Msg::Add(m) => return self.add_update(m),
             Msg::AskLogout(_) if self.logout_busy => {}
@@ -2557,6 +2563,7 @@ impl App {
             Data::Join(d) => return self.join_data(d),
             Data::MessageRoute(source, request, r) => return self.message_route_ready(source, request, r),
             Data::Scheduled(d) => return self.scheduled_data(d),
+            Data::FullName(data) => return self.full_name_data(data),
             Data::People(d) => return self.on_people_data(d),
             Data::Add(m) => return self.add_update(m),
             Data::Done => {}

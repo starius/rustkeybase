@@ -678,6 +678,7 @@ impl App {
             }
             None => {}
         }
+        col = col.push(self.full_name_settings(p));
         col
     }
 

@@ -91,6 +91,7 @@ pub struct People {
     /// is merged into it (see [`merge_background`]) rather than replacing it.
     full: HashSet<String>,
     pub devices: Devices,
+    pub full_name: FullName,
 }
 
 impl People {
@@ -257,8 +258,10 @@ impl App {
                 return self.spawn(fut, Data::Started);
             }
             PeopleMsg::SetTab(t) => {
+                if t != Tab::Settings { self.cancel_full_name_edit(); }
                 self.people.tab = t;
                 self.confirm_logout = false;
+                if t == Tab::Settings && self.people.section == Section::Account { return self.load_full_name(); }
                 if t == Tab::Scheduled {
                     self.schedules.chat = None;
                     return self.load_schedules(None);
@@ -272,8 +275,10 @@ impl App {
                 }
             }
             PeopleMsg::Section(s) => {
+                if s != Section::Account { self.cancel_full_name_edit(); }
                 self.people.section = s;
                 self.confirm_logout = false;
+                if s == Section::Account { return self.load_full_name(); }
                 if s == Section::Storage && !self.cache_busy {
                     return self.load_cache_status(false);
                 }
@@ -314,7 +319,8 @@ impl App {
     pub(super) fn on_people_data(&mut self, d: PeopleData) -> Task<Msg> {
         match d {
             PeopleData::Follows(data) => return self.profile_follows_data(data),
-            PeopleData::Profile(u, req, r) => {
+            PeopleData::Profile(u, req, mut r) => {
+                if let Ok(profile) = &mut r { self.settle_own_full_name(req, profile); }
                 if req == 0 {
                     self.people.pending.remove(&u);
                 }
