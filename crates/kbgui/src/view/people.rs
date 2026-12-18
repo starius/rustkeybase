@@ -161,7 +161,10 @@ impl App {
         let is_me = u == self.me;
         let mut header = column![
             to_profile(self.avatar(u, 96.0, false), u),
-            t(u, 20.0, style::BOLD, p.black),
+            button(t(u, 20.0, style::BOLD, p.blue_dark))
+                .padding(0)
+                .style(style::plain(None))
+                .on_press(Msg::CopyValue(format!("@{u}"))),
         ]
         .spacing(6)
         .align_x(Alignment::Center)
