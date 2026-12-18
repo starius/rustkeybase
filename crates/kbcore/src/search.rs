@@ -423,9 +423,8 @@ fn parse_date(s: &str) -> Option<i64> {
         [m, d, y] if y > 999 => (y, m, d),
         _ => return None,
     };
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
+    // Validate the calendar date and bound the year before doing epoch arithmetic.
+    jiff::civil::Date::new(y.try_into().ok()?, m.try_into().ok()?, d.try_into().ok()?).ok()?;
     Some(days_from_civil(y, m, d) * DAY_MS)
 }
 
@@ -534,6 +533,21 @@ mod tests {
         assert!(Query::parse("   ", "m").is_empty());
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+    }
+
+    #[test]
+    fn date_filters_reject_impossible_and_out_of_range_dates() {
+        for date in ["2026-02-30", "2025-02-29", "2026-04-31", "10000-01-01", "9223372036854775807-01-01"] {
+            for filter in ["before", "after"] {
+                let input = format!("{filter}:{date}");
+                let query = Query::parse(&input, "me");
+                assert_eq!(query.text(), input, "invalid date must remain literal text");
+                assert_eq!((query.before, query.after), (None, None));
+            }
+        }
+        for date in ["2024-02-29", "2024/02/29", "2024.02.29", "02/29/2024"] {
+            assert_eq!(parse_date(date), Some(1_709_164_800_000));
+        }
     }
 
     #[test]
