@@ -2803,15 +2803,28 @@ fn msg_id(b: &Value) -> Option<u64> {
 
 /// Forward connection events; pushes are handled by one worker per conversation (in order
 /// within a conversation, each with its own timeout), so a slow conversation stalls no other.
-fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>) {
+fn spawn_dispatcher(o: &Arc<Online>, rx: mpsc::UnboundedReceiver<ConnEvent>) {
+    drop(start_dispatcher(o, rx, #[cfg(test)] None));
+}
+
+fn start_dispatcher(
+    o: &Arc<Online>,
+    mut rx: mpsc::UnboundedReceiver<ConnEvent>,
+    #[cfg(test)] task_count: Option<watch::Sender<usize>>,
+) -> tokio::task::JoinHandle<()> {
     let weak = Arc::downgrade(o);
     let mut closed = o.closed.subscribe();
     tokio::spawn(async move {
         let mut workers: HashMap<Vec<u8>, mpsc::UnboundedSender<Option<Value>>> = HashMap::new();
         let mut tasks = tokio::task::JoinSet::new(); // aborted when the dispatcher ends
         loop {
+            #[cfg(test)]
+            if let Some(count) = &task_count { count.send_replace(tasks.len()); }
             let ev = tokio::select! {
                 _ = closed.wait_for(|c| *c) => return,
+                // Completed typing work still occupies a JoinSet entry until reaped.
+                // Keep draining even when no further pushes arrive.
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
                 ev = rx.recv() => match ev {
                     Some(ev) => ev,
                     None => return,
@@ -2909,7 +2922,7 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                 let _ = tx.send(boxed);
             }
         }
-    });
+    })
 }
 
 /// The shorter of two optional lifetimes (`None` = not exploding, which is the longest).
@@ -4232,6 +4245,61 @@ pub fn unread_marker(from: u64) -> Result<u64> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn dispatcher_reaps_completed_typing_tasks_while_idle_and_stops_its_workers() {
+        let directory = std::env::temp_dir().join(format!("kb-dispatcher-{}", hex::encode(crate::crypto::random_bytes::<8>())));
+        let state = VaultState::default();
+        let vault = Vault::create_with(&directory.join("vault.bin"), "synthetic dispatcher password", &state,
+            crate::vault::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 }).unwrap();
+        let (events, mut received) = broadcast::channel(16);
+        let online = Arc::new(Online {
+            api: Api::for_test("http://127.0.0.1:9/".into()), device_id: "synthetic-device".into(), keys: DeviceKeys::generate(),
+            merkle: Arc::new(Merkle::new(None)),
+            me: Mutex::new(Arc::new(Me { user: User { uid: "synthetic-own-user".into(), ..Default::default() }, puks: PukRing::default() })),
+            me_refreshed: Default::default(), store: Store::new(vault, state), conn: ChatConn::disconnected_for_test(),
+            users: Cache::new(), teams: Cache::new(), convs: Default::default(), send_lifetimes: Default::default(),
+            pending_sends: Default::default(), subteam_ids: Default::default(), auditor: Default::default(),
+            rotations: Default::default(), tlf_teams: Default::default(), index: Default::default(), loaded: Default::default(),
+            prefetch: Default::default(), unread: Default::default(), unread_total: Default::default(),
+            team_locks: Default::default(), bot_commands: Default::default(), teambot_keys: Default::default(),
+            events, closed: watch::channel(false).0, paper_only: false, ephemeral: Default::default(),
+            ident: Default::default(), reloads: Default::default(),
+        });
+        let (pushes, incoming) = mpsc::unbounded_channel();
+        let (count, mut observed) = watch::channel(usize::MAX);
+        let dispatcher = start_dispatcher(&online, incoming, Some(count));
+        for _ in 0..64 {
+            // Our own typing is ignored before any user lookup or network operation.
+            pushes.send(ConnEvent::Activity(Activity::Typing {
+                conv_id: vec![1; 32], uid: "synthetic-own-user".into(), device_id: "synthetic-device".into(), typing: true,
+            })).unwrap();
+        }
+        pushes.send(ConnEvent::State(ConnState::Offline)).unwrap();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(5), received.recv()).await.unwrap().unwrap(),
+            Event::Connection(ConnState::Offline)));
+        // The trailing state event proves all pushes were admitted. Keep the sender open
+        // and send nothing else: finished tasks must be reaped without another push.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *observed.borrow_and_update() != 0 { observed.changed().await.unwrap(); }
+        }).await.expect("idle dispatcher must release completed task entries");
+
+        // This disconnected connection cannot make RPC/HTTP calls. The conversation
+        // worker remains alive waiting for more pushes until dispatcher shutdown.
+        pushes.send(ConnEvent::Activity(Activity::ConvChanged { conv_id: vec![1; 32], action: String::new() })).unwrap();
+        pushes.send(ConnEvent::State(ConnState::Offline)).unwrap();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(5), received.recv()).await.unwrap().unwrap(),
+            Event::Connection(ConnState::Offline)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *observed.borrow_and_update() != 1 { observed.changed().await.unwrap(); }
+        }).await.expect("conversation worker must stay registered until shutdown");
+        online.close();
+        tokio::time::timeout(Duration::from_secs(5), dispatcher).await.unwrap().unwrap();
+        assert!(pushes.send(ConnEvent::State(ConnState::Offline)).is_err());
+        assert!(observed.has_changed().is_err());
+        drop(online);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn checked_vault_presence_never_treats_unsafe_or_unavailable_paths_as_deleted() {
