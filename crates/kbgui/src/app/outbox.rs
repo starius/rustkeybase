@@ -149,6 +149,12 @@ impl App {
             message.body = Body::Deleted;
             message.reactions.clear();
         }
+        if matches!(message.body, Body::Deleted) {
+            // Deletion is permanent even when learned from an older page whose request
+            // was superseded. Discard its decoded image and reject any late preview.
+            self.deleted.insert((conv.clone(), message.id));
+            self.drop_preview(conv, message.id);
+        }
     }
 
     pub(super) fn normalize_outbox_data(&mut self, data: &mut Data) {

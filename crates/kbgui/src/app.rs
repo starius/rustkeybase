@@ -2697,6 +2697,7 @@ impl App {
         self.failed_edit.clear();
         self.edit_deadlines.clear();
         self.exploded.clear();
+        self.deleted.clear();
         self.picker = None;
         self.picker_query.zeroize();
         self.reacji.clear_session();

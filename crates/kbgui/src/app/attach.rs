@@ -339,6 +339,7 @@ impl App {
         let Some(thread) = self.threads.get(conv) else { return HashSet::new(); };
         thread.render_range().filter_map(|index| thread.row_msg(index))
             .filter(|message| matches!(&message.body, Body::Attachment(attachment) if attachment.ready && attachment.preview.is_some()))
+            .filter(|message| !self.deleted.contains(&(conv.clone(), message.id)))
             .map(|message| (conv.clone(), message.id)).collect()
     }
 
@@ -728,7 +729,7 @@ impl App {
         Task::none()
     }
 
-    /// Drop the decoded preview of a message (exploded); a late decode is then ignored.
+    /// Drop a message's decoded preview; a late decode is then ignored too.
     pub(super) fn drop_preview(&mut self, conv: &ConvId, id: MsgId) {
         if let Some(Preview::Ready(_, w, h)) = self.files.previews.remove(&(conv.clone(), id)) {
             let freed = u64::from(w) * u64::from(h) * 4;
@@ -992,6 +993,66 @@ mod tests {
         a.people.tab = Tab::Chat;
         assert_eq!(a.fetch_previews().units(), 1);
         assert!(matches!(a.files.previews.get(&(conv, 4)), Some(Preview::Loading)));
+    }
+
+    #[test]
+    fn deleted_attachments_release_loading_and_ready_previews_even_from_stale_pages() {
+        for ready in [false, true] {
+            for route in 0..3 {
+                let mut a = app("me", "chat");
+                let conv = ConvId("chat".into());
+                image_thread(&mut a, &conv, 1);
+                let old = a.threads[&conv].msgs.data.as_ref().unwrap()[0].clone();
+                let mut deleted = old.clone();
+                deleted.body = Body::Deleted;
+                if ready {
+                    cached_image(&mut a, &conv, 1, 1);
+                } else {
+                    a.files.previews.insert((conv.clone(), 1), Preview::Loading);
+                }
+                let data = if route == 0 {
+                    Data::Changed(conv.clone(), Ok(vec![deleted]))
+                } else {
+                    let request = 20;
+                    a.threads.get_mut(&conv).unwrap().msgs.start(request);
+                    Data::Thread(conv.clone(), if route == 1 { request } else { request - 1 }, Ok((vec![deleted], None)))
+                };
+
+                drop(a.on_data(data));
+
+                assert!(a.deleted.contains(&(conv.clone(), 1)));
+                assert!(!a.files.previews.contains_key(&(conv.clone(), 1)));
+                assert_eq!(a.files.preview_bytes, 0);
+                drop(a.on_attach_data(AttachData::Preview(conv.clone(), 1, Ok(decoded_image(1)))));
+                assert!(!a.files.previews.contains_key(&(conv.clone(), 1)), "late decode cannot revive a deleted preview");
+                a.threads.get_mut(&conv).unwrap().sync_rows("me");
+                assert_eq!(a.fetch_previews().units(), 0, "a stale page must not restart the deleted attachment's preview");
+
+                // A cached copy predating the delete cannot resurrect the attachment.
+                drop(a.on_data(Data::Changed(conv.clone(), Ok(vec![old]))));
+                assert!(matches!(a.threads[&conv].msgs.data.as_ref().unwrap()[0].body, Body::Deleted));
+            }
+        }
+    }
+
+    #[test]
+    fn ending_a_session_forgets_its_deletion_tombstones() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, 1);
+        let mut deleted = a.threads[&conv].msgs.data.as_ref().unwrap()[0].clone();
+        deleted.body = Body::Deleted;
+        drop(a.on_data(Data::Changed(conv.clone(), Ok(vec![deleted]))));
+        assert!(a.deleted.contains(&(conv.clone(), 1)));
+
+        a.end_session();
+
+        assert!(a.deleted.is_empty());
+        drop(a.enter_main(Account { username: "another-account".into() }));
+        a.selected = Some(conv.clone());
+        image_thread(&mut a, &conv, 1);
+        assert_eq!(a.fetch_previews().units(), 1);
+        assert!(matches!(a.files.previews.get(&(conv, 1)), Some(Preview::Loading)));
     }
 
     #[test]
