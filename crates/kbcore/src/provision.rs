@@ -60,14 +60,17 @@ pub fn normalize_device_name(s: &str) -> String {
 pub fn check_device_name(s: &str) -> Result<String> {
     const EXTRA: &[char] = &[' ', '_', '\'', '+', '-', '‘', '’', '—', '–'];
     let n = normalize_device_name(s).len();
+    let name = s.replace(['—', '–'], "-").replace(['‘', '’'], "'");
     // deviceRE: ^[a-zA-Z0-9][ _'a-zA-Z0-9+‘’—–-]*$
     let good = s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || EXTRA.contains(&c));
     // badDeviceRE: "  " | [ '_-]$ | ['_-][ ]?['_-]
     let punct = |c: char| matches!(c, '\'' | '_' | '-');
-    let cs: Vec<char> = s.chars().collect();
-    let bad = s.contains("  ")
+    // Validate the name we will actually store and send. Smart punctuation must not
+    // bypass trailing/adjacent punctuation rules before becoming ASCII punctuation.
+    let cs: Vec<char> = name.chars().collect();
+    let bad = name.contains("  ")
         || cs.last().is_some_and(|&c| c == ' ' || punct(c))
         || cs.windows(2).any(|w| punct(w[0]) && punct(w[1]))
         || cs
@@ -76,7 +79,7 @@ pub fn check_device_name(s: &str) -> Result<String> {
     if !(3..=64).contains(&n) || !good || bad {
         return Err(prov_err(DEVICE_NAME_HINT));
     }
-    Ok(s.replace(['—', '–'], "-").replace(['‘', '’'], "'"))
+    Ok(name)
 }
 
 /// The existing device name `name` collides with, if any (any device of the current subchain,
@@ -669,6 +672,25 @@ mod tests {
         assert_eq!(name_in_use(&u, "my laptop 2"), None);
         let id = new_device_id();
         assert!(id.len() == 32 && id.ends_with("18"));
+    }
+
+    #[test]
+    fn transformed_device_names_obey_the_same_punctuation_rules() {
+        for bad in [
+            "Laptop—", "Laptop–", "Laptop‘", "Laptop’", "Laptop——name",
+            "Laptop— —name", "Laptop_—name", "Laptop’ ’name",
+        ] {
+            assert!(check_device_name(bad).is_err(), "{bad:?}");
+        }
+        for (typed, expected) in [
+            ("Bob’s—box", "Bob's-box"),
+            ("Alice‘s laptop", "Alice's laptop"),
+            ("My—new–computer", "My-new-computer"),
+        ] {
+            let name = check_device_name(typed).unwrap();
+            assert_eq!(name, expected);
+            assert_eq!(check_device_name(&name).unwrap(), name);
+        }
     }
 
     fn raw(payload: &str, sig: &NaclSigInfo) -> Json {
