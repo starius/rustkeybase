@@ -32,11 +32,30 @@ impl App {
         if self.inbox.loading() { self.inbox_removals.teams.insert(team.to_string()); }
         self.inbox.remove(|summary| summary.is_team && summary.channel.is_some() && summary.name == team);
     }
+
+    /// A remote leave invalidates the displayed chat and its pending controls too.
+    pub(crate) fn close_left_chat(&mut self, conversation: &ConvId) {
+        if self.selected.as_ref() == Some(conversation) {
+            self.selected = None;
+            self.hovered = None;
+        }
+        self.search.take_if(|search| search.conv == *conversation);
+        self.info.take_if(|info| info.conv == *conversation);
+        self.confirm_delete.take_if(|confirm| confirm.origin.conv == *conversation);
+        self.picker.take_if(|picker| picker.conv == *conversation);
+        self.kept_unread.take_if(|(conv, _)| conv == conversation);
+        self.pending_jump.take_if(|(conv, _)| conv == conversation);
+        if self.files.dialog.as_ref().is_some_and(|dialog| dialog.conv == *conversation)
+            || self.files.picking.as_ref().is_some_and(|picking| picking.conv == *conversation) {
+            self.close_attachment_dialogs();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::teams::InfoTab;
 
     fn summary(id: &str, team: &str) -> ConvSummary {
         let mut summary = super::super::tests::summary(&ConvId(id.into()));
@@ -56,6 +75,72 @@ mod tests {
     fn load(app: &mut App) -> u64 {
         drop(app.load_inbox());
         app.inbox.in_flight.unwrap()
+    }
+
+    #[test]
+    fn pushed_leave_closes_the_chat_and_rejects_its_pending_controls() {
+        let mut app = app();
+        let conv = ConvId("one".into());
+        app.selected = Some(conv.clone());
+        app.set_draft(&conv, "unfinished draft");
+        let origin = app.conversation_context(&conv);
+        drop(app.open_info(conv.clone(), InfoTab::Settings));
+        let panel = app.panel_context(app.info.as_ref().unwrap());
+        drop(app.search_update(SearchMsg::Toggle));
+        drop(app.open_reacji(conv.clone(), 5));
+        let picker = app.picker.clone().unwrap();
+        drop(app.update(origin.wrap(Msg::AskDelete(5))));
+        let confirmation = app.confirm_delete.as_ref().unwrap().request;
+        drop(app.on_attach(AttachMsg::Open));
+        let file = app.files.picking.clone().unwrap();
+        app.hovered = Some(5);
+        app.kept_unread = Some((conv.clone(), 5));
+        app.pending_jump = Some((conv.clone(), 5));
+
+        let mut left = app.conv(&conv).unwrap().clone();
+        left.left = true;
+        drop(app.on_event(Event::ConvUpdated(left)));
+
+        assert!(app.conv(&conv).is_none());
+        assert!(app.selected.is_none() && app.search.is_none() && app.info.is_none());
+        assert!(app.confirm_delete.is_none() && app.picker.is_none());
+        assert!(app.files.dialog.is_none() && app.files.picking.is_none());
+        assert!(app.hovered.is_none() && app.kept_unread.is_none() && app.pending_jump.is_none());
+        assert_eq!(app.drafts[&conv].text().trim_end(), "unfinished draft");
+        for message in [origin.wrap(Msg::Send), origin.wrap(Msg::AskDelete(5)),
+            panel.wrap(Msg::Team(TeamMsg::Mute(true))), Msg::ConfirmDelete(confirmation)] {
+            assert_eq!(app.update(message).units(), 0);
+        }
+        assert_eq!(app.on_reacji(picker, ReacjiMsg::Pick(0)).units(), 0);
+        assert_eq!(app.on_attach(AttachMsg::Picked(file, vec!["stale.txt".into()])).units(), 0);
+        assert!(app.outboxes.is_empty() && app.files.uploads.is_empty());
+    }
+
+    #[test]
+    fn an_unrelated_pushed_leave_preserves_the_open_chat_and_attachment_dialog() {
+        let mut app = app();
+        let conv = ConvId("one".into());
+        app.selected = Some(conv.clone());
+        drop(app.open_info(conv.clone(), InfoTab::Settings));
+        drop(app.search_update(SearchMsg::Toggle));
+        drop(app.open_reacji(conv.clone(), 5));
+        let picker = app.picker.clone();
+        drop(app.update(Msg::AskDelete(5)));
+        let confirmation = app.confirm_delete.as_ref().unwrap().request;
+        drop(app.on_attach(AttachMsg::Open));
+        let file = app.files.picking.clone();
+
+        let mut left = app.conv(&ConvId("other".into())).unwrap().clone();
+        left.left = true;
+        app.apply_summary(left);
+
+        assert_eq!(app.selected.as_ref(), Some(&conv));
+        assert_eq!(app.info.as_ref().unwrap().conv, conv);
+        assert_eq!(app.search.as_ref().unwrap().conv, conv);
+        assert_eq!(app.picker, picker);
+        assert_eq!(app.confirm_delete.as_ref().unwrap().request, confirmation);
+        assert_eq!(app.files.picking, file);
+        assert_eq!(app.files.dialog.as_ref().unwrap().conv, conv);
     }
 
     #[test]

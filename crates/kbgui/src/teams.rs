@@ -637,6 +637,7 @@ impl App {
         self.chat_notification_policy_changed(&s);
         if s.left {
             self.remove_inbox_chat(&s.id);
+            self.close_left_chat(&s.id);
         } else {
             let id = s.id.clone();
             self.inbox.push(s);
