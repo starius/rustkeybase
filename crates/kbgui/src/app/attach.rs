@@ -804,7 +804,9 @@ impl App {
                             t.new_after = None;
                             t.msgs.push(m);
                         }
-                        return to_bottom();
+                        return if self.people.tab == Tab::Chat && self.selected.as_ref() == Some(&conv) {
+                            to_bottom()
+                        } else { Task::none() };
                     }
                 }
             }
@@ -967,6 +969,42 @@ mod tests {
         assert!(handle.is_aborted(), "the current Cancel still aborts its transfer");
         assert!(!a.files.downloads.contains_key(&(conv, 7)));
         drop((old_task, current_task)); // No stream was polled and no file was written.
+    }
+
+    #[tokio::test]
+    async fn completed_upload_scrolls_only_its_visible_chat() {
+        for (selected, tab, scroll) in [
+            ("other-chat", Tab::Chat, false),
+            ("upload-chat", Tab::Settings, false),
+            ("upload-chat", Tab::Chat, true),
+        ] {
+            let mut a = app("me", selected);
+            a.people.tab = tab;
+            let conv = ConvId("upload-chat".into());
+            let id = OutboxId([8; 16]);
+            a.files.uploads.insert(conv.clone(), vec![Upload {
+                id, path: PathBuf::from("synthetic.txt"), title: String::new(), done: 0, total: 0,
+                error: None, handle: None,
+            }]);
+            let mut thread = Thread::default();
+            thread.msgs.data = Some(Vec::new());
+            a.threads.insert(conv.clone(), thread);
+            let message = ChatMessage {
+                id: 9, sender: "me".into(), sender_device: String::new(), outbox_id: Some(id), ts: 1,
+                body: Body::Attachment(Attachment { filename: "synthetic.txt".into(), title: String::new(), size: 10,
+                    mime_type: "text/plain".into(), dims: None, preview: None, ready: true }),
+                edited: false, verification: Verification::Verified, reactions: Vec::new(), reply_to: None,
+                explode: None, sender_is_bot: false, bot: None,
+            };
+            let task = a.on_attach_data(AttachData::Upload(conv.clone(), id, Box::new(Transfer::Done(Ok(message)))));
+            let actions: Vec<_> = match iced_runtime::task::into_stream(task) {
+                Some(stream) => stream.collect().await,
+                None => Vec::new(),
+            };
+            assert_eq!(actions.iter().any(|action| matches!(action, iced_runtime::Action::Widget(_))), scroll);
+            assert_eq!(a.threads[&conv].msgs.data.as_ref().unwrap().len(), 1);
+            assert!(a.files.uploads[&conv].is_empty());
+        }
     }
 
     #[test]
