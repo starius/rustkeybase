@@ -7,7 +7,7 @@
 //! ([`super::picker`]). For tests, `RUSTKEYBASE_TEST_PICK_FILE` (paths separated by the OS
 //! path separator) replaces the open dialog and `RUSTKEYBASE_TEST_SAVE_PATH` the save dialog.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use iced::Task;
@@ -29,6 +29,9 @@ const MAX_PREVIEW_BYTES: u64 = 192 * 1024 * 1024;
 pub enum Preview {
     Loading,
     Ready(image::Handle, u32, u32),
+    /// The visible working set exhausted the budget. Retry after leaving the view,
+    /// rather than starting an immediate fetch/fail loop on every update.
+    Deferred,
     Failed,
 }
 
@@ -328,13 +331,23 @@ impl App {
         (task, Some(handle))
     }
 
-    /// Fetch the previews of the open conversation's image attachments not fetched yet.
+    fn rendered_previews(&self) -> HashSet<(ConvId, MsgId)> {
+        if !self.foreground || self.suspended || self.people.tab != Tab::Chat {
+            return HashSet::new();
+        }
+        let Some(conv) = self.selected.as_ref() else { return HashSet::new(); };
+        let Some(thread) = self.threads.get(conv) else { return HashSet::new(); };
+        thread.render_range().filter_map(|index| thread.row_msg(index))
+            .filter(|message| matches!(&message.body, Body::Attachment(attachment) if attachment.ready && attachment.preview.is_some()))
+            .map(|message| (conv.clone(), message.id)).collect()
+    }
+
+    /// Fetch the previews of the visible conversation's image attachments not fetched yet.
     pub(super) fn fetch_previews(&mut self) -> Task<Msg> {
-        if !self.foreground || self.suspended { return Task::none(); }
+        let rendered = self.rendered_previews();
+        self.files.previews.retain(|key, preview| !matches!(preview, Preview::Deferred) || rendered.contains(key));
+        if !self.foreground || self.suspended || self.people.tab != Tab::Chat { return Task::none(); }
         let Some(conv) = self.selected.clone() else {
-            return Task::none();
-        };
-        let Some(t) = self.threads.get(&conv) else {
             return Task::none();
         };
         let in_flight = self
@@ -344,15 +357,13 @@ impl App {
             .filter(|p| matches!(p, Preview::Loading))
             .count();
         // The rows laid out (on screen or about to be), newest first.
-        let want: Vec<MsgId> = t
-            .render_range()
-            .rev()
-            .filter_map(|i| t.row_msg(i))
-            .filter(|m| matches!(&m.body, Body::Attachment(a) if a.ready && a.preview.is_some()))
-            .map(|m| m.id)
+        let mut want: Vec<MsgId> = rendered
+            .iter()
+            .map(|(_, id)| *id)
             .filter(|id| !self.files.previews.contains_key(&(conv.clone(), *id)))
-            .take(PREVIEWS_IN_FLIGHT.saturating_sub(in_flight))
             .collect();
+        want.sort_unstable_by(|a, b| b.cmp(a));
+        want.truncate(PREVIEWS_IN_FLIGHT.saturating_sub(in_flight));
         let mut tasks = Vec::new();
         for id in want {
             self.files
@@ -735,7 +746,14 @@ impl App {
                 let p = match r {
                     Ok(img) => {
                         let bytes = img.rgba.len() as u64;
-                        if self.make_room(&key.0, bytes) {
+                        let rendered = self.rendered_previews();
+                        // A request can finish after navigation. Do not evict visible
+                        // images to admit a result that is no longer being rendered.
+                        if self.files.preview_bytes + bytes > MAX_PREVIEW_BYTES && !rendered.contains(&key) {
+                            self.files.previews.remove(&key);
+                            return Task::none();
+                        }
+                        if self.make_room(bytes, &rendered) {
                             self.files.preview_bytes += bytes;
                             Preview::Ready(
                                 image::Handle::from_rgba(img.width, img.height, img.rgba),
@@ -743,7 +761,7 @@ impl App {
                                 img.height,
                             )
                         } else {
-                            Preview::Failed
+                            Preview::Deferred
                         }
                     }
                     Err(_) => Preview::Failed,
@@ -814,9 +832,9 @@ impl App {
         Task::none()
     }
 
-    /// Free decoded previews of other conversations until `bytes` more fit the budget. False if
-    /// they still don't.
-    fn make_room(&mut self, keep: &ConvId, bytes: u64) -> bool {
+    /// Free decoded previews outside the currently rendered rows, including older images
+    /// of the same chat. A cache full of offscreen images must not starve visible ones.
+    fn make_room(&mut self, bytes: u64, rendered: &HashSet<(ConvId, MsgId)>) -> bool {
         if self.files.preview_bytes + bytes <= MAX_PREVIEW_BYTES {
             return true;
         }
@@ -824,7 +842,7 @@ impl App {
             .files
             .previews
             .iter()
-            .filter(|((c, _), p)| c != keep && matches!(p, Preview::Ready(..)))
+            .filter(|(key, preview)| !rendered.contains(*key) && matches!(preview, Preview::Ready(..)))
             .map(|(k, _)| k.clone())
             .collect();
         for k in evict {
@@ -871,6 +889,109 @@ mod tests {
         let _ = a.enter_main(Account { username: account.into() });
         a.selected = Some(ConvId(conv.into()));
         a
+    }
+
+    fn image_thread(a: &mut App, conv: &ConvId, count: MsgId) {
+        let mut thread = Thread::default();
+        thread.view_w = 600.0;
+        thread.view_h = 720.0;
+        thread.msgs.data = Some((1..=count).map(|id| ChatMessage {
+            id, sender: "alice".into(), sender_device: String::new(), outbox_id: None, ts: 1,
+            body: Body::Attachment(Attachment { filename: "photo.png".into(), title: String::new(), size: 10,
+                mime_type: "image/png".into(), dims: Some((640, 640)), preview: Some(Some((640, 640))), ready: true }),
+            edited: false, verification: Verification::Verified, reactions: vec![], reply_to: None,
+            explode: None, sender_is_bot: false, bot: None,
+        }).collect());
+        thread.sync_rows("me");
+        a.threads.insert(conv.clone(), thread);
+    }
+
+    /// Exercise realistic cache accounting without allocating hundreds of MiB in tests.
+    fn cached_image(a: &mut App, conv: &ConvId, id: MsgId, side: u32) {
+        a.files.previews.insert((conv.clone(), id), Preview::Ready(
+            image::Handle::from_rgba(1, 1, vec![0; 4]), side, side,
+        ));
+        a.files.preview_bytes += u64::from(side) * u64::from(side) * 4;
+    }
+
+    fn decoded_image(side: u32) -> Image {
+        Image { width: side, height: side, rgba: vec![0; (side as usize).pow(2) * 4] }
+    }
+
+    #[test]
+    fn offscreen_previews_of_the_same_chat_make_room_for_visible_images() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, 123);
+        for id in 1..123 { cached_image(&mut a, &conv, id, 640); }
+        let rendered = a.rendered_previews();
+        assert!(rendered.contains(&(conv.clone(), 123)));
+        assert!(!rendered.contains(&(conv.clone(), 1)));
+        a.files.previews.insert((conv.clone(), 123), Preview::Loading);
+
+        drop(a.on_attach_data(AttachData::Preview(conv.clone(), 123, Ok(decoded_image(640)))));
+
+        assert!(matches!(a.files.previews.get(&(conv, 123)), Some(Preview::Ready(..))));
+        assert!(a.files.preview_bytes <= MAX_PREVIEW_BYTES);
+        for key in rendered {
+            assert!(matches!(a.files.previews.get(&key), Some(Preview::Ready(..))),
+                "admitting a new preview must preserve images still being rendered");
+        }
+    }
+
+    #[test]
+    fn late_offscreen_previews_do_not_evict_the_visible_chat_or_restart_on_other_tabs() {
+        for tab in [Tab::Chat, Tab::Devices] {
+            let mut a = app("me", "old-chat");
+            let old = ConvId("old-chat".into());
+            let current = ConvId("current-chat".into());
+            image_thread(&mut a, &old, 1);
+            image_thread(&mut a, &current, 1);
+            // Three decoded 4096x4096 images exactly fill the cache budget. Only
+            // the first belongs to the currently rendered chat.
+            for id in 1..=3 { cached_image(&mut a, &current, id, 4096); }
+            assert_eq!(a.files.preview_bytes, MAX_PREVIEW_BYTES);
+            a.files.previews.insert((old.clone(), 1), Preview::Loading);
+            a.selected = Some(current.clone());
+            a.people.tab = tab;
+
+            drop(a.on_attach_data(AttachData::Preview(old.clone(), 1, Ok(decoded_image(1)))));
+
+            assert!(!a.files.previews.contains_key(&(old.clone(), 1)));
+            assert_eq!(a.files.preview_bytes, MAX_PREVIEW_BYTES);
+            assert!(matches!(a.files.previews.get(&(current, 1)), Some(Preview::Ready(..))));
+            a.selected = Some(old.clone());
+            if tab != Tab::Chat {
+                assert_eq!(a.fetch_previews().units(), 0);
+                assert!(!a.files.previews.contains_key(&(old.clone(), 1)));
+                a.people.tab = Tab::Chat;
+            }
+            assert_eq!(a.fetch_previews().units(), 1);
+            assert!(matches!(a.files.previews.get(&(old, 1)), Some(Preview::Loading)));
+        }
+    }
+
+    #[test]
+    fn exhausted_visible_preview_budget_defers_without_a_fetch_loop() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, 4);
+        for id in 1..=3 { cached_image(&mut a, &conv, id, 4096); }
+        assert_eq!(a.rendered_previews().len(), 4);
+        a.files.previews.insert((conv.clone(), 4), Preview::Loading);
+        drop(a.on_attach_data(AttachData::Preview(conv.clone(), 4, Ok(decoded_image(1)))));
+        assert!(matches!(a.files.previews.get(&(conv.clone(), 4)), Some(Preview::Deferred)));
+        for _ in 0..3 {
+            assert_eq!(a.fetch_previews().units(), 0);
+            assert!(matches!(a.files.previews.get(&(conv.clone(), 4)), Some(Preview::Deferred)));
+        }
+
+        a.people.tab = Tab::Devices;
+        assert_eq!(a.fetch_previews().units(), 0);
+        assert!(!a.files.previews.contains_key(&(conv.clone(), 4)));
+        a.people.tab = Tab::Chat;
+        assert_eq!(a.fetch_previews().units(), 1);
+        assert!(matches!(a.files.previews.get(&(conv, 4)), Some(Preview::Loading)));
     }
 
     #[test]
