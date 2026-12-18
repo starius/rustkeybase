@@ -142,6 +142,7 @@ impl Search {
     fn halt(&mut self) {
         self.run = None;
         self.scan = 0;
+        self.changed.clear();
     }
 
     /// Drop hit `id` (keeping the selection on the same hit if it stays).
@@ -404,8 +405,12 @@ impl App {
     pub(super) fn search_follow(&mut self, conv: &ConvId, m: &ChatMessage) {
         let Some(s) = self.search.as_mut().filter(|s| &s.conv == conv) else { return };
         let gone = matches!(m.body, Body::Deleted | Body::Exploded { .. });
-        s.changed.insert(m.id, (!gone).then(|| m.clone()));
         let Some(q) = s.query.clone() else { return };
+        if s.status == SearchStatus::Running {
+            // Only a matching ordinary message needs a retained override. In particular,
+            // never keep exploding plaintext in this ledger outside the thread's expiry scan.
+            s.changed.insert(m.id, shows(&q, m).then(|| m.clone()));
+        }
         if !s.hit_ids.contains(&m.id) {
             // Changed to match, in history already scanned: a hit now.
             let scanned = s.status != SearchStatus::Idle && s.resume.is_none_or(|r| m.id >= r);
@@ -424,7 +429,7 @@ impl App {
     /// Message `id` of `conv` exploded: not a hit any more.
     pub(super) fn search_gone(&mut self, conv: &ConvId, id: MsgId) {
         if let Some(s) = self.search.as_mut().filter(|s| &s.conv == conv) {
-            s.changed.insert(id, None);
+            if s.status == SearchStatus::Running { s.changed.insert(id, None); }
             s.drop_hit(id);
         }
     }
@@ -471,7 +476,7 @@ impl App {
         let Some(q) = s.query.clone() else { return Task::none() };
         match page {
             None => {
-                s.run = None;
+                s.halt();
                 s.status = SearchStatus::Done;
                 s.log("done");
             }
@@ -894,5 +899,76 @@ mod tests {
         let _ = a.search_update(SearchMsg::Select(1));
         let _ = a.on_event(Event::Changed(conv, msg(2, "nothing")));
         assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(1));
+    }
+
+    #[test]
+    fn inactive_searches_follow_hits_without_retaining_a_change_ledger() {
+        for status in [SearchStatus::Idle, SearchStatus::Done, SearchStatus::Stopped,
+            SearchStatus::Limit, SearchStatus::Failed("offline".into())]
+        {
+            let (mut a, conv) = app_with_thread(true);
+            drop(a.search_update(SearchMsg::Toggle));
+            if status != SearchStatus::Idle {
+                drop(a.search_update(SearchMsg::Input("hello".into())));
+                drop(a.search_update(SearchMsg::Submit));
+            }
+            let search = a.search.as_mut().unwrap();
+            search.halt();
+            search.status = status;
+            let mut secret = msg(3, "hello, exploding content outside the held thread");
+            secret.explode = Some(1_800_000_000_000);
+            a.search_follow(&conv, &secret);
+            a.search_follow(&conv, &msg(7, "hello, latest edit"));
+            a.search_gone(&conv, 3);
+            assert!(a.search.as_ref().unwrap().changed.is_empty());
+            if a.search.as_ref().unwrap().query.is_some() {
+                assert_eq!(a.search.as_ref().unwrap().hits[0].body, Body::Text("hello, latest edit".into()));
+                a.search_gone(&conv, 7);
+                assert!(!ids(&a).contains(&7));
+            }
+        }
+    }
+
+    #[test]
+    fn running_search_keeps_only_matching_ordinary_overrides_and_blocks_stale_pages() {
+        let (mut a, conv) = app_with_thread(true);
+        search(&mut a, "hello");
+        let mut secret = msg(3, "hello, ephemeral plaintext must not be copied");
+        secret.explode = Some(1_800_000_000_000);
+        a.search_follow(&conv, &secret);
+        a.search_follow(&conv, &msg(2, "unrelated private text"));
+        a.search_follow(&conv, &msg(1, "hello, current edit"));
+        let changes = &a.search.as_ref().unwrap().changed;
+        assert!(matches!(changes.get(&3), Some(None)));
+        assert!(matches!(changes.get(&2), Some(None)));
+        assert!(changes.get(&1).unwrap().is_some());
+        page(&mut a, vec![msg(1, "hello, old edit"), msg(2, "hello, old match"), msg(3, "hello, old plaintext")], 3, Some(1));
+        assert_eq!(ids(&a), [7, 5, 1]);
+        assert_eq!(a.search.as_ref().unwrap().hits[2].body, Body::Text("hello, current edit".into()));
+    }
+
+    #[test]
+    fn stopping_finishing_failing_and_capping_scans_discard_their_overrides() {
+        for end in 0..5 {
+            let (mut a, conv) = app_with_thread(true);
+            search(&mut a, "hello");
+            a.search_follow(&conv, &msg(1, "hello, latest edit"));
+            assert!(!a.search.as_ref().unwrap().changed.is_empty());
+            let scan = a.search.as_ref().unwrap().scan;
+            match end {
+                0 => drop(a.search_update(SearchMsg::Stop)),
+                1 => drop(a.search_page(conv.clone(), scan, None)),
+                2 => drop(a.search_page(conv.clone(), scan, Some(Err(BackendError("offline".into()))))),
+                3 => page(&mut a, vec![], 3, None),
+                _ => page(&mut a, (100..100 + MAX_HITS as u64).map(|id| msg(id, "hello")).collect(), MAX_HITS, Some(1)),
+            }
+            let search = a.search.as_ref().unwrap();
+            assert!(search.changed.is_empty() && search.run.is_none());
+            assert_eq!(search.scan, 0);
+            drop(a.search_page(conv.clone(), scan, Some(Ok(SearchPage {
+                hits: vec![msg(2, "hello, stale late page")], scanned: 1, oldest: None, next: None,
+            }))));
+            assert!(!ids(&a).contains(&2));
+        }
     }
 }
