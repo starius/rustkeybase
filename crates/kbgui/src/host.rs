@@ -652,7 +652,9 @@ impl Host {
             .and_then(|store| store.cancel_retirement(id));
         match result {
             Ok(()) => {
-                self.cancel_pending.remove(&id);
+                if self.cancel_pending.remove(&id) && let Some(index) = self.index(id) {
+                    self.entries[index].app.suspended = self.entries[index].collision.is_some();
+                }
                 if self.cancel_pending.is_empty() && self.retire_pending.is_empty() { self.error = None; }
             }
             Err(error) => {
@@ -1641,6 +1643,36 @@ mod tests {
             assert!(!host.store.as_ref().unwrap().is_retiring(record.id).unwrap());
             assert!(host.store.as_ref().unwrap().entries().iter().any(|entry| entry.id == record.id));
             assert_eq!(std::fs::read(vault).unwrap(), b"synthetic intact vault");
+        }
+    }
+
+    #[tokio::test]
+    async fn retrying_failed_retirement_rollback_resumes_only_a_nonduplicate_account() {
+        for duplicate in [false, true] {
+            let mut host = host();
+            let id = host.entries[0].id;
+            let healthy = host.entries[0].app.subscription_for(false).units();
+            if duplicate {
+                host.entries[0].collision = Some(Collision { existing: host.entries[1].id, cleanup: true, checking: true });
+                host.entries[0].app.suspended = true;
+            }
+            host.entries[0].app.logout_check = Some(Ok(crate::backend::LogoutSafety::Safe { other_devices: 1, paper_keys: 0 }));
+            drop(host.update(Msg::Ui(id, host.epoch, AppMsg::Logout)));
+            let generation = 1; // The fixture enters each session once.
+            let request = host.entries[0].app.logout_req;
+            host.store.as_mut().unwrap().fail_retirement_for_test(false, true);
+            drop(host.update(Msg::Background(id, AppMsg::LoggedOut(generation, request,
+                Err(crate::backend::BackendError(kbcore::client::LOGOUT_BLOCKED.into()))))));
+            assert!(host.cancel_pending.contains(&id));
+            assert!(host.entries[0].app.suspended);
+            assert!(host.entries[0].app.subscription_for(false).units() < healthy);
+            drop(host.update(Msg::Retry));
+            assert!(host.cancel_pending.is_empty());
+            assert!(!host.store.as_ref().unwrap().is_retiring(id).unwrap());
+            assert!(host.entries[0].app.is_signed_in());
+            assert_eq!(host.entries[0].app.suspended, duplicate);
+            if duplicate { assert!(host.entries[0].app.subscription_for(false).units() < healthy); }
+            else { assert_eq!(host.entries[0].app.subscription_for(false).units(), healthy); }
         }
     }
 
