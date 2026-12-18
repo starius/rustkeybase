@@ -12,6 +12,10 @@ pub(super) struct Totals {
 }
 
 impl Totals {
+    fn supersedes(&self, version: Option<u64>) -> bool {
+        matches!((self.version, version), (Some(previous), Some(version)) if previous > version)
+    }
+
     pub(super) fn get(&self, conv: &[u8]) -> Option<u32> {
         self.values
             .get(conv)
@@ -31,7 +35,7 @@ impl Totals {
             self.complete = false;
             return;
         };
-        if self.version.is_some_and(|previous| version < previous) {
+        if self.supersedes(Some(version)) {
             return;
         }
         if sync == UnreadSync::Clear {
@@ -55,7 +59,7 @@ impl Totals {
             self.values.insert(conv.to_vec(), None);
             return None;
         };
-        if self.version.is_some_and(|previous| version < previous) {
+        if self.supersedes(Some(version)) {
             return self.get(conv);
         }
         self.version = Some(version);
@@ -77,6 +81,38 @@ impl Totals {
         self.values.insert(conv.to_vec(), next);
         next
     }
+}
+
+/// Keep the notifying count and total from the same observation. `None` also means
+/// that callers must not emit unread events for this stale push.
+pub(super) fn install_push(
+    desktop: &mut HashMap<Vec<u8>, u32>,
+    total: &mut Totals,
+    conv: &[u8],
+    count: i64,
+    unread_total: Option<i64>,
+    diff: bool,
+    version: Option<u64>,
+) -> Option<(u32, Option<u32>)> {
+    if total.supersedes(version) {
+        return None;
+    }
+    let current = desktop.entry(conv.to_vec()).or_default();
+    let next = if diff { i64::from(*current).saturating_add(count) } else { count };
+    *current = next.clamp(0, i64::from(u32::MAX)) as u32;
+    Some((*current, total.update(conv, unread_total, diff, version)))
+}
+
+pub(super) fn install_inbox_snapshot(
+    desktop: &mut HashMap<Vec<u8>, u32>,
+    total: &mut Totals,
+    counts: crate::chat::UnreadCounts,
+) {
+    if total.supersedes(counts.total.version) {
+        return;
+    }
+    *desktop = counts.desktop;
+    total.snapshot(counts.total);
 }
 
 #[cfg(test)]
@@ -203,7 +239,7 @@ fn install_badge_snapshot(
     if version == 0 && counts.total.sync == Some(crate::chat::UnreadSync::Current) {
         counts.total.sync = Some(crate::chat::UnreadSync::Clear);
     }
-    if total.version.is_some_and(|newer| newer > version) {
+    if total.supersedes(Some(version)) {
         return Err(super::client_err(
             "A newer unread update superseded this snapshot.",
         ));
@@ -263,6 +299,46 @@ mod badge_tests {
                 }],
             },
         }
+    }
+
+    #[test]
+    fn stale_pushes_change_neither_badge_count_and_produce_no_events() {
+        let conv = vec![1; 32];
+        for current in [0, 3] {
+            let mut desktop = [(conv.clone(), current)].into();
+            let mut total = Totals::default();
+            total.update(&conv, Some(8), false, Some(7));
+            for (count, diff) in [(1, false), (0, false), (2, true), (-2, true)] {
+                assert_eq!(
+                    install_push(&mut desktop, &mut total, &conv, count, Some(0), diff, Some(6)),
+                    None,
+                    "stale pushes must not produce an event payload"
+                );
+                assert_eq!(desktop[&conv], current);
+                assert_eq!(total.get(&conv), Some(8));
+            }
+            // Equal-version updates and legacy unordered updates retain their behavior.
+            assert_eq!(install_push(&mut desktop, &mut total, &conv, 4, Some(9), false, Some(7)), Some((4, Some(9))));
+            assert_eq!(install_push(&mut desktop, &mut total, &conv, -1, Some(-1), true, Some(8)), Some((3, Some(8))));
+            assert_eq!(install_push(&mut desktop, &mut total, &conv, 2, Some(1), false, None), Some((2, None)));
+        }
+    }
+
+    #[test]
+    fn inbox_snapshot_keeps_both_counts_when_a_newer_push_won() {
+        let conv = vec![1; 32];
+        let mut desktop = [(conv.clone(), 0)].into();
+        let mut total = Totals::default();
+        total.update(&conv, Some(8), false, Some(7));
+        install_inbox_snapshot(&mut desktop, &mut total, complete());
+        assert_eq!(desktop[&conv], 0, "an older mention count must not revive attention");
+        assert_eq!(total.get(&conv), Some(8));
+
+        let mut current = complete();
+        current.total.version = Some(7);
+        install_inbox_snapshot(&mut desktop, &mut total, current);
+        assert_eq!(desktop[&conv], 2, "equal-version snapshot behavior is preserved");
+        assert_eq!(total.get(&conv), Some(8));
     }
 
     #[test]

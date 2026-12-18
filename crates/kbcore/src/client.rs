@@ -2838,14 +2838,12 @@ fn spawn_dispatcher(o: &Arc<Online>, mut rx: mpsc::UnboundedReceiver<ConnEvent>)
                     inbox_version,
                     diff,
                 }) => {
-                    let count = {
-                        let mut m = o.unread.lock().unwrap();
-                        let c = m.entry(conv_id.clone()).or_default();
-                        let n = if diff { i64::from(*c).saturating_add(count) } else { count };
-                        *c = n.clamp(0, u32::MAX as i64) as u32;
-                        *c
+                    let update = {
+                        let mut desktop = o.unread.lock().unwrap();
+                        let mut totals = o.unread_total.lock().unwrap();
+                        unread::install_push(&mut desktop, &mut totals, &conv_id, count, total, diff, inbox_version)
                     };
-                    let total = o.unread_total.lock().unwrap().update(&conv_id, total, diff, inbox_version);
+                    let Some((count, total)) = update else { continue };
                     let conv_id = hex::encode(conv_id);
                     o.emit(Event::Unread(conv_id.clone(), count));
                     o.emit(Event::UnreadTotal(conv_id, total));
@@ -3888,8 +3886,9 @@ impl Client {
                 .clone();
             match chat::unread_counts_all(&o.rpc().await?, &session).await {
                 Ok(counts) => {
-                    *o.unread.lock().unwrap() = counts.desktop;
-                    o.unread_total.lock().unwrap().snapshot(counts.total);
+                    let mut desktop = o.unread.lock().unwrap();
+                    let mut total = o.unread_total.lock().unwrap();
+                    unread::install_inbox_snapshot(&mut desktop, &mut total, counts);
                 }
                 Err(e) => {
                     // A previous desktop badge can describe an older notification policy.
