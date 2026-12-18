@@ -36,6 +36,8 @@ mod team_join;
 mod channel_settings_tests;
 #[cfg(test)]
 mod formatting_tests;
+#[cfg(test)]
+mod nav_attention_tests;
 use people::to_profile;
 
 pub(crate) type El<'a> = Element<'a, Msg>;
@@ -783,8 +785,9 @@ impl App {
                 .style(style::plain(Some(Color { a: 0.2, ..p.blue })))
                 .into()
         };
-        // Badge: the server's count of unread messages that notify on desktop (as the official badger).
-        let unread = self.account_unread_count();
+        // The orange badge signals important unread activity, as the chat/account dots do.
+        // Ordinary unread messages remain visible through bold conversation titles.
+        let unread = if self.account_has_attention() { self.account_unread_count() } else { 0 };
         let cur = self.people.tab;
         let nav = |ic: Icon, label: &'static str, which: Tab, badge: u32| -> El<'_> {
             let selected = cur == which;
