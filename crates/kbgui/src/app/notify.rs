@@ -132,6 +132,25 @@ fn log_line(f: Failure, said: &mut Vec<Failure>) -> Option<String> {
     }
 }
 
+/// Native bodies use XML markup only when the notification service advertises it.
+/// Keep message text literal there; services without markup need the original text.
+fn notification_body<'a>(body: &'a str, capabilities: Option<&[String]>) -> std::borrow::Cow<'a, str> {
+    if capabilities.is_none_or(|caps| !caps.iter().any(|cap| cap == "body-markup"))
+        || !body.contains(['&', '<', '>']) {
+        return body.into();
+    }
+    let mut escaped = String::with_capacity(body.len());
+    for character in body.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped.into()
+}
+
 /// Desktop notifications, delivered one at a time by a worker thread: the D-Bus call may block
 /// (e.g. a slow notification proxy), so the UI never waits on it. Each notification carries the
 /// policy generation it was queued under; the worker drops it unless that is still current.
@@ -177,17 +196,21 @@ impl Notifier {
                         }
                     }
                 };
-                // Whether there is a notification service at all (for Auto: else the popups).
-                // Only the service's name and version are asked; nothing is shown.
-                if !cfg!(test) {
-                    note(notify_rust::get_server_information().map(drop), &mut said);
-                }
+                // Probe availability and how bodies are rendered once, without showing
+                // anything. A failed capability probe falls back to plain text.
+                let capabilities = if cfg!(test) { None } else {
+                    match notify_rust::get_capabilities() {
+                        Ok(capabilities) => { note(Ok(()), &mut said); Some(capabilities) }
+                        Err(error) => { note(Err(error), &mut said); None }
+                    }
+                };
                 for job in rx {
                     match job {
                         NotifyJob::Show { generation, summary, body } => {
                             if generation != current.load(SeqCst) {
                                 continue;
                             }
+                            let body = notification_body(&body, capabilities.as_deref());
                             let shown = notify_rust::Notification::new().appname(crate::APP_NAME).summary(&summary).body(&body).show();
                             note(shown.map(drop), &mut said);
                         }
@@ -238,6 +261,19 @@ mod tests {
     use super::*;
     use crate::backend::{Attachment, ConvId, NotificationMode, ReplyRef};
     use zbus::fdo;
+
+    #[test]
+    fn native_message_bodies_are_literal_for_the_advertised_rendering_mode() {
+        let body = "<b>literal</b> &amp; a < b > c; \"quotes\" 'é🦀'";
+        let markup = vec!["body".into(), "body-markup".into(), "actions".into()];
+        assert_eq!(notification_body(body, Some(&markup)),
+            "&lt;b&gt;literal&lt;/b&gt; &amp;amp; a &lt; b &gt; c; \"quotes\" 'é🦀'");
+        assert_eq!(notification_body("plain é🦀", Some(&markup)), "plain é🦀");
+        let plain = vec!["body".into(), "actions".into()];
+        assert_eq!(notification_body(body, Some(&plain)), body);
+        assert_eq!(notification_body(body, Some(&[])), body);
+        assert_eq!(notification_body(body, None), body, "failed capability probes preserve plain text");
+    }
 
     fn message(body: Body) -> ChatMessage {
         ChatMessage {
