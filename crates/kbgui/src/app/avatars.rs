@@ -320,6 +320,9 @@ impl App {
     /// cancels those under way). On starts requests only once the setting is saved, so the
     /// backend never answers a request with "turned off" meanwhile.
     pub(super) fn set_avatars_shown(&mut self, on: bool) -> Task<Msg> {
+        if self.avatars.saving.is_some() {
+            return Task::none();
+        }
         self.avatars.setting_gen += 1;
         let n = self.avatars.setting_gen;
         self.avatars.saving = Some((n, on));
@@ -570,11 +573,14 @@ mod tests {
         assert!(a.avatars.checked() && pending(&a) == 0, "nothing before the save");
         let _ = a.want_avatars();
         assert_eq!(pending(&a), 0);
-        // Toggled again before the first save answered: the first answer is stale.
+        // A second change waits until the accepted save answers.
+        assert_eq!(a.set_avatars_shown(false).units(), 0);
+        assert!(a.avatars.checked());
+        let _ = a.avatars_saved(first, true, Ok(()));
         let _ = a.set_avatars_shown(false);
+        let off = a.avatars.setting_gen;
         let _ = a.avatars_saved(first, true, Ok(()));
         assert!(!a.avatars.checked() && pending(&a) == 0);
-        let off = a.avatars.setting_gen;
         let _ = a.avatars_saved(off, false, Ok(()));
         assert_eq!((a.avatars.shown, a.avatars.saving), (Some(false), None));
         // On, saved: now it fetches.

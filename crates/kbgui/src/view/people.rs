@@ -928,7 +928,7 @@ impl App {
             .push(
                 checkbox(self.avatars.checked())
                     .label("Show profile pictures")
-                    .on_toggle_maybe((self.avatars.shown.is_some() || self.avatars.saving.is_some()).then_some(Msg::SetAvatars))
+                    .on_toggle_maybe((self.avatars.shown.is_some() && self.avatars.saving.is_none()).then_some(Msg::SetAvatars))
                     .size(16)
                     .text_size(14),
             )
@@ -1049,10 +1049,21 @@ impl App {
             Section::Account => self.settings_account(p),
             Section::Notifications => {
                 let opt = |label: &'static str, l: NotifyLevel| -> El<'_> {
-                    radio(label, l, self.notify, Msg::SetNotify)
+                    let enabled = !self.notify_busy;
+                    radio(label, l, self.notify, move |level| if enabled { Msg::SetNotify(level) } else { Msg::Ignore })
                         .size(16)
                         .text_size(14)
                         .font(style::REGULAR)
+                        .style(move |theme, status| {
+                            let mut appearance = iced::widget::radio::default(theme, status);
+                            if !enabled {
+                                appearance.background = Color::TRANSPARENT.into();
+                                appearance.dot_color = p.black_35;
+                                appearance.border_color = p.black_35;
+                                appearance.text_color = Some(p.black_50);
+                            }
+                            appearance
+                        })
                         .into()
                 };
                 let missing = self.notifications_unavailable().then(|| {

@@ -359,6 +359,8 @@ mod tests {
         let _ = a.update(Msg::SetNotify(NotifyLevel::SenderOnly));
         assert!(a.popups.is_empty());
         assert!(a.notifier.generation() > fence);
+        // The next preference change becomes available after this save completes.
+        drop(a.on_data(Data::Notify(a.notify_gen, Ok(NotifyLevel::SenderOnly), true)));
         // Back to full text: the sender-only popup goes as well.
         says(&mut a, "alice", 3, "x");
         let _ = a.update(Msg::SetNotify(NotifyLevel::Full));

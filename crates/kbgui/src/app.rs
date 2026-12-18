@@ -41,6 +41,8 @@ mod search_all;
 mod window;
 mod escape;
 mod formatting;
+#[cfg(test)]
+mod preference_tests;
 pub use formatting::Format;
 #[cfg(test)]
 mod escape_tests;
@@ -507,6 +509,8 @@ pub struct App {
     pub logout_error: Option<String>,
     /// The notification setting; `None` (nothing is notified) until loaded from the vault.
     pub notify: Option<NotifyLevel>,
+    /// A privacy change is being saved (including its reload after a failure).
+    pub notify_busy: bool,
     /// The app's window (the others are notification popups).
     pub main_window: iced::window::Id,
     /// Notification popups on screen, oldest first.
@@ -647,7 +651,7 @@ pub enum Data {
     /// An edit's result: on failure its text goes back into the composer.
     /// An edit's result, with the target's explosion time if it is exploding.
     Edited(ConvId, MsgId, String, Option<i64>, Res<Vec<ChatMessage>>),
-    /// The setting loaded, or (`true`) a failed save, for the setting generation it was
+    /// The setting loaded, or (`true`) a save result, for the setting generation it was
     /// started at.
     Notify(u64, Res<NotifyLevel>, bool),
     Device(Res<DeviceInfo>),
@@ -989,6 +993,7 @@ impl App {
             logout_busy: false,
             logout_error: None,
             notify: None,
+            notify_busy: false,
             main_window,
             popups: Vec::new(),
             popups_closing: Vec::new(),
@@ -2187,14 +2192,18 @@ impl App {
             }
             Msg::SetAvatars(on) => return self.set_avatars_shown(on),
             Msg::SetNotify(l) => {
+                if self.notify_busy {
+                    return Task::none();
+                }
                 let old = self.notify.replace(l);
                 if old != Some(l) {
+                    self.notify_busy = true;
                     self.notify_gen += 1;
                     let fence = self.notify_policy_changed();
                     let g = self.notify_gen;
                     let fut = self.backend.set_notify_level(l);
                     let save = self.spawn(fut, move |r| match r {
-                        Ok(()) => Data::Done,
+                        Ok(()) => Data::Notify(g, Ok(l), true),
                         Err(e) => Data::Notify(g, Err(BackendError(format!("Couldn't save the setting: {e}"))), true),
                     });
                     return Task::batch([fence, save]);
@@ -2508,7 +2517,10 @@ impl App {
             Data::CacheChanged(g, ..) if g != self.cache_gen => {}
             Data::CacheChanged(_, change, status) => self.on_cache_changed(change, status),
             Data::Notify(g, _, _) if g != self.notify_gen => {}
-            Data::Notify(_, Ok(l), _) => self.notify = Some(l),
+            Data::Notify(_, Ok(l), _) => {
+                self.notify_busy = false;
+                self.notify = Some(l);
+            }
             Data::Notify(_, Err(e), save) => {
                 self.banner = Some(e.0);
                 if save {
@@ -2519,6 +2531,7 @@ impl App {
                     let g = self.notify_gen;
                     return Task::batch([fence, self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false))]);
                 }
+                self.notify_busy = false;
             }
             Data::Event(ev) => return self.on_event(ev),
             Data::Team(d) => return self.team_data(d),
@@ -2581,6 +2594,7 @@ impl App {
         self.avatars.saving = None;
         self.text_selection = None;
         self.notify = None;
+        self.notify_busy = false;
         // Nothing is shown while locked: the popups close (and their text is wiped).
         self.popups_closing.extend(self.popups.drain(..).map(|p| p.window));
         // A cache request of this session will not answer (its task is dropped).
