@@ -26,27 +26,33 @@ impl App {
     pub(crate) fn remove_inbox_chat(&mut self, conversation: &ConvId) {
         if self.inbox.loading() { self.inbox_removals.conversations.insert(conversation.clone()); }
         self.inbox.remove(|summary| summary.id == *conversation);
+        self.close_left_chats(|id| id == conversation);
     }
 
     pub(crate) fn remove_inbox_team(&mut self, team: &str) {
         if self.inbox.loading() { self.inbox_removals.teams.insert(team.to_string()); }
-        self.inbox.remove(|summary| summary.is_team && summary.channel.is_some() && summary.name == team);
+        let belongs = |summary: &ConvSummary| summary.is_team && summary.channel.is_some() && summary.name == team;
+        let removed: HashSet<_> = self.inbox.data.iter().flatten().chain(&self.inbox.pending)
+            .filter(|s| belongs(s)).map(|s| s.id.clone()).collect();
+        self.inbox.remove(belongs);
+        if !removed.is_empty() { self.close_left_chats(|id| removed.contains(id)); }
     }
 
-    /// A remote leave invalidates the displayed chat and its pending controls too.
-    pub(crate) fn close_left_chat(&mut self, conversation: &ConvId) {
-        if self.selected.as_ref() == Some(conversation) {
+    /// Leaving invalidates open controls and notification actions for the affected chats.
+    pub(super) fn close_left_chats(&mut self, gone: impl Fn(&ConvId) -> bool) {
+        self.dismiss_chat_notifications(&gone);
+        if self.selected.as_ref().is_some_and(&gone) {
             self.selected = None;
             self.hovered = None;
         }
-        self.search.take_if(|search| search.conv == *conversation);
-        self.info.take_if(|info| info.conv == *conversation);
-        self.confirm_delete.take_if(|confirm| confirm.origin.conv == *conversation);
-        self.picker.take_if(|picker| picker.conv == *conversation);
-        self.kept_unread.take_if(|(conv, _)| conv == conversation);
-        self.pending_jump.take_if(|(conv, _)| conv == conversation);
-        if self.files.dialog.as_ref().is_some_and(|dialog| dialog.conv == *conversation)
-            || self.files.picking.as_ref().is_some_and(|picking| picking.conv == *conversation) {
+        self.search.take_if(|search| gone(&search.conv));
+        self.info.take_if(|info| gone(&info.conv));
+        self.confirm_delete.take_if(|confirm| gone(&confirm.origin.conv));
+        self.picker.take_if(|picker| gone(&picker.conv));
+        self.kept_unread.take_if(|(conv, _)| gone(conv));
+        self.pending_jump.take_if(|(conv, _)| gone(conv));
+        if self.files.dialog.as_ref().is_some_and(|dialog| gone(&dialog.conv))
+            || self.files.picking.as_ref().is_some_and(|picking| gone(&picking.conv)) {
             self.close_attachment_dialogs();
         }
     }
@@ -75,6 +81,49 @@ mod tests {
     fn load(app: &mut App) -> u64 {
         drop(app.load_inbox());
         app.inbox.in_flight.unwrap()
+    }
+
+    #[test]
+    fn local_leaves_retire_chat_controls_and_notification_actions_but_keep_the_channel_browser() {
+        use crate::teams::Confirm;
+        for action in ["command", "channel", "team"] {
+            let mut app = app();
+            let conv = ConvId("one".into());
+            app.selected = Some(conv.clone());
+            drop(app.open_info(conv.clone(), InfoTab::Settings));
+            drop(app.search_update(SearchMsg::Toggle));
+            drop(app.update(Msg::AskDelete(5)));
+            drop(app.on_attach(AttachMsg::Open));
+            drop(app.popup(conv.clone(), "target".into(), "message".into()));
+            drop(app.popup(ConvId("other".into()), "other".into(), "message".into()));
+            let windows = app.popup_windows();
+            drop(app.on_popup(PopupMsg::Hover(windows[0], true)));
+            let before = app.notifier.generation();
+
+            if action == "command" {
+                drop(app.on_command_done(Ok(CommandDone::Left(conv.clone()))));
+            } else {
+                let confirm = if action == "team" { Confirm::LeaveTeam } else { Confirm::LeaveChannel(conv.clone()) };
+                drop(app.team_update(TeamMsg::Ask(Some(confirm))));
+                drop(app.team_update(TeamMsg::Confirmed));
+                let operation = app.info.as_ref().unwrap().operation();
+                drop(app.team_data(if action == "team" {
+                    TeamData::LeftTeam(operation, "team".into(), Ok(()))
+                } else {
+                    TeamData::LeftChannel(operation, conv.clone(), Ok(()))
+                }));
+            }
+
+            assert!(app.conv(&conv).is_none());
+            assert!(app.selected.is_none() && app.search.is_none() && app.confirm_delete.is_none());
+            assert!(app.files.dialog.is_none() && app.files.picking.is_none());
+            assert_eq!(app.info.as_ref().map(|i| i.tab), (action == "channel").then_some(InfoTab::Channels));
+            assert!(app.notifier.generation() > before);
+            assert_eq!(app.popup_windows(), [windows[1]]);
+            assert!(app.popups_closing.contains(&windows[0]));
+            assert_eq!(app.on_popup(PopupMsg::Open(windows[0])).units(), 0);
+            assert!(app.selected.is_none());
+        }
     }
 
     #[test]

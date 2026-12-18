@@ -9,7 +9,7 @@ use iced::futures::Future;
 use iced::futures::channel::oneshot;
 
 use super::App;
-use crate::backend::{Body, ChatMessage, ConvSummary, Verification};
+use crate::backend::{Body, ChatMessage, ConvId, ConvSummary, Verification};
 
 /// The per-chat part of desktop notification policy. The message and quoted parent must
 /// have passed the ordinary message authentication path; push mention hints are unused.
@@ -57,10 +57,14 @@ impl App {
         });
         if !changed { return; }
         self.attention_policy_changed(summary);
+        self.dismiss_chat_notifications(|id| id == &summary.id);
+    }
+
+    pub(super) fn dismiss_chat_notifications(&mut self, gone: impl Fn(&ConvId) -> bool) {
         drop(self.notifier.fence());
         let popups = std::mem::take(&mut self.popups);
         for popup in popups {
-            if popup.conv == summary.id {
+            if gone(&popup.conv) {
                 self.popups_closing.push(popup.window);
             } else {
                 self.popups.push(popup);

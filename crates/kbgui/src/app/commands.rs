@@ -461,13 +461,7 @@ impl App {
                 self.apply_summary(s);
                 return self.update(Msg::Select(id));
             }
-            Ok(CommandDone::Left(id)) => {
-                self.remove_inbox_chat(&id);
-                if self.selected.as_ref() == Some(&id) {
-                    self.selected = None;
-                    self.search = None;
-                }
-            }
+            Ok(CommandDone::Left(id)) => self.remove_inbox_chat(&id),
             Err(e) => self.banner = Some(format!("Command failed: {e}")),
         }
         Task::none()

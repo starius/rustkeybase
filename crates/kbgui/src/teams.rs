@@ -560,9 +560,6 @@ impl App {
                 match r {
                     Ok(()) => {
                         self.remove_inbox_team(&team);
-                        if self.selected.as_ref().and_then(|s| self.conv(s)).is_none() {
-                            self.selected = None;
-                        }
                         // A successful leave invalidates panels of that team only.
                         if self.info.as_ref().is_some_and(|i| i.team.as_ref() == Some(&team)) {
                             self.info = None;
@@ -594,13 +591,12 @@ impl App {
                 let current = self.finish_panel(&operation);
                 match r {
                     Ok(()) => {
+                        // Keep browsing the originating team's channels after leaving this one.
+                        let browser = self.info.take_if(|i| current && i.conv == conv && i.team.is_some());
                         self.remove_inbox_chat(&conv);
-                        if self.selected.as_ref() == Some(&conv) {
-                            self.selected = None;
-                            // Keep browsing the originating team's channels.
-                            if let Some(i) = self.info.as_mut().filter(|i| i.conv == conv) {
-                                i.tab = InfoTab::Channels;
-                            }
+                        if let Some(mut info) = browser {
+                            info.tab = InfoTab::Channels;
+                            self.info = Some(info);
                         }
                         if current { return self.load_team(); }
                     }
@@ -634,11 +630,10 @@ impl App {
 
     /// A pushed or returned conversation summary: channels we left leave the inbox.
     pub fn apply_summary(&mut self, s: ConvSummary) {
-        self.chat_notification_policy_changed(&s);
         if s.left {
             self.remove_inbox_chat(&s.id);
-            self.close_left_chat(&s.id);
         } else {
+            self.chat_notification_policy_changed(&s);
             let id = s.id.clone();
             self.inbox.push(s);
             self.read_summary(&id, None);
