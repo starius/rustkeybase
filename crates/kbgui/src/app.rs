@@ -381,7 +381,7 @@ pub struct Thread {
     cursor: Option<MsgId>,
     /// Older-page request id: a page for an earlier request (before a reload) is dropped.
     older_req: u64,
-    /// `msgs` holds the cached preview of the load in flight.
+    /// The displayed messages are a cached preview until a synced page replaces them.
     previewed: bool,
     /// Pushed changes of messages older than the loaded window: they win over the page that
     /// later brings those messages (which may have been fetched before the change).
@@ -1474,7 +1474,6 @@ impl App {
         t.newer_cursor = None;
         t.newer_req = req;
         t.around = None;
-        t.previewed = false;
         let cached = self.spawn(self.backend.thread_cached(id.clone()), {
             let id = id.clone();
             move |r| Data::ThreadCached(id, req, r)
@@ -2447,15 +2446,16 @@ impl App {
             Data::Thread(id, req, r) => {
                 let unread_from = self.conv(&id).filter(|c| c.unread).map(|c| c.read_upto);
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+                if !t.msgs.is_current(req) { return Task::none(); }
                 // The cached preview is replaced (and wiped) by the synced page.
-                let previewed = std::mem::take(&mut t.previewed) && t.msgs.is_current(req);
-                if previewed && r.is_ok() {
+                let first = t.msgs.data.is_none() || t.previewed;
+                if t.previewed && r.is_ok() {
+                    t.previewed = false;
                     for m in t.msgs.data.iter_mut().flatten() {
                         window::wipe(m);
                     }
                     t.msgs.data = None;
                 }
-                let first = t.msgs.data.is_none() || previewed;
                 let (r, cursor) = match r {
                     Ok((msgs, cursor)) => (Ok(msgs), cursor),
                     Err(e) => (Err(e), None),
@@ -3247,6 +3247,53 @@ pub(crate) mod tests {
             sender_is_bot: false,
             bot: None,
         }
+    }
+
+    #[test]
+    fn a_cached_thread_remains_a_preview_across_stale_completions_reloads_and_retries() {
+        for scenario in ["stale", "reload", "retry"] {
+            let (mut app, conv, _) = opened();
+            app.threads.remove(&conv);
+            app.selected = None;
+            drop(app.load_thread(conv.clone()));
+            let first = app.threads[&conv].msgs.in_flight.unwrap();
+            if scenario == "stale" { drop(app.load_thread(conv.clone())); }
+            let cached = app.threads[&conv].msgs.in_flight.unwrap();
+            drop(app.on_data(Data::ThreadCached(conv.clone(), cached, Ok(Some((vec![text(4, "alice")], None))))));
+            if scenario == "stale" {
+                drop(app.on_data(Data::Thread(conv.clone(), first, Ok((vec![text(3, "alice")], None)))));
+            } else {
+                if scenario == "retry" {
+                    drop(app.on_data(Data::Thread(conv.clone(), first, Err(BackendError("offline".into())))));
+                }
+                drop(app.load_thread(conv.clone()));
+            }
+            let thread = &app.threads[&conv];
+            assert!(thread.previewed, "{scenario}");
+            assert_eq!(thread.msgs.data.as_ref().unwrap()[0].id, 4);
+            let current = thread.msgs.in_flight.unwrap();
+            app.conv_mut(&conv).unwrap().unread = true;
+            drop(app.on_data(Data::Thread(conv.clone(), current, Ok((vec![text(6, "alice")], None)))));
+            let thread = &app.threads[&conv];
+            assert!(!thread.previewed);
+            assert_eq!(thread.new_after, Some(5), "the first synced page sets the unread marker");
+            assert_eq!(thread.msgs.data.as_ref().unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [6]);
+        }
+    }
+
+    #[test]
+    fn a_successful_jump_replaces_a_cached_preview_left_by_a_failed_thread_load() {
+        let (mut app, conv, _) = opened();
+        app.threads.remove(&conv);
+        drop(app.load_thread(conv.clone()));
+        let request = app.threads[&conv].msgs.in_flight.unwrap();
+        drop(app.on_data(Data::ThreadCached(conv.clone(), request, Ok(Some((vec![], None))))));
+        drop(app.on_data(Data::Thread(conv.clone(), request, Err(BackendError("offline".into())))));
+        assert!(app.threads[&conv].previewed);
+        drop(app.jump_to(conv.clone(), 4, None));
+        let (around, _) = app.threads[&conv].around.unwrap();
+        drop(app.on_data(Data::Around(conv.clone(), around, Ok((vec![text(4, "alice")], None, None)))));
+        assert!(!app.threads[&conv].previewed);
     }
 
     /// An app with conversations `c` (open, messages 2..=5, all read) and `d`.

@@ -484,6 +484,7 @@ impl App {
         let ids: std::collections::HashSet<MsgId> = msgs.iter().map(|m| m.id).collect();
         let gone = t.drop_msgs(|id| !ids.contains(&id));
         t.msgs.data = Some(msgs);
+        t.previewed = false;
         t.msgs.touch();
         t.below.clear();
         // Paging restarts from the new window (any page of the old one is dropped).
