@@ -77,6 +77,7 @@ pub enum Msg {
     Effect(AccountId, u64, Effect),
     Popup(AccountId, window::Id, AppMsg),
     Switch(u64, AccountId),
+    OwnProfile(u64, AccountId),
     AddAccount(u64),
     DismissMenu(u64),
     DismissError,
@@ -97,7 +98,7 @@ impl Msg {
             Self::Global(_) => "global authentication",
             Self::Ui(_, _, msg) | Self::Background(_, msg) | Self::Popup(_, _, msg) => msg.kind(),
             Self::Effect(..) => "effect",
-            Self::Switch(..) | Self::AddAccount(_) | Self::DismissMenu(_) => "account menu",
+            Self::Switch(..) | Self::OwnProfile(..) | Self::AddAccount(_) | Self::DismissMenu(_) => "account menu",
             Self::Window(..) | Self::Opened => "window",
             Self::Quit | Self::ForceQuit => "quit",
             _ => "host",
@@ -307,6 +308,16 @@ impl Host {
             }
             Msg::Effect(id, epoch, effect) => self.effect(id, epoch, effect),
             Msg::Switch(epoch, id) if !self.closing && self.auth.ready() && self.auth.password.is_none() && self.menu && epoch == self.epoch => self.switch(id),
+            Msg::OwnProfile(epoch, id) if self.menu && self.current(id, epoch) => {
+                let index = self.index(id).expect("current account exists");
+                if !self.entries[index].app.is_signed_in() || self.entries[index].app.suspended
+                    || self.entries[index].collision.is_some() || self.cancel_pending.contains(&id) {
+                    return Task::none();
+                }
+                let username = self.entries[index].app.me.clone();
+                self.menu = false;
+                self.apply(id, AppMsg::People(app::PeopleMsg::OpenProfile(username)))
+            }
             Msg::AddAccount(epoch) if !self.closing && self.auth.ready() && self.auth.password.is_none() && self.menu && epoch == self.epoch => self.add_account(),
             Msg::DismissMenu(epoch) if epoch == self.epoch => { self.menu = false; Task::none() }
             Msg::DismissError if self.retire_pending.is_empty() && self.cancel_pending.is_empty() => { self.error = None; Task::none() }
@@ -942,7 +953,7 @@ impl Host {
 
     fn account_menu(&self) -> Element<'_, Msg> {
         let p = Pal::new(self.dark);
-        let mut choices = column![].spacing(4).width(320);
+        let mut choices = column![].spacing(4).width(400);
         for entry in self.entries.iter().filter(|entry| self.selector_entry(entry)) {
             let label = entry.app.account_label.as_deref().or(entry.pending_username.as_deref()).filter(|s| !s.is_empty())
                 .unwrap_or("Revoked account").to_owned();
@@ -958,6 +969,11 @@ impl Host {
             if matches!(entry.app.screen, Screen::Revoked(_)) { line = line.push(text("Revoked").size(12).color(p.red_dark)); }
             let selected = self.active == Some(entry.id);
             if selected {
+                if entry.app.is_signed_in() && !entry.app.suspended && entry.collision.is_none() {
+                    line = line.push(button(text("Profile").size(12).font(style::SEMIBOLD).color(p.blue_dark))
+                        .padding([3, 5]).on_press(Msg::OwnProfile(self.epoch, entry.id))
+                        .style(style::plain(Some(p.blue_grey))));
+                }
                 line = line.push(style::icon(style::Icon::Checkbox, 16.0, p.blue_dark))
                     .push(text("Current").size(12).font(style::SEMIBOLD).color(p.blue_dark));
             }
@@ -1066,6 +1082,37 @@ mod tests {
             Some(stream) => stream.collect().await,
             None => Vec::new(),
         }
+    }
+
+    #[test]
+    fn account_menu_profile_opens_only_the_current_signed_in_account() {
+        let mut host = host();
+        let current = host.active.unwrap();
+        let other = host.entries.iter().find(|entry| entry.id != current).unwrap().id;
+        let epoch = host.epoch;
+        host.menu = true;
+        drop(host.update(Msg::OwnProfile(epoch.wrapping_add(1), current)));
+        drop(host.update(Msg::OwnProfile(epoch, other)));
+        assert!(host.entries.iter().all(|entry| entry.app.people.profile.is_none()));
+        let index = host.index(current).unwrap();
+        host.entries[index].app.suspended = true;
+        drop(host.update(Msg::OwnProfile(epoch, current)));
+        assert!(host.entries[index].app.people.profile.is_none());
+        host.entries[index].app.suspended = false;
+        host.entries[index].collision = Some(Collision { existing: other, cleanup: false, checking: false });
+        drop(host.update(Msg::OwnProfile(epoch, current)));
+        assert!(host.entries[index].app.people.profile.is_none());
+        host.entries[index].collision = None;
+        host.menu = false;
+        drop(host.update(Msg::OwnProfile(epoch, current)));
+        assert!(host.entries.iter().all(|entry| entry.app.people.profile.is_none()));
+        host.menu = true;
+        drop(host.update(Msg::OwnProfile(epoch, current)));
+        assert!(!host.menu);
+        assert_eq!(host.active, Some(current));
+        let app = &host.entries[host.index(current).unwrap()].app;
+        assert_eq!(app.people.profile.as_ref().unwrap().username, app.me);
+        assert!(host.entries[host.index(other).unwrap()].app.people.profile.is_none());
     }
 
     #[tokio::test]
