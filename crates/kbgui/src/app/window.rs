@@ -19,7 +19,7 @@ use iced::Task;
 use iced::widget::{operation, scrollable};
 use zeroize::Zeroize;
 
-use super::{App, Data, Merge, Msg, PAGE_AT_PX, Res, STICK_PX, THREAD_ID, Thread, to_bottom};
+use super::{App, Data, Merge, Msg, PAGE_AT_PX, Res, STICK_PX, THREAD_ID, Tab, Thread, to_bottom};
 use crate::backend::{Body, ChatMessage, ConvId, MsgId};
 
 /// Rows this far above and below the viewport are laid out too (measured before they show).
@@ -396,6 +396,11 @@ impl App {
     /// A row was laid out: keep its height, and keep what is on screen in place if it is
     /// below the viewport (or re-aim a jump).
     pub(super) fn measured(&mut self, id: ConvId, msg: MsgId, key: u8, h: f32) -> Task<Msg> {
+        // A queued layout event from the chat or tab we just left must not move
+        // the shared thread scroll widget in the newly selected conversation.
+        if self.selected.as_ref() != Some(&id) || self.people.tab != Tab::Chat {
+            return Task::none();
+        }
         let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
         let (delta, below) = if msg == TAIL_ID {
             let old = std::mem::replace(&mut t.tail_h, h);
@@ -876,6 +881,32 @@ mod app_tests {
 
     fn ids(a: &App, conv: &ConvId) -> Vec<MsgId> {
         a.threads[conv].msgs.data.as_ref().unwrap().iter().map(|m| m.id).collect()
+    }
+
+    #[test]
+    fn delayed_layout_measurements_cannot_scroll_another_chat_or_tab() {
+        let (mut a, conv) = app();
+        let t = a.threads.get_mut(&conv).unwrap();
+        t.from_bottom = 200.0;
+        t.tail_h = 10.0;
+        a.selected = Some(ConvId("another-chat".into()));
+        let task = a.measured(conv.clone(), super::TAIL_ID, 0, 50.0);
+        assert_eq!(task.units(), 0);
+        assert_eq!(a.threads[&conv].from_bottom, 200.0);
+        assert_eq!(a.threads[&conv].tail_h, 10.0);
+
+        a.selected = Some(conv.clone());
+        a.people.tab = Tab::Settings;
+        let task = a.measured(conv.clone(), super::TAIL_ID, 0, 50.0);
+        assert_eq!(task.units(), 0);
+        assert_eq!(a.threads[&conv].from_bottom, 200.0);
+        assert_eq!(a.threads[&conv].tail_h, 10.0);
+
+        a.people.tab = Tab::Chat;
+        let task = a.measured(conv.clone(), super::TAIL_ID, 0, 50.0);
+        assert!(task.units() > 0);
+        assert_eq!(a.threads[&conv].from_bottom, 240.0);
+        assert_eq!(a.threads[&conv].tail_h, 50.0);
     }
 
     #[test]
