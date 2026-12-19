@@ -314,8 +314,10 @@ impl App {
                 };
                 s.from_open = false;
                 s.from_scroll = 0.0;
-                if s.is_current_input(self.ui.search_regex) && !s.hits.is_empty() {
-                    return self.search_update(SearchMsg::Step(true));
+                if s.is_current_input(self.ui.search_regex) {
+                    if !s.hits.is_empty() { return self.search_update(SearchMsg::Step(true)); }
+                    if s.status == SearchStatus::Running { return Task::none(); }
+                    if s.can_continue() { return self.search_scan(); }
                 }
                 let q = match Query::parse_with_options(&s.input, &self.me, self.ui.search_regex, &s.from) {
                     Ok(query) => query,
@@ -641,6 +643,48 @@ mod tests {
         let oldest = hits.first().map(|m| m.ts);
         let p = SearchPage { hits, scanned, oldest, next };
         let _ = a.on_data(Data::Search(ConvId("c".into()), scan, Some(Ok(p))));
+    }
+
+    #[test]
+    fn enter_does_not_restart_a_running_query_while_its_first_match_is_still_older() {
+        let (mut app, conv) = app_with_thread(true);
+        search(&mut app, "absent");
+        page(&mut app, vec![], 100, Some(3));
+        let scan = app.search.as_ref().unwrap().scan;
+        assert_eq!(app.search.as_ref().unwrap().status, SearchStatus::Running);
+        assert!(ids(&app).is_empty());
+        assert_eq!(app.search_update(SearchMsg::Submit).units(), 0);
+        let search = app.search.as_ref().unwrap();
+        assert_eq!((search.scan, search.scanned, search.resume), (scan, 103, Some(3)));
+        drop(app.search_page(conv, scan, Some(Ok(SearchPage {
+            hits: vec![msg(2, "absent from recent history")], scanned: 2, oldest: Some(2000), next: None,
+        }))));
+        assert_eq!(ids(&app), [2], "the original in-flight result must still be accepted");
+    }
+
+    #[test]
+    fn enter_continues_zero_hit_stopped_or_failed_queries_from_their_saved_cursor() {
+        for failed in [false, true] {
+            let (mut app, conv) = app_with_thread(true);
+            search(&mut app, "absent");
+            page(&mut app, vec![], 100, Some(3));
+            let old = app.search.as_ref().unwrap().scan;
+            if failed {
+                drop(app.search_page(conv.clone(), old, Some(Err(BackendError("offline".into())))));
+            } else { drop(app.search_update(SearchMsg::Stop)); }
+            drop(app.search_update(SearchMsg::Submit));
+            let current = app.search.as_ref().unwrap();
+            assert_ne!(current.scan, old);
+            assert_eq!(current.status, SearchStatus::Running);
+            assert_eq!((current.scanned, current.resume), (103, Some(3)));
+            drop(app.search_page(conv.clone(), old, Some(Ok(SearchPage {
+                hits: vec![msg(4, "absent stale result")], scanned: 1, oldest: None, next: None,
+            }))));
+            assert!(ids(&app).is_empty());
+            page(&mut app, vec![msg(2, "absent older match")], 2, None);
+            assert_eq!(ids(&app), [2]);
+            assert_eq!(app.search.as_ref().unwrap().scanned, 105);
+        }
     }
 
     #[test]
