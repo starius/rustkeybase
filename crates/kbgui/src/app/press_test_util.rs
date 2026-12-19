@@ -30,6 +30,23 @@ impl PointerUi {
         point
     }
 
+    pub(crate) fn label_nth(&mut self, app: &App, text: &str, index: usize) -> Point {
+        struct Labels<'a> { text: &'a str, points: Vec<Point> }
+        impl Operation for Labels<'_> {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+            fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+                if value == self.text { self.points.push(bounds.center()); }
+            }
+        }
+        let mut ui = UserInterface::build(app.view(), Size::new(1100.0, 720.0), self.cache.take().unwrap(), &mut self.renderer);
+        let mut labels = Labels { text, points: Vec::new() };
+        ui.operate(&self.renderer, &mut labels);
+        labels.points.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        let point = *labels.points.get(index).unwrap_or_else(|| panic!("label {text:?} occurrence {index} is rendered"));
+        self.cache = Some(ui.into_cache());
+        point
+    }
+
     pub(crate) fn event(&mut self, app: &App, event: mouse::Event, point: Point) -> Vec<Msg> {
         let mut ui = UserInterface::build(app.view(), Size::new(1100.0, 720.0), self.cache.take().unwrap(), &mut self.renderer);
         let mut messages = Vec::new();

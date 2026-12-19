@@ -834,6 +834,72 @@ mod tests {
         a
     }
 
+    #[test]
+    fn held_scheduled_actions_cannot_retarget_after_background_delivery_removes_an_earlier_row() {
+        use crate::app::press_test_util::PointerUi;
+        use iced::mouse;
+        fn actions(messages: &[Msg]) -> Vec<(u8, u8)> {
+            messages.iter().filter_map(|message| match message {
+                Msg::Scheduled(_, ScheduledMsg::Cancel(id, _)) => Some((0, id[0])),
+                Msg::Scheduled(_, ScheduledMsg::SendNow(id, _)) => Some((1, id[0])),
+                Msg::Scheduled(_, ScheduledMsg::OpenChat(conv)) => Some((2, match conv.0.as_str() { "a" => 1, "b" => 2, "c" => 3, _ => 0 })),
+                _ => None,
+            }).collect()
+        }
+        for (label, occurrence, grouped, action) in [("Cancel", 1, false, 0), ("Send now", 0, false, 1), ("Open chat", 1, true, 2)] {
+            let mut app = app();
+            let chats = if grouped { ["a", "b", "c"] } else { ["chat", "chat", "chat"] };
+            inbox_ready(&mut app, if grouped { &["a", "b", "c"] } else { &["chat"] });
+            for chat in app.inbox.data.iter_mut().flatten() { chat.name = chat.id.0.clone(); }
+            app.people.tab = Tab::Scheduled;
+            let now = crate::view::now_ms();
+            let mut messages: Vec<_> = (1..=3).map(|id| {
+                let mut message = message(id, chats[usize::from(id) - 1], now + i64::from(id) * 60_000, false);
+                message.draft.text = kbcore::vault::SecretString::new(format!("Scheduled body {id}"));
+                message.status = ScheduledStatus::Review;
+                message
+            }).collect();
+            messages[0].status = ScheduledStatus::Pending;
+            messages[0].send_at_ms = now - 1;
+            let request = app.schedules.request;
+            drop(app.scheduled_data(ScheduledData::Snapshot(request, Ok(ScheduleSnapshot {
+                messages: messages.clone(), ..Default::default()
+            }), None)));
+            drop(app.poll_schedules());
+            assert!(app.schedules.polling && !app.schedules.busy);
+            let poll = app.schedules.poll_request;
+            let mut ui = PointerUi::new();
+            let point = ui.label_nth(&app, label, occurrence);
+            assert!(actions(&ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point)).is_empty());
+            let sent = ChatMessage {
+                id: 100, sender: "me".into(), sender_device: String::new(), outbox_id: None, ts: now,
+                body: Body::Text("Delivered first schedule".into()), edited: false,
+                verification: Verification::Verified, reactions: vec![], reply_to: None,
+                explode: None, sender_is_bot: false, bot: None,
+            };
+            let mut delivered = receipt(1, chats[0]);
+            delivered.message_id = sent.id;
+            drop(app.scheduled_data(ScheduledData::Poll(poll, Box::new(Ok(SchedulePoll {
+                changed: true, sent: Some((delivered.clone(), sent)),
+            })))));
+            assert!(app.schedules.busy);
+            // The real disabled frame between the poll and snapshot must not make a
+            // pressed button reusable for a different record when controls re-enable.
+            let _ = ui.event(&app, mouse::Event::CursorMoved { position: point }, point);
+            let request = app.schedules.request;
+            drop(app.scheduled_data(ScheduledData::Snapshot(request, Ok(ScheduleSnapshot {
+                messages: messages.drain(1..).collect(), receipts: vec![delivered], ..Default::default()
+            }), None)));
+            let emitted = actions(&ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point));
+            assert!(emitted.is_empty(), "a held {label} for record 2 must not act on its replacement: {emitted:?}");
+            // A fresh click on the final row retains its ordinary action and target.
+            let point = ui.label_nth(&app, label, 1);
+            let _ = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point);
+            let emitted = actions(&ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point));
+            assert_eq!(emitted, [(action, 3)]);
+        }
+    }
+
     fn recorded_app() -> (App, std::sync::Arc<crate::mock::MockBackend>) {
         let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
         let (mut app, initial) = App::new(Handle(backend.clone()));

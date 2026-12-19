@@ -125,6 +125,7 @@ impl App {
         let mut content = Column::new().spacing(18).width(Fill);
         for (conv, messages) in groups {
             let conv = ConvId(conv);
+            let identity = format!("scheduled-group:{:?}", self.conversation_context(&conv));
             let label = self
                 .conv(&conv)
                 .map(display_name)
@@ -140,7 +141,7 @@ impl App {
             for message in messages {
                 group = group.push(self.scheduled_card(message));
             }
-            content = content.push(group);
+            content = content.push(super::search::sender_menu::identified(group.into(), identity));
         }
         content.into()
     }
@@ -244,7 +245,7 @@ impl App {
             ));
         }
         card = card.push(actions);
-        container(card)
+        let card = container(card)
             .padding(14)
             .width(Fill)
             .style(style::rounded(
@@ -252,7 +253,9 @@ impl App {
                 6.0,
                 Some(if held { self.warn_fg(p) } else { p.black_10 }),
             ))
-            .into()
+            .into();
+        // A background delivery or reschedule can replace a pressed card at this position.
+        super::search::sender_menu::identified(card, format!("scheduled-card:{id:?}:{revision}"))
     }
 
     pub(super) fn scheduled_editor<'a>(&'a self, editor: &'a ScheduleEditor) -> El<'a> {
