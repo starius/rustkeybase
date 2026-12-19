@@ -69,9 +69,11 @@ impl Widget<Msg, Theme, Renderer> for SenderMenu<'_> {
         viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
         self.anchor.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
     }
-    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, _renderer: &Renderer,
+    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer,
         viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Msg, Theme, Renderer>> {
-        if !self.open { return None; }
+        if !self.open {
+            return self.anchor.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation);
+        }
         let anchor = layout.bounds() + translation;
         anchor.intersection(viewport)?;
         Some(overlay::Element::new(Box::new(Menu {
@@ -147,6 +149,52 @@ impl overlay::Overlay<Msg, Theme, Renderer> for Menu<'_, '_> {
 mod tests {
     use super::*;
     use crate::app::AllMsg;
+
+    #[test]
+    fn identified_search_results_preserve_the_selected_text_copy_menu() {
+        use crate::selectable::{SelKey, selectable};
+        let renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+        let key = SelKey { kind: 2, id: 7, block: 0 };
+        let look = crate::view::selection_look(crate::style::Pal::new(false));
+        let text = selectable(vec![iced::widget::text::Span::new("copyable search result".to_string())],
+            look, key, Some(key), Msg::SelectText).size(14).width(iced::Fill).on_copy(Msg::Copied);
+        let mut element = identified(text.into(), "search:conversation:7".into());
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(&mut tree, &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(240.0, 100.0)));
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(500.0, 400.0));
+        let cursor = mouse::Cursor::Available(Layout::new(&node).bounds().center());
+        let mut clipboard = iced::advanced::clipboard::Null;
+        let mut messages = Vec::new();
+        for _ in 0..3 {
+            for event in [mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                element.as_widget_mut().update(&mut tree, &Event::Mouse(event), Layout::new(&node), cursor,
+                    &renderer, &mut clipboard, &mut Shell::new(&mut messages), &viewport);
+            }
+        }
+        element.as_widget_mut().update(&mut tree, &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            Layout::new(&node), cursor, &renderer, &mut clipboard, &mut Shell::new(&mut messages), &viewport);
+
+        assert!(element.as_widget_mut().overlay(&mut tree, Layout::new(&node), &renderer, &viewport, Vector::ZERO).is_some(),
+            "a selected search result still exposes its right-click Copy menu");
+    }
+
+    #[test]
+    fn identified_rows_preserve_their_embedded_pick_list_menu() {
+        let renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+        let roles = iced::widget::pick_list(["reader", "writer"], Some("reader"), |role| Msg::CopyValue(role.into()));
+        let mut element = identified(roles.into(), "member:bob".into());
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(&mut tree, &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(240.0, 100.0)));
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(500.0, 400.0));
+        let cursor = mouse::Cursor::Available(Layout::new(&node).bounds().center());
+        element.as_widget_mut().update(&mut tree, &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Layout::new(&node), cursor, &renderer, &mut iced::advanced::clipboard::Null, &mut Shell::new(&mut Vec::new()), &viewport);
+
+        assert!(element.as_widget_mut().overlay(&mut tree, Layout::new(&node), &renderer, &viewport, Vector::ZERO).is_some(),
+            "stable row identity must not disable the inner role menu");
+    }
 
     fn escape() -> Event {
         Event::Keyboard(keyboard::Event::KeyPressed {
