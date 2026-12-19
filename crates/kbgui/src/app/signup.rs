@@ -50,7 +50,7 @@ pub struct SignupPage {
     /// The username `check` is about (trimmed).
     pub checked: String,
     pub check: NameCheck,
-    /// Bumped on every keystroke: a check result for an older value is ignored.
+    /// Preliminary check for this keystroke. Zero means no preliminary result is accepted.
     pub check_seq: u64,
     /// "I accept the Keybase Acceptable Use Policy".
     pub aup: bool,
@@ -253,6 +253,10 @@ impl App {
                             p.error = Some(e.to_string().trim_start_matches("login: ").to_string());
                             return Task::none();
                         }
+                        // Continue supersedes both the pending debounce and any earlier
+                        // availability request for this same name.
+                        p.check_seq = 0;
+                        p.check = NameCheck::None;
                         p.busy = true;
                         p.error = None;
                         let fut = b.username_availability(name.clone());
@@ -450,6 +454,41 @@ mod tests {
         // Log in as the taken name instead.
         let _ = a.signup_update(SignupMsg::LogInAs("alice".into()));
         assert!(matches!(&a.screen, Screen::Login(f) if f.a == "alice"));
+    }
+
+    #[test]
+    fn the_final_username_check_supersedes_a_pending_or_in_flight_preliminary_check() {
+        for started in [false, true] {
+            let mut a = app();
+            a.screen = Screen::Login(Form::login());
+            drop(a.signup_update(SignupMsg::Open));
+            drop(a.signup_update(SignupMsg::Username("alice".into())));
+            drop(a.signup_update(SignupMsg::Aup(true)));
+            let seq = a.signup_page().unwrap().check_seq;
+            if started {
+                drop(a.signup_update(SignupMsg::CheckNow(seq)));
+                assert_eq!(a.signup_page().unwrap().check, NameCheck::Checking);
+            }
+            drop(a.signup_update(SignupMsg::Continue));
+            assert!(a.signup_page().unwrap().busy);
+            drop(a.signup_update(SignupMsg::Confirmed("alice".into(), Ok(Availability::Taken))));
+            if started {
+                drop(a.signup_update(SignupMsg::Checked(seq, "alice".into(), Err(BackendError("offline".into())))));
+            } else {
+                assert_eq!(a.signup_update(SignupMsg::CheckNow(seq)).units(), 0);
+            }
+            let page = a.signup_page().unwrap();
+            assert_eq!(page.check, NameCheck::Taken);
+            assert!(!page.can_continue());
+
+            drop(a.signup_update(SignupMsg::Username("alice2".into())));
+            let next = a.signup_page().unwrap().check_seq;
+            drop(a.signup_update(SignupMsg::CheckNow(next)));
+            drop(a.signup_update(SignupMsg::Checked(next, "alice2".into(), Ok(Availability::Available))));
+            let page = a.signup_page().unwrap();
+            assert_eq!(page.check, NameCheck::Available);
+            assert!(page.can_continue());
+        }
     }
 
     #[test]
