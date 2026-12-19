@@ -1262,25 +1262,22 @@ pub(crate) async fn upload_file_in_slot(
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .ok_or_else(|| att_err("not a file"))?;
-    let file = tokio::fs::File::open(path).await?;
-    let meta = file.metadata().await?;
-    if !meta.is_file() {
-        return Err(att_err("not a file"));
-    }
-    let pre = {
-        let path = path.to_path_buf();
+    let file = tokio::fs::File::open(path).await?.into_std().await;
+    let (pre, file, size) = {
+        let filename = filename.clone();
         let upload = upload.clone();
         // A cancelled async caller cannot stop this worker. Keep its copy of the slot
         // until it returns; the caller holds its own copy through the rest of the send.
         tokio::task::spawn_blocking(move || {
             let _upload = upload;
-            preprocess(&path)
+            preprocess_open(file, &filename)
         })
         .await
         .map_err(att_err)??
     };
+    let file = tokio::fs::File::from_std(file);
     let params = get_s3_params(rpc, conv_id).await?;
-    let main_total = sealed_size(meta.len());
+    let main_total = sealed_size(size);
     let prev_total = pre
         .preview
         .as_ref()
@@ -1306,7 +1303,7 @@ pub(crate) async fn upload_file_in_slot(
         &filename,
         Source {
             reader: Box::new(file),
-            size: meta.len(),
+            size,
         },
         task_nonce(outbox_id, false),
         &main_progress,
@@ -1950,16 +1947,23 @@ fn preview_video_blank() -> Result<(Metadata, Preview)> {
 /// `PreprocessAsset` for a file: its content type and, for images (and videos), a preview.
 /// Images that cannot be decoded just get no preview, as in Go. Blocking (reads and decodes).
 pub fn preprocess(path: &Path) -> Result<Prepared> {
-    use std::io::Read;
     let filename = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut f = std::fs::File::open(path)?;
-    let size = f.metadata()?.len();
+    Ok(preprocess_open(std::fs::File::open(path)?, &filename)?.0)
+}
+
+/// Prepare the exact opened file that will be uploaded. Reopening its path could
+/// describe a different image after an editor atomically replaces that path.
+fn preprocess_open(mut f: std::fs::File, filename: &str) -> Result<(Prepared, std::fs::File, u64)> {
+    use std::io::{Read, Seek};
+    let metadata = f.metadata()?;
+    if !metadata.is_file() { return Err(att_err("not a file")); }
+    let size = metadata.len();
     let mut head = Vec::with_capacity(512);
     (&mut f).take(512).read_to_end(&mut head)?;
-    let mime = detect_mime(&head, &filename);
+    let mime = detect_mime(&head, filename);
     let mut p = Prepared {
         mime_type: mime.clone(),
         ..Default::default()
@@ -1968,21 +1972,28 @@ pub fn preprocess(path: &Path) -> Result<Prepared> {
         "image/jpeg" | "image/png" | "image/vnd.microsoft.icon" | "image/x-icon" | "image/gif"
             if size <= MAX_PREVIEW_SOURCE =>
         {
-            let data = std::fs::read(path)?;
-            if mime == "image/gif" {
-                preview_gif(&data)
+            f.rewind()?;
+            let mut data = Zeroizing::new(Vec::new());
+            // The file can grow after metadata was read. Keep the existing source
+            // budget as a read bound as well, then leave oversized images unpreviewed.
+            (&mut f).take(MAX_PREVIEW_SOURCE + 1).read_to_end(&mut data)?;
+            if data.len() as u64 > MAX_PREVIEW_SOURCE {
+                None
+            } else if mime == "image/gif" {
+                Some(preview_gif(&data))
             } else {
-                preview_image(&data, &mime)
+                Some(preview_image(&data, &mime))
             }
         }
-        m if m.starts_with("video") => preview_video_blank(),
-        _ => return Ok(p),
+        m if m.starts_with("video") => Some(preview_video_blank()),
+        _ => None,
     };
-    if let Ok((md, preview)) = made {
+    if let Some(Ok((md, preview))) = made {
         p.metadata = md;
         p.preview = Some(preview);
     }
-    Ok(p)
+    f.rewind()?;
+    Ok((p, f, size))
 }
 
 /// A received preview (or image) decoded for display: RGBA pixels, scaled down to a sane size.
@@ -2100,6 +2111,57 @@ pub async fn decode_local_preview(path: PathBuf) -> Result<(u32, u32, Vec<u8>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_preprocessing_uses_the_opened_image_after_its_path_is_atomically_replaced() {
+        use std::io::{Read, Seek};
+        let directory = std::env::temp_dir().join(format!("kb-upload-snapshot-{}", hex::encode(random_bytes::<8>())));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("image.png");
+        let replacement_path = directory.join("replacement");
+        let original = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(6, 4, image::Rgba([255, 0, 0, 255])));
+        let replacement = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(11, 7, image::Rgb([0, 0, 255])));
+        let original_bytes = encode(&original, image::ImageFormat::Png).unwrap();
+        let replacement_bytes = encode(&replacement, image::ImageFormat::Jpeg).unwrap();
+        std::fs::write(&path, &original_bytes).unwrap();
+        std::fs::write(&replacement_path, &replacement_bytes).unwrap();
+        let opened = std::fs::File::open(&path).unwrap();
+        std::fs::rename(&replacement_path, &path).unwrap();
+
+        let (prepared, mut source, size) = preprocess_open(opened, "image.png").unwrap();
+        assert_eq!(size, original_bytes.len() as u64);
+        assert_eq!(prepared.mime_type, "image/png");
+        assert!(matches!(prepared.metadata, Metadata::Image { width: 6, height: 4 }));
+        let preview = image::load_from_memory(&prepared.preview.unwrap().data).unwrap().to_rgba8();
+        assert_eq!(preview.dimensions(), (6, 4));
+        assert_eq!(preview.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(source.stream_position().unwrap(), 0, "preprocessing must rewind the actual upload source");
+        let mut uploaded = Vec::new();
+        source.read_to_end(&mut uploaded).unwrap();
+        assert_eq!(uploaded, original_bytes);
+        assert_eq!(std::fs::read(&path).unwrap(), replacement_bytes);
+        assert_eq!(preprocess(&path).unwrap().mime_type, "image/jpeg", "the path now names a different file");
+        drop(source);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn preprocessing_without_a_preview_rewinds_the_same_upload_source() {
+        use std::io::{Read, Seek};
+        let path = std::env::temp_dir().join(format!("kb-upload-text-{}.txt", hex::encode(random_bytes::<8>())));
+        let text = b"plain attachment contents";
+        std::fs::write(&path, text).unwrap();
+        let (prepared, mut source, size) = preprocess_open(std::fs::File::open(&path).unwrap(), "file.txt").unwrap();
+        assert!(prepared.preview.is_none());
+        assert_eq!(size, text.len() as u64);
+        assert_eq!(source.stream_position().unwrap(), 0);
+        let mut uploaded = Vec::new();
+        source.read_to_end(&mut uploaded).unwrap();
+        assert_eq!(uploaded, text);
+        drop(source);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn full_file_uploads_wait_before_io_and_cancel_without_losing_capacity() {
