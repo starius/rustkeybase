@@ -723,7 +723,8 @@ impl Host {
         let hide = self.entries[index].app.set_foreground(false, false);
         let close = self.entries[index].app.update(AppMsg::CloseRequested);
         let cleanup = scoped(id, self.epoch, Task::batch([hide, close]));
-        self.error = None;
+        // The banner owns the Retry button for every pending account removal.
+        if self.cancel_pending.is_empty() && self.retire_pending.is_empty() { self.error = None; }
         let next = if self.active == Some(id) {
             self.active = None;
             self.epoch = self.epoch.wrapping_add(1);
@@ -1537,6 +1538,38 @@ mod tests {
         assert!(!app.foreground);
         assert_eq!(app.selected, Some(previous));
         assert!(app.popup_of(window).is_some());
+    }
+
+    #[tokio::test]
+    async fn another_successful_removal_keeps_retry_for_a_failed_registry_write() {
+        let mut host = host();
+        let a = host.entries[0].id;
+        let b = host.entries[1].id;
+        let finish = |host: &mut Host, id| {
+            let index = host.index(id).unwrap();
+            drop(host.entries[index].app.update(AppMsg::Lock));
+            host.entries[index].app.screen = Screen::Revoked(app::RevokedPage {
+                token: 11, nonce: 5, confirm: true, busy: true, error: None,
+            });
+            drop(host.update(Msg::Background(id, AppMsg::Revoked(app::RevokedMsg::Forgotten(11, 5, Ok(()))))));
+        };
+        // Reject the first removal in memory, then restore the intact registry.
+        let registry = host.store.replace(AccountStore::in_memory()).unwrap();
+        finish(&mut host, a);
+        host.store = Some(registry);
+        assert!(host.retire_pending.contains_key(&a));
+        let error = host.error.clone().expect("failed removal has a Retry banner");
+
+        drop(host.switch(b));
+        finish(&mut host, b);
+        assert_eq!(host.active, Some(a));
+        assert!(host.retire_pending.contains_key(&a));
+        assert!(!host.store.as_ref().unwrap().entries().iter().any(|entry| entry.id == b));
+        drop(host.update(Msg::DismissError));
+        assert_eq!(host.error.as_ref(), Some(&error));
+        drop(host.update(Msg::Retry));
+        assert!(host.retire_pending.is_empty() && host.error.is_none());
+        assert!(!host.store.as_ref().unwrap().entries().iter().any(|entry| entry.id == a));
     }
 
     #[tokio::test]
