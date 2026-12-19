@@ -1406,7 +1406,13 @@ impl Drop for Owned {
     }
 }
 
-/// `stem (n).ext` for `n > 0`.
+fn filename_prefix(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) { end -= 1; }
+    &text[..end]
+}
+
+/// `stem (n).ext` for `n > 0`, within the usual 255-byte filename component limit.
 fn numbered(name: &str, n: u32) -> String {
     if n == 0 {
         return name.to_string();
@@ -1416,9 +1422,19 @@ fn numbered(name: &str, n: u32) -> String {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let suffix = format!(" ({n})");
+    let available = 255_usize.saturating_sub(suffix.len());
     match p.extension() {
-        Some(e) => format!("{stem} ({n}).{}", e.to_string_lossy()),
-        None => format!("{stem} ({n})"),
+        Some(e) => {
+            let extension = e.to_string_lossy();
+            // Preserve ordinary extensions. An unusually long one must leave room
+            // for the original stem's first character as well as the distinct suffix.
+            let first = stem.chars().next().map_or(0, char::len_utf8);
+            let extension = filename_prefix(&extension, available.saturating_sub(1 + first));
+            let stem = filename_prefix(&stem, available.saturating_sub(1 + extension.len()));
+            format!("{stem}{suffix}.{extension}")
+        }
+        None => format!("{}{suffix}", filename_prefix(&stem, available)),
     }
 }
 
@@ -2565,6 +2581,51 @@ mod tests {
         assert_eq!(std::fs::read(&destination).unwrap(), b"verified new file");
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1, "commit leaves only the destination");
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unique_downloads_keep_full_length_names_with_suffixes_without_overwriting() {
+        use tokio::io::AsyncWriteExt;
+        let directory = std::env::temp_dir().join(format!("kb-long-unique-{}", hex::encode(random_bytes::<8>())));
+        std::fs::create_dir(&directory).unwrap();
+        for (name, ordinary_extension) in [
+            (format!("{}.txt", "a".repeat(251)), true),
+            (format!("{}a.png", "é".repeat(125)), true),
+            (format!("x.{}", "e".repeat(253)), false),
+        ] {
+            assert_eq!(name.len(), 255);
+            let original = directory.join(&name);
+            std::fs::write(&original, b"existing file").unwrap();
+            for n in 1..=2 {
+                let mut download = OutputFile::create(&original, SaveMode::Unique).await.unwrap();
+                let candidate = download.out.path.clone();
+                let basename = candidate.file_name().unwrap().to_str().unwrap();
+                assert!(basename.len() <= 255);
+                assert!(basename.contains(&format!(" ({n})")), "the collision suffix remains distinct");
+                assert_ne!(candidate, original);
+                if ordinary_extension { assert_eq!(candidate.extension(), original.extension()); }
+                let contents = format!("new file {n}");
+                download.file().write_all(contents.as_bytes()).await.unwrap();
+                assert_eq!(download.commit().await.unwrap(), candidate);
+                assert_eq!(std::fs::read(&candidate).unwrap(), contents.as_bytes());
+                assert_eq!(std::fs::read(&original).unwrap(), b"existing file");
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn numbered_download_names_reserve_room_for_every_collision_suffix() {
+        for name in [format!("{}a.png", "é".repeat(125)), format!("x.{}", "e".repeat(253))] {
+            for n in [1, 9, 10, 99, 100, 999, 1000, 9999, 10_000] {
+                let candidate = numbered(&name, n);
+                assert!(candidate.len() <= 255);
+                assert!(candidate.contains(&format!(" ({n})")));
+                assert!(!Path::new(&candidate).file_stem().unwrap().is_empty());
+            }
+        }
+        assert_eq!(numbered("report.txt", 2), "report (2).txt");
     }
 
     #[test]
