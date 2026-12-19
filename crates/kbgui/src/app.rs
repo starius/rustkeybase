@@ -2047,6 +2047,11 @@ impl App {
             }
             Msg::EditLast => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
+                // A character or a reply can arrive in the same event batch as Up,
+                // before the editor rebuilds its empty-composer key binding.
+                if self.compose.contains_key(&id) || !self.drafts.get(&id).is_some_and(|draft| draft.is_empty()) {
+                    return Task::none();
+                }
                 let last = self.threads.get(&id).and_then(|t| t.msgs.data.as_ref()).and_then(|d| {
                     d.iter().rev().find(|m| m.sender == self.me && matches!(m.body, Body::Text(_))).map(|m| m.id)
                 });

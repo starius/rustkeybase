@@ -320,6 +320,59 @@ async fn a_delayed_first_page_does_not_take_focus_from_a_modal_input() {
 }
 
 #[tokio::test]
+async fn a_queued_up_arrow_only_edits_from_a_still_empty_plain_composer() {
+    use iced::keyboard::{self, key};
+    let (mut app, conv, mut renderer) = fixture();
+    app.inbox.data.as_mut().unwrap()[0].participants = vec!["me".into(), "alice".into()];
+    drop(app.update(Msg::Select(conv.clone())));
+    let request = app.threads[&conv].msgs.in_flight.unwrap();
+    let previous = ChatMessage {
+        id: 8, sender: "me".into(), sender_device: String::new(), outbox_id: None, ts: 1,
+        body: Body::Text("previous message".into()), edited: false,
+        verification: Verification::Verified, reactions: vec![], reply_to: None, explode: None,
+        sender_is_bot: false, bot: None,
+    };
+    drop(app.update(Msg::Data(app.generation, Box::new(Data::Thread(conv.clone(), request, Ok((vec![previous], None)))))));
+    let mut ui = build(&app, Cache::new(), &mut renderer);
+    run(&mut ui, &renderer, operation::focus(COMPOSER_ID)).await;
+    let press = |key: Key, text| iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(), modified_key: key,
+        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::default(), text, repeat: false,
+    });
+    // Both bindings see the empty editor before either action reaches App.
+    let events = [press(Key::Character("@".into()), Some("@".into())), press(Key::Named(Named::ArrowUp), None)];
+    let mut messages = Vec::new();
+    let _ = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut iced::advanced::clipboard::Null, &mut messages);
+    drop(ui);
+    let [insert, up] = messages.as_slice() else { panic!("expected insert and Up from the focused editor") };
+    assert!(matches!(up, Msg::InConversation(_, inner) if matches!(inner.as_ref(), Msg::EditLast)));
+    drop(app.update(insert.clone()));
+    assert_eq!(app.drafts[&conv].text(), "@");
+    drop(app.update(up.clone()));
+    assert_eq!(app.drafts[&conv].text(), "@", "a stale Up must not open the previous message");
+    assert!(app.mention_token(&conv).is_some());
+    assert!(!app.compose.contains_key(&conv) && !app.stash.contains_key(&conv));
+
+    app.set_draft(&conv, "");
+    drop(app.update(Msg::StartReply(8)));
+    drop(app.update(up.clone()));
+    assert_eq!(app.compose.get(&conv), Some(&Compose::Reply(8)));
+    drop(app.update(Msg::CancelCompose));
+    drop(app.update(up.clone()));
+    assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(8)));
+    assert_eq!(app.drafts[&conv].text(), "previous message");
+    app.set_draft(&conv, "");
+    drop(app.update(up.clone()));
+    assert!(app.drafts[&conv].is_empty(), "Up must not refill an edit the user cleared");
+    drop(app.update(Msg::CancelCompose));
+    app.drafts.remove(&conv);
+    drop(app.update(up.clone()));
+    assert!(!app.drafts.contains_key(&conv) && !app.compose.contains_key(&conv));
+}
+
+#[tokio::test]
 async fn composer_arrow_and_enter_keys_insert_a_mention_without_sending() {
     use iced::keyboard::{self, key};
     let (mut app, conv, mut renderer) = fixture();
