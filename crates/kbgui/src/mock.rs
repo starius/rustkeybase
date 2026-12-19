@@ -108,6 +108,8 @@ struct State {
     #[cfg(test)]
     schedule_ack_requests: Vec<ScheduledId>,
     #[cfg(test)]
+    typing_requests: Vec<(ConvId, bool)>,
+    #[cfg(test)]
     download_requests: Vec<(ConvId, MsgId, std::path::PathBuf, SaveMode)>,
     password: Option<String>,
     /// Settings → "Show profile pictures" turned off, and how many picture requests were made.
@@ -261,6 +263,11 @@ impl MockBackend {
 
     #[cfg(test)]
     pub(crate) fn lock_polls(&self) -> u64 { self.st.lock().unwrap().lock_polls }
+
+    #[cfg(test)]
+    pub(crate) fn typing_requests(&self) -> Vec<(ConvId, bool)> {
+        self.st.lock().unwrap().typing_requests.clone()
+    }
 
     #[cfg(test)]
     pub(crate) fn send_requests(&self) -> Vec<SendRequest> {
@@ -1018,6 +1025,8 @@ impl Backend for MockBackend {
     }
 
     fn typing(&self, _conv: ConvId, _typing: bool) -> BoxFuture<()> {
+        #[cfg(test)]
+        self.st.lock().unwrap().typing_requests.push((_conv, _typing));
         Box::pin(async { Ok(()) })
     }
 

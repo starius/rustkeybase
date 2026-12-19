@@ -1628,7 +1628,7 @@ impl App {
         let now = Instant::now();
         let fresh = |s: &Option<(ConvId, Instant)>| s.as_ref().is_some_and(|(c, t)| c == conv && now - *t < TYPING_EVERY);
         if typing {
-            if fresh(&self.typing_sent) {
+            if !self.viewing_chat(conv) || fresh(&self.typing_sent) {
                 return Task::none();
             }
             self.typing_sent = Some((conv.clone(), now));
@@ -1756,7 +1756,11 @@ impl App {
         let outbox = self.flush_outbox_metadata();
         let scheduled = Task::batch([self.scheduled_attention(), self.schedule_refresh_if_needed()]);
         let attention = self.refresh_attention();
-        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention])
+        // Navigation, a modal, or losing window focus ends typing in the old chat.
+        let typing = self.typing_sent.as_ref().map(|(conv, _)| conv.clone())
+            .filter(|conv| !self.viewing_chat(conv))
+            .map_or_else(Task::none, |conv| self.typing_update(&conv, false));
+        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention, typing])
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
@@ -3914,6 +3918,42 @@ pub(crate) mod tests {
         t.msgs.data = Some(vec![text(3, "me")]);
         a.threads.insert(second.clone(), t);
         (a, backend, first, second)
+    }
+
+    #[test]
+    fn leaving_the_viewed_chat_stops_typing_once_and_preserves_the_draft() {
+        let (mut a, backend, first, second) = action_app();
+        a.set_draft(&first, "unfinished first draft");
+        drop(a.typing_update(&first, true));
+        drop(a.typing_update(&first, true));
+        assert_eq!(backend.typing_requests(), vec![(first.clone(), true)]);
+        drop(a.update(Msg::Select(second.clone())));
+        assert_eq!(backend.typing_requests(), vec![(first.clone(), true), (first.clone(), false)]);
+        drop(a.update(Msg::Ignore));
+        assert_eq!(backend.typing_requests().len(), 2);
+        assert_eq!(a.drafts[&first].text(), "unfinished first draft");
+        drop(a.typing_update(&second, true));
+        assert_eq!(backend.typing_requests().last(), Some(&(second, true)));
+    }
+
+    #[test]
+    fn losing_chat_visibility_stops_typing_and_hidden_chats_cannot_start_it() {
+        for transition in [Msg::WindowFocus(false), Msg::ToggleAbout, Msg::People(PeopleMsg::SetTab(Tab::Settings))] {
+            let (mut a, backend, first, _) = action_app();
+            a.set_draft(&first, "draft retained");
+            drop(a.typing_update(&first, true));
+            drop(a.update(transition));
+            assert_eq!(backend.typing_requests(), vec![(first.clone(), true), (first.clone(), false)]);
+            drop(a.typing_update(&first, true));
+            drop(a.update(Msg::Ignore));
+            assert_eq!(backend.typing_requests().len(), 2);
+            assert_eq!(a.drafts[&first].text(), "draft retained");
+        }
+        let (mut a, backend, first, _) = action_app();
+        drop(a.typing_update(&first, true));
+        drop(a.set_foreground(false, false));
+        drop(a.typing_update(&first, true));
+        assert_eq!(backend.typing_requests(), vec![(first.clone(), true), (first, false)]);
     }
 
     #[test]
