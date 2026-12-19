@@ -714,6 +714,61 @@ mod tests {
         a
     }
 
+    #[test]
+    fn a_channel_members_refresh_cannot_retarget_a_held_mention_choice() {
+        use crate::app::{SuggestMsg, Thread, press_test_util::PointerUi};
+        use iced::{mouse, widget::text_editor};
+        fn picks(messages: &[Msg]) -> Vec<String> {
+            fn pick(message: &Msg) -> Option<String> {
+                match message {
+                    Msg::Suggest(SuggestMsg::MentionPick(_, username)) => Some(username.clone()),
+                    Msg::InConversation(_, inner) => pick(inner),
+                    _ => None,
+                }
+            }
+            messages.iter().filter_map(pick).collect()
+        }
+        for remove_first in [false, true] {
+            let mut app = app();
+            drop(app.update(Msg::LoggedIn(Ok(Account { username: "me".into() }))));
+            let conv = ConvId("g".into());
+            app.selected = Some(conv.clone());
+            let mut thread = Thread::default();
+            thread.msgs.data = Some(Vec::new());
+            app.threads.insert(conv.clone(), thread);
+            let mut draft = text_editor::Content::with_text("@");
+            draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            app.drafts.insert(conv.clone(), draft);
+            drop(app.open_info(conv.clone(), InfoTab::Members));
+            let first = app.info.as_ref().unwrap().members_req;
+            let mut names = vec!["bob", "carol", "dave", "erin", "frank", "george", "harry", "iris", "jane", "me"];
+            if remove_first { names.insert(0, "alice"); }
+            let members = |names: &[&str]| names.iter().map(|name| TeamMember { username: (*name).into(), role: "writer".into() }).collect();
+            drop(app.team_data(TeamData::Members(first, conv.clone(), Ok(members(&names)))));
+            drop(app.team_update(TeamMsg::ReloadMembers));
+            let refresh = app.info.as_ref().unwrap().members_req;
+            assert!(app.info.as_ref().unwrap().members_loading);
+            // More than one viewport of members keeps the popup's top and height fixed
+            // when a response inserts/removes the alphabetically first user.
+            let mut ui = PointerUi::new();
+            let point = ui.label(&app, "@bob");
+            assert!(picks(&ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point)).is_empty());
+            if remove_first { names.remove(0); } else { names.insert(0, "alice"); }
+            drop(app.team_data(TeamData::Members(refresh, conv.clone(), Ok(members(&names)))));
+            let messages = ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point);
+            let emitted = picks(&messages);
+            assert!(emitted.is_empty(), "the old Bob press must not pick a different member: {emitted:?}");
+            assert_eq!(app.drafts[&conv].text(), "@");
+            let point = ui.label(&app, "@bob");
+            let _ = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point);
+            let messages = ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point);
+            assert_eq!(picks(&messages), ["bob"]);
+            for message in messages { drop(app.update(message)); }
+            assert_eq!(app.drafts[&conv].text(), "@bob ");
+            assert!(app.outboxes.is_empty());
+        }
+    }
+
     fn description_editor(app: &App, headline: bool) -> Option<&str> {
         let info = app.info.as_ref().unwrap();
         if headline { info.headline_edit.as_deref() } else { info.desc_edit.as_deref() }

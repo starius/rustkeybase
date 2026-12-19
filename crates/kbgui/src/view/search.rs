@@ -507,9 +507,16 @@ impl App {
                 .and_then(|b| b.aliases.get(bot))
                 .cloned()
         };
+        let context = self.conversation_context(conv);
+        let mention = self.mention_token(conv);
         let rows = list.into_iter().enumerate().map(|(i, s)| -> El<'a> {
+            let identity = match &s {
+                Suggestion::Builtin(b) => format!("builtin:{}", b.name),
+                Suggestion::Bot(c) => format!("bot:{}:{}", c.bot, c.name),
+                Suggestion::Mention(username) => format!("mention:{mention:?}:{username}"),
+            };
             let pick = match &s {
-                Suggestion::Mention(username) => self.mention_token(conv).map(|token| Msg::Suggest(SuggestMsg::MentionPick(token, username.clone()))),
+                Suggestion::Mention(username) => mention.as_ref().map(|token| Msg::Suggest(SuggestMsg::MentionPick(token.clone(), username.clone()))),
                 _ => Some(Msg::Suggest(SuggestMsg::Pick(Some(i)))),
             };
             let (lead, title, desc): (El<'a>, El<'a>, El<'a>) = match s {
@@ -556,7 +563,7 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center)
             .padding([4, 8]);
-            button(line)
+            let choice = button(line)
                 .padding(0)
                 .width(Fill)
                 .on_press_maybe(pick)
@@ -564,7 +571,9 @@ impl App {
                     (i == sel).then_some(p.blue_lighter2),
                     p.black_05,
                 ))
-                .into()
+                .into();
+            // A member or bot-command refresh can replace a held suggestion in this slot.
+            sender_menu::identified(choice, format!("suggestion:{context:?}:{identity}"))
         });
         let hint = t(
             "↑↓ to select · Tab or Enter to insert · Esc to close",
