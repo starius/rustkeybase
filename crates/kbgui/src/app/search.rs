@@ -165,6 +165,11 @@ impl Search {
             None => Some(m),
         }
     }
+
+    pub(super) fn purge_parent(&mut self, parent: MsgId) {
+        for message in &mut self.hits { forget_quoted_parent(message, parent); }
+        for message in self.changed.values_mut().flatten() { forget_quoted_parent(message, parent); }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -969,6 +974,30 @@ mod tests {
         let _ = a.search_update(SearchMsg::Select(1));
         let _ = a.on_event(Event::Changed(conv, msg(2, "nothing")));
         assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(1));
+    }
+
+    #[test]
+    fn gone_parent_quotes_are_removed_from_search_hits_and_running_edit_overrides() {
+        for deleted in [true, false] {
+            let (mut app, conv) = app_with_thread(true);
+            let mut reply = msg(7, "hello reply body");
+            reply.reply_to = Some(ReplyRef { id: 5, parent: Some(("alice".into(), "parent plaintext".into())), warnings: vec![] });
+            app.threads.get_mut(&conv).unwrap().msgs.push(reply.clone());
+            search(&mut app, "hello");
+            drop(app.on_data(Data::Event(Event::Changed(conv.clone(), reply.clone()))));
+            assert!(app.search.as_ref().unwrap().changed[&7].as_ref().unwrap().reply_to.as_ref().unwrap().parent.is_some());
+            let mut gone = msg(5, "");
+            gone.body = if deleted { Body::Deleted } else { Body::Exploded { by: None } };
+
+            drop(app.on_data(Data::Event(Event::Changed(conv.clone(), gone))));
+
+            let search = app.search.as_ref().unwrap();
+            assert!(search.hits[0].reply_to.as_ref().unwrap().parent.is_none());
+            assert!(search.changed[&7].as_ref().unwrap().reply_to.as_ref().unwrap().parent.is_none());
+            app.threads.remove(&conv);
+            page(&mut app, vec![reply], 1, None);
+            assert!(app.search.as_ref().unwrap().hits[0].reply_to.as_ref().unwrap().parent.is_none());
+        }
     }
 
     #[test]

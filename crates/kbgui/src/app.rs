@@ -1336,6 +1336,7 @@ impl App {
         }
         self.edit_deadlines.remove(&(conv.clone(), id));
         self.exploded.insert((conv.clone(), id));
+        self.purge_quoted_parent(conv, id);
         self.purge_composition_target(conv, id);
         self.drop_preview(conv, id);
     }
@@ -1361,6 +1362,7 @@ impl App {
             if shown_changed { thread.msgs.touch(); }
         }
         self.edit_deadlines.remove(&(conv.clone(), id));
+        self.purge_quoted_parent(conv, id);
         self.purge_composition_target(conv, id);
         self.drop_preview(conv, id);
     }
@@ -1383,6 +1385,25 @@ impl App {
             Some(Compose::Reply(target)) if *target == id => { self.compose.remove(conv); }
             _ => {}
         }
+    }
+
+    /// A surviving reply must not keep the gone parent's plaintext in its quoted preview.
+    fn purge_quoted_parent(&mut self, conv: &ConvId, id: MsgId) {
+        if let Some(thread) = self.threads.get_mut(conv) {
+            let mut shown_changed = false;
+            for message in thread.msgs.data.iter_mut().flatten() {
+                shown_changed |= forget_quoted_parent(message, id);
+            }
+            for message in thread.other_copies() { forget_quoted_parent(message, id); }
+            if shown_changed { thread.msgs.touch(); }
+        }
+        if let Some(search) = self.search.as_mut().filter(|search| search.conv == *conv) {
+            search.purge_parent(id);
+        }
+    }
+
+    fn settle_quoted_parent(&self, conv: &ConvId, message: &mut ChatMessage) {
+        settle_quoted_parent(&self.exploded, &self.deleted, conv, message);
     }
 
     pub fn conv(&self, id: &ConvId) -> Option<&ConvSummary> {
@@ -2958,7 +2979,27 @@ pub(crate) fn settle(
         window::wipe(&mut m);
         m.body = Body::Deleted;
     }
+    settle_quoted_parent(exploded, deleted, conv, &mut m);
     m
+}
+
+fn forget_quoted_parent(message: &mut ChatMessage, parent: MsgId) -> bool {
+    let Some(reply) = message.reply_to.as_mut().filter(|reply| reply.id == parent) else { return false };
+    if let Some((_, mut plaintext)) = reply.parent.take() {
+        plaintext.zeroize();
+        true
+    } else { false }
+}
+
+fn settle_quoted_parent(
+    exploded: &std::collections::HashSet<(ConvId, MsgId)>,
+    deleted: &std::collections::HashSet<(ConvId, MsgId)>,
+    conv: &ConvId,
+    message: &mut ChatMessage,
+) {
+    let Some(parent) = message.reply_to.as_ref().map(|reply| reply.id) else { return };
+    let key = (conv.clone(), parent);
+    if exploded.contains(&key) || deleted.contains(&key) { forget_quoted_parent(message, parent); }
 }
 
 /// The thread is bottom-anchored, so offset 0 is the newest message.
@@ -3462,6 +3503,60 @@ pub(crate) mod tests {
         assert!(app.deleted.contains(&(conv.clone(), 3)) && !app.exploded.contains(&(conv.clone(), 3)));
         drop(app.on_data(Data::Changed(conv.clone(), Ok(vec![original]))));
         assert_eq!(app.msg(&conv, 3).unwrap().body, Body::Deleted, "later old plaintext stays gone");
+    }
+
+    #[test]
+    fn gone_parent_quotes_are_removed_without_changing_reply_bodies_or_other_chats() {
+        for deleted in [true, false] {
+            let (mut app, conv, other) = opened();
+            let mut reply = text(5, "alice");
+            reply.reply_to = Some(ReplyRef { id: 3, parent: Some(("me".into(), "parent plaintext".into())), warnings: vec![] });
+            let thread = app.threads.get_mut(&conv).unwrap();
+            thread.msgs.push(reply.clone());
+            thread.msgs.push_pending(reply.clone());
+            thread.below.insert(reply.id, reply.clone());
+            thread.during.insert(reply.id, reply.clone());
+            let mut another = Thread::default();
+            another.msgs.data = Some(vec![reply.clone()]);
+            app.threads.insert(other.clone(), another);
+            let mut gone = text(3, "me");
+            gone.body = if deleted { Body::Deleted } else { Body::Exploded { by: None } };
+
+            drop(app.on_data(Data::Event(Event::Changed(conv.clone(), gone))));
+
+            let shown = app.msg(&conv, reply.id).unwrap();
+            assert_eq!(shown.body, reply.body);
+            assert_eq!(shown.reply_to.as_ref().unwrap().id, 3);
+            assert!(shown.reply_to.as_ref().unwrap().parent.is_none());
+            assert!(app.threads.get_mut(&conv).unwrap().other_copies().filter(|message| message.id == reply.id)
+                .all(|message| message.reply_to.as_ref().unwrap().parent.is_none()));
+            assert_eq!(app.msg(&other, reply.id).unwrap().reply_to, reply.reply_to);
+            // Future stale snapshots are sanitized too, even without the parent in them.
+            drop(app.on_data(Data::Changed(conv.clone(), Ok(vec![reply.clone()]))));
+            assert!(app.msg(&conv, reply.id).unwrap().reply_to.as_ref().unwrap().parent.is_none());
+            assert!(settle(&app.exploded, &app.deleted, &conv, reply).reply_to.unwrap().parent.is_none());
+        }
+    }
+
+    #[test]
+    fn change_batch_order_cannot_reintroduce_a_gone_parents_quoted_plaintext() {
+        for deleted in [true, false] {
+            for parent_first in [true, false] {
+                let (mut app, conv, _) = opened();
+                let mut reply = text(8, "alice");
+                reply.reply_to = Some(ReplyRef { id: 3, parent: Some(("me".into(), "parent plaintext".into())), warnings: vec![] });
+                let mut gone = text(3, "me");
+                gone.body = if deleted { Body::Deleted } else { Body::Exploded { by: None } };
+                let messages = if parent_first { vec![gone, reply.clone()] } else { vec![reply.clone(), gone] };
+
+                drop(app.on_data(Data::Changed(conv.clone(), Ok(messages))));
+
+                let shown = app.msg(&conv, reply.id).unwrap();
+                assert_eq!(shown.body, reply.body);
+                assert_eq!(shown.reply_to.as_ref().unwrap().id, 3);
+                assert!(shown.reply_to.as_ref().unwrap().parent.is_none(), "deleted={deleted}, parent_first={parent_first}");
+            }
+        }
     }
 
     /// Steps of a read-marker scenario on `opened()`.

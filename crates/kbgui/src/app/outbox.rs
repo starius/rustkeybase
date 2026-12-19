@@ -154,6 +154,7 @@ impl App {
             // was superseded. Retire every held copy and composer reference as well.
             self.purge_deleted(conv, message.id);
         }
+        self.settle_quoted_parent(conv, message);
     }
 
     pub(super) fn normalize_outbox_data(&mut self, data: &mut Data) {
@@ -162,17 +163,21 @@ impl App {
                 | Data::Newer(conv, _, Ok((messages, _))) | Data::ThreadCached(conv, _, Ok(Some((messages, _))))
                 | Data::Around(conv, _, Ok((messages, _, _))) | Data::Changed(conv, Ok(messages))
                 | Data::Edited(conv, _, _, _, Ok(messages)) => {
-                    for message in messages { self.accept_outgoing_message(conv, message); }
+                    for message in &mut *messages { self.accept_outgoing_message(conv, message); }
+                    // A parent tombstone may follow its reply in this very batch.
+                    for message in messages { self.settle_quoted_parent(conv, message); }
                 }
             Data::Sent(conv, _, Ok(message)) | Data::Event(Event::NewMessage(conv, message) | Event::Changed(conv, message)) => {
                 self.accept_outgoing_message(conv, message);
             }
             Data::Search(conv, _, Some(Ok(page))) => {
                 for message in &mut page.hits { self.accept_outgoing_message(conv, message); }
+                for message in &mut page.hits { self.settle_quoted_parent(conv, message); }
             }
             Data::All(_, Some(AllEvent::Conv { state, hits, .. })) => {
                 let conv = ConvId(state.conv.clone());
-                for message in hits { self.accept_outgoing_message(&conv, message); }
+                for message in &mut *hits { self.accept_outgoing_message(&conv, message); }
+                for message in hits { self.settle_quoted_parent(&conv, message); }
             }
             Data::Attach(attach::AttachData::Upload(conv, _, transfer)) => {
                 if let Transfer::Done(Ok(message)) = &mut **transfer { self.accept_outgoing_message(conv, message); }
