@@ -864,13 +864,11 @@ impl App {
                             }
                             c.last_ts = c.last_ts.max(m.ts);
                         }
-                        if let Some(t) = self.threads.get_mut(&conv) {
-                            t.new_after = None;
-                            t.msgs.push(m);
-                        }
-                        return if self.people.tab == Tab::Chat && self.selected.as_ref() == Some(&conv) {
+                        let (settled, scroll) = self.settle_sent_message(&conv, m);
+                        let bottom = if scroll && self.people.tab == Tab::Chat && self.selected.as_ref() == Some(&conv) {
                             to_bottom(&conv)
                         } else { Task::none() };
+                        return Task::batch([settled, bottom]);
                     }
                 }
             }
@@ -1365,6 +1363,113 @@ mod tests {
             assert_eq!(a.threads[&conv].msgs.data.as_ref().unwrap().len(), 1);
             assert!(a.files.uploads[&conv].is_empty());
         }
+    }
+
+    fn completed_upload(a: &mut App, conv: &ConvId, message_id: MsgId) -> AttachData {
+        let id = OutboxId([8; 16]);
+        a.files.uploads.insert(conv.clone(), vec![Upload {
+            id, path: PathBuf::from("synthetic.txt"), title: String::new(), done: 0, total: 0,
+            error: None, handle: None,
+        }]);
+        let message = ChatMessage {
+            id: message_id, sender: "me".into(), sender_device: String::new(), outbox_id: Some(id), ts: 1,
+            body: Body::Attachment(Attachment { filename: "synthetic.txt".into(), title: String::new(), size: 10,
+                mime_type: "text/plain".into(), dims: None, preview: None, ready: true }),
+            edited: false, verification: Verification::Verified, reactions: Vec::new(), reply_to: None,
+            explode: None, sender_is_bot: false, bot: None,
+        };
+        AttachData::Upload(conv.clone(), id, Box::new(Transfer::Done(Ok(message))))
+    }
+
+    async fn has_widget_action(task: Task<Msg>) -> bool {
+        let actions: Vec<_> = match iced_runtime::task::into_stream(task) {
+            Some(stream) => stream.collect().await,
+            None => Vec::new(),
+        };
+        actions.iter().any(|action| matches!(action, iced_runtime::Action::Widget(_)))
+    }
+
+    #[tokio::test]
+    async fn completed_upload_does_not_bridge_a_detached_history_gap_or_scroll_it() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, 2);
+        let thread = a.threads.get_mut(&conv).unwrap();
+        thread.newer = true;
+        thread.newer_cursor = Some(2);
+        let mut summary = super::super::tests::summary(&conv);
+        (summary.read_upto, summary.max_id, summary.unread, summary.unread_total) = (2, 100, true, Some(98));
+        a.inbox.data = Some(vec![summary]);
+        a.foreground = true;
+        a.focused = true;
+
+        let result = completed_upload(&mut a, &conv, 100);
+        assert!(!has_widget_action(a.on_attach_data(result)).await);
+        assert_eq!(a.threads[&conv].msgs.data.as_ref().unwrap().iter().map(|message| message.id).collect::<Vec<_>>(), [1, 2]);
+        drop(a.mark_read());
+        assert_eq!(a.conv(&conv).unwrap().read_upto, 2, "unseen history must not become read");
+        assert!(a.files.uploads[&conv].is_empty());
+    }
+
+    #[tokio::test]
+    async fn completed_upload_does_not_scroll_to_a_live_end_that_was_trimmed() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, super::super::window::MAX_LOADED as u64);
+        a.threads.get_mut(&conv).unwrap().from_bottom = 1e9;
+        let result = completed_upload(&mut a, &conv, 5000);
+        let actions: Vec<_> = iced_runtime::task::into_stream(a.on_attach_data(result)).unwrap().collect().await;
+        assert!(a.threads[&conv].newer, "bounding retained the history being read");
+        assert!(a.msg(&conv, 5000).is_none());
+        assert_eq!(actions.iter().filter(|action| matches!(action, iced_runtime::Action::Widget(_))).count(), 1,
+            "keep the viewport with one compensating scroll; do not jump to the detached tail");
+    }
+
+    #[tokio::test]
+    async fn completed_upload_wins_over_the_page_fetched_before_it_finished() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, 2);
+        a.threads.get_mut(&conv).unwrap().newer = true;
+        drop(a.jump_to(conv.clone(), 9, None));
+        let request = a.threads[&conv].around.unwrap().0;
+        let stale = match completed_upload(&mut a, &conv, 9) {
+            AttachData::Upload(_, _, transfer) => match *transfer {
+                Transfer::Done(Ok(mut message)) => {
+                    message.body = Body::Text("stale attachment placeholder".into());
+                    message
+                }
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        let result = completed_upload(&mut a, &conv, 9);
+        assert!(!has_widget_action(a.on_attach_data(result)).await);
+        assert!(a.threads[&conv].during.contains_key(&9));
+        drop(a.on_data(Data::Around(conv.clone(), request, Ok((vec![stale], Some(8), None)))));
+        assert!(matches!(&a.msg(&conv, 9).unwrap().body, Body::Attachment(attachment) if attachment.filename == "synthetic.txt"));
+        assert!(a.threads[&conv].during.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delayed_upload_result_preserves_a_newer_explicit_mark_unread() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, 2);
+        a.kept_unread = Some((conv.clone(), 9));
+        let thread = a.threads.get_mut(&conv).unwrap();
+        (thread.new_after, thread.marked_unread) = (Some(1), true);
+        let result = completed_upload(&mut a, &conv, 9);
+        assert!(!has_widget_action(a.on_attach_data(result)).await);
+        assert_eq!(a.kept_unread, Some((conv.clone(), 9)));
+        assert_eq!(a.threads[&conv].new_after, Some(1));
+        assert!(a.threads[&conv].marked_unread);
+
+        let result = completed_upload(&mut a, &conv, 10);
+        assert!(has_widget_action(a.on_attach_data(result)).await);
+        assert!(a.kept_unread.is_none());
+        assert_eq!(a.threads[&conv].new_after, None);
+        assert!(!a.threads[&conv].marked_unread);
     }
 
     #[test]

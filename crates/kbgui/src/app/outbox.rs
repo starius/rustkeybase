@@ -50,6 +50,32 @@ pub struct DeadlineQuery {
 }
 
 impl App {
+    /// Sent texts and uploaded attachments obey the same window and unread boundaries.
+    /// Return whether the completed send may scroll the currently displayed window.
+    pub(super) fn settle_sent_message(&mut self, conv: &ConvId, message: ChatMessage) -> (Task<Msg>, bool) {
+        // A delayed completion already shown before "Mark as unread" cannot undo it.
+        let fenced = self.kept_unread.as_ref().is_some_and(|(id, tail)| id == conv && message.id <= *tail);
+        if let Some(thread) = self.threads.get_mut(conv) {
+            if !fenced {
+                (thread.new_after, thread.marked_unread) = (None, false);
+            }
+            thread.note_during(&message);
+            if thread.newer {
+                thread.msgs.push_pending(message);
+            } else {
+                thread.msgs.push(message);
+            }
+        }
+        if !fenced {
+            self.kept_unread.take_if(|(id, _)| id == conv);
+        }
+        let bound = self.bound(conv);
+        let scroll = !fenced && self.threads.get(conv).is_some_and(|thread| {
+            !thread.newer && thread.around.is_none() && !thread.msgs.loading()
+        });
+        (bound, scroll)
+    }
+
     pub(super) fn has_outgoing(&self) -> bool {
         self.outboxes.values().any(|v| !v.is_empty())
     }

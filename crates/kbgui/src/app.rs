@@ -2582,24 +2582,7 @@ impl App {
                         }
                         c.last_ts = c.last_ts.max(m.ts);
                     }
-                    // Shown (pushed) before "Mark as unread": it doesn't undo that.
-                    let fenced = self.kept_unread.as_ref().is_some_and(|(k, tail)| *k == id && m.id <= *tail);
-                    // Lands in the thread, or in its in-flight reload.
-                    if let Some(t) = self.threads.get_mut(&id) {
-                        if !fenced {
-                            (t.new_after, t.marked_unread) = (None, false);
-                        }
-                        t.note_during(&m);
-                        if t.newer {
-                            t.msgs.push_pending(m);
-                        } else {
-                            t.msgs.push(m);
-                        }
-                    }
-                    if !fenced {
-                        self.kept_unread.take_if(|(k, _)| *k == id);
-                    }
-                    return self.bound(&id);
+                    return self.settle_sent_message(&id, m).0;
                 }
                 Err(e) => {
                     if let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) {
