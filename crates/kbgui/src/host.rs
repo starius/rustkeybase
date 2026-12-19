@@ -324,13 +324,9 @@ impl Host {
                     || self.auth.password.is_some() && matches!(unwrapped(&msg), AppMsg::Popup(PopupMsg::Open(_)))
                     || self.index(id).is_none_or(|i| self.entries[i].app.popup_of(window).is_none()) {
                     Task::none()
-                } else {
-                    let switch = if matches!(unwrapped(&msg), AppMsg::Popup(PopupMsg::Open(w)) if *w == window) {
-                        self.switch(id)
-                    } else { Task::none() };
-                    let update = self.apply(id, msg);
-                    Task::batch([switch, update])
-                }
+                } else if matches!(unwrapped(&msg), AppMsg::Popup(PopupMsg::Open(w)) if *w == window) {
+                    self.switch_with_popup(id, Some(msg))
+                } else { self.apply(id, msg) }
             }
             Msg::Effect(id, epoch, effect) => self.effect(id, epoch, effect),
             Msg::Switch(epoch, id) if !self.closing && self.auth.ready() && self.auth.password.is_none() && self.menu && epoch == self.epoch => self.switch(id),
@@ -590,9 +586,13 @@ impl Host {
     }
 
     fn switch(&mut self, id: AccountId) -> Task<Msg> {
+        self.switch_with_popup(id, None)
+    }
+
+    fn switch_with_popup(&mut self, id: AccountId, popup: Option<AppMsg>) -> Task<Msg> {
         if self.index(id).is_none_or(|i| self.entries[i].retired) { return Task::none() }
         self.menu = false;
-        if self.active == Some(id) { return Task::none() }
+        if self.active == Some(id) { return popup.map_or_else(Task::none, |msg| self.apply(id, msg)); }
         // Persist before changing the display; a failed write must not desynchronize
         // the in-memory registry from the selection restored at the next startup.
         if let Some(store) = &mut self.store && let Err(error) = store.set_active(id) {
@@ -604,6 +604,9 @@ impl Host {
         self.epoch = self.epoch.wrapping_add(1);
         self.active = Some(id);
         let mut tasks = Vec::new();
+        // Navigate under the new display epoch before foregrounding the account.
+        // Otherwise the old selection is briefly treated as seen and marked read.
+        if let Some(msg) = popup { tasks.push(self.apply(id, msg)); }
         for entry in &mut self.entries {
             let active = entry.id == id && !entry.retired && self.auth.password.is_none();
             if active { entry.activity = false; }
@@ -1418,6 +1421,68 @@ mod tests {
         assert_eq!(host.active, Some(b));
         assert_eq!(host.entries[1].app.selected, Some(ConvId("group".into())));
         assert!(host.entries[1].app.popup_of(popup).is_none());
+    }
+
+    #[tokio::test]
+    async fn opening_another_accounts_popup_only_reads_the_chat_it_actually_shows() {
+        let mut host = host();
+        host.focused = true;
+        let owner = host.entries[1].id;
+        let app = &mut host.entries[1].app;
+        let backend = Arc::new(crate::mock::MockBackend::new());
+        app.backend = Handle(backend.clone());
+        let previous = ConvId("previous".into());
+        let target = ConvId("target".into());
+        let mut chats = Vec::new();
+        for (i, conv) in [(1, &previous), (2, &target)] {
+            let mut chat = conversation();
+            chat.id = conv.clone();
+            (chat.unread, chat.unread_count, chat.unread_total, chat.max_id) = (true, 1, Some(1), 5);
+            chats.push(chat);
+            let mut thread = app::Thread::default();
+            thread.msgs.data = Some(vec![message()]);
+            app.threads.insert(conv.clone(), thread);
+            app.schedules.receipts.push(crate::scheduled::ScheduledReceipt {
+                id: [i; 16], conv: conv.0.clone(), message_id: 5, sent_at_ms: 10, scheduled_at_ms: 5, notified: true,
+            });
+            drop(app.popup(conv.clone(), "title".into(), "body".into()));
+        }
+        app.inbox.data = Some(chats);
+        app.selected = Some(previous.clone());
+        let windows = app.popup_windows();
+        drop(host.sync_popups());
+        drop(host.update(Msg::Popup(owner, windows[1], AppMsg::Popup(PopupMsg::Open(windows[1])))));
+
+        assert_eq!(host.active, Some(owner));
+        let app = &host.entries[1].app;
+        assert!(app.viewing_chat(&target));
+        assert_eq!(app.conv(&target).unwrap().read_upto, 5);
+        assert_eq!(app.conv(&previous).unwrap().read_upto, 0);
+        assert!(app.conv(&previous).unwrap().unread);
+        assert_eq!(backend.schedule_ack_requests(), vec![[2; 16]]);
+        assert_eq!(app.popup_windows(), vec![windows[0]]);
+    }
+
+    #[tokio::test]
+    async fn failed_popup_account_selection_keeps_the_hidden_owner_and_its_popup_unchanged() {
+        let mut host = host();
+        let active = host.active;
+        let owner = host.entries[1].id;
+        let previous = ConvId("previous".into());
+        let app = &mut host.entries[1].app;
+        app.selected = Some(previous.clone());
+        drop(app.popup(ConvId("target".into()), "title".into(), "body".into()));
+        let window = app.popup_windows()[0];
+        drop(host.sync_popups());
+        // Make the in-memory registry reject set_active without touching any real files.
+        host.store.as_mut().unwrap().remove(owner).unwrap();
+        drop(host.update(Msg::Popup(owner, window, AppMsg::Popup(PopupMsg::Open(window)))));
+        assert!(host.error.as_deref().is_some_and(|error| error.contains("Could not select")));
+        assert_eq!(host.active, active);
+        let app = &host.entries[1].app;
+        assert!(!app.foreground);
+        assert_eq!(app.selected, Some(previous));
+        assert!(app.popup_of(window).is_some());
     }
 
     #[tokio::test]
