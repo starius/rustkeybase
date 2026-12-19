@@ -969,6 +969,69 @@ mod app_tests {
     }
 
     #[test]
+    fn a_failed_refresh_keeps_the_detached_window_and_cannot_mark_a_gap_read() {
+        let (mut a, conv) = app();
+        drop(a.jump_to(conv.clone(), 100, None));
+        let around = around_req(&a, &conv);
+        drop(a.on_data(Data::Around(conv.clone(), around, Ok((
+            vec![msg(100, "first"), msg(150, "last")], Some(93), Some(160),
+        )))));
+        let mut summary = super::super::tests::summary(&conv);
+        (summary.read_upto, summary.max_id, summary.unread, summary.unread_total) = (150, 1000, true, Some(1));
+        a.inbox.data = Some(vec![summary]);
+        a.foreground = true;
+        a.focused = true;
+        a.notify = Some(NotifyLevel::Off);
+        assert!(a.viewing_chat(&conv));
+        drop(a.load_newer(conv.clone()));
+        let superseded = a.threads[&conv].newer_req;
+        drop(a.on_event(Event::Changed(conv.clone(), msg(100, "edit"))));
+        assert!(!a.threads[&conv].during.is_empty());
+
+        drop(a.go_recent(conv.clone()));
+        let request = a.threads[&conv].msgs.in_flight.unwrap();
+        drop(a.on_event(Event::NewMessage(conv.clone(), msg(1001, "new"))));
+        assert_eq!(ids(&a, &conv), [100, 150]);
+        assert_eq!(a.conv(&conv).unwrap().read_upto, 150);
+        drop(a.on_data(Data::Thread(conv.clone(), request, Err(BackendError("offline".into())))));
+        drop(a.on_data(Data::Newer(conv.clone(), superseded, Ok((vec![msg(161, "stale")], None)))));
+        let t = &a.threads[&conv];
+        assert!(t.newer && t.more && t.during.is_empty());
+        assert_eq!((t.cursor, t.newer_cursor), (Some(93), Some(160)));
+        assert_eq!(ids(&a, &conv), [100, 150]);
+        assert_eq!(a.conv(&conv).unwrap().read_upto, 150);
+        drop(a.load_newer(conv.clone()));
+        assert!(a.threads[&conv].newer_loading);
+
+        // The retry merges intervening pushes into the new page, never the old one.
+        drop(a.go_recent(conv.clone()));
+        let retry = a.threads[&conv].msgs.in_flight.unwrap();
+        drop(a.on_event(Event::NewMessage(conv.clone(), msg(1002, "during retry"))));
+        assert_eq!(ids(&a, &conv), [100, 150]);
+        drop(a.on_data(Data::Thread(conv.clone(), retry, Ok((vec![msg(1001, "new")], Some(995))))));
+        let t = &a.threads[&conv];
+        assert_eq!(ids(&a, &conv), [1001, 1002]);
+        assert_eq!((t.cursor, t.newer_cursor), (Some(995), None));
+        assert!(!t.newer);
+        assert_eq!(a.conv(&conv).unwrap().read_upto, 1002);
+    }
+
+    #[test]
+    fn a_successful_full_reload_clears_the_previous_pages_error_and_restores_paging() {
+        let (mut a, conv) = app();
+        drop(a.load_older_for_test(&conv));
+        let older = a.threads[&conv].older_req;
+        drop(a.on_data(Data::Older(conv.clone(), older, Err(BackendError("offline".into())))));
+        assert!(a.threads[&conv].older_error.is_some());
+        drop(a.load_thread(conv.clone()));
+        let request = a.threads[&conv].msgs.in_flight.unwrap();
+        drop(a.on_data(Data::Thread(conv.clone(), request, Ok((vec![msg(1050, "fresh")], Some(1040))))));
+        let t = &a.threads[&conv];
+        assert!(t.older_error.is_none() && t.more);
+        assert_eq!(t.cursor, Some(1040));
+    }
+
+    #[test]
     fn paging_waits_for_a_jump_and_old_pages_are_dropped() {
         let (mut a, conv) = app();
         // An older page of the old window is in flight when the jump starts.

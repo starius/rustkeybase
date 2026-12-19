@@ -1466,18 +1466,14 @@ impl App {
         let req = self.req();
         let t = self.threads.entry(id.clone()).or_default();
         t.msgs.start(req);
-        // In-flight older pages belong to the replaced history.
+        // Cancel paging, but keep the displayed window's boundaries until replacement.
+        // A detached window must not append new pushes or mark a gap read on failure.
         t.older_req = req;
         t.older_loading = false;
-        t.cursor = None;
-        t.below.clear();
-        // The newest page replaces a detached window (pushes meanwhile go into it).
-        t.newer = false;
         t.newer_loading = false;
-        t.newer_error = None;
-        t.newer_cursor = None;
         t.newer_req = req;
         t.around = None;
+        t.clear_during();
         let cached = self.spawn(self.backend.thread_cached(id.clone()), {
             let id = id.clone();
             move |r| Data::ThreadCached(id, req, r)
@@ -2479,6 +2475,11 @@ impl App {
                 if t.msgs.error.is_none() {
                     t.cursor = cursor;
                     t.more = cursor.is_some();
+                    t.older_error = None;
+                    t.newer = false;
+                    t.newer_cursor = None;
+                    t.newer_error = None;
+                    t.below.clear();
                 }
                 if self.selected.as_ref() == Some(&id) {
                     let mut tasks = vec![self.mark_read()];
