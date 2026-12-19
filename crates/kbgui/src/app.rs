@@ -2039,9 +2039,13 @@ impl App {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 self.cancel_composer_route(&id);
                 if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
+                    // Set the restored draft's reply target before end_edit can promote
+                    // a failed edit. That recovery must remain labeled as an edit.
+                    self.stash.entry(id.clone()).or_default().1 = Some(Compose::Reply(target));
                     self.end_edit(&id);
+                } else {
+                    self.compose.insert(id, Compose::Reply(target));
                 }
-                self.compose.insert(id, Compose::Reply(target));
                 return operation::focus(COMPOSER_ID);
             }
             Msg::MarkUnread(from) => {
@@ -3410,6 +3414,58 @@ pub(crate) mod tests {
         t.msgs.data = Some(vec![text(2, "alice"), text(3, "me"), text(4, "alice"), text(5, "alice")]);
         a.threads.insert(id.clone(), t);
         (a, id, other)
+    }
+
+    #[test]
+    fn starting_a_reply_restores_the_original_draft_with_the_new_target() {
+        for (original, replying) in [("", false), ("unfinished draft", false), ("unfinished reply", true)] {
+            let (mut app, conv, _) = opened();
+            app.set_draft(&conv, original);
+            if replying { app.compose.insert(conv.clone(), Compose::Reply(2)); }
+            drop(app.update_inner(Msg::StartEdit(3)));
+            app.set_draft(&conv, "abandoned edit");
+
+            drop(app.update_inner(Msg::StartReply(4)));
+
+            assert_eq!(app.compose.get(&conv), Some(&Compose::Reply(4)));
+            assert_eq!(app.drafts[&conv].text().trim_end(), original);
+            assert!(!app.stash.contains_key(&conv));
+        }
+    }
+
+    #[test]
+    fn starting_a_reply_does_not_turn_a_promoted_failed_edit_into_a_new_reply() {
+        for original in ["", "unfinished ordinary draft"] {
+            for submit_recovery in [false, true] {
+                let (mut app, conv, other) = opened();
+                app.threads.get_mut(&conv).unwrap().msgs.push(text(6, "me"));
+                app.set_draft(&conv, original);
+                app.set_draft(&other, "other chat draft");
+                // Submit A, then edit B while A's request is in flight.
+                drop(app.update_inner(Msg::StartEdit(3)));
+                app.set_draft(&conv, "failed edit text");
+                drop(app.update_inner(Msg::Send));
+                drop(app.update_inner(Msg::StartEdit(6)));
+                app.set_draft(&conv, "unfinished edit B");
+                drop(app.on_data(Data::Edited(conv.clone(), 3, "failed edit text".into(), None,
+                    Err(BackendError("edit request failed".into())))));
+                assert_eq!(app.failed_edit[&conv].len(), 1);
+
+                drop(app.update_inner(Msg::StartReply(4)));
+
+                assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)), "recovery text must still be an edit");
+                assert_eq!(app.drafts[&conv].text().trim_end(), "failed edit text");
+                let (draft, compose) = &app.stash[&conv];
+                assert_eq!(draft.trim_end(), original);
+                assert_eq!(*compose, Some(Compose::Reply(4)));
+                drop(app.update_inner(if submit_recovery { Msg::Send } else { Msg::CancelCompose }));
+                assert_eq!(app.compose.get(&conv), Some(&Compose::Reply(4)));
+                assert_eq!(app.drafts[&conv].text().trim_end(), original);
+                assert_eq!(app.drafts[&other].text().trim_end(), "other chat draft");
+                assert!(!app.stash.contains_key(&conv) && app.failed_edit[&conv].is_empty());
+                assert!(!app.has_outgoing(), "submitting the recovery edits A; it never sends A as a new reply");
+            }
+        }
     }
 
     #[test]
