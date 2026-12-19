@@ -12,7 +12,7 @@ fn visible(host: &Host) -> Vec<AccountId> {
 }
 
 /// Click a visible label in the actual account selector, including its enabled state.
-fn menu_click(host: &Host, label: &str) -> Vec<Msg> {
+pub(super) fn menu_click(host: &Host, label: &str) -> Vec<Msg> {
     use iced::advanced::widget::{Id, Operation};
     use iced::{Rectangle, Size, mouse};
     use iced_runtime::user_interface::{Cache, UserInterface};

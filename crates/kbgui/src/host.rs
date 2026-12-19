@@ -1010,6 +1010,18 @@ impl Host {
             choices = choices.push(button(line).padding(10).width(Fill).on_press(Msg::Switch(self.epoch, entry.id))
                 .style(style::plain(if selected { Some(p.blue_grey) } else { None })));
         }
+        // A duplicate may be discovered in the background. Keep its restricted recovery
+        // screen reachable even after the user chooses the existing account.
+        for entry in self.entries.iter().filter(|entry| entry.collision.is_some() && !entry.retired
+            && !self.dismissed(entry.id) && !matches!(entry.app.screen, Screen::Revoked(_))) {
+            let label = entry.app.account_label.as_deref().unwrap_or("Account");
+            let recovery = row![
+                text(label).size(15).color(p.black).width(Fill),
+                text("Duplicate · Sign out").size(13).font(style::SEMIBOLD).color(p.red_dark),
+            ].spacing(10).align_y(Alignment::Center);
+            choices = choices.push(button(recovery).padding(10).width(Fill)
+                .on_press(Msg::Switch(self.epoch, entry.id)).style(style::plain(Some(p.blue_grey))));
+        }
         let add = button(text("+ Add account").size(15)).padding(12).width(Fill);
         // An unfinished login already owns its slot and has no separate selector row.
         let can_add = self.live_count() < MAX_ACCOUNTS || self.entries.iter().any(|entry| self.unfinished(entry));

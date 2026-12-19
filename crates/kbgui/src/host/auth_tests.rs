@@ -410,7 +410,21 @@ async fn duplicate_cleanup_reopens_only_the_duplicate_and_retires_its_key_after_
         host.auth.ready(),
         "locking a duplicate must not lock the entire app"
     );
-    drop(host.switch(duplicate));
+    // The duplicate has no ordinary account row. It needs a recovery route even if
+    // another account was active at unlock or we previously chose "Use existing account".
+    for leave in [true, false] {
+        assert_eq!(host.active, Some(original));
+        assert!(!host.selector_entry(&host.entries[1]));
+        host.menu = true;
+        let select = super::roster_tests::menu_click(&host, "Duplicate · Sign out").pop().unwrap();
+        assert!(matches!(select, Msg::Switch(_, id) if id == duplicate));
+        drop(host.update(select));
+        assert_eq!(host.active, Some(duplicate));
+        assert!(!host.entries[1].app.is_signed_in());
+        assert!(host.entries[1].app.suspended);
+        assert!(!host.entries[1].collision.as_ref().unwrap().cleanup);
+        if leave { drop(host.update(Msg::ResolveExisting(host.epoch, original))); }
+    }
     let reopen = host.update(Msg::ResolveDuplicate(host.epoch, duplicate));
     drive(&mut host, reopen).await;
     let index = host.index(duplicate).unwrap();
