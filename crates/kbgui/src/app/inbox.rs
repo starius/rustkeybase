@@ -98,6 +98,11 @@ impl App {
         self.picker.take_if(|picker| gone(&picker.conv));
         self.kept_unread.take_if(|(conv, _)| gone(conv));
         self.pending_jump.take_if(|(conv, _)| gone(conv));
+        // A new schedule still belongs to the departed chat's composer. Existing
+        // queue records remain editable/cancelable, and accepted saves finish normally.
+        if !self.schedules.saving {
+            self.schedules.editor.take_if(|editor| editor.target.is_none() && gone(&editor.conv));
+        }
         if self.files.dialog.as_ref().is_some_and(|dialog| gone(&dialog.conv))
             || self.files.picking.as_ref().is_some_and(|picking| gone(&picking.conv)) {
             self.close_attachment_dialogs();

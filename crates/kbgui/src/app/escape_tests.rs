@@ -13,6 +13,7 @@ fn app() -> (App, ConvId) {
         username: "escape_test".into(),
     }));
     let conv = ConvId("covered-chat".into());
+    app.inbox.data = Some(vec![super::tests::summary(&conv)]);
     app.selected = Some(conv.clone());
     app.foreground = true;
     app.set_draft(&conv, "draft must survive");

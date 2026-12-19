@@ -44,6 +44,7 @@ pub struct ScheduleEditor {
 #[derive(Debug, Clone)]
 pub enum ScheduledMsg {
     Open(Option<ConvId>),
+    OpenChat(ConvId),
     Compose,
     Edit(ScheduledId, u64),
     Body(u64, text_editor::Action),
@@ -105,6 +106,15 @@ pub fn grouped<'a>(
 impl App {
     pub fn schedule_message(&self, message: ScheduledMsg) -> Msg {
         Msg::Scheduled(self.generation, message)
+    }
+
+    pub(crate) fn scheduled_chat_available(&self, conv: &ConvId) -> bool {
+        self.conv(conv).is_some_and(|chat| !chat.left)
+    }
+
+    fn can_schedule_new(&self, conv: &ConvId) -> bool {
+        self.conv(conv).is_some_and(|chat| !chat.left && chat.error.is_none()
+            && chat.reset.is_empty() && chat.finalized_by.is_none())
     }
 
     pub fn scheduled_unread(&self, conv: &ConvId) -> u32 {
@@ -211,6 +221,9 @@ impl App {
                 self.people.tab = Tab::Scheduled;
                 return self.load_schedules(None);
             }
+            ScheduledMsg::OpenChat(conv) => {
+                if self.scheduled_chat_available(&conv) { return self.update(Msg::Select(conv)); }
+            }
             ScheduledMsg::Compose => {
                 let Some(conv) = self.selected.clone().filter(|_| {
                     self.foreground && self.people.tab == Tab::Chat && !self.has_modal()
@@ -218,7 +231,7 @@ impl App {
                     return Task::none();
                 };
                 let compose = self.compose.get(&conv).copied();
-                if matches!(compose, Some(Compose::Edit(_)))
+                if !self.can_schedule_new(&conv) || matches!(compose, Some(Compose::Edit(_)))
                     || self.resolving_message(&conv).is_some()
                 {
                     return Task::none();
@@ -327,6 +340,11 @@ impl App {
             }
             ScheduledMsg::Save(token) => {
                 if self.schedules.busy {
+                    return Task::none();
+                }
+                if self.schedules.editor.as_ref().is_some_and(|editor| editor.token == token
+                    && editor.target.is_none() && !self.can_schedule_new(&editor.conv)) {
+                    self.schedules.editor.as_mut().unwrap().error = Some("This chat is no longer available for new messages.".into());
                     return Task::none();
                 }
                 let Some(editor) = self.schedules.editor.as_mut().filter(|e| e.token == token)
@@ -936,6 +954,7 @@ mod regression_tests {
         }));
         a.new_chat = None;
         a.schedules.busy = false;
+        a.inbox.data = Some(vec![super::super::tests::summary(&ConvId("chat".into()))]);
         a
     }
 
@@ -966,6 +985,103 @@ mod regression_tests {
             scheduled_at_ms: 5,
             notified: false,
         }
+    }
+
+    #[tokio::test]
+    async fn leaving_closes_only_an_unsubmitted_new_schedule_and_preserves_its_draft() {
+        let mut a = app();
+        let conv = ConvId("chat".into());
+        a.selected = Some(conv.clone());
+        a.set_draft(&conv, "draft kept after leaving");
+        a.schedules.messages = vec![message(1, "chat")];
+        drop(a.scheduled_update(ScheduledMsg::Compose));
+        let token = a.schedules.editor.as_ref().unwrap().token;
+        let mut left = a.conv(&conv).unwrap().clone();
+        left.left = true;
+
+        drop(a.on_event(Event::ConvUpdated(left)));
+
+        assert!(a.schedules.editor.is_none() && a.selected.is_none());
+        assert_eq!(a.drafts[&conv].text().trim_end(), "draft kept after leaving");
+        assert_eq!(a.schedules.messages.len(), 1);
+        assert_eq!(a.scheduled_update(ScheduledMsg::Save(token)).units(), 0);
+        assert!(!a.schedules.saving);
+        // Existing records still have their ordinary edit/reschedule and cancel actions.
+        drop(a.scheduled_update(ScheduledMsg::Edit([1; 16], 1)));
+        let token = a.schedules.editor.as_ref().unwrap().token;
+        assert!(a.scheduled_update(ScheduledMsg::Save(token)).units() > 0);
+        assert!(a.schedules.saving);
+    }
+
+    #[tokio::test]
+    async fn new_schedules_require_a_joined_readable_chat_at_open_and_save() {
+        for unavailable in 0..5 {
+            let mut a = app();
+            let conv = ConvId("chat".into());
+            a.selected = Some(conv.clone());
+            a.set_draft(&conv, "private draft");
+            drop(a.scheduled_update(ScheduledMsg::Compose));
+            let token = a.schedules.editor.as_ref().unwrap().token;
+            let mut changed = a.conv(&conv).unwrap().clone();
+            match unavailable {
+                0 => changed.left = true,
+                1 => changed.error = Some("unverified conversation".into()),
+                2 => changed.reset = vec!["alice".into()],
+                3 => changed.finalized_by = Some("alice".into()),
+                _ => {}
+            }
+            a.inbox.data = if unavailable == 4 { Some(vec![]) } else { Some(vec![changed]) };
+
+            assert_eq!(a.scheduled_update(ScheduledMsg::Save(token)).units(), 0);
+            assert!(!a.schedules.saving && !a.schedules.busy);
+            let editor = a.schedules.editor.as_ref().unwrap();
+            assert!(editor.error.as_deref().is_some_and(|error| error.contains("no longer available")));
+            assert_eq!(editor.body.text().trim_end(), "private draft");
+            drop(a.scheduled_update(ScheduledMsg::Close(token)));
+            assert_eq!(a.scheduled_update(ScheduledMsg::Compose).units(), 0);
+            assert!(a.schedules.editor.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_another_chat_or_an_already_submitted_schedule_does_not_close_the_editor() {
+        let mut a = app();
+        let conv = ConvId("chat".into());
+        a.selected = Some(conv.clone());
+        a.set_draft(&conv, "accepted scheduled text");
+        drop(a.scheduled_update(ScheduledMsg::Compose));
+        let token = a.schedules.editor.as_ref().unwrap().token;
+        a.remove_inbox_chat(&ConvId("another-chat".into()));
+        assert_eq!(a.schedules.editor.as_ref().unwrap().token, token);
+        drop(a.scheduled_update(ScheduledMsg::Save(token)));
+        let request = a.schedules.request;
+        a.remove_inbox_chat(&conv);
+        assert_eq!(a.schedules.editor.as_ref().unwrap().token, token);
+        drop(a.scheduled_data(ScheduledData::Committed(request, Ok(ScheduleCommit {
+            snapshot: Some(ScheduleSnapshot::default()),
+        }), Some(token))));
+        assert!(a.schedules.editor.is_none());
+        assert!(a.drafts[&conv].text().trim().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_chat_navigation_cannot_reopen_a_departed_chat_but_allows_a_rejoin() {
+        let mut a = app();
+        let conv = ConvId("chat".into());
+        let summary = a.conv(&conv).unwrap().clone();
+        let rendered = a.schedule_message(ScheduledMsg::OpenChat(conv.clone()));
+        a.schedules.receipts = vec![receipt(5, "chat")];
+        a.people.tab = Tab::Scheduled;
+        a.remove_inbox_chat(&conv);
+        assert_eq!(a.update(rendered).units(), 0);
+        assert!(a.selected.is_none() && !a.drafts.contains_key(&conv));
+        assert_eq!(a.people.tab, Tab::Scheduled);
+        assert!(!a.schedules.acknowledging.contains(&[5; 16]));
+        a.apply_summary(summary);
+        drop(a.scheduled_update(ScheduledMsg::OpenChat(conv.clone())));
+        assert_eq!(a.selected, Some(conv));
+        assert_eq!(a.people.tab, Tab::Chat);
+        assert!(a.schedules.acknowledging.contains(&[5; 16]));
     }
 
     #[tokio::test]
@@ -1009,7 +1125,7 @@ mod regression_tests {
         a.selected = Some(conv.clone());
         a.people.tab = Tab::Scheduled;
         a.schedules.receipts = vec![receipt(5, "chat")];
-        drop(a.update(Msg::Select(conv)));
+        drop(a.scheduled_update(ScheduledMsg::OpenChat(conv)));
         assert_eq!(a.people.tab, Tab::Chat);
         assert!(a.schedules.acknowledging.contains(&[5; 16]));
     }

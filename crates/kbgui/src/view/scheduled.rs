@@ -114,7 +114,8 @@ impl App {
                 .unwrap_or_else(|| "Conversation".into());
             let title = row![
                 t(label, 16.0, style::BOLD, p.black).width(Fill),
-                self.small_btn("Open chat", Btn::Secondary, Some(Msg::Select(conv))),
+                self.small_btn("Open chat", Btn::Secondary, self.scheduled_chat_available(&conv)
+                    .then(|| self.schedule_message(ScheduledMsg::OpenChat(conv)))),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
