@@ -717,6 +717,55 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_loaded_hit_supersedes_a_pending_jump_to_an_older_result() {
+        for failed in [false, true] {
+            let (mut a, conv) = app_with_thread(true);
+            search(&mut a, "hello");
+            page(&mut a, vec![msg(2, "hello from history")], 4, None);
+            drop(a.search_update(SearchMsg::Select(2)));
+            let (request, target) = a.threads[&conv].around.expect("jump to history");
+            assert_eq!(target, 2);
+            drop(a.on_data(Data::Event(Event::Changed(conv.clone(), msg(6, "edited while loading")))));
+            drop(a.on_data(Data::Event(Event::Changed(conv.clone(), msg(4, "older edit")))));
+            drop(a.on_data(Data::Event(Event::NewMessage(conv.clone(), msg(8, "recent push")))));
+            assert!(!a.threads[&conv].during.is_empty());
+            drop(a.search_update(SearchMsg::Select(5)));
+            assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(5));
+            let late = if failed {
+                Err(BackendError("stale fetch failed".into()))
+            } else {
+                Ok((vec![msg(2, "hello from history")], None, Some(2)))
+            };
+            drop(a.on_data(Data::Around(conv.clone(), request, late)));
+            assert!(a.banner.is_none(), "a superseded failure should not interrupt the new selection");
+            assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(5));
+            assert!(a.msg(&conv, 5).is_some(), "the thread must still show the chosen hit");
+            assert_eq!(a.msg(&conv, 6).unwrap().body, Body::Text("edited while loading".into()));
+            assert_eq!(a.msg(&conv, 8).unwrap().body, Body::Text("recent push".into()));
+            let t = &a.threads[&conv];
+            assert_eq!(t.below[&4].body, Body::Text("older edit".into()));
+            assert!(t.around.is_none() && t.during.is_empty() && !t.newer);
+            assert_eq!(t.cursor, Some(5));
+        }
+    }
+
+    #[test]
+    fn a_loaded_hit_keeps_pushes_held_for_an_unrelated_newer_page() {
+        let (mut a, conv) = app_with_thread(true);
+        let t = a.threads.get_mut(&conv).unwrap();
+        t.newer = true;
+        t.newer_cursor = Some(7);
+        search(&mut a, "hello");
+        page(&mut a, vec![msg(7, "hello again"), msg(5, "Hello there")], 3, None);
+        drop(a.load_newer(conv.clone()));
+        let request = a.threads[&conv].newer_req;
+        drop(a.on_data(Data::Event(Event::NewMessage(conv.clone(), msg(8, "recent push")))));
+        drop(a.search_update(SearchMsg::Select(5)));
+        drop(a.on_data(Data::Newer(conv.clone(), request, Ok((vec![msg(8, "stale page")], None)))));
+        assert_eq!(a.msg(&conv, 8).unwrap().body, Body::Text("recent push".into()));
+    }
+
+    #[test]
     fn searches_held_messages_then_history_apart_from_the_thread() {
         let (mut a, conv) = app_with_thread(true);
         let _ = a.search_update(SearchMsg::Toggle);

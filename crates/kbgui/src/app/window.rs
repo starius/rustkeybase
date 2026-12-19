@@ -459,6 +459,9 @@ impl App {
             || (t.first_last().is_some_and(|(_, b)| msg > b) && !t.newer)
             || (t.first_last().is_some_and(|(a, _)| msg < a) && !t.more);
         if loaded {
+            // A newer choice in this window supersedes a pending jump elsewhere.
+            // Only discard that request's extra copies, never a newer page's pushes.
+            if t.around.take().is_some() { t.clear_during(); }
             t.sync_rows(&me);
             t.jump = Some(Jump { id: msg, from_top, at: -1.0 });
             return t.aim(&conv);
