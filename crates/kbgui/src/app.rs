@@ -2441,10 +2441,13 @@ impl App {
             Data::ThreadCached(id, req, r) => {
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
                 // Only while the thread's own load is still on its way, and nothing is shown.
-                if let Ok(Some((msgs, _))) = r
+                if let Ok(Some((msgs, cursor))) = r
                     && t.msgs.preview(req, msgs)
                 {
                     t.previewed = true;
+                    // This may remain the displayed page if the network sync fails.
+                    t.cursor = cursor;
+                    t.more = cursor.is_some();
                 }
             }
             Data::Thread(id, req, r) => {

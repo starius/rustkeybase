@@ -1017,6 +1017,32 @@ mod app_tests {
     }
 
     #[test]
+    fn a_cached_page_keeps_its_raw_history_cursor_for_paging_and_search_when_sync_fails() {
+        for cursor in [Some(93), None] {
+            let (mut a, conv) = app();
+            a.threads.remove(&conv);
+            drop(a.load_thread(conv.clone()));
+            let request = a.threads[&conv].msgs.in_flight.unwrap();
+            drop(a.on_data(Data::ThreadCached(conv.clone(), request, Ok(Some((
+                vec![msg(100, "cached")], cursor,
+            ))))));
+            drop(a.load_older_for_test(&conv));
+            assert!(!a.threads[&conv].older_loading, "paging waits for the sync");
+            drop(a.on_data(Data::Thread(conv.clone(), request, Err(BackendError("offline".into())))));
+            let t = &a.threads[&conv];
+            assert!(t.previewed);
+            assert_eq!(t.cursor, cursor);
+            assert_eq!(t.more, cursor.is_some());
+            drop(a.search_update(SearchMsg::Toggle));
+            drop(a.search_update(SearchMsg::Input("not on this page".into())));
+            drop(a.search_update(SearchMsg::Submit));
+            assert_eq!(matches!(a.search.as_ref().unwrap().status, SearchStatus::Running), cursor.is_some());
+            drop(a.load_older_for_test(&conv));
+            assert_eq!(a.threads[&conv].older_loading, cursor.is_some());
+        }
+    }
+
+    #[test]
     fn a_successful_full_reload_clears_the_previous_pages_error_and_restores_paging() {
         let (mut a, conv) = app();
         drop(a.load_older_for_test(&conv));
