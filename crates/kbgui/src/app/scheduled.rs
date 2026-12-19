@@ -565,7 +565,11 @@ impl App {
                                 self.schedules.editor = None;
                             }
                             let conv = ConvId(receipt.conv.clone());
-                            if !self.schedules.receipts.iter().any(|r| r.id == receipt.id) {
+                            // A concurrent snapshot can expose this delivery for acknowledgment
+                            // before its poll completion reaches the UI.
+                            if !self.schedules.read.contains(&receipt.id)
+                                && !self.schedules.receipts.iter().any(|r| r.id == receipt.id)
+                            {
                                 self.schedules.receipts.push(receipt);
                             }
                             self.on_data(Data::Event(Event::NewMessage(conv, message)))
@@ -1115,6 +1119,55 @@ mod regression_tests {
             1,
             "a toast does not silently acknowledge delivery attention"
         );
+    }
+
+    #[tokio::test]
+    async fn a_delayed_poll_keeps_the_sent_message_without_restoring_acknowledged_attention() {
+        let mut a = app();
+        let conv = ConvId("chat".into());
+        a.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
+        a.threads.entry(conv.clone()).or_default().msgs.data = Some(vec![]);
+        let mut queued = message(5, "chat");
+        queued.send_at_ms = 0;
+        a.schedules.messages = vec![queued];
+        a.schedules.loaded = true;
+        drop(a.poll_schedules());
+        let poll = a.schedules.poll_request;
+        assert!(a.schedules.polling);
+
+        // The next tick reads the committed receipt while delivery's result is queued.
+        drop(a.poll_schedules());
+        let snapshot = a.schedules.request;
+        assert!(a.schedules.busy && a.schedules.polling);
+        drop(a.scheduled_data(ScheduledData::Snapshot(snapshot, Ok(ScheduleSnapshot {
+            receipts: vec![receipt(5, "chat")],
+            ..Default::default()
+        }), None)));
+        assert_eq!(a.scheduled_unread(&conv), 1);
+        drop(a.update(Msg::Select(conv.clone())));
+        assert!(a.schedules.acknowledging.contains(&[5; 16]));
+        drop(a.scheduled_data(ScheduledData::Acknowledged([5; 16], Ok(()))));
+        assert_eq!(a.scheduled_unread(&conv), 0);
+
+        let sent = ChatMessage {
+            id: 5, sender: "me".into(), sender_device: String::new(),
+            outbox_id: Some(OutboxId([5; 16])), ts: 10, body: Body::Text("delivered".into()),
+            edited: false, verification: Verification::Verified, reactions: vec![], reply_to: None,
+            explode: None, sender_is_bot: false, bot: None,
+        };
+        drop(a.scheduled_data(ScheduledData::Poll(poll, Box::new(Ok(SchedulePoll {
+            changed: true,
+            sent: Some((receipt(5, "chat"), sent.clone())),
+        })))));
+        assert_eq!(a.msg(&conv, 5), Some(&sent));
+        assert_eq!(a.scheduled_unread(&conv), 0);
+        assert_eq!(a.scheduled_boundary(&conv), None);
+        let refresh = a.schedules.request;
+        assert!(a.schedules.busy && refresh != snapshot);
+        drop(a.scheduled_data(ScheduledData::Snapshot(refresh, Err(BackendError("offline".into())), None)));
+        a.notify = Some(NotifyLevel::SenderOnly);
+        assert_eq!(a.scheduled_attention().units(), 0);
+        assert_eq!(a.account_unread_count(), 0);
     }
 
     #[tokio::test]
