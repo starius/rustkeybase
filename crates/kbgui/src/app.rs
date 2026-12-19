@@ -1209,6 +1209,7 @@ impl App {
     }
 
     pub fn set_foreground(&mut self, active: bool, window_focused: bool) -> Task<Msg> {
+        if self.foreground != active { self.text_selection = None; }
         self.foreground = active;
         self.focused = active && window_focused;
         let typing = if !active {
@@ -1230,7 +1231,7 @@ impl App {
 
     /// Restore typing after an explicit account switch, only when its chat has a
     /// visible, enabled composer. Background service updates never request this.
-    pub(crate) fn focus_open_chat(&self) -> Task<Msg> {
+    pub(crate) fn focus_open_chat(&mut self) -> Task<Msg> {
         let Some(id) = self.selected.as_ref() else { return Task::none() };
         if !self.foreground || !self.is_signed_in() || self.suspended || self.secret_clip.closing
             || self.people.tab != Tab::Chat || self.has_modal()
@@ -1239,6 +1240,7 @@ impl App {
             || self.conv(id).is_some_and(|conv| conv.error.is_some() || !conv.reset.is_empty() || conv.finalized_by.is_some()) {
             return Task::none();
         }
+        self.text_selection = None;
         operation::focus(COMPOSER_ID)
     }
 
@@ -1866,6 +1868,7 @@ impl App {
                     if self.people.tab != Tab::Chat { return self.on_people(PeopleMsg::SetTab(Tab::Chat)); }
                     return if self.viewing_chat(&id) { self.read_scheduled(&id) } else { Task::none() };
                 }
+                self.text_selection = None;
                 self.filter_active = false;
                 self.close_attachment_dialogs();
                 // The thread left keeps only its newest messages.
@@ -2367,7 +2370,10 @@ impl App {
                     self.banner = Some(e);
                 }
             }
-            Msg::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
+            Msg::Tab(back) => {
+                self.text_selection = None;
+                return if back { operation::focus_previous() } else { operation::focus_next() };
+            }
             Msg::Attach(m) => return self.on_attach(m),
             Msg::Team(m) => {
                 // Opening the info panel shows its members.
@@ -2548,6 +2554,7 @@ impl App {
                         // A delayed first page must not take focus from a search or modal.
                         let searching = self.search.as_ref().is_some_and(|s| s.conv == id);
                         if self.people.tab == Tab::Chat && !searching && !self.filter_active && !self.has_modal() {
+                            self.text_selection = None;
                             tasks.push(operation::focus(COMPOSER_ID));
                         }
                     }

@@ -9,6 +9,118 @@ use iced_runtime::user_interface::{Cache, UserInterface};
 type Ui<'a> = UserInterface<'a, Msg, Theme, Renderer>;
 
 #[derive(Default)]
+struct CopyClipboard(Vec<String>);
+impl iced::advanced::Clipboard for CopyClipboard {
+    fn read(&self, _: iced::advanced::clipboard::Kind) -> Option<String> { self.0.last().cloned() }
+    fn write(&mut self, _: iced::advanced::clipboard::Kind, value: String) { self.0.push(value); }
+}
+
+fn control_key(character: &str) -> iced::Event {
+    use iced::keyboard::{key, Location, Modifiers};
+    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: Key::Character(character.into()), modified_key: Key::Character(character.into()),
+        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+        location: Location::Standard, modifiers: Modifiers::CTRL, text: None, repeat: false,
+    })
+}
+
+async fn focus_with_tab(app: &mut App, mut cache: Cache, renderer: &mut Renderer, target: &'static str, back: bool) -> Cache {
+    for _ in 0..5 {
+        let task = app.update(Msg::Tab(back));
+        let mut ui = build(app, cache, renderer);
+        run(&mut ui, renderer, task).await;
+        let focused = probe(&mut ui, renderer).focused;
+        cache = ui.into_cache();
+        if focused == [Some(Id::new(target))] { return cache; }
+    }
+    panic!("keyboard focus did not reach {target}");
+}
+
+#[tokio::test]
+async fn keyboard_focused_search_and_composer_copy_their_selection_instead_of_old_chat_text() {
+    for path in ["search-tab", "composer-tab", "composer-shift-tab", "close-search", "escape-search", "open-search", "account", "first-page"] {
+        let (mut app, conv, mut renderer) = fixture();
+        drop(app.update(Msg::Select(conv.clone())));
+        let request = app.threads[&conv].msgs.in_flight.unwrap();
+        let message = ChatMessage {
+            id: 1, sender: "alice".into(), sender_device: String::new(), outbox_id: None, ts: 1,
+            body: Body::Text("retained message selection".into()), edited: false,
+            verification: Verification::Verified, reactions: vec![], reply_to: None, explode: None,
+            sender_is_bot: false, bot: None,
+        };
+        let data = if path == "first-page" {
+            Data::ThreadCached(conv.clone(), request, Ok(Some((vec![message.clone()], None))))
+        } else { Data::Thread(conv.clone(), request, Ok((vec![message.clone()], None))) };
+        drop(app.update(Msg::Data(app.generation, Box::new(data))));
+        app.set_draft(&conv, "draft copy target");
+        if matches!(path, "search-tab" | "close-search" | "escape-search") {
+            drop(app.search_update(SearchMsg::Toggle));
+            drop(app.search_update(SearchMsg::Input("query copy target".into())));
+        }
+        let mut ui = build(&app, Cache::new(), &mut renderer);
+        struct Author(Option<Rectangle>);
+        impl Operation for Author {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+            fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+                if value == "alice" { self.0 = Some(bounds); }
+            }
+        }
+        let mut author = Author(None);
+        ui.operate(&renderer, &mut author);
+        let author = author.0.expect("message author is rendered");
+        let cursor = mouse::Cursor::Available(Point::new(author.x + 30.0, author.y + author.height + 8.0));
+        let mut messages = Vec::new();
+        let mut clipboard = CopyClipboard::default();
+        // Triple-click selects the actual message paragraph, retaining its widget state.
+        for _ in 0..3 {
+            let events = [iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))];
+            let _ = ui.update(&events, cursor, &mut renderer, &mut clipboard, &mut messages);
+        }
+        let cache = ui.into_cache();
+        for message in messages.drain(..) { drop(app.update(message)); }
+        assert!(app.text_selection.is_some());
+        let mut ui = build(&app, cache, &mut renderer);
+        let _ = ui.update(&[control_key("c")], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+        assert_eq!(clipboard.0.last().map(String::as_str), Some("retained message selection"));
+        let cache = ui.into_cache();
+
+        // Use the real keyboard/account/first-page focus paths, with no later input edit.
+        let target = if matches!(path, "search-tab" | "open-search") { SEARCH_ID } else { COMPOSER_ID };
+        let cache = if path.ends_with("tab") {
+            focus_with_tab(&mut app, cache, &mut renderer, target, path == "composer-shift-tab").await
+        } else {
+            let focus = match path {
+                "open-search" | "close-search" => app.update(Msg::Search(SearchMsg::Toggle)),
+                "escape-search" => app.update(Msg::CancelCompose),
+                "account" => {
+                    drop(app.set_foreground(false, false));
+                    drop(app.set_foreground(true, true));
+                    app.focus_open_chat()
+                }
+                "first-page" => app.update(Msg::Data(app.generation, Box::new(Data::Thread(conv.clone(), request, Ok((vec![message], None)))))),
+                _ => unreachable!(),
+            };
+            let mut ui = build(&app, cache, &mut renderer);
+            run(&mut ui, &renderer, focus).await;
+            assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(target))], "{path}");
+            ui.into_cache()
+        };
+        let mut ui = build(&app, cache, &mut renderer);
+        messages.clear();
+        let events = [iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(iced::keyboard::Modifiers::CTRL)), control_key("a")];
+        let _ = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+        let cache = ui.into_cache();
+        for message in messages.drain(..) { drop(app.update(message)); }
+        let mut ui = build(&app, cache, &mut renderer);
+        clipboard.0.clear();
+        let _ = ui.update(&[control_key("c")], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+        let expected = match path { "search-tab" => vec!["query copy target"], "open-search" => vec![], _ => vec!["draft copy target"] };
+        assert_eq!(clipboard.0.iter().map(|value| value.trim_end()).collect::<Vec<_>>(), expected, "{path}");
+    }
+}
+
+#[derive(Default)]
 struct FocusProbe {
     focused: Vec<Option<Id>>,
     anonymous_inputs: Vec<Rectangle>,

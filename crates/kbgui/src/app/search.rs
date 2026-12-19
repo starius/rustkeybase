@@ -219,6 +219,7 @@ impl App {
                 let Some(conv) = self.selected.clone() else {
                     return Task::none();
                 };
+                self.text_selection = None;
                 if self.search.as_ref().is_some_and(|s| s.conv == conv) {
                     self.search = None;
                     return operation::focus(COMPOSER_ID);
@@ -251,6 +252,7 @@ impl App {
                 return operation::focus(SEARCH_ID);
             }
             SearchMsg::Close => {
+                self.text_selection = None;
                 self.search = None;
                 return operation::focus(COMPOSER_ID);
             }
