@@ -439,7 +439,7 @@ impl App {
                     .style(style::btn(p, Btn::Secondary)),
             );
         }
-        r.into()
+        super::search::sender_menu::identified(r.into(), format!("device:{}", d.id))
     }
 
     /// The account-level notice: no password (calm), and no password and no paper key

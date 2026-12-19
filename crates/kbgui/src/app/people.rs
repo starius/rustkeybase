@@ -692,6 +692,41 @@ mod tests {
     }
 
     #[test]
+    fn refreshing_devices_during_a_revoke_click_cannot_retarget_it() {
+        use crate::app::press_test_util::PointerUi;
+        use iced::mouse;
+        fn targets(messages: Vec<Msg>) -> Vec<String> {
+            messages.into_iter().filter_map(|m| match m {
+                Msg::People(PeopleMsg::AskRevoke(Some(id))) => Some(id), _ => None,
+            }).collect()
+        }
+        for refreshed in [false, true] {
+            let mut a = app();
+            drop(a.enter_main(Account { username: "me".into() }));
+            drop(a.on_people(PeopleMsg::SetTab(Tab::Devices)));
+            let initial = a.people.devices.refresh;
+            drop(a.on_people_data(PeopleData::Devices(initial, Ok(vec![row("phone", true), row("laptop", true)]))));
+            drop(a.on_people(PeopleMsg::ReloadDevices));
+            let refresh = a.people.devices.refresh;
+            let mut ui = PointerUi::new();
+            let point = ui.label(&a, "Revoke…");
+            assert!(targets(ui.event(&a, mouse::Event::ButtonPressed(mouse::Button::Left), point)).is_empty());
+            if refreshed {
+                drop(a.on_people_data(PeopleData::Devices(refresh, Ok(vec![row("new phone", true), row("phone", true), row("laptop", true)]))));
+            }
+            let released = targets(ui.event(&a, mouse::Event::ButtonReleased(mouse::Button::Left), point));
+            if !refreshed {
+                assert_eq!(released, ["phone"], "the control establishes the original button position");
+            } else {
+                assert!(released.is_empty(), "the old press must not revoke a replacement device: {released:?}");
+                let fresh = ui.label(&a, "Revoke…");
+                drop(ui.event(&a, mouse::Event::ButtonPressed(mouse::Button::Left), fresh));
+                assert_eq!(targets(ui.event(&a, mouse::Event::ButtonReleased(mouse::Button::Left), fresh)), ["new phone"]);
+            }
+        }
+    }
+
+    #[test]
     fn refresh_before_revocation_cannot_restore_an_active_device_or_old_warnings() {
         let mut a = app();
         drop(a.enter_main(Account { username: "me".into() }));
