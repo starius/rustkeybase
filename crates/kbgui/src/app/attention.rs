@@ -12,6 +12,7 @@ pub(super) struct State {
     refresh: bool,
     request: Option<u64>,
     badge_at: HashMap<ConvId, u64>,
+    failures: u8,
 }
 
 #[derive(Default)]
@@ -122,7 +123,9 @@ impl App {
     pub(super) fn attention_badge(&mut self, id: &ConvId) {
         let at = self.req();
         self.attention.badge_at.insert(id.clone(), at);
-        self.attention.invalid_badges.remove(id);
+        if self.attention.invalid_badges.remove(id).is_some() && self.attention.invalid_badges.is_empty() {
+            self.clear_attention_refresh();
+        }
     }
 
     pub(crate) fn attention_policy_changed(&mut self, summary: &ConvSummary) {
@@ -137,11 +140,15 @@ impl App {
             let at = self.req();
             self.attention.invalid_badges.insert(summary.id.clone(), at);
             self.attention.refresh = true;
+            self.attention.failures = 0;
         }
     }
 
     pub(super) fn attention_snapshot(&mut self, request: u64, summaries: &[ConvSummary]) {
-        let ids: HashSet<_> = summaries.iter().map(|summary| summary.id.clone()).collect();
+        // A newer accepted summary can outlive an omission in this older snapshot;
+        // Loadable merges these pending rows after attention_snapshot returns.
+        let ids: HashSet<_> = summaries.iter().chain(&self.inbox.pending)
+            .map(|summary| summary.id.clone()).collect();
         self.attention
             .live
             .retain(|id, live| ids.contains(id) || live.at >= request);
@@ -158,6 +165,57 @@ impl App {
                 self.attention_total(&summary.id, summary.unread_total);
             }
         }
+        self.finish_attention_refresh();
+    }
+
+    fn attention_needs_refresh(&self) -> bool {
+        self.inbox.data.iter().flatten().chain(&self.inbox.pending)
+            .any(|chat| self.attention.invalid_badges.contains_key(&chat.id))
+    }
+
+    /// Authoritative pushes/snapshots also retire a delayed retry. Removed chats do not
+    /// keep background requests alive, and the request token fences a late timer.
+    fn finish_attention_refresh(&mut self) {
+        if !self.attention.invalid_badges.is_empty() {
+            let known: HashSet<_> = self.inbox.data.iter().flatten().chain(&self.inbox.pending)
+                .map(|chat| &chat.id).collect();
+            self.attention.invalid_badges.retain(|id, _| known.contains(id));
+        }
+        if self.attention.invalid_badges.is_empty() {
+            self.clear_attention_refresh();
+        }
+    }
+
+    fn clear_attention_refresh(&mut self) {
+        self.attention.refresh = false;
+        self.attention.request = None;
+        self.attention.failures = 0;
+    }
+
+    fn defer_attention_refresh(&mut self, request: u64) -> Task<Msg> {
+        if !self.attention_needs_refresh() {
+            self.finish_attention_refresh();
+            return Task::none();
+        }
+        // Keep the request occupied until the timer fires: the update tail must not
+        // turn a persistent network error into an immediate retry loop.
+        self.attention.request = Some(request);
+        self.attention.refresh = true;
+        let delay = Duration::from_secs((5_u64 << self.attention.failures.min(4)).min(60));
+        self.attention.failures = self.attention.failures.saturating_add(1).min(5);
+        self.spawn(async move { tokio::time::sleep(delay).await }, move |_| Data::AttentionRetry(request))
+    }
+
+    pub(super) fn attention_retry(&mut self, request: u64) -> Task<Msg> {
+        if self.attention.request != Some(request) || !self.attention.refresh {
+            return Task::none();
+        }
+        self.attention.request = None;
+        if !self.attention_needs_refresh() {
+            self.finish_attention_refresh();
+            return Task::none();
+        }
+        self.refresh_attention()
     }
 
     pub(super) fn refresh_attention(&mut self) -> Task<Msg> {
@@ -183,7 +241,7 @@ impl App {
         self.attention.request = None;
         let Ok(counts) = result else {
             kbcore::log_warn!("refreshing unread attention counts failed");
-            return Task::none();
+            return self.defer_attention_refresh(request);
         };
         let counts: HashMap<_, _> = counts
             .into_iter()
@@ -228,7 +286,15 @@ impl App {
             self.attention_total(&id, total);
             self.unread_total_update(&id, total);
         }
-        self.mark_read()
+        let retry = if self.attention_needs_refresh() && !self.attention.refresh {
+            // A newer live event can fence this snapshot without supplying its own
+            // authoritative badge. Retry later to settle the remaining invalidation.
+            self.defer_attention_refresh(request)
+        } else {
+            self.finish_attention_refresh();
+            Task::none()
+        };
+        Task::batch([self.mark_read(), retry])
     }
 }
 

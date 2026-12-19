@@ -660,6 +660,7 @@ pub enum Data {
     FullName(FullNameData),
     Inbox(u64, Res<Vec<ConvSummary>>),
     Attention(u64, Res<Vec<kbcore::client::UnreadBadge>>),
+    AttentionRetry(u64),
     Thread(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     /// The newest cached messages for thread request `req`, shown until it finishes.
     ThreadCached(ConvId, u64, Res<Option<(Vec<ChatMessage>, Option<MsgId>)>>),
@@ -2468,6 +2469,7 @@ impl App {
                 }
             }
             Data::Attention(request, result) => return self.attention_done(request, result),
+            Data::AttentionRetry(request) => return self.attention_retry(request),
             Data::Inbox(req, mut r) => {
                 let mut previous = std::collections::HashSet::new();
                 if self.inbox.is_current(req) && let Ok(summaries) = &mut r {

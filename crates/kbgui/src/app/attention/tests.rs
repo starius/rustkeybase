@@ -298,3 +298,122 @@ fn a_complete_metadata_refresh_clears_absent_conversations_without_fetching_hist
         "the metadata refresh never loads thread windows"
     );
 }
+
+fn invalidated_unloaded_mentions() -> (App, ConvId, u64) {
+    let (mut app, id) = app(NotificationMode::AnyActivity);
+    let chat = app.conv_mut(&id).unwrap();
+    (chat.unread, chat.unread_count, chat.unread_total, chat.max_id) = (true, 8, Some(8), 18);
+    let mut changed = chat.clone();
+    changed.notifications.desktop = NotificationMode::Mentions;
+    app.apply_summary(changed);
+    drop(app.refresh_attention());
+    let request = app.attention.request.unwrap();
+    assert!(!app.account_has_attention());
+    assert!(app.threads.is_empty(), "the qualifying mention is outside loaded history");
+    (app, id, request)
+}
+
+#[test]
+fn failed_attention_refresh_retries_later_without_an_update_feedback_loop() {
+    let (mut app, id, request) = invalidated_unloaded_mentions();
+    let retry = app.on_data(Data::Attention(request, Err(BackendError("temporary failure".into()))));
+    assert_eq!(retry.units(), 1, "one session-scoped deferred callback");
+    assert_eq!(app.attention.request, Some(request));
+    for _ in 0..10 {
+        assert_eq!(app.refresh_attention().units(), 0, "ordinary updates must not hot-loop");
+    }
+    assert_eq!(app.attention_retry(request + 1).units(), 0);
+    drop(app.on_data(Data::AttentionRetry(request)));
+    let fresh = app.attention.request.unwrap();
+    assert!(fresh > request);
+    drop(app.on_data(Data::Attention(fresh, Ok(vec![kbcore::client::UnreadBadge {
+        conv: id.0.clone(), desktop: 1, total: Some(8),
+    }]))));
+    assert!(app.account_has_attention(), "the unloaded unread mention becomes visible again");
+    assert!(app.attention.request.is_none());
+    assert_eq!(app.attention.failures, 0);
+    assert_eq!(app.attention_retry(request).units(), 0);
+}
+
+#[test]
+fn persistent_attention_errors_keep_one_deferred_request_and_cap_backoff() {
+    let (mut app, id, mut request) = invalidated_unloaded_mentions();
+    for failure in 1..=12 {
+        assert_eq!(app.attention_done(request, Err(BackendError("offline".into()))).units(), 1);
+        assert_eq!(app.attention.failures, failure.min(5));
+        assert_eq!(app.refresh_attention().units(), 0);
+        drop(app.attention_retry(request));
+        let fresh = app.attention.request.unwrap();
+        assert!(fresh > request);
+        assert_eq!(app.attention_retry(request).units(), 0, "a used timer cannot start another query");
+        request = fresh;
+    }
+    let mut policy = app.conv(&id).unwrap().clone();
+    policy.notifications.channel_wide = true;
+    app.apply_summary(policy);
+    assert_eq!(app.attention.failures, 0, "a fresh user policy change resets backoff");
+}
+
+#[test]
+fn authoritative_badges_full_inbox_and_departures_retire_attention_retries() {
+    for resolution in ["badge", "inbox", "left"] {
+        let (mut app, id, request) = invalidated_unloaded_mentions();
+        drop(app.attention_done(request, Err(BackendError("temporary failure".into()))));
+        match resolution {
+            "badge" => drop(app.on_event(Event::Unread(id.clone(), 1))),
+            "inbox" => {
+                drop(app.load_inbox());
+                let inbox = app.inbox.in_flight.unwrap();
+                let mut summary = app.conv(&id).unwrap().clone();
+                summary.unread_count = 1;
+                drop(app.on_data(Data::Inbox(inbox, Ok(vec![summary]))));
+            }
+            "left" => app.remove_inbox_chat(&id),
+            _ => unreachable!(),
+        }
+        assert_eq!(app.attention_retry(request).units(), 0, "{resolution}");
+        assert!(app.attention.request.is_none(), "{resolution}");
+        assert!(!app.attention.refresh, "{resolution}");
+        assert!(app.attention.invalid_badges.is_empty(), "{resolution}");
+        assert_eq!(app.attention.failures, 0);
+    }
+}
+
+#[test]
+fn an_older_inbox_omission_cannot_cancel_attention_for_a_newer_pending_summary() {
+    let (mut app, id, request) = invalidated_unloaded_mentions();
+    drop(app.attention_done(request, Err(BackendError("temporary failure".into()))));
+    drop(app.load_inbox());
+    let inbox = app.inbox.in_flight.unwrap();
+    let mut policy = app.conv(&id).unwrap().clone();
+    policy.notifications.channel_wide = true;
+    app.apply_summary(policy);
+    assert_eq!(app.inbox.pending.len(), 1);
+    drop(app.on_data(Data::Inbox(inbox, Ok(vec![]))));
+    assert!(app.conv(&id).is_some(), "the newer pending conversation survived the snapshot");
+    assert!(app.attention.invalid_badges.contains_key(&id));
+    assert_eq!(app.attention.request, Some(request));
+    drop(app.attention_retry(request));
+    let fresh = app.attention.request.unwrap();
+    assert!(fresh > inbox);
+    drop(app.attention_done(fresh, Ok(vec![kbcore::client::UnreadBadge {
+        conv: id.0.clone(), desktop: 1, total: Some(8),
+    }])));
+    assert!(app.account_has_attention());
+}
+
+#[test]
+fn a_live_message_fencing_old_attention_counts_defers_only_unresolved_badges() {
+    let (mut app, id, request) = invalidated_unloaded_mentions();
+    incoming(&mut app, &id, message(19, "ordinary message while badge counts load"));
+    let count = kbcore::client::UnreadBadge { conv: id.0.clone(), desktop: 1, total: Some(9) };
+    assert_eq!(app.attention_done(request, Ok(vec![count.clone()])).units(), 1,
+        "the fenced snapshot leaves a deferred retry instead of a permanent invalidation");
+    assert!(app.attention.invalid_badges.contains_key(&id));
+    assert!(!app.account_has_attention());
+    drop(app.attention_retry(request));
+    let fresh = app.attention.request.unwrap();
+    drop(app.attention_done(fresh, Ok(vec![count])));
+    assert!(app.account_has_attention());
+    assert!(app.attention.invalid_badges.is_empty());
+}
