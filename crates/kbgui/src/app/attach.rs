@@ -712,6 +712,7 @@ impl App {
                 if self.selected.as_ref() == Some(&context.conv)
                     && let (PickMode::Save(conv, id), Some(dest)) = (context.mode, dest)
                 {
+                    self.files.last_save_dir = dest.parent().map(Path::to_path_buf);
                     return self.start_download(conv, id, dest, mode);
                 }
             }
@@ -1297,6 +1298,37 @@ mod tests {
         assert_eq!(backend.download_requests(), vec![(conv, 1, path, SaveMode::Unique)]);
         drop(retry); // No transfer was polled.
         std::fs::remove_dir(&file.0).unwrap();
+    }
+
+    #[test]
+    fn accepted_native_save_remembers_its_directory_but_stale_or_canceled_saves_do_not() {
+        let (mut a, backend) = recorded_app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, 1);
+        let previous = PathBuf::from("previous-directory");
+        a.files.last_save_dir = Some(previous.clone());
+        let stale = a.file_context(PickMode::Save(conv.clone(), 1)).unwrap();
+        let current = a.file_context(PickMode::Save(conv.clone(), 1)).unwrap();
+        drop(a.on_attach(AttachMsg::SaveTo(stale, Some("stale-directory/file.png".into()), SaveMode::New)));
+        assert_eq!(a.files.last_save_dir.as_ref(), Some(&previous));
+        drop(a.on_attach(AttachMsg::SaveTo(current, None, SaveMode::New)));
+        assert_eq!(a.files.last_save_dir.as_ref(), Some(&previous));
+        let current = a.file_context(PickMode::Save(conv.clone(), 1)).unwrap();
+        a.selected = Some(ConvId("different-chat".into()));
+        drop(a.on_attach(AttachMsg::SaveTo(current, Some("wrong-chat/file.png".into()), SaveMode::New)));
+        assert_eq!(a.files.last_save_dir.as_ref(), Some(&previous));
+        assert!(backend.download_requests().is_empty());
+
+        a.selected = Some(conv.clone());
+        let current = a.file_context(PickMode::Save(conv.clone(), 1)).unwrap();
+        let directory = PathBuf::from("chosen-directory");
+        let destination = directory.join("custom-name.png");
+        let download = a.on_attach(AttachMsg::SaveTo(current, Some(destination.clone()), SaveMode::New));
+        assert_eq!(a.files.last_save_dir.as_ref(), Some(&directory));
+        assert_eq!(backend.download_requests(), vec![(conv, 1, destination, SaveMode::New)]);
+        let chooser = a.on_attach(AttachMsg::SaveAs(1));
+        assert_eq!(a.files.picking.as_ref().unwrap().save_path, Some(directory.join("photo.png")));
+        drop((download, chooser)); // No transfer or native chooser was polled.
     }
 
     #[tokio::test]
