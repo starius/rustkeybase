@@ -288,10 +288,22 @@ impl Host {
             // original view is gone, check that fingerprint immediately, without
             // associating it with a replacement phrase or accepting a stale Copy click.
             Msg::Ui(id, epoch, AppMsg::SecretClip(app::SecretClipMsg::SelectionCopied(fp)))
-                if !self.current(id, epoch) || self.cancel_pending.contains(&id) => {
+                if self.menu || !self.current(id, epoch) || self.cancel_pending.contains(&id) => {
                 if let Some(index) = self.index(id) {
                     scoped(id, epoch, self.entries[index].app.check_clipboard(fp))
                 } else { Task::none() }
+            }
+            // The account menu owns input. Its backdrop catches pointer events, but a
+            // focused editor underneath can still emit actions such as Send on Enter.
+            // Let the page keep its one-shot row measurements and viewport geometry.
+            Msg::Ui(id, epoch, msg) if self.menu && self.current(id, epoch)
+                && !matches!(unwrapped(&msg), AppMsg::Measured(..) | AppMsg::Scrolled(..) | AppMsg::InboxScrolled(..)) => {
+                if matches!(msg, AppMsg::AccountMenu)
+                    || matches!(&msg, AppMsg::OnWindow(window, inner)
+                        if *window == self.main_window && matches!(inner.as_ref(), AppMsg::CancelCompose)) {
+                    self.menu = false;
+                }
+                Task::none()
             }
             Msg::Ui(id, epoch, msg) if self.current(id, epoch) => {
                 if self.cancel_pending.contains(&id) && !matches!(unwrapped(&msg), AppMsg::AccountMenu) { return Task::none() }
@@ -299,13 +311,11 @@ impl Host {
                     return Task::none();
                 }
                 match unwrapped(&msg) {
-                    AppMsg::ChatScroll(_) if self.menu => Task::none(),
                     AppMsg::GlobalPassword => self.open_global_password(),
                     AppMsg::Lock => self.global_auth(AuthMsg::Lock),
                     AppMsg::RetryVault => self.enqueue_account(id),
                     AppMsg::Submit if self.index(id).is_some_and(|i|matches!(self.entries[i].app.screen, Screen::Setup(_) | Screen::Unlock(_))) => self.enqueue_account(id),
-                    AppMsg::AccountMenu => { self.menu = !self.menu; Task::none() }
-                    AppMsg::CancelCompose if self.menu => { self.menu = false; Task::none() }
+                    AppMsg::AccountMenu => { self.menu = true; Task::none() }
                     AppMsg::Submit => {
                         if let Some(other) = self.duplicate_login(id) {
                             self.error = Some("This account is already added. Switched to its existing session.".into());
@@ -1155,6 +1165,50 @@ mod tests {
         host.menu = false;
         drop(host.update(Msg::Ui(id, host.epoch, key)));
         assert_eq!(host.entries[0].app.threads[&conv.id].from_bottom, 0.0);
+    }
+
+    #[tokio::test]
+    async fn account_menu_blocks_shortcuts_and_drops_but_not_escape_or_clipboard_cleanup() {
+        let mut host = host();
+        let id = host.active.unwrap();
+        let epoch = host.epoch;
+        let main = host.main_window;
+        let ui = |msg| Msg::Ui(id, epoch, msg);
+        let main_key = |msg| ui(AppMsg::OnWindow(main, Box::new(msg)));
+        let conv = conversation();
+        host.entries[0].app.selected = Some(conv.id.clone());
+        host.entries[0].app.inbox.data = Some(vec![conv.clone()]);
+        host.entries[0].app.threads.insert(conv.id.clone(), app::Thread::default());
+        let find = AppMsg::Search(app::SearchMsg::Toggle);
+        drop(host.update(main_key(find.clone())));
+        drop(host.update(ui(AppMsg::Search(app::SearchMsg::Input("keep my search".into())))));
+        drop(host.update(ui(AppMsg::AccountMenu)));
+        let context = host.entries[0].app.conversation_context(&conv.id);
+        drop(host.update(ui(context.wrap(AppMsg::Measured(conv.id.clone(), app::TAIL_ID, 0, 76.0)))));
+        assert_eq!(host.entries[0].app.threads[&conv.id].tail_h, 76.0);
+        let stale = host.entries[0].app.conversation_context(&ConvId("other".into()));
+        drop(host.update(ui(stale.wrap(AppMsg::Measured(conv.id.clone(), app::TAIL_ID, 0, 99.0)))));
+        assert_eq!(host.entries[0].app.threads[&conv.id].tail_h, 76.0, "measurement still requires the live chat");
+        for action in [
+            find.clone(), AppMsg::NewChat(true), AppMsg::Tab(false),
+            AppMsg::Attach(app::AttachMsg::Dropped("unused".into())),
+        ] {
+            assert_eq!(host.update(main_key(action)).units(), 0);
+        }
+        let app = &host.entries[0].app;
+        assert_eq!(app.search.as_ref().unwrap().input, "keep my search");
+        assert!(app.new_chat.is_none() && app.files.dialog.is_none());
+        let copied = app::SecretClipMsg::SelectionCopied(app::Fingerprint::of("synthetic selection"));
+        let cleanup = host.update(ui(AppMsg::SecretClip(copied)));
+        let mut stream = iced_runtime::task::into_stream(cleanup).expect("selection cleanup");
+        assert!(matches!(stream.next().await, Some(Action::Output(Msg::Effect(owner, _, _))) if owner == id));
+        drop(host.update(ui(AppMsg::OnWindow(window::Id::unique(), Box::new(AppMsg::CancelCompose)))));
+        assert!(host.menu, "an unrelated window cannot dismiss the menu");
+        drop(host.update(main_key(AppMsg::CancelCompose)));
+        assert!(!host.menu);
+        assert!(host.entries[0].app.search.is_some(), "Escape dismisses only the menu");
+        drop(host.update(main_key(find)));
+        assert!(host.entries[0].app.search.is_none());
     }
 
     #[tokio::test]

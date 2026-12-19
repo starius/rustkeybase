@@ -57,6 +57,39 @@ async fn switching_to_an_open_chat_focuses_the_new_accounts_composer() {
 }
 
 #[tokio::test]
+async fn the_account_menu_blocks_a_focused_composers_typing_and_send() {
+    use iced::{keyboard::{self, Key, key}, mouse};
+    let (mut host, id) = fixture();
+    let conv = host.entries[1].app.selected.clone().unwrap();
+    host.entries[1].app.drafts.insert(conv.clone(), iced::widget::text_editor::Content::with_text("keep this draft"));
+    let switched = host.switch(id);
+    let operations = widget_actions(&mut host, switched).await;
+    // Let the previously requested composer focus land after opening the menu.
+    drop(host.update(Msg::Ui(id, host.epoch, AppMsg::AccountMenu)));
+    let mut renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+    let mut ui = UserInterface::<Msg, Theme, Renderer>::build(host.view(host.main_window), Size::new(1100.0, 720.0), Cache::new(), &mut renderer);
+    for mut operation in operations { ui.operate(&renderer, operation.as_mut()); }
+    let mut messages = Vec::new();
+    for (key, text) in [(Key::Character("x".into()), Some("x".into())), (Key::Named(key::Named::Enter), None)] {
+        let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(), modified_key: key,
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(), text, repeat: false,
+        });
+        let _ = ui.update(&[event], mouse::Cursor::Unavailable, &mut renderer,
+            &mut iced::advanced::clipboard::Null, &mut messages);
+    }
+    drop(ui);
+    assert!(messages.iter().any(|m| matches!(m, Msg::Ui(_, _, msg) if matches!(unwrapped(msg), AppMsg::Edit(_)))));
+    assert!(messages.iter().any(|m| matches!(m, Msg::Ui(_, _, msg) if matches!(unwrapped(msg), AppMsg::Send))));
+    for message in messages { drop(host.update(message)); }
+    assert!(host.menu);
+    assert_eq!(host.entries[1].app.drafts[&conv].text(), "keep this draft");
+    assert!(host.entries[1].app.outboxes.is_empty());
+}
+
+#[tokio::test]
 async fn switching_does_not_focus_hidden_or_disabled_composers() {
     for case in 0..7 {
         let (mut host, id) = fixture();
