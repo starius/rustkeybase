@@ -1365,26 +1365,27 @@ struct Owned {
 
 impl Owned {
     async fn create(path: PathBuf) -> std::io::Result<(Owned, tokio::fs::File)> {
-        let mut opts = tokio::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let file = opts.open(&path).await?;
-        #[cfg(unix)]
-        let id = {
-            use std::os::unix::fs::MetadataExt;
-            let m = file.metadata().await?;
-            (m.dev(), m.ino())
-        };
-        Ok((
-            Owned {
-                path,
-                #[cfg(unix)]
-                id,
-                keep: false,
-            },
-            file,
-        ))
+        // A canceled async open can still create the file on a blocking worker.
+        // Construct its cleanup guard on that same worker before returning anything:
+        // if the caller disappears, dropping the detached result removes our file.
+        let (owned, file) = tokio::task::spawn_blocking(move || {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&path)?;
+            #[cfg(unix)]
+            let id = {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = file.metadata()?;
+                (metadata.dev(), metadata.ino())
+            };
+            Ok::<_, std::io::Error>((Owned { path, #[cfg(unix)] id, keep: false }, file))
+        }).await.map_err(std::io::Error::other)??;
+        Ok((owned, tokio::fs::File::from_std(file)))
     }
 
     fn ours(&self) -> bool {
@@ -2382,6 +2383,58 @@ mod tests {
         drop(o);
         assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn canceling_a_queued_output_reservation_does_not_leave_files_behind() {
+        use std::future::Future;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+        runtime.block_on(async {
+            for mode in [SaveMode::New, SaveMode::Unique, SaveMode::Replace] {
+                let directory = std::env::temp_dir().join(format!("kb-canceled-reservation-{}", hex::encode(random_bytes::<8>())));
+                std::fs::create_dir(&directory).unwrap();
+                let destination = directory.join("download.bin");
+                if mode == SaveMode::Replace { std::fs::write(&destination, b"existing file").unwrap(); }
+                let (release, blocked) = std::sync::mpsc::channel();
+                let (entered, waiting) = tokio::sync::oneshot::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _ = entered.send(());
+                    let _ = blocked.recv();
+                });
+                tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+                let (admitted, queued) = tokio::sync::oneshot::channel();
+                let path = destination.clone();
+                let reservation = tokio::spawn(async move {
+                    let opening = OutputFile::create(&path, mode);
+                    tokio::pin!(opening);
+                    let mut admitted = Some(admitted);
+                    std::future::poll_fn(|context| {
+                        let result = opening.as_mut().poll(context);
+                        // The real create future was polled with the sole blocking
+                        // worker occupied, so its filesystem operation is now queued.
+                        if let Some(admitted) = admitted.take() { let _ = admitted.send(()); }
+                        result
+                    }).await
+                });
+                tokio::time::timeout(Duration::from_secs(5), queued).await.unwrap().unwrap();
+                reservation.abort();
+                assert!(matches!(reservation.await, Err(error) if error.is_cancelled()));
+                // This fence follows the queued reservation on the single blocking
+                // worker. Wait until it actually finished before checking cleanup.
+                let finished = tokio::task::spawn_blocking(|| ());
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), finished).await.unwrap().unwrap();
+                if mode == SaveMode::Replace {
+                    assert_eq!(std::fs::read(&destination).unwrap(), b"existing file");
+                    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1, "no orphan .part file");
+                } else {
+                    assert!(!destination.exists());
+                    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0, "no orphan reservation");
+                }
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        });
     }
 
     #[tokio::test]
