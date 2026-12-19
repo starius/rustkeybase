@@ -12,7 +12,7 @@ pub(super) fn sender_menu<'a>(anchor: El<'a>, menu: El<'a>, open: bool, identity
     iced::Element::new(SenderMenu { anchor, menu, open, identity, close })
 }
 
-/// A virtual row's pressed state belongs to its username, even if its list index changes.
+/// A row's pressed state belongs to its logical identity, even if its list index changes.
 pub(super) fn identified<'a>(content: El<'a>, identity: String) -> El<'a> {
     sender_menu(content, iced::widget::space().into(), false, identity, Msg::Ignore)
 }

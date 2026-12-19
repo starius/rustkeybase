@@ -741,6 +741,38 @@ mod tests {
         assert!(a.all.as_ref().unwrap().selected.is_none());
     }
 
+    #[test]
+    fn a_held_global_result_button_cannot_open_its_replacement_after_a_push() {
+        use super::super::press_test_util::PointerUi;
+        use iced::mouse;
+        fn opened(messages: &[Msg]) -> Vec<MsgId> {
+            fn id(message: &AllMsg) -> Option<MsgId> {
+                match message { AllMsg::Open(_, id) => Some(*id), AllMsg::ForSearch(_, inner) => id(inner), _ => None }
+            }
+            messages.iter().filter_map(|message| match message { Msg::All(message) => id(message), _ => None }).collect()
+        }
+        let mut app = with_threads(app());
+        let run = start(&mut app, "hello");
+        let mut pressed = msg(7, "hello chosen");
+        pressed.sender = "pressed_result".into();
+        app.all_event(run, Some(conv_ev("x", AllCursor::Done, vec![msg(9, "hello newer"), pressed, msg(5, "hello older")])));
+        app.all_event(run, Some(AllEvent::End { paused: false }));
+        let mut ui = PointerUi::new();
+        let point = ui.label(&app, "pressed_result");
+        let messages = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point);
+        assert!(opened(&messages).is_empty());
+        let mut deleted = msg(9, "");
+        deleted.body = Body::Deleted;
+        drop(app.on_data(Data::Event(Event::Changed(ConvId("x".into()), deleted))));
+        assert_eq!(ids(&app), [("x".into(), vec![7, 5])]);
+
+        let messages = ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point);
+        assert!(opened(&messages).is_empty(), "the old press must not open a new row: {:?}", opened(&messages));
+        let _ = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point);
+        let messages = ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point);
+        assert_eq!(opened(&messages), [5], "a fresh click still opens the displayed hit");
+    }
+
     #[tokio::test]
     async fn more_cannot_reopen_a_conversation_removed_since_the_global_results() {
         let mut a = with_threads(app());

@@ -329,17 +329,16 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center)
             .padding([4, 8]);
-            Some(
-                button(line)
-                    .padding(0)
-                    .width(Fill)
-                    .on_press(Msg::Search(SearchMsg::Select(m.id)))
-                    .style(style::choice(
-                        selected.then_some(p.blue_lighter2),
-                        p.black_05,
-                    ))
-                    .into(),
-            )
+            let result: El<'a> = button(line)
+                .padding(0)
+                .width(Fill)
+                .on_press(Msg::Search(SearchMsg::Select(m.id)))
+                .style(style::choice(
+                    selected.then_some(p.blue_lighter2),
+                    p.black_05,
+                ))
+                .into();
+            Some(sender_menu::identified(result, format!("local:{}:{}:{}", s.context(), s.conv.0, m.id)))
         });
         let list: El<'a> = Column::with_children(rows).into();
         container(thin_scroll(scrollable(list).id(RESULTS_ID).width(Fill), p))
@@ -489,12 +488,13 @@ impl App {
             .suspended(self.has_modal()).size(13).font(style::REGULAR).width(Fill)
             .on_click(open.clone()).on_copy(Msg::Copied);
         let body = column![top, container(preview).max_height(36).clip(true)].spacing(1);
-        button(body)
+        let result: El<'a> = button(body)
             .padding(Padding { top: 4.0, bottom: 4.0, left: 44.0, right: 12.0 })
             .width(Fill)
             .on_press(open)
             .style(style::choice(selected.then_some(p.search_selected), p.blue_grey_dark))
-            .into()
+            .into();
+        sender_menu::identified(result, format!("global:{}:{}:{}", key.id, conv.0, h.id))
     }
 
     /// The list above the composer while typing an @mention, `/…`, or `!…`.

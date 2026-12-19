@@ -994,6 +994,42 @@ mod tests {
     }
 
     #[test]
+    fn a_held_local_result_button_cannot_select_its_replacement_after_a_push() {
+        use super::super::press_test_util::PointerUi;
+        use iced::mouse;
+        fn selected(messages: &[Msg]) -> Vec<MsgId> {
+            fn id(message: &Msg) -> Option<MsgId> {
+                match message {
+                    Msg::Search(SearchMsg::Select(id)) => Some(*id),
+                    Msg::InConversation(_, inner) | Msg::InSearch(_, inner) => id(inner),
+                    _ => None,
+                }
+            }
+            messages.iter().filter_map(id).collect()
+        }
+        let (mut app, conv) = app_with_thread(false);
+        app.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
+        let mut pressed = msg(7, "hello chosen");
+        pressed.sender = "pressed_result".into();
+        app.threads.get_mut(&conv).unwrap().msgs.data = Some(vec![msg(5, "hello older"), pressed, msg(9, "hello newer")]);
+        search(&mut app, "hello");
+        let mut ui = PointerUi::new();
+        let point = ui.label(&app, "pressed_result");
+        let messages = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point);
+        assert!(selected(&messages).is_empty());
+        let mut deleted = msg(9, "");
+        deleted.body = Body::Deleted;
+        drop(app.on_data(Data::Event(Event::Changed(conv, deleted))));
+        assert_eq!(ids(&app), [7, 5]);
+
+        let messages = ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point);
+        assert!(selected(&messages).is_empty(), "the old press must not select a new row: {:?}", selected(&messages));
+        let _ = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point);
+        let messages = ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point);
+        assert_eq!(selected(&messages), [5], "a fresh click still selects the displayed hit");
+    }
+
+    #[test]
     fn hits_follow_edits_deletes_and_explosions() {
         let (mut a, conv) = app_with_thread(true);
         search(&mut a, "hello");
