@@ -1453,7 +1453,9 @@ impl OutputFile {
         let (out, file, rename_to) = match mode {
             SaveMode::Replace => {
                 let tag = hex::encode(crate::crypto::random_bytes::<6>());
-                let (o, f) = Owned::create(dir.join(format!(".{name}.{tag}.part"))).await?;
+                // A valid destination can already use the filesystem's full name limit.
+                // Keep the temporary sibling independent of its basename.
+                let (o, f) = Owned::create(dir.join(format!(".rustkeybase-{tag}.part"))).await?;
                 (o, f, Some(dest.to_path_buf()))
             }
             SaveMode::New => {
@@ -2476,6 +2478,31 @@ mod tests {
         drop(OutputFile::create(&q, SaveMode::New).await.unwrap());
         assert!(!q.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacing_a_full_length_filename_preserves_the_old_file_until_commit() {
+        use tokio::io::AsyncWriteExt;
+        let directory = std::env::temp_dir().join(format!("kb-long-download-{}", hex::encode(random_bytes::<8>())));
+        std::fs::create_dir(&directory).unwrap();
+        let destination = directory.join(format!("{}.txt", "a".repeat(251)));
+        std::fs::write(&destination, b"existing file").unwrap();
+
+        let mut canceled = OutputFile::create(&destination, SaveMode::Replace).await.unwrap();
+        canceled.file().write_all(b"partial new file").await.unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing file");
+        drop(canceled);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing file");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1, "cancellation removes the temporary sibling");
+
+        let mut completed = OutputFile::create(&destination, SaveMode::Replace).await.unwrap();
+        completed.file().write_all(b"verified new file").await.unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing file");
+        assert_eq!(completed.commit().await.unwrap(), destination);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"verified new file");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1, "commit leaves only the destination");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
