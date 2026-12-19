@@ -743,10 +743,9 @@ impl App {
                 };
                 if self.viewing_chat(&conv) {
                     tasks.push(self.show_toast("Scheduled message sent"));
-                } else if self.notifier.unavailable() {
-                    tasks.push(self.popup(conv, summary, "Scheduled message sent".into()));
                 } else {
-                    self.notifier.show(summary, "Scheduled message sent".into());
+                    tasks.push(self.show_notification(super::notify::NotificationOrigin::Scheduled { conv, id: receipt.id },
+                        summary, "Scheduled message sent".into()));
                 }
             }
             let id = receipt.id;
@@ -755,6 +754,11 @@ impl App {
             }));
         }
         Task::batch(tasks)
+    }
+
+    pub(super) fn scheduled_notification_current(&self, conv: &ConvId, id: &ScheduledId) -> bool {
+        !self.schedules.read.contains(id) && !self.schedules.acknowledging.contains(id)
+            && self.schedules.receipts.iter().any(|receipt| receipt.id == *id && receipt.conv == conv.0)
     }
 
     /// Explicit navigation to the conversation acknowledges delivery attention; the

@@ -7,9 +7,32 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use iced::futures::Future;
 use iced::futures::channel::oneshot;
+use iced::Task;
+use zeroize::Zeroizing;
 
-use super::App;
-use crate::backend::{Body, ChatMessage, ConvId, ConvSummary, Verification};
+use super::{App, Data, Msg};
+use crate::backend::{Body, ChatMessage, ConvId, ConvSummary, MsgId, NotificationMode, NotifyLevel, Verification};
+
+/// Authenticated eligibility metadata, without retaining another message body while
+/// the desktop worker attempts delivery.
+#[derive(Debug, Clone)]
+pub enum NotificationOrigin {
+    Message { conv: ConvId, id: MsgId, mentions: (bool, bool), expires: Option<i64> },
+    Scheduled { conv: ConvId, id: crate::scheduled::ScheduledId },
+}
+
+impl NotificationOrigin {
+    fn conv(&self) -> &ConvId {
+        match self { Self::Message { conv, .. } | Self::Scheduled { conv, .. } => conv }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeFallback {
+    generation: u64,
+    summary: Zeroizing<String>,
+    body: Zeroizing<String>,
+}
 
 /// The per-chat part of desktop notification policy. The message and quoted parent must
 /// have passed the ordinary message authentication path; push mention hints are unused.
@@ -49,6 +72,53 @@ pub(super) fn mention_flags(message: &ChatMessage, me: &str) -> Option<(bool, bo
 }
 
 impl App {
+    /// Auto delivery falls back for this same notification when the desktop has no
+    /// service/bus, rather than losing it and using popups only for later messages.
+    pub(super) fn show_notification(&mut self, origin: NotificationOrigin, summary: String, body: String) -> Task<Msg> {
+        if self.notifier.unavailable() {
+            return self.popup(origin.conv().clone(), summary, body);
+        }
+        self.spawn(self.notifier.show(summary, body), move |fallback| Data::NativeFallback(origin, fallback))
+    }
+
+    pub(super) fn native_fallback(&mut self, origin: NotificationOrigin, fallback: Option<NativeFallback>) -> Task<Msg> {
+        let Some(mut fallback) = fallback else { return Task::none(); };
+        if fallback.generation != self.notifier.generation()
+            || !self.is_signed_in() || self.suspended || self.logout_busy || self.secret_clip.closing
+            || matches!(self.notify, None | Some(NotifyLevel::Off)) || self.viewing_chat(origin.conv()) {
+            return Task::none();
+        }
+        let Some(chat) = self.conv(origin.conv()) else { return Task::none(); };
+        if chat.muted || chat.left || chat.error.is_some() { return Task::none(); }
+        match &origin {
+            NotificationOrigin::Message { conv, id, mentions, expires } => {
+                if chat.read_upto >= *id || expires.is_some_and(|at| at <= crate::view::now_ms())
+                    || self.deleted.contains(&(conv.clone(), *id)) || self.exploded.contains(&(conv.clone(), *id)) {
+                    return Task::none();
+                }
+                let allowed = match chat.notifications.desktop {
+                    NotificationMode::Never => false,
+                    NotificationMode::AnyActivity => true,
+                    NotificationMode::Mentions => mentions.0 || mentions.1 && chat.notifications.channel_wide,
+                };
+                if !allowed { return Task::none(); }
+                if let Some(message) = self.msg(conv, *id) {
+                    if message.sender.eq_ignore_ascii_case(&self.me) || !desktop_allowed(chat, message, &self.me)
+                        || message.explode.is_some_and(|at| at <= crate::view::now_ms()) {
+                        return Task::none();
+                    }
+                    let Some(body) = super::notification_text(message) else { return Task::none(); };
+                    if self.notify == Some(NotifyLevel::Full) { fallback.body = Zeroizing::new(body); }
+                }
+            }
+            NotificationOrigin::Scheduled { conv, id } => {
+                if !chat.notifications.allows_desktop("", &self.me, true)
+                    || !self.scheduled_notification_current(conv, id) { return Task::none(); }
+            }
+        }
+        self.popup(origin.conv().clone(), std::mem::take(&mut *fallback.summary), std::mem::take(&mut *fallback.body))
+    }
+
     /// Another-device updates and our readback both invalidate jobs queued under the old
     /// policy. Popups of this conversation are wiped and closed by the normal update tail.
     pub(crate) fn chat_notification_policy_changed(&mut self, summary: &ConvSummary) {
@@ -170,9 +240,43 @@ pub(super) struct Notifier {
 }
 
 enum NotifyJob {
-    Show { generation: u64, summary: String, body: String },
+    Show { generation: u64, summary: Zeroizing<String>, body: Zeroizing<String>, done: oneshot::Sender<Option<NativeFallback>> },
     /// Acknowledged once every job queued before it is done.
     Fence(oneshot::Sender<()>),
+}
+
+fn record_delivery(result: Result<(), Failure>, missing: &AtomicBool, absent: &AtomicBool, said: &mut Vec<Failure>) {
+    match result {
+        Ok(()) => {
+            missing.store(false, SeqCst);
+            absent.store(false, SeqCst);
+        }
+        Err(failure) => {
+            missing.store(failure == Failure::NoService, SeqCst);
+            absent.store(matches!(failure, Failure::NoService | Failure::NoBus), SeqCst);
+            if let Some(line) = log_line(failure, said) { kbcore::log_warn!("{line}"); }
+        }
+    }
+}
+
+fn notification_worker(
+    rx: std::sync::mpsc::Receiver<NotifyJob>, current: &AtomicU64, missing: &AtomicBool, absent: &AtomicBool,
+    said: &mut Vec<Failure>, mut deliver: impl FnMut(&str, &str) -> Result<(), Failure>,
+) {
+    for job in rx {
+        match job {
+            NotifyJob::Show { generation, summary, body, done } => {
+                if generation != current.load(SeqCst) { continue; }
+                let result = deliver(&summary, &body);
+                let fallback = matches!(result, Err(Failure::NoService | Failure::NoBus));
+                record_delivery(result, missing, absent, said);
+                let fallback = (fallback && generation == current.load(SeqCst))
+                    .then_some(NativeFallback { generation, summary, body });
+                let _ = done.send(fallback);
+            }
+            NotifyJob::Fence(ack) => { let _ = ack.send(()); }
+        }
+    }
 }
 
 impl Notifier {
@@ -186,51 +290,29 @@ impl Notifier {
             .name("notifications".into())
             .spawn(move || {
                 let mut said = Vec::new();
-                let note = |r: Result<(), notify_rust::error::Error>, said: &mut Vec<Failure>| match r {
-                    Ok(()) => {
-                        missing.store(false, SeqCst);
-                        absent.store(false, SeqCst);
-                    }
-                    Err(e) => {
-                        let f = Failure::of(&e);
-                        missing.store(f == Failure::NoService, SeqCst);
-                        absent.store(matches!(f, Failure::NoService | Failure::NoBus), SeqCst);
-                        if let Some(line) = log_line(f, said) {
-                            kbcore::log_warn!("{line}");
-                        }
-                    }
-                };
                 // Probe availability and how bodies are rendered once, without showing
                 // anything. A failed capability probe falls back to plain text.
                 let capabilities = if cfg!(test) { None } else {
                     match notify_rust::get_capabilities() {
-                        Ok(capabilities) => { note(Ok(()), &mut said); Some(capabilities) }
-                        Err(error) => { note(Err(error), &mut said); None }
+                        Ok(capabilities) => { record_delivery(Ok(()), &missing, &absent, &mut said); Some(capabilities) }
+                        Err(error) => { record_delivery(Err(Failure::of(&error)), &missing, &absent, &mut said); None }
                     }
                 };
-                for job in rx {
-                    match job {
-                        NotifyJob::Show { generation, summary, body } => {
-                            if generation != current.load(SeqCst) {
-                                continue;
-                            }
-                            let body = notification_body(&body, capabilities.as_deref());
-                            let shown = notify_rust::Notification::new().appname(crate::APP_NAME).summary(&summary).body(&body).show();
-                            note(shown.map(drop), &mut said);
-                        }
-                        NotifyJob::Fence(ack) => {
-                            let _ = ack.send(());
-                        }
-                    }
-                }
+                notification_worker(rx, &current, &missing, &absent, &mut said, |summary, body| {
+                    let body = notification_body(body, capabilities.as_deref());
+                    notify_rust::Notification::new().appname(crate::APP_NAME).summary(summary).body(&body).show()
+                        .map(drop).map_err(|error| Failure::of(&error))
+                });
             })
             .expect("spawn the notification thread");
         Notifier { tx, generation, no_service, unavailable }
     }
 
-    pub(super) fn show(&self, summary: String, body: String) {
+    pub(super) fn show(&self, summary: String, body: String) -> impl Future<Output = Option<NativeFallback>> + Send + 'static {
         let generation = self.generation.load(SeqCst);
-        let _ = self.tx.send(NotifyJob::Show { generation, summary, body });
+        let (done, fallback) = oneshot::channel();
+        let _ = self.tx.send(NotifyJob::Show { generation, summary: Zeroizing::new(summary), body: Zeroizing::new(body), done });
+        async move { fallback.await.ok().flatten() }
     }
 
     /// The last notification failed because the desktop has no notification service.
@@ -238,7 +320,6 @@ impl Notifier {
         self.no_service.load(SeqCst)
     }
 
-    #[cfg(test)]
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(SeqCst)
     }
@@ -263,8 +344,184 @@ impl Notifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Attachment, ConvId, NotificationMode, ReplyRef};
+    use crate::backend::{Account, Attachment, ConvId, NotificationMode, ReplyRef};
+    use iced::futures::StreamExt;
     use zbus::fdo;
+
+    /// Exercise the production worker with inert delivery, never the desktop bus.
+    fn test_notifier(deliver: impl FnMut(&str, &str) -> Result<(), Failure> + Send + 'static) -> Notifier {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let no_service = Arc::new(AtomicBool::new(false));
+        let unavailable = Arc::new(AtomicBool::new(false));
+        let (current, missing, absent) = (generation.clone(), no_service.clone(), unavailable.clone());
+        std::thread::spawn(move || notification_worker(rx, &current, &missing, &absent, &mut Vec::new(), deliver));
+        Notifier { tx, generation, no_service, unavailable }
+    }
+
+    async fn outputs(task: Task<Msg>) -> Vec<Msg> {
+        let Some(stream) = iced_runtime::task::into_stream(task) else { return Vec::new(); };
+        tokio::time::timeout(std::time::Duration::from_secs(5), stream.filter_map(|action| async move {
+            match action { iced_runtime::Action::Output(message) => Some(message), _ => None }
+        }).collect()).await.unwrap()
+    }
+
+    fn native_app() -> (App, ConvId) {
+        let mut app = crate::app::tests::app();
+        drop(app.enter_main(Account { username: "me".into() }));
+        app.new_chat = None;
+        app.foreground = false;
+        app.notify = Some(NotifyLevel::Full);
+        let conv = ConvId("native-fallback".into());
+        let mut chat = crate::app::tests::summary(&conv);
+        chat.notifications.desktop = NotificationMode::AnyActivity;
+        chat.read_upto = 0;
+        app.inbox.data = Some(vec![chat]);
+        app.notifier = test_notifier(|_, _| Err(Failure::NoBus));
+        (app, conv)
+    }
+
+    #[tokio::test]
+    async fn only_definite_native_unavailability_returns_the_same_unescaped_payload() {
+        for result in [Ok(()), Err(Failure::NoBus), Err(Failure::NoService), Err(Failure::Timeout), Err(Failure::Other)] {
+            let notifier = test_notifier(move |_, _| result);
+            let fallback = notifier.show("original sender".into(), "<b>literal</b> & text".into()).await;
+            let unavailable = matches!(result, Err(Failure::NoBus | Failure::NoService));
+            assert_eq!(fallback.is_some(), unavailable);
+            assert_eq!(notifier.unavailable(), unavailable);
+            if let Some(fallback) = fallback {
+                assert_eq!(&*fallback.summary, "original sender");
+                assert_eq!(&*fallback.body, "<b>literal</b> & text");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_policy_fence_discards_failed_and_queued_native_payloads() {
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let deliveries = Arc::new(AtomicU64::new(0));
+        let count = deliveries.clone();
+        let notifier = test_notifier(move |_, _| {
+            count.fetch_add(1, SeqCst);
+            entered.send(()).unwrap();
+            blocked.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            Err(Failure::NoService)
+        });
+        let first = notifier.show("sender".into(), "first private message".into());
+        waiting.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let second = notifier.show("sender".into(), "second queued message".into());
+        let fence = notifier.fence();
+        release.send(()).unwrap();
+        assert!(first.await.is_none(), "a completed old delivery cannot return a popup payload");
+        assert!(second.await.is_none(), "the queued old delivery is discarded before attempting it");
+        fence.await;
+        assert_eq!(deliveries.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_first_failed_native_message_falls_back_once_under_its_privacy_setting() {
+        for level in [NotifyLevel::Full, NotifyLevel::SenderOnly] {
+            let (mut app, conv) = native_app();
+            app.notify = Some(level);
+            let message = message(Body::Text("<b>literal</b> & private text".into()));
+            let messages = outputs(app.notify(&conv, &message)).await;
+            assert!(app.popups.is_empty(), "the initial attempt went through the native worker");
+            assert_eq!(messages.len(), 1);
+            for message in messages { drop(app.update(message)); }
+            assert_eq!(app.popups.len(), 1);
+            assert_eq!(&*app.popups[0].body, if level == NotifyLevel::Full {
+                "<b>literal</b> & private text"
+            } else { "New message from alice" });
+            assert!(app.notifier.unavailable());
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_native_failure_cannot_restore_stale_or_ineligible_message_content() {
+        for change in ["privacy", "muted", "left", "read", "viewed", "deleted", "exploded", "expired", "warning", "suspended", "logout", "closing", "session"] {
+            let (mut app, conv) = native_app();
+            let mut original = message(Body::Text("original private body".into()));
+            if change == "expired" { original.explode = Some(crate::view::now_ms() - 1); }
+            let messages = outputs(app.notify(&conv, &original)).await;
+            assert_eq!(messages.len(), 1, "{change}");
+            match change {
+                "privacy" => { drop(app.update(Msg::SetNotify(NotifyLevel::SenderOnly))); }
+                "muted" => app.conv_mut(&conv).unwrap().muted = true,
+                "left" => app.remove_inbox_chat(&conv),
+                "read" => app.conv_mut(&conv).unwrap().read_upto = original.id,
+                "viewed" => {
+                    app.foreground = true;
+                    app.focused = true;
+                    app.selected = Some(conv.clone());
+                    assert!(app.viewing_chat(&conv));
+                }
+                "deleted" => app.purge_deleted(&conv, original.id),
+                "exploded" => app.purge_exploded(&conv, original.id),
+                "expired" => {}
+                "warning" => {
+                    let mut current = original.clone();
+                    current.verification = Verification::Warning("device state changed".into());
+                    let mut thread = super::super::Thread::default();
+                    thread.msgs.data = Some(vec![current]);
+                    app.threads.insert(conv.clone(), thread);
+                }
+                "suspended" => app.suspended = true,
+                "logout" => app.logout_busy = true,
+                "closing" => app.secret_clip.closing = true,
+                "session" => {
+                    app.end_session();
+                    drop(app.enter_main(Account { username: "me".into() }));
+                    let mut chat = crate::app::tests::summary(&conv);
+                    chat.notifications.desktop = NotificationMode::AnyActivity;
+                    app.inbox.data = Some(vec![chat]);
+                    app.notify = Some(NotifyLevel::Full);
+                }
+                _ => unreachable!(),
+            }
+            for message in messages { drop(app.update(message)); }
+            assert!(app.popups.is_empty(), "{change} must retire the failed delivery's body");
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_fallback_uses_the_latest_loaded_verified_body() {
+        for level in [NotifyLevel::Full, NotifyLevel::SenderOnly] {
+            let (mut app, conv) = native_app();
+            app.notify = Some(level);
+            let mut current = message(Body::Text("previous wording".into()));
+            let messages = outputs(app.notify(&conv, &current)).await;
+            current.body = Body::Text("edited wording".into());
+            current.edited = true;
+            let mut thread = super::super::Thread::default();
+            thread.msgs.data = Some(vec![current]);
+            app.threads.insert(conv, thread);
+            for message in messages { drop(app.update(message)); }
+            assert_eq!(app.popups.len(), 1);
+            assert_eq!(&*app.popups[0].body, if level == NotifyLevel::Full {
+                "edited wording"
+            } else { "New message from alice" });
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_native_failure_falls_back_unless_its_receipt_is_being_read() {
+        for state in ["unread", "reading", "acknowledged"] {
+            let (mut app, conv) = native_app();
+            app.schedules.receipts = vec![crate::scheduled::ScheduledReceipt {
+                id: [4; 16], conv: conv.0.clone(), message_id: 5, sent_at_ms: 10, scheduled_at_ms: 5, notified: false,
+            }];
+            let messages = outputs(app.scheduled_attention()).await;
+            assert!(app.popups.is_empty(), "the initial scheduled notice used the native worker");
+            if state != "unread" { drop(app.read_scheduled(&conv)); }
+            if state == "acknowledged" {
+                drop(app.scheduled_data(super::super::scheduled::ScheduledData::Acknowledged([4; 16], Ok(()))));
+            }
+            for message in messages { drop(app.update(message)); }
+            assert_eq!(app.popups.len(), usize::from(state == "unread"), "{state}");
+            if state == "unread" { assert_eq!(&*app.popups[0].body, "Scheduled message sent"); }
+        }
+    }
 
     #[test]
     fn native_message_bodies_are_literal_for_the_advertised_rendering_mode() {

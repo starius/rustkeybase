@@ -661,6 +661,7 @@ pub enum Data {
     Inbox(u64, Res<Vec<ConvSummary>>),
     Attention(u64, Res<Vec<kbcore::client::UnreadBadge>>),
     AttentionRetry(u64),
+    NativeFallback(notify::NotificationOrigin, Option<notify::NativeFallback>),
     Thread(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     /// The newest cached messages for thread request `req`, shown until it finishes.
     ThreadCached(ConvId, u64, Res<Option<(Vec<ChatMessage>, Option<MsgId>)>>),
@@ -1717,12 +1718,10 @@ impl App {
             _ => (place, format!("New message from {}", m.sender)),
         };
         let summary = if self.embedded { format!("{summary} · {}", self.me) } else { summary };
-        let popup = self.notifier.unavailable();
-        if popup {
-            return self.popup(conv.clone(), summary, body);
-        }
-        self.notifier.show(summary, body);
-        Task::none()
+        let origin = notify::NotificationOrigin::Message {
+            conv: conv.clone(), id: m.id, mentions: notify::mention_flags(m, &self.me).unwrap_or_default(), expires: m.explode,
+        };
+        self.show_notification(origin, summary, body)
     }
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -2491,6 +2490,7 @@ impl App {
             }
             Data::Attention(request, result) => return self.attention_done(request, result),
             Data::AttentionRetry(request) => return self.attention_retry(request),
+            Data::NativeFallback(origin, fallback) => return self.native_fallback(origin, fallback),
             Data::Inbox(req, mut r) => {
                 let mut previous = std::collections::HashSet::new();
                 if self.inbox.is_current(req) && let Ok(summaries) = &mut r {
