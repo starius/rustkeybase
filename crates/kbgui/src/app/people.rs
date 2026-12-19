@@ -276,6 +276,7 @@ impl App {
                 self.people.tab = t;
                 self.confirm_logout = false;
                 if t == Tab::Settings && self.people.section == Section::Account { return self.load_full_name(); }
+                if t == Tab::Settings && self.people.section == Section::Storage { return self.load_cache_status(false); }
                 if t == Tab::Scheduled {
                     self.schedules.chat = None;
                     return self.load_schedules(None);

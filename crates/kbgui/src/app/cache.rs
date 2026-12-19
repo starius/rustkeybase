@@ -184,6 +184,39 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
+    fn returning_to_the_storage_tab_refreshes_usage_without_interrupting_a_change() {
+        let mut a = started();
+        let switch = |a: &mut App, tab| drop(a.update(Msg::People(PeopleMsg::SetTab(tab))));
+        switch(&mut a, Tab::Settings);
+        drop(a.update(Msg::People(PeopleMsg::Section(Section::Storage))));
+        drop(a.on_data(Data::Cache(a.cache_gen, Ok(st(100, GIB, None)))));
+        switch(&mut a, Tab::Chat);
+        drop(a.update(Msg::Cache(CacheMsg::Refresh)));
+        let quiet = a.cache_gen;
+        assert!(a.cache_quiet);
+
+        switch(&mut a, Tab::Settings);
+        let visible = a.cache_gen;
+        assert!(visible > quiet && !a.cache_quiet);
+        drop(a.on_data(Data::Cache(visible, Ok(st(400, GIB, None)))));
+        drop(a.on_data(Data::Cache(quiet, Ok(st(200, GIB, None)))));
+        assert_eq!(a.cache.as_ref().unwrap().bytes, 400);
+
+        switch(&mut a, Tab::Chat);
+        switch(&mut a, Tab::Settings);
+        drop(a.on_data(Data::Cache(a.cache_gen, Err(BackendError("storage unavailable".into())))));
+        assert_eq!(a.cache_error.as_deref(), Some("storage unavailable"));
+        drop(a.update(Msg::ClearCache));
+        let change = a.cache_gen;
+        switch(&mut a, Tab::Chat);
+        switch(&mut a, Tab::Settings);
+        assert!(a.cache_busy && a.cache_gen == change);
+        drop(a.on_data(Data::CacheChanged(change, Ok(()), Ok(st(0, GIB, None)))));
+        assert!(a.cache_controls_enabled());
+        assert_eq!(a.cache.as_ref().unwrap().bytes, 0);
+    }
+
+    #[test]
     fn size_change_is_one_versioned_request() {
         let mut a = started();
         // Unknown yet: nothing to change.
