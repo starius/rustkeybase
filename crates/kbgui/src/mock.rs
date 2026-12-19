@@ -106,6 +106,8 @@ struct State {
     #[cfg(test)]
     send_requests: Vec<SendRequest>,
     #[cfg(test)]
+    schedule_ack_requests: Vec<ScheduledId>,
+    #[cfg(test)]
     download_requests: Vec<(ConvId, MsgId, std::path::PathBuf, SaveMode)>,
     password: Option<String>,
     /// Settings → "Show profile pictures" turned off, and how many picture requests were made.
@@ -266,6 +268,11 @@ impl MockBackend {
     }
 
     #[cfg(test)]
+    pub(crate) fn schedule_ack_requests(&self) -> Vec<ScheduledId> {
+        self.st.lock().unwrap().schedule_ack_requests.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn download_requests(&self) -> Vec<(ConvId, MsgId, std::path::PathBuf, SaveMode)> {
         self.st.lock().unwrap().download_requests.clone()
     }
@@ -366,6 +373,8 @@ impl Backend for MockBackend {
         self.call(move |st| scheduled::notified(st, id))
     }
     fn schedule_ack(&self, id: ScheduledId) -> BoxFuture<()> {
+        #[cfg(test)]
+        self.st.lock().unwrap().schedule_ack_requests.push(id);
         self.call(move |st| scheduled::ack(st, id))
     }
 

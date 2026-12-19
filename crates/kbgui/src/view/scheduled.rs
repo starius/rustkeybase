@@ -52,6 +52,23 @@ impl App {
                 ))
                 .into();
         }
+        if selected.is_none() {
+            let receipts = self.unavailable_scheduled_receipts();
+            if !receipts.is_empty() {
+                let count = receipts.len();
+                content = content.push(container(row![
+                    column![
+                        t(format!("{count} scheduled message{} sent to unavailable chats", if count == 1 { "" } else { "s" }),
+                            14.0, style::SEMIBOLD, p.black),
+                        t("These chats are no longer in your inbox. Mark these deliveries as read to clear their unread counts.",
+                            12.0, style::REGULAR, p.black_50),
+                    ].spacing(4).width(Fill),
+                    self.small_btn("Mark read", Btn::Secondary,
+                        Some(self.schedule_message(ScheduledMsg::ReadUnavailable(receipts)))),
+                ].spacing(12).align_y(Alignment::Center))
+                    .padding(12).width(Fill).style(style::rounded(p.black_05, 6.0, None)));
+            }
+        }
         let all: Vec<_> = self
             .schedules
             .messages

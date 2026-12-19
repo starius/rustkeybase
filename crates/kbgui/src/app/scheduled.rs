@@ -58,6 +58,8 @@ pub enum ScheduledMsg {
     Policy(bool),
     Refresh,
     Read(ConvId),
+    /// The exact delivered confirmations shown outside the available conversations.
+    ReadUnavailable(Vec<ScheduledId>),
     Forget(ScheduledId, u64),
     ForgetConfirmed(ScheduledId, u64),
     Keep(ScheduledId, u64),
@@ -124,6 +126,16 @@ impl App {
             .filter(|r| r.conv == conv.0)
             .count()
             .min(u32::MAX as usize) as u32
+    }
+
+    /// Absence is meaningful only after a successful complete inbox observation.
+    pub(crate) fn unavailable_scheduled_receipts(&self) -> Vec<ScheduledId> {
+        if self.inbox.data.is_none() || self.inbox.loading() || self.inbox.error.is_some() {
+            return Vec::new();
+        }
+        self.schedules.receipts.iter()
+            .filter(|receipt| self.conv(&ConvId(receipt.conv.clone())).is_none_or(|chat| chat.left))
+            .map(|receipt| receipt.id).collect()
     }
 
     pub fn chat_has_unread(&self, conv: &ConvSummary) -> bool {
@@ -410,6 +422,20 @@ impl App {
                 return self.read_scheduled(&conv);
             }
             ScheduledMsg::Read(_) => {}
+            ScheduledMsg::ReadUnavailable(ids) => {
+                if self.suspended || self.logout_busy || !self.foreground || self.has_modal()
+                    || self.people.tab != Tab::Scheduled || self.schedules.chat.is_some() {
+                    return Task::none();
+                }
+                // A rejoin or a newly delivered confirmation can change this list while
+                // a click is queued. Acknowledge only IDs actually shown and still absent.
+                let mut available: HashSet<_> = self.unavailable_scheduled_receipts().into_iter().collect();
+                let ids: Vec<_> = ids.into_iter().filter(|id| available.remove(id)
+                    && !self.schedules.acknowledging.contains(id)).collect();
+                if ids.is_empty() { return Task::none(); }
+                self.schedules.error = None;
+                return self.acknowledge_scheduled(ids);
+            }
             ScheduledMsg::Forget(id, revision) => {
                 if !self.has_modal()
                     && self.schedules.messages.iter().any(|m| {
@@ -731,8 +757,8 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Only an explicit navigation to the conversation acknowledges delivery attention;
-    /// timer ticks or an already-visible conversation must not erase a fresh receipt.
+    /// Explicit navigation to the conversation acknowledges delivery attention; the
+    /// Scheduled page offers the same action for conversations no longer available.
     pub(super) fn read_scheduled(&mut self, conv: &ConvId) -> Task<Msg> {
         let ids: Vec<_> = self
             .schedules
@@ -741,10 +767,14 @@ impl App {
             .filter(|r| r.conv == conv.0 && !self.schedules.acknowledging.contains(&r.id))
             .map(|r| r.id)
             .collect();
+        self.acknowledge_scheduled(ids)
+    }
+
+    fn acknowledge_scheduled(&mut self, ids: Vec<ScheduledId>) -> Task<Msg> {
+        let ids: Vec<_> = ids.into_iter().filter(|id| self.schedules.acknowledging.insert(*id)).collect();
         Task::batch(
             ids.into_iter()
                 .map(|id| {
-                    self.schedules.acknowledging.insert(id);
                     self.spawn(self.backend.schedule_ack(id), move |r| {
                         Data::Scheduled(ScheduledData::Acknowledged(id, r))
                     })
@@ -798,6 +828,102 @@ mod tests {
         }));
         a.new_chat = None;
         a
+    }
+
+    fn recorded_app() -> (App, std::sync::Arc<crate::mock::MockBackend>) {
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        let (mut app, initial) = App::new(Handle(backend.clone()));
+        drop(initial);
+        drop(app.enter_main(Account { username: "me".into() }));
+        app.people.tab = Tab::Scheduled;
+        app.schedules.loaded = true;
+        (app, backend)
+    }
+
+    fn inbox_ready(app: &mut App, ids: &[&str]) {
+        drop(app.load_inbox());
+        let request = app.inbox.in_flight.unwrap();
+        let summaries = ids.iter().map(|id| super::super::tests::summary(&ConvId((*id).into()))).collect();
+        drop(app.on_data(Data::Inbox(request, Ok(summaries))));
+    }
+
+    #[test]
+    fn unavailable_confirmations_wait_for_a_complete_inbox_and_explicit_acknowledgment() {
+        let (mut app, backend) = recorded_app();
+        app.schedules.receipts = vec![receipt(1, "gone"), receipt(2, "known")];
+        assert!(app.unavailable_scheduled_receipts().is_empty());
+        assert_eq!(app.scheduled_update(ScheduledMsg::ReadUnavailable(vec![[1; 16]])).units(), 0);
+        assert!(backend.schedule_ack_requests().is_empty());
+
+        // On restart the full inbox may finish before the persisted confirmations load.
+        inbox_ready(&mut app, &["known"]);
+        let pending = message(9, "gone", crate::view::now_ms() + 3_600_000, false);
+        let snapshot = ScheduleSnapshot { messages: vec![pending.clone()],
+            receipts: vec![receipt(1, "gone"), receipt(2, "known")], ..Default::default() };
+        let request = app.schedules.request;
+        drop(app.scheduled_data(ScheduledData::Snapshot(request, Ok(snapshot.clone()), None)));
+        assert_eq!(app.unavailable_scheduled_receipts(), vec![[1; 16]]);
+        assert_eq!(app.account_unread_count(), 2);
+        assert!(backend.schedule_ack_requests().is_empty(), "delivery attention is never discarded automatically");
+        drop(app.scheduled_update(ScheduledMsg::ReadUnavailable(vec![[1; 16]])));
+        assert_eq!(backend.schedule_ack_requests(), vec![[1; 16]]);
+        assert_eq!(app.schedules.receipts.len(), 2, "wait for durable acknowledgment");
+        drop(app.scheduled_data(ScheduledData::Acknowledged([1; 16], Ok(()))));
+        assert_eq!(app.schedules.receipts, vec![receipt(2, "known")]);
+        assert_eq!(app.account_unread_count(), 1);
+        assert_eq!(app.schedules.messages, vec![pending]);
+        // A concurrent stale queue snapshot cannot restore the acknowledged confirmation.
+        drop(app.scheduled_data(ScheduledData::Snapshot(request, Ok(snapshot), None)));
+        assert!(app.unavailable_scheduled_receipts().is_empty());
+        assert_eq!(app.schedules.receipts, vec![receipt(2, "known")]);
+    }
+
+    #[test]
+    fn unavailable_confirmation_actions_keep_their_rendered_ids_membership_and_session() {
+        let (mut app, backend) = recorded_app();
+        inbox_ready(&mut app, &[]);
+        app.schedules.receipts = vec![receipt(1, "rejoined"), receipt(2, "gone")];
+        let shown = app.unavailable_scheduled_receipts();
+        app.apply_summary(super::super::tests::summary(&ConvId("rejoined".into())));
+        app.schedules.receipts.push(receipt(3, "gone"));
+        drop(app.scheduled_update(ScheduledMsg::ReadUnavailable(shown)));
+        assert_eq!(backend.schedule_ack_requests(), vec![[2; 16]], "new deliveries and rejoined chats need a fresh action");
+        drop(app.scheduled_data(ScheduledData::Acknowledged([2; 16], Ok(()))));
+        assert_eq!(app.schedules.receipts, vec![receipt(1, "rejoined"), receipt(3, "gone")]);
+        let stale = app.schedule_message(ScheduledMsg::ReadUnavailable(vec![[3; 16]]));
+        app.end_session();
+        drop(app.enter_main(Account { username: "replacement".into() }));
+        app.people.tab = Tab::Scheduled;
+        inbox_ready(&mut app, &[]);
+        app.schedules.receipts = vec![receipt(3, "gone")];
+        drop(app.update(stale));
+        assert_eq!(backend.schedule_ack_requests(), vec![[2; 16]]);
+        assert_eq!(app.schedules.receipts.len(), 1);
+        app.schedules.chat = Some(ConvId("gone".into()));
+        assert_eq!(app.scheduled_update(ScheduledMsg::ReadUnavailable(vec![[3; 16]])).units(), 0);
+    }
+
+    #[test]
+    fn failed_unavailable_acknowledgments_stay_visible_and_retry_only_when_requested() {
+        let (mut app, backend) = recorded_app();
+        inbox_ready(&mut app, &[]);
+        let mut delivered = receipt(5, "gone");
+        delivered.notified = true;
+        app.schedules.receipts = vec![delivered];
+        let ids = app.unavailable_scheduled_receipts();
+        drop(app.scheduled_update(ScheduledMsg::ReadUnavailable(ids.clone())));
+        assert_eq!(app.scheduled_update(ScheduledMsg::ReadUnavailable(ids.clone())).units(), 0);
+        assert_eq!(backend.schedule_ack_requests(), vec![[5; 16]]);
+        drop(app.scheduled_data(ScheduledData::Acknowledged([5; 16], Err(BackendError("synthetic save refusal".into())))));
+        assert_eq!(app.schedules.receipts.len(), 1);
+        assert_eq!(app.schedules.error.as_deref(), Some("synthetic save refusal"));
+        drop(app.update(Msg::Ignore));
+        assert_eq!(backend.schedule_ack_requests(), vec![[5; 16]], "no automatic retry loop");
+        drop(app.scheduled_update(ScheduledMsg::ReadUnavailable(ids)));
+        assert_eq!(backend.schedule_ack_requests(), vec![[5; 16]; 2]);
+        assert!(app.schedules.error.is_none());
+        drop(app.scheduled_data(ScheduledData::Acknowledged([5; 16], Ok(()))));
+        assert!(app.schedules.receipts.is_empty() && app.unavailable_scheduled_receipts().is_empty());
     }
 
     #[test]
