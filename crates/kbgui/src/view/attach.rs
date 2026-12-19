@@ -183,14 +183,14 @@ impl App {
             .align_y(Alignment::Center)
             .wrap()
             .into(),
-            Some(Download::Failed { request, error }) => row![
+            Some(Download::Failed { request, error, .. }) => row![
                 t(
                     format!("Download failed: {error}"),
                     11.0,
                     style::SEMIBOLD,
                     p.red_dark
                 ),
-                self.link("Retry", Msg::Attach(AttachMsg::Download(id))),
+                self.link("Retry", Msg::Attach(AttachMsg::RetryDownload(conv.clone(), id, *request))),
                 self.link(
                     "Dismiss",
                     Msg::Attach(AttachMsg::DismissDownload(conv.clone(), id, *request))

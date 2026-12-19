@@ -354,16 +354,22 @@ impl App {
                 String::new(),
             ),
             PickMode::Save(conv, id) => {
-                let name = match self.msg(conv, *id).map(|m| &m.body) {
-                    Some(Body::Attachment(a)) => attach::safe_filename(&a.filename),
-                    _ => return Task::none(),
-                };
-                let dir = self
-                    .files
-                    .last_save_dir
-                    .clone()
-                    .unwrap_or_else(attach::downloads_dir);
-                (dir, name)
+                if let Some(path) = &context.save_path {
+                    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(attach::downloads_dir);
+                    (dir, name)
+                } else {
+                    let name = match self.msg(conv, *id).map(|m| &m.body) {
+                        Some(Body::Attachment(a)) => attach::safe_filename(&a.filename),
+                        _ => return Task::none(),
+                    };
+                    let dir = self
+                        .files
+                        .last_save_dir
+                        .clone()
+                        .unwrap_or_else(attach::downloads_dir);
+                    (dir, name)
+                }
             }
         };
         let dir = if dir.is_dir() { dir } else { home_dir() };

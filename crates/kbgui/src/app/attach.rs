@@ -39,12 +39,20 @@ pub enum Preview {
 pub enum Download {
     Running {
         request: u64,
+        target: DownloadTarget,
         done: u64,
         total: u64,
         handle: iced::task::Handle,
     },
     Saved(PathBuf),
-    Failed { request: u64, error: String },
+    Failed { request: u64, target: DownloadTarget, error: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadTarget {
+    dest: PathBuf,
+    mode: SaveMode,
+    create_directory: bool,
 }
 
 #[derive(Debug)]
@@ -112,6 +120,7 @@ pub struct FileContext {
     pub(super) conv: ConvId,
     pub(super) mode: PickMode,
     dialog: Option<u64>,
+    pub(super) save_path: Option<PathBuf>,
 }
 
 /// The exact attachment and caption that produced a dialog callback.
@@ -140,6 +149,7 @@ pub enum AttachMsg {
     SendAll,
     Cancel,
     Download(MsgId),
+    RetryDownload(ConvId, MsgId, u64),
     SaveAs(MsgId),
     /// Save to this path (`None`: cancelled). `Replace` only with the user's consent to
     /// overwrite (the portal's dialog asks itself; ours asks when the file exists).
@@ -260,6 +270,10 @@ fn pick_save(context: FileContext, dir: PathBuf, name: String) -> Task<Msg> {
 impl App {
     /// Capture the current session, recipient and dialog before any asynchronous chooser work.
     pub(super) fn file_context(&mut self, mode: PickMode) -> Option<FileContext> {
+        self.file_context_with_save_path(mode, None)
+    }
+
+    fn file_context_with_save_path(&mut self, mode: PickMode, save_path: Option<PathBuf>) -> Option<FileContext> {
         let session = self.session.as_ref()?.generation;
         if self.secret_clip.closing || !matches!(self.screen, Screen::Main) {
             return None;
@@ -270,7 +284,7 @@ impl App {
             PickMode::Save(target, _) if *target == conv => None,
             _ => return None,
         };
-        let context = FileContext { session, request: self.req(), conv, mode, dialog };
+        let context = FileContext { session, request: self.req(), conv, mode, dialog, save_path };
         self.native_picker_finished();
         self.files.picker = None;
         self.files.picking = Some(context.clone());
@@ -393,6 +407,10 @@ impl App {
         dest: PathBuf,
         mode: SaveMode,
     ) -> Task<Msg> {
+        self.download_to(conv, id, DownloadTarget { dest, mode, create_directory: false })
+    }
+
+    fn download_to(&mut self, conv: ConvId, id: MsgId, target: DownloadTarget) -> Task<Msg> {
         if matches!(
             self.files.downloads.get(&(conv.clone(), id)),
             Some(Download::Running { .. })
@@ -400,8 +418,17 @@ impl App {
             return Task::none();
         }
         let request = self.req();
+        if target.create_directory {
+            let directory = target.dest.parent().unwrap_or_else(|| Path::new("."));
+            if let Err(error) = std::fs::create_dir_all(directory) {
+                kbcore::log_warn!("creating the downloads folder failed: io: {:?}", error.kind());
+                let error = format!("{}: {error}", directory.display());
+                self.files.downloads.insert((conv, id), Download::Failed { request, target, error });
+                return Task::none();
+            }
+        }
         let total = self.attachment(&conv, id).map_or(0, |a| a.size);
-        let s = self.backend.download(conv.clone(), id, dest, mode);
+        let s = self.backend.download(conv.clone(), id, target.dest.clone(), target.mode);
         let c = conv.clone();
         let (task, handle) = self.spawn_stream(s, move |t| AttachData::Download(c.clone(), id, request, t));
         if let Some(handle) = handle {
@@ -409,6 +436,7 @@ impl App {
                 (conv, id),
                 Download::Running {
                     request,
+                    target,
                     done: 0,
                     total,
                     handle: handle.abort_on_drop(),
@@ -416,6 +444,16 @@ impl App {
             );
         }
         task
+    }
+
+    fn choose_download_path(&mut self, conv: ConvId, id: MsgId, path: PathBuf) -> Task<Msg> {
+        let directory = path.parent().map(Path::to_path_buf).unwrap_or_else(downloads_dir);
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(context) = self.file_context_with_save_path(PickMode::Save(conv, id), Some(path)) else {
+            return Task::none();
+        };
+        let task = pick_save(context, directory, name);
+        self.watch_file_picker(task)
     }
 
     fn start_upload(&mut self, conv: ConvId, id: OutboxId) -> Task<Msg> {
@@ -633,18 +671,25 @@ impl App {
                     return Task::none();
                 };
                 let dir = downloads_dir();
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    kbcore::log_warn!("creating the downloads folder failed: io: {:?}", e.kind());
-                    let request = self.req();
-                    self.files.downloads.insert(
-                        (conv, id),
-                        Download::Failed { request, error: format!("{}: {e}", dir.display()) },
-                    );
-                    return Task::none();
-                }
                 // Never overwrites: the backend reserves a free name atomically.
                 let dest = dir.join(safe_filename(&a.filename));
-                return self.start_download(conv, id, dest, SaveMode::Unique);
+                return self.download_to(conv, id, DownloadTarget { dest, mode: SaveMode::Unique, create_directory: true });
+            }
+            AttachMsg::RetryDownload(conv, id, request) => {
+                if !self.conversation_current(&self.conversation_context(&conv)) || self.attachment(&conv, id).is_none() {
+                    return Task::none();
+                }
+                let Some(Download::Failed { request: current, target, .. }) = self.files.downloads.get(&(conv.clone(), id)) else {
+                    return Task::none();
+                };
+                if *current != request { return Task::none(); }
+                let target = target.clone();
+                // A failed attempt can outlive the overwrite decision. Ask again for
+                // the same path instead of overwriting something that appeared since.
+                if target.mode == SaveMode::Replace {
+                    return self.choose_download_path(conv, id, target.dest);
+                }
+                return self.download_to(conv, id, target);
             }
             AttachMsg::SaveAs(id) => {
                 let Some(conv) = self.selected.clone() else {
@@ -655,9 +700,7 @@ impl App {
                 };
                 let name = safe_filename(&a.filename);
                 let dir = self.files.last_save_dir.clone().unwrap_or_else(downloads_dir);
-                let Some(context) = self.file_context(PickMode::Save(conv, id)) else { return Task::none() };
-                let task = pick_save(context, dir, name);
-                return self.watch_file_picker(task);
+                return self.choose_download_path(conv, id, dir.join(name));
             }
             // The user chose (and confirmed) this path in this exact save dialog.
             AttachMsg::SaveTo(context, dest, mode) => {
@@ -771,7 +814,7 @@ impl App {
             }
             AttachData::Download(conv, id, request, t) => {
                 let key = (conv, id);
-                let Some(Download::Running { request: current, done, total, .. }) =
+                let Some(Download::Running { request: current, target, done, total, .. }) =
                     self.files.downloads.get_mut(&key)
                 else {
                     return Task::none();
@@ -783,7 +826,8 @@ impl App {
                         self.files.downloads.insert(key, Download::Saved(path));
                     }
                     Transfer::Done(Err(e)) => {
-                        self.files.downloads.insert(key, Download::Failed { request, error: e.0 });
+                        let target = target.clone();
+                        self.files.downloads.insert(key, Download::Failed { request, target, error: e.0 });
                     }
                 }
             }
@@ -886,10 +930,15 @@ mod tests {
     }
 
     fn app(account: &str, conv: &str) -> App {
-        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        recorded_app(account, conv).0
+    }
+
+    fn recorded_app(account: &str, conv: &str) -> (App, std::sync::Arc<crate::mock::MockBackend>) {
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        let (mut a, _) = App::new(Handle(backend.clone()));
         let _ = a.enter_main(Account { username: account.into() });
         a.selected = Some(ConvId(conv.into()));
-        a
+        (a, backend)
     }
 
     fn image_thread(a: &mut App, conv: &ConvId, count: MsgId) {
@@ -1151,6 +1200,103 @@ mod tests {
         assert!(handle.is_aborted(), "the current Cancel still aborts its transfer");
         assert!(!a.files.downloads.contains_key(&(conv, 7)));
         drop((old_task, current_task)); // No stream was polled and no file was written.
+    }
+
+    #[test]
+    fn download_retries_keep_the_chosen_path_mode_and_exact_failed_request() {
+        for mode in [SaveMode::New, SaveMode::Unique] {
+            let (mut a, backend) = recorded_app("me", "chat");
+            let conv = ConvId("chat".into());
+            image_thread(&mut a, &conv, 1);
+            let path = PathBuf::from("chosen-directory/custom-filename.png");
+            let original = a.start_download(conv.clone(), 1, path.clone(), mode);
+            let request = match a.files.downloads[&(conv.clone(), 1)] {
+                Download::Running { request, .. } => request,
+                _ => panic!("initial download"),
+            };
+            drop(a.on_attach_data(AttachData::Download(conv.clone(), 1, request,
+                Transfer::Done(Err(BackendError("synthetic transfer failure".into()))))));
+            let retry = a.on_attach(AttachMsg::RetryDownload(conv.clone(), 1, request));
+            assert!(retry.units() > 0);
+            assert_eq!(backend.download_requests(), vec![(conv.clone(), 1, path.clone(), mode); 2]);
+            let current = match a.files.downloads[&(conv.clone(), 1)] {
+                Download::Running { request, .. } => request,
+                _ => panic!("retried download"),
+            };
+            drop(a.on_attach_data(AttachData::Download(conv.clone(), 1, current,
+                Transfer::Done(Err(BackendError("synthetic second failure".into()))))));
+            assert_eq!(a.on_attach(AttachMsg::RetryDownload(conv.clone(), 1, request)).units(), 0);
+            a.selected = Some(ConvId("different-chat".into()));
+            assert_eq!(a.on_attach(AttachMsg::RetryDownload(conv.clone(), 1, current)).units(), 0);
+            a.selected = Some(conv.clone());
+            a.threads.get_mut(&conv).unwrap().msgs.data.as_mut().unwrap()[0].body = Body::Deleted;
+            assert_eq!(a.on_attach(AttachMsg::RetryDownload(conv, 1, current)).units(), 0);
+            assert_eq!(backend.download_requests().len(), 2);
+            drop((original, retry)); // No transfer was polled and no file was created.
+        }
+    }
+
+    #[test]
+    fn overwrite_retries_reopen_the_same_path_and_reject_stale_chooser_callbacks() {
+        let (mut a, backend) = recorded_app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, 1);
+        let file = TempFile::new();
+        let original = a.start_download(conv.clone(), 1, file.0.clone(), SaveMode::Replace);
+        let request = match a.files.downloads[&(conv.clone(), 1)] {
+            Download::Running { request, .. } => request,
+            _ => panic!("initial download"),
+        };
+        drop(a.on_attach_data(AttachData::Download(conv.clone(), 1, request,
+            Transfer::Done(Err(BackendError("synthetic failure".into()))))));
+        let chooser = a.on_attach(AttachMsg::RetryDownload(conv.clone(), 1, request));
+        let stale = a.files.picking.clone().unwrap();
+        assert_eq!(stale.save_path.as_ref(), Some(&file.0));
+        let replacement = a.on_attach(AttachMsg::RetryDownload(conv.clone(), 1, request));
+        let current = a.files.picking.clone().unwrap();
+        assert_ne!(stale, current);
+        drop(a.on_attach(AttachMsg::SaveTo(stale, Some(file.0.clone()), SaveMode::Replace)));
+        assert_eq!(backend.download_requests().len(), 1, "Retry waits for fresh overwrite consent");
+
+        // The built-in fallback gets the same custom filename as the native chooser.
+        drop(a.on_attach(AttachMsg::ShowPicker(current.clone())));
+        let picker = a.files.picker.as_ref().unwrap();
+        assert_eq!(picker.dir.as_path(), file.0.parent().unwrap());
+        assert_eq!(picker.filename, file.0.file_name().unwrap().to_string_lossy());
+        a.close_file_picker();
+        drop(a.on_attach(AttachMsg::SaveTo(current, Some(file.0.clone()), SaveMode::Replace)));
+        assert_eq!(backend.download_requests().len(), 1, "a canceled chooser cannot start the retry");
+        let fresh = a.on_attach(AttachMsg::RetryDownload(conv.clone(), 1, request));
+        let current = a.files.picking.clone().unwrap();
+        drop(a.on_attach(AttachMsg::SaveTo(current, Some(file.0.clone()), SaveMode::Replace)));
+        assert_eq!(backend.download_requests(), vec![(conv, 1, file.0.clone(), SaveMode::Replace); 2]);
+        assert_eq!(std::fs::read_to_string(&file.0).unwrap(), "synthetic private file");
+        drop((original, chooser, replacement, fresh)); // Neither native chooser nor transfer was polled.
+    }
+
+    #[test]
+    fn retry_after_default_directory_failure_recreates_that_directory() {
+        let (mut a, backend) = recorded_app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, 1);
+        let file = TempFile::new();
+        let path = file.0.join("attachment.png");
+        assert_eq!(a.download_to(conv.clone(), 1, DownloadTarget {
+            dest: path.clone(), mode: SaveMode::Unique, create_directory: true,
+        }).units(), 0);
+        let request = match a.files.downloads[&(conv.clone(), 1)] {
+            Download::Failed { request, .. } => request,
+            _ => panic!("directory creation must fail while a file occupies its path"),
+        };
+        assert!(backend.download_requests().is_empty());
+        std::fs::remove_file(&file.0).unwrap();
+
+        let retry = a.on_attach(AttachMsg::RetryDownload(conv.clone(), 1, request));
+
+        assert!(file.0.is_dir());
+        assert_eq!(backend.download_requests(), vec![(conv, 1, path, SaveMode::Unique)]);
+        drop(retry); // No transfer was polled.
+        std::fs::remove_dir(&file.0).unwrap();
     }
 
     #[tokio::test]

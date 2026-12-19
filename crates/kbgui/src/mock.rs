@@ -105,6 +105,8 @@ struct State {
     delete_requests: Vec<(ConvId, MsgId)>,
     #[cfg(test)]
     send_requests: Vec<SendRequest>,
+    #[cfg(test)]
+    download_requests: Vec<(ConvId, MsgId, std::path::PathBuf, SaveMode)>,
     password: Option<String>,
     /// Settings → "Show profile pictures" turned off, and how many picture requests were made.
     hide_avatars: bool,
@@ -261,6 +263,11 @@ impl MockBackend {
     #[cfg(test)]
     pub(crate) fn send_requests(&self) -> Vec<SendRequest> {
         self.st.lock().unwrap().send_requests.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn download_requests(&self) -> Vec<(ConvId, MsgId, std::path::PathBuf, SaveMode)> {
+        self.st.lock().unwrap().download_requests.clone()
     }
 
     #[cfg(test)]
@@ -1194,6 +1201,8 @@ impl Backend for MockBackend {
     }
 
     fn download(&self, _conv: ConvId, _id: MsgId, dest: std::path::PathBuf, mode: SaveMode) -> TransferStream<std::path::PathBuf> {
+        #[cfg(test)]
+        self.st.lock().unwrap().download_requests.push((_conv, _id, dest.clone(), mode));
         const TOTAL: u64 = 1_000_000;
         let steps = stream::iter(0..=10u64).then(|i| async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
