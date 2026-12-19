@@ -46,7 +46,7 @@ pub enum AddStage {
 /// The "Add a device" dialog. Leaving it (close, lock) stops the exchange.
 #[derive(Debug)]
 pub struct AddFlow {
-    /// Results of an earlier (closed) flow are ignored.
+    /// Results of a closed dialog or a failed exchange within it are ignored.
     pub attempt: u64,
     pub stage: AddStage,
     pub error: Option<String>,
@@ -301,11 +301,17 @@ impl App {
                         let handle = handle.clone();
                         // The code stage's typed phrase is wiped as it is dropped.
                         f.stage = AddStage::Confirm { handle, dev, busy: false };
+                        f.error = None;
                     }
                     Err(e) => {
-                        handle.0.cancel();
-                        f.stage = AddStage::Choose;
-                        f.error = Some(clean(e));
+                        // Dropping the old flow cancels it. Its phrase submission can
+                        // still finish after a retry has reached the next code page.
+                        self.people.devices.add = Some(AddFlow {
+                            attempt: self.req(),
+                            stage: AddStage::Choose,
+                            error: Some(clean(e)),
+                            paper: false,
+                        });
                     }
                 }
             }
@@ -532,6 +538,44 @@ mod tests {
         assert!(fake.cancelled.load(SeqCst));
         let _ = a.add_update(AddMsg::Close);
         assert!(a.people.devices.add.is_none());
+    }
+
+    #[test]
+    fn a_retried_exchange_ignores_the_previous_phrase_completion() {
+        let mut a = app();
+        drop(a.add_update(AddMsg::Open));
+        let first = attempt(&a);
+        drop(a.add_update(AddMsg::Readiness(first, Ok(AddReadiness::Ready))));
+        drop(a.add_update(AddMsg::Choose(false)));
+        let old = Arc::new(Fake { cancelled: false.into() });
+        drop(a.add_update(AddMsg::Started(first, Ok(AddDevice(old.clone())))));
+        drop(a.add_update(AddMsg::Input("first phrase".into())));
+        drop(a.add_update(AddMsg::Submit));
+        assert!(matches!(stage(&a), AddStage::Code { busy: true, .. }));
+        drop(a.add_update(AddMsg::Hello(first, Err(BackendError("connection lost".into())))));
+        assert!(old.cancelled.load(SeqCst));
+        assert_eq!(a.people.devices.add.as_ref().unwrap().error.as_deref(), Some("connection lost"));
+
+        drop(a.add_update(AddMsg::Choose(true)));
+        let next = attempt(&a);
+        let fresh = Arc::new(Fake { cancelled: false.into() });
+        drop(a.add_update(AddMsg::Started(next, Ok(AddDevice(fresh.clone())))));
+        drop(a.add_update(AddMsg::Input("second phrase".into())));
+        drop(a.add_update(AddMsg::Submit));
+        drop(a.add_update(AddMsg::Entered(first, Err(BackendError("stale error".into())))));
+        assert!(matches!(stage(&a), AddStage::Code { busy: true, entered: false, input, .. }
+            if input.as_str() == "second phrase"));
+        assert!(a.people.devices.add.as_ref().unwrap().error.is_none());
+        assert_ne!(first, next);
+
+        // The new device can connect independently of a typo in the local field.
+        drop(a.add_update(AddMsg::Entered(next, Err(BackendError("invalid input".into())))));
+        assert!(a.people.devices.add.as_ref().unwrap().error.is_some());
+        let dev = NewDevice { name: "Phone".into(), typ: "mobile".into() };
+        drop(a.add_update(AddMsg::Hello(next, Ok(dev))));
+        assert!(matches!(stage(&a), AddStage::Confirm { busy: false, .. }));
+        assert!(a.people.devices.add.as_ref().unwrap().error.is_none());
+        assert!(!fresh.cancelled.load(SeqCst));
     }
 
     #[test]
