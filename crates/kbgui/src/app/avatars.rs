@@ -223,10 +223,10 @@ impl App {
                 _ => {}
             }
         }
-        // The first suggestion rows use the same picture preference and letter fallback.
-        if let Some(conv) = self.selected.as_ref().filter(|conv| self.mention_token(conv).is_some()) {
-            for suggestion in self.suggestions(conv).into_iter().take(MEMBERS) {
-                if let super::Suggestion::Mention(username) = suggestion { add(false, &username); }
+        // The visible suggestion rows use the same picture preference and letter fallback.
+        if let Some(conv) = &self.selected {
+            for username in self.mention_visible_names(conv) {
+                add(false, &username);
             }
         }
         // The bots whose commands the composer suggests in the open conversation.
@@ -407,6 +407,75 @@ mod tests {
         assert!(names.contains(&(false,"person040".into())) && names.contains(&(false,"person079".into())));
         assert!(!names.contains(&(false,"person080".into())));
         assert_eq!(pending(&app),0);
+    }
+
+    fn mention_app() -> (App, ConvId) {
+        let mut a = app();
+        let mut c = dm(0);
+        c.is_team = true;
+        c.name = "mention_team".into();
+        c.channel = Some("general".into());
+        let id = c.id.clone();
+        a.inbox.data = Some(vec![c]);
+        a.selected = Some(id.clone());
+        a.mention_members.insert(id.clone(), crate::app::mentions::Members::Ready(
+            (0..100).map(|i| format!("person{i:03}")).collect()));
+        a.set_draft(&id, "@");
+        a.avatars.shown = Some(true);
+        (a, id)
+    }
+
+    fn finish_picture_requests(a: &mut App) {
+        let generation = a.avatars.generation;
+        for team in [false, true] {
+            let mut names: Vec<_> = a.avatars.entries.iter().filter_map(|((t, n), e)|
+                (*t == team && matches!(e, Entry::Pending)).then_some(n.clone())).collect();
+            names.sort();
+            for names in names.chunks(BATCH) {
+                a.avatars_loaded(generation, team, names.to_vec(), Ok(Vec::new()));
+            }
+        }
+        assert_eq!(a.avatars.in_flight, 0);
+    }
+
+    #[test]
+    fn scrolling_or_keyboard_selection_requests_the_visible_mention_pictures_immediately() {
+        use crate::app::SuggestMsg;
+        for keyboard in [false, true] {
+            let (mut a, id) = mention_app();
+            drop(a.want_avatars());
+            finish_picture_requests(&mut a);
+            // Metadata remains pending, so a later name response cannot mask a missing
+            // picture request from the scrolling/selection action itself.
+            drop(a.load_mention_names());
+            let event = if keyboard { SuggestMsg::Move(false) } else { SuggestMsg::Scrolled(75.0 * 32.0) };
+            drop(a.update(Msg::Suggest(event)));
+            let target = if keyboard { "person099" } else { "person075" };
+            assert!(matches!(a.avatars.entries.get(&(false, target.into())), Some(Entry::Pending)),
+                "the newly visible member's picture must be requested before optional names finish");
+            let visible = a.mention_visible_names(&id);
+            assert!(visible.contains(&target.to_string()));
+            let wanted = a.wanted_avatars();
+            assert!(visible.iter().all(|n| wanted.contains(&(false, n.clone()))));
+            assert!(!wanted.contains(&(false, "person020".into())));
+            assert!(pending(&a) <= 14, "only the new viewport and its margin are requested");
+        }
+    }
+
+    #[test]
+    fn mention_picture_scrolling_respects_preference_and_account_visibility() {
+        use crate::app::SuggestMsg;
+        for state in [0, 1, 2] {
+            let (mut a, _) = mention_app();
+            match state {
+                0 => a.avatars.shown = Some(false),
+                1 => a.foreground = false,
+                _ => a.end_session(),
+            }
+            drop(a.update(Msg::Suggest(SuggestMsg::Scrolled(75.0 * 32.0))));
+            assert_eq!(pending(&a), 0);
+            assert_eq!(a.avatars.in_flight, 0);
+        }
     }
 
     fn dm(i: usize) -> ConvSummary {

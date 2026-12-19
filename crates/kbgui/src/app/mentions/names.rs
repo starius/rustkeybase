@@ -84,13 +84,13 @@ impl App {
         let Some(conv) = self.selected.as_ref() else { return Task::none(); };
         if self.mention_token(conv).is_none() { return Task::none(); }
         self.mention_names.scroll = if offset.is_finite() { offset.max(0.0) } else { 0.0 };
-        self.load_mention_names()
+        Task::batch([self.load_mention_names(), self.want_avatars()])
     }
 
     pub(crate) fn mention_names_selection(&mut self, count: usize) -> Task<Msg> {
         let fraction = self.suggest_sel as f32 / count.saturating_sub(1).max(1) as f32;
         self.mention_names.scroll = (count as f32 * ROW_HEIGHT - VIEW_HEIGHT).max(0.0) * fraction;
-        self.load_mention_names()
+        Task::batch([self.load_mention_names(), self.want_avatars()])
     }
 }
 
