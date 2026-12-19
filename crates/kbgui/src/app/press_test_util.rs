@@ -4,17 +4,17 @@ use iced::advanced::widget::{Id, Operation};
 use iced::{Point, Rectangle, Renderer, Size, mouse};
 use iced_runtime::user_interface::{Cache, UserInterface};
 
-pub(super) struct PointerUi {
+pub(crate) struct PointerUi {
     renderer: Renderer,
     cache: Option<Cache>,
 }
 
 impl PointerUi {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { renderer: Renderer::new(crate::style::REGULAR, 14.0.into()), cache: Some(Cache::new()) }
     }
 
-    pub(super) fn label(&mut self, app: &App, text: &str) -> Point {
+    pub(crate) fn label(&mut self, app: &App, text: &str) -> Point {
         struct Label<'a> { text: &'a str, bounds: Option<Rectangle> }
         impl Operation for Label<'_> {
             fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
@@ -30,7 +30,7 @@ impl PointerUi {
         point
     }
 
-    pub(super) fn event(&mut self, app: &App, event: mouse::Event, point: Point) -> Vec<Msg> {
+    pub(crate) fn event(&mut self, app: &App, event: mouse::Event, point: Point) -> Vec<Msg> {
         let mut ui = UserInterface::build(app.view(), Size::new(1100.0, 720.0), self.cache.take().unwrap(), &mut self.renderer);
         let mut messages = Vec::new();
         let _ = ui.update(&[iced::Event::Mouse(event)], mouse::Cursor::Available(point), &mut self.renderer,

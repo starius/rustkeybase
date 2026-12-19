@@ -2275,7 +2275,11 @@ impl App {
             } else {
                 t(role_label(&m.role), 12.0, style::SEMIBOLD, p.black_50).into()
             };
-            col = col.push(member(&m.username, role));
+            // A refreshed roster can insert or reorder members while a role menu is open.
+            col = col.push(search::sender_menu::identified(
+                member(&m.username, role),
+                format!("team-member:{}:{}:{}", self.me, ti.name, m.username),
+            ));
             if info.confirm.as_ref() == Some(&Confirm::Remove(m.username.clone())) {
                 col = col.push(self.confirm_box(
                     format!("Remove {} from {}? The team key is rotated so they can't read new messages.", m.username, ti.name),

@@ -19,7 +19,7 @@ const SUGGESTIONS_HEIGHT: f32 = 260.0;
 const SENDER_ROW_HEIGHT: f32 = 32.0;
 const SENDER_MENU_HEIGHT: f32 = 192.0;
 
-mod sender_menu;
+pub(super) mod sender_menu;
 
 fn sender_window(scroll: f32, count: usize) -> std::ops::Range<usize> {
     let scroll = if scroll.is_finite() { scroll.max(0.0) } else { 0.0 };

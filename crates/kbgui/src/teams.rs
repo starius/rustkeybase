@@ -702,6 +702,72 @@ mod tests {
     }
 
     #[test]
+    fn a_team_refresh_cannot_retarget_an_open_member_role_menu() {
+        use crate::app::press_test_util::PointerUi;
+        use iced::{Point, mouse};
+        fn changes(messages: &[Msg]) -> Vec<(String, String)> {
+            fn change(message: &Msg) -> Option<(String, String)> {
+                match message {
+                    Msg::Team(TeamMsg::SetRole(user, role)) => Some((user.clone(), role.clone())),
+                    Msg::InTeamPanel(_, inner) => change(inner),
+                    _ => None,
+                }
+            }
+            messages.iter().filter_map(change).collect()
+        }
+        let admin_point = |role: Point| {
+            // Same 12px text, 1.3 line height and vertical padding as the real pick list.
+            let option_height = 12.0 * 1.3 + 6.0;
+            Point::new(role.x, role.y + if role.y < 360.0 { 2.0 * option_height } else { -3.0 * option_height })
+        };
+        for refreshed in [false, true] {
+            let member = |name: &str| TeamMember { username: name.into(), role: "reader".into() };
+            let mut app = app();
+            drop(app.update(Msg::LoggedIn(Ok(Account { username: "me".into() }))));
+            app.selected = Some(ConvId("g".into()));
+            drop(app.open_info(ConvId("g".into()), InfoTab::Team));
+            let initial = app.info.as_ref().unwrap().req;
+            let mut team = TeamInfo { name: "t".into(), my_role: "owner".into(), members: vec![member("bob"), member("carol"), TeamMember { username: "me".into(), role: "owner".into() }], ..Default::default() };
+            drop(app.team_data(TeamData::Info(initial, Ok(team.clone()))));
+            // A successful membership edit reloads the team while the cached list remains usable.
+            drop(app.team_update(TeamMsg::AddUser("aaron".into())));
+            drop(app.team_update(TeamMsg::AddMember));
+            let operation = app.info.as_ref().unwrap().operation();
+            drop(app.team_data(TeamData::Changed(operation, Ok(()))));
+            let refresh = app.info.as_ref().unwrap().req;
+            assert!(!app.info.as_ref().unwrap().busy);
+            let mut ui = PointerUi::new();
+            let bob = ui.label(&app, "bob");
+            // The role control is immediately before the trash button at the panel's right edge.
+            let role = Point::new(1040.0, bob.y);
+            let messages = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), role);
+            assert!(changes(&messages).is_empty());
+            if refreshed {
+                team.members.insert(0, member("aaron"));
+                drop(app.team_data(TeamData::Info(refresh, Ok(team))));
+            }
+            let target = admin_point(role);
+            let _ = ui.event(&app, mouse::Event::CursorMoved { position: target }, target);
+            let messages = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), target);
+            if !refreshed {
+                assert_eq!(changes(&messages), [("bob".into(), "admin".into())], "the no-refresh control establishes the real menu coordinates");
+                continue;
+            }
+            assert!(changes(&messages).is_empty(), "the old Bob menu must not mutate a replacement member: {:?}", changes(&messages));
+
+            // Close any newly hit control, then verify a fresh Bob selection remains available.
+            let _ = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), Point::new(20.0, 20.0));
+            let bob = ui.label(&app, "bob");
+            let role = Point::new(1040.0, bob.y);
+            let _ = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), role);
+            let target = admin_point(role);
+            let _ = ui.event(&app, mouse::Event::CursorMoved { position: target }, target);
+            let messages = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), target);
+            assert_eq!(changes(&messages), [("bob".into(), "admin".into())]);
+        }
+    }
+
+    #[test]
     fn stale_team_loads_are_dropped() {
         let mut a = app();
         let _ = a.open_info(ConvId("g".into()), InfoTab::Members);
