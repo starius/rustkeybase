@@ -2192,7 +2192,7 @@ impl App {
             Some(d) => {
                 col = col.push(
                     text_input("Team description", d)
-                        .on_input(|s| Msg::Team(TeamMsg::EditDesc(Some(s))))
+                        .on_input_maybe(idle.then_some(|s| Msg::Team(TeamMsg::EditDesc(Some(s)))))
                         .on_submit(Msg::Team(TeamMsg::SaveDesc))
                         .size(13)
                         .padding([6, 8])
@@ -2442,7 +2442,7 @@ impl App {
                     col = col
                         .push(
                             text_input("What is this channel about?", h)
-                                .on_input(|s| Msg::Team(TeamMsg::EditHeadline(Some(s))))
+                                .on_input_maybe(idle.then_some(|s| Msg::Team(TeamMsg::EditHeadline(Some(s)))))
                                 .on_submit(Msg::Team(TeamMsg::SaveHeadline))
                                 .size(13)
                                 .padding([6, 8])

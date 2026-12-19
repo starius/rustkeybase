@@ -193,10 +193,12 @@ pub enum TeamData {
     Info(u64, Res<TeamInfo>),
     Members(u64, ConvId, Res<Vec<TeamMember>>),
     Channels(u64, Res<Vec<ChannelInfo>>),
-    /// A member change or description save finished.
+    /// A member change finished.
     Changed(PanelOperation, Res<()>),
+    SavedDesc(PanelOperation, Res<()>),
+    SavedHeadline(PanelOperation, Res<ConvSummary>),
     LeftTeam(PanelOperation, String, Res<()>),
-    /// A preference or headline changed; this cannot establish new membership.
+    /// A preference changed; this cannot establish new membership.
     Conv(PanelOperation, Res<ConvSummary>),
     /// An explicit join may add the requested conversation back into the inbox.
     Joined(PanelOperation, ConvId, Res<ConvSummary>),
@@ -412,29 +414,27 @@ impl App {
                 };
             }
             TeamMsg::EditDesc(d) => {
-                if let Some(i) = &mut self.info {
+                if let Some(i) = &mut self.info && (!i.busy || d.is_none()) {
                     i.desc_edit = d;
                 }
             }
             TeamMsg::SaveDesc => {
                 let Some(text) = self.info.as_ref().and_then(|i| i.desc_edit.clone()) else { return Task::none() };
-                let Some((i, team, operation)) = self.begin() else { return Task::none() };
-                i.desc_edit = None;
+                let Some((_, team, operation)) = self.begin() else { return Task::none() };
                 let fut = self.backend.set_team_description(team, text.trim().to_string());
-                return self.spawn(fut, move |r| team_data(TeamData::Changed(operation, r)));
+                return self.spawn(fut, move |r| team_data(TeamData::SavedDesc(operation, r)));
             }
             TeamMsg::EditHeadline(d) => {
-                if let Some(i) = &mut self.info {
+                if let Some(i) = &mut self.info && (!i.busy || d.is_none()) {
                     i.headline_edit = d;
                 }
             }
             TeamMsg::SaveHeadline => {
                 let Some(text) = self.info.as_ref().and_then(|i| i.headline_edit.clone()) else { return Task::none() };
                 let Some((i, operation)) = self.begin_panel() else { return Task::none() };
-                i.headline_edit = None;
                 let conv = i.conv.clone();
                 let fut = self.backend.set_headline(conv, text.trim().to_string());
-                return self.spawn(fut, move |r| team_data(TeamData::Conv(operation, r)));
+                return self.spawn(fut, move |r| team_data(TeamData::SavedHeadline(operation, r)));
             }
             TeamMsg::Dismiss => {
                 let Some((_, team, operation)) = self.begin() else { return Task::none() };
@@ -560,6 +560,19 @@ impl App {
                     Ok(()) => {},
                     Err(e) => self.panel_failed(&operation, current, e),
                 }
+            }
+            TeamData::SavedDesc(operation, r) => {
+                if r.is_ok() && let Some(info) = self.info.as_mut().filter(|info| operation.matches(info)) {
+                    info.desc_edit = None;
+                }
+                return self.team_data(TeamData::Changed(operation, r));
+            }
+            TeamData::SavedHeadline(operation, r) => {
+                if r.as_ref().is_ok_and(|summary| summary.id == operation.conv)
+                    && let Some(info) = self.info.as_mut().filter(|info| operation.matches(info)) {
+                    info.headline_edit = None;
+                }
+                return self.team_data(TeamData::Conv(operation, r));
             }
             TeamData::LeftTeam(operation, team, r) => {
                 let current = self.finish_panel(&operation);
@@ -699,6 +712,108 @@ mod tests {
         let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
         a.inbox.data = Some(vec![summary("g", "t", "general"), summary("r", "t", "random"), summary("x", "u", "general")]);
         a
+    }
+
+    fn description_editor(app: &App, headline: bool) -> Option<&str> {
+        let info = app.info.as_ref().unwrap();
+        if headline { info.headline_edit.as_deref() } else { info.desc_edit.as_deref() }
+    }
+
+    fn edit_description(headline: bool, value: Option<&str>) -> TeamMsg {
+        let value = value.map(str::to_owned);
+        if headline { TeamMsg::EditHeadline(value) } else { TeamMsg::EditDesc(value) }
+    }
+
+    fn saved_description(headline: bool, operation: PanelOperation, result: Res<()>) -> TeamData {
+        if headline {
+            let mut changed = summary(&operation.conv.0, "t", "general");
+            changed.headline = Some("Saved description".into());
+            TeamData::SavedHeadline(operation, result.map(|()| changed))
+        } else { TeamData::SavedDesc(operation, result) }
+    }
+
+    #[test]
+    fn failed_description_saves_preserve_the_draft_for_retry_and_only_current_success_closes_it() {
+        for headline in [false, true] {
+            let mut app = app();
+            drop(app.open_info(ConvId("g".into()), if headline { InfoTab::Settings } else { InfoTab::Team }));
+            let save = if headline { TeamMsg::SaveHeadline } else { TeamMsg::SaveDesc };
+            drop(app.team_update(edit_description(headline, Some("  Carefully written description  "))));
+            drop(app.team_update(save.clone()));
+            let failed = app.info.as_ref().unwrap().operation();
+            assert!(app.info.as_ref().unwrap().busy);
+            assert_eq!(description_editor(&app, headline), Some("  Carefully written description  "));
+            // The retained editor is read-only until this request settles.
+            drop(app.team_update(edit_description(headline, Some("typed during save"))));
+            assert_eq!(app.team_update(save.clone()).units(), 0);
+            assert_eq!(description_editor(&app, headline), Some("  Carefully written description  "));
+            drop(app.team_data(saved_description(headline, failed.clone(), Err(BackendError("offline".into())))));
+            assert!(!app.info.as_ref().unwrap().busy);
+            assert_eq!(app.info.as_ref().unwrap().error.as_deref(), Some("offline"));
+            assert_eq!(description_editor(&app, headline), Some("  Carefully written description  "));
+
+            drop(app.team_update(edit_description(headline, Some("Revised retry"))));
+            drop(app.team_update(save));
+            let retry = app.info.as_ref().unwrap().operation();
+            drop(app.team_data(saved_description(headline, failed, Ok(()))));
+            assert!(app.info.as_ref().unwrap().busy);
+            assert_eq!(description_editor(&app, headline), Some("Revised retry"));
+            drop(app.team_data(saved_description(headline, retry.clone(), Ok(()))));
+            assert!(!app.info.as_ref().unwrap().busy);
+            assert!(description_editor(&app, headline).is_none());
+            drop(app.team_update(edit_description(headline, Some("A later draft"))));
+            drop(app.team_data(saved_description(headline, retry, Ok(()))));
+            assert_eq!(description_editor(&app, headline), Some("A later draft"));
+        }
+    }
+
+    #[test]
+    fn description_save_results_do_not_restore_canceled_drafts_or_touch_a_new_panel() {
+        for headline in [false, true] {
+            let mut app = app();
+            let tab = if headline { InfoTab::Settings } else { InfoTab::Team };
+            let save = if headline { TeamMsg::SaveHeadline } else { TeamMsg::SaveDesc };
+            drop(app.open_info(ConvId("g".into()), tab));
+            drop(app.team_update(edit_description(headline, Some("Canceled draft"))));
+            drop(app.team_update(save.clone()));
+            let canceled = app.info.as_ref().unwrap().operation();
+            drop(app.team_update(edit_description(headline, None)));
+            assert!(app.info.as_ref().unwrap().busy);
+            assert!(description_editor(&app, headline).is_none());
+            drop(app.team_update(edit_description(headline, Some("Cannot reopen during save"))));
+            assert!(description_editor(&app, headline).is_none());
+            drop(app.team_data(saved_description(headline, canceled, Err(BackendError("offline".into())))));
+            assert!(description_editor(&app, headline).is_none());
+
+            drop(app.team_update(edit_description(headline, Some("Earlier panel draft"))));
+            drop(app.team_update(save));
+            let earlier = app.info.as_ref().unwrap().operation();
+            // Even another opening of the same conversation owns its own editor.
+            drop(app.open_info(ConvId("g".into()), tab));
+            drop(app.team_update(edit_description(headline, Some("Current panel draft"))));
+            drop(app.team_data(saved_description(headline, earlier.clone(), Ok(()))));
+            drop(app.team_data(saved_description(headline, earlier, Err(BackendError("late failure".into())))));
+            assert_eq!(description_editor(&app, headline), Some("Current panel draft"));
+            assert!(app.info.as_ref().unwrap().error.is_none());
+        }
+    }
+
+    #[test]
+    fn unrelated_team_changes_and_wrong_headline_readbacks_keep_description_drafts() {
+        let mut app = app();
+        drop(app.open_info(ConvId("g".into()), InfoTab::Team));
+        drop(app.team_update(TeamMsg::EditDesc(Some("Keep this description".into()))));
+        drop(app.team_update(TeamMsg::SetRole("bob".into(), "reader".into())));
+        let role = app.info.as_ref().unwrap().operation();
+        drop(app.team_data(TeamData::Changed(role, Ok(()))));
+        assert_eq!(description_editor(&app, false), Some("Keep this description"));
+        drop(app.team_update(TeamMsg::EditHeadline(Some("Keep this headline".into()))));
+        drop(app.team_update(TeamMsg::SaveHeadline));
+        let headline = app.info.as_ref().unwrap().operation();
+        drop(app.team_data(TeamData::SavedHeadline(headline, Ok(summary("x", "u", "general")))));
+        assert_eq!(description_editor(&app, true), Some("Keep this headline"));
+        assert!(!app.info.as_ref().unwrap().busy);
+        assert!(app.info.as_ref().unwrap().error.as_deref().is_some_and(|error| error.contains("another conversation")));
     }
 
     #[test]
