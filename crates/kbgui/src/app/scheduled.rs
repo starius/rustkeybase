@@ -1114,6 +1114,41 @@ mod regression_tests {
     }
 
     #[tokio::test]
+    async fn explicitly_opening_a_popup_reads_only_its_receipts_before_main_window_focus() {
+        let mut a = app();
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        a.backend = Handle(backend.clone());
+        let conv = ConvId("chat".into());
+        a.focused = false;
+        a.schedules.receipts = vec![receipt(5, "chat"), receipt(6, "other")];
+        drop(a.popup(conv.clone(), "Delivery".into(), "Scheduled message sent".into()));
+        let popup = a.popups[0].window;
+        drop(a.update(Msg::Popup(super::super::popup::PopupMsg::Open(popup))));
+        assert_eq!(a.selected.as_ref(), Some(&conv));
+        assert_eq!(backend.schedule_ack_requests(), vec![[5; 16]]);
+        assert!(!a.schedules.acknowledging.contains(&[6; 16]));
+        // A duplicate click or delayed focus does not duplicate the durable acknowledgment.
+        drop(a.update(Msg::Popup(super::super::popup::PopupMsg::Open(popup))));
+        drop(a.update(Msg::WindowFocus(true)));
+        assert_eq!(backend.schedule_ack_requests(), vec![[5; 16]]);
+    }
+
+    #[tokio::test]
+    async fn popup_navigation_blocked_by_a_modal_does_not_read_scheduled_receipts() {
+        let mut a = app();
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        a.backend = Handle(backend.clone());
+        a.focused = false;
+        a.about = true;
+        a.schedules.receipts = vec![receipt(5, "chat")];
+        drop(a.popup(ConvId("chat".into()), "Delivery".into(), "Scheduled message sent".into()));
+        let popup = a.popups[0].window;
+        drop(a.update(Msg::Popup(super::super::popup::PopupMsg::Open(popup))));
+        assert!(backend.schedule_ack_requests().is_empty());
+        assert!(!a.schedules.acknowledging.contains(&[5; 16]));
+    }
+
+    #[tokio::test]
     async fn leaving_closes_only_an_unsubmitted_new_schedule_and_preserves_its_draft() {
         let mut a = app();
         let conv = ConvId("chat".into());

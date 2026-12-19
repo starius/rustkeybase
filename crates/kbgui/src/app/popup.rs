@@ -9,7 +9,7 @@ use std::time::Duration;
 use iced::{Point, Size, Task, window};
 use zeroize::Zeroizing;
 
-use super::{App, Msg};
+use super::{App, Msg, Tab};
 use crate::backend::ConvId;
 
 /// Popups shown at once; a new one replaces the oldest.
@@ -133,8 +133,14 @@ impl App {
                 let same: Vec<_> = self.popups.iter().filter(|p| p.conv == conv).map(|p| p.window).collect();
                 let close = Task::batch(same.into_iter().map(|w| self.close_popup(w)).collect::<Vec<_>>());
                 let main = self.main_window;
-                let select = self.update(Msg::Select(conv));
-                return Task::batch([close, select, window::minimize(main, false), window::gain_focus(main)]);
+                let select = self.update(Msg::Select(conv.clone()));
+                // Clicking a popup explicitly opens this chat even if the main window has
+                // not received its focus event yet. A toast/focus event alone is not a read.
+                let scheduled = if self.is_signed_in() && !self.suspended && !self.has_modal()
+                    && self.people.tab == Tab::Chat && self.selected.as_ref() == Some(&conv) {
+                    self.read_scheduled(&conv)
+                } else { Task::none() };
+                return Task::batch([close, select, scheduled, window::minimize(main, false), window::gain_focus(main)]);
             }
         }
         Task::none()
