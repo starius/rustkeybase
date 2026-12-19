@@ -128,8 +128,8 @@ impl Reacji {
 
 impl App {
     pub(super) fn open_reacji(&mut self, conv: ConvId, target: MsgId) -> Task<Msg> {
-        // A message button can have been queued before a conversation switch.
-        if self.selected.as_ref() != Some(&conv) {
+        // A message button can have been queued before a conversation switch or deletion.
+        if self.selected.as_ref() != Some(&conv) || self.target_gone(&conv, target) {
             return Task::none();
         }
         self.reacji.epoch += 1;

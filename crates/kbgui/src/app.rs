@@ -1300,15 +1300,16 @@ impl App {
             .or_else(|| self.edit_deadlines.get(&(conv.clone(), target)).copied())
     }
 
-    /// Whether message `id` of `conv` is shown as exploded.
-    fn is_exploded(&self, conv: &ConvId, id: MsgId) -> bool {
-        self.exploded.contains(&(conv.clone(), id))
+    /// Only known deletions and explosions invalidate actions, even after the row is gone.
+    fn target_gone(&self, conv: &ConvId, id: MsgId) -> bool {
+        let key = (conv.clone(), id);
+        self.deleted.contains(&key) || self.exploded.contains(&key)
             || self.threads.get(conv).is_some_and(|t| {
             [t.msgs.data.as_ref(), Some(&t.msgs.pending)]
                 .into_iter()
                 .flatten()
                 .flatten()
-                .any(|m| m.id == id && matches!(m.body, Body::Exploded { .. }))
+                .any(|m| m.id == id && matches!(m.body, Body::Deleted | Body::Exploded { .. }))
         })
     }
 
@@ -1348,7 +1349,7 @@ impl App {
         self.edit_deadlines.remove(&(conv.clone(), id));
         self.exploded.insert((conv.clone(), id));
         self.purge_quoted_parent(conv, id);
-        self.purge_composition_target(conv, id);
+        self.purge_message_actions(conv, id);
         self.drop_preview(conv, id);
     }
 
@@ -1375,12 +1376,14 @@ impl App {
         }
         self.edit_deadlines.remove(&(conv.clone(), id));
         self.purge_quoted_parent(conv, id);
-        self.purge_composition_target(conv, id);
+        self.purge_message_actions(conv, id);
         self.drop_preview(conv, id);
     }
 
     /// Stop referencing a gone message without losing the unrelated draft put aside for it.
-    fn purge_composition_target(&mut self, conv: &ConvId, id: MsgId) {
+    fn purge_message_actions(&mut self, conv: &ConvId, id: MsgId) {
+        self.picker.take_if(|picker| &picker.conv == conv && picker.target == id);
+        self.confirm_delete.take_if(|confirm| &confirm.origin.conv == conv && confirm.target == id);
         if let Some(q) = self.failed_edit.get_mut(conv) {
             for (_, text) in q.iter_mut().filter(|(t, _)| *t == id) {
                 text.zeroize();
@@ -2053,6 +2056,7 @@ impl App {
             }
             Msg::StartReply(target) => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
+                if self.target_gone(&id, target) { return Task::none(); }
                 self.cancel_composer_route(&id);
                 if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
                     // Set the restored draft's reply target before end_edit can promote
@@ -2098,7 +2102,7 @@ impl App {
                 }
             }
             Msg::AskDelete(target) => {
-                if let Some(id) = self.selected.clone() {
+                if let Some(id) = self.selected.clone() && !self.target_gone(&id, target) {
                     let request = self.req();
                     self.confirm_delete = Some(DeleteConfirm { request, origin: self.conversation_context(&id), target });
                 }
@@ -2127,7 +2131,7 @@ impl App {
             Msg::Reacji(context, m) => return self.on_reacji(context, m),
             Msg::React(id, target, emoji) => {
                 // Reaction pills, like picker choices, belong to their original conversation.
-                if self.selected.as_ref() != Some(&id) {
+                if self.selected.as_ref() != Some(&id) || self.target_gone(&id, target) {
                     return Task::none();
                 }
                 self.picker = None;
@@ -2687,8 +2691,7 @@ impl App {
                 Ok(msgs) => return self.on_data(Data::Changed(id, Ok(msgs))),
                 // A gone message (also if its thread is gone) cannot reopen an edit.
                 Err(_)
-                    if self.is_exploded(&id, target)
-                        || self.deleted.contains(&(id.clone(), target))
+                    if self.target_gone(&id, target)
                         || deadline.is_some_and(|d| d <= crate::view::now_ms()) =>
                 {
                     text.zeroize();
@@ -4005,6 +4008,57 @@ pub(crate) mod tests {
         let current = a.conversation_context(&first);
         drop(a.update(current.wrap(Msg::StartReply(3))));
         assert_eq!(a.compose.get(&first), Some(&Compose::Reply(3)));
+    }
+
+    #[test]
+    fn a_gone_message_retires_its_picker_and_queued_reaction_and_reply_actions() {
+        for expired in [false, true] {
+            let (mut a, backend, conv, other) = action_app();
+            let origin = a.conversation_context(&conv);
+            drop(a.update(origin.wrap(Msg::OpenPicker(conv.clone(), 3))));
+            let picker = a.picker.clone().unwrap();
+            drop(a.update(Msg::Reacji(picker.clone(), ReacjiMsg::Query("eyes".into()))));
+            let recent = a.reacji.recent.clone();
+            let gone = |id| {
+                let mut m = text(id, "me");
+                m.body = if expired { Body::Exploded { by: None } } else { Body::Deleted };
+                m
+            };
+            for (chat, id) in [(other, 3), (conv.clone(), 2)] {
+                drop(a.on_data(Data::Event(Event::Changed(chat, gone(id)))));
+                assert_eq!(a.picker.as_ref(), Some(&picker));
+            }
+            drop(a.on_data(Data::Event(Event::Changed(conv.clone(), gone(3)))));
+            assert!(a.picker.is_none(), "the target disappeared while the picker was open");
+            drop(a.update(Msg::Reacji(picker.clone(), ReacjiMsg::Submit)));
+            drop(a.update(Msg::Reacji(picker, ReacjiMsg::Pick(crate::emoji::by_name("eyes").unwrap()))));
+            drop(a.update(origin.wrap(Msg::React(conv.clone(), 3, ":eyes:".into()))));
+            drop(a.update(origin.wrap(Msg::OpenPicker(conv.clone(), 3))));
+            drop(a.update(origin.wrap(Msg::StartReply(3))));
+            assert!(a.picker.is_none() && !a.compose.contains_key(&conv));
+            assert!(backend.reaction_requests().is_empty());
+            assert_eq!(a.reacji.recent, recent);
+            drop(a.update(origin.wrap(Msg::React(conv.clone(), 4, ":eyes:".into()))));
+            assert_eq!(backend.reaction_requests(), [(conv, 4, ":eyes:".into())]);
+        }
+    }
+
+    #[test]
+    fn a_tombstone_from_an_obsolete_page_retires_only_the_matching_delete_confirmation() {
+        let (mut a, backend, conv, other) = action_app();
+        let origin = a.conversation_context(&conv);
+        drop(a.update(origin.wrap(Msg::AskDelete(3))));
+        let request = a.confirm_delete.as_ref().unwrap().request;
+        for (chat, id) in [(other, 3), (conv.clone(), 2), (conv.clone(), 3)] {
+            let mut gone = text(id, "me");
+            gone.body = Body::Deleted;
+            drop(a.on_data(Data::Older(chat, u64::MAX, Ok((vec![gone], None)))));
+            if id == 2 { assert_eq!(a.confirm_delete.as_ref().unwrap().request, request); }
+        }
+        assert!(a.confirm_delete.is_none(), "the confirmed target has already been deleted");
+        drop(a.update(Msg::ConfirmDelete(request)));
+        drop(a.update(origin.wrap(Msg::AskDelete(3))));
+        assert!(a.confirm_delete.is_none() && backend.delete_requests().is_empty());
     }
 
     #[test]
