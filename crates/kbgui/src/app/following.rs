@@ -154,4 +154,53 @@ mod tests {
         backend.follow("alice".into(), false).await.unwrap();
         assert!(backend.following_usernames().await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn an_error_after_a_committed_follow_reconciles_verified_cache_and_visible_profile() {
+        use iced_runtime::Action;
+        let (mut app, backend) = app("me");
+        ready(&mut app, &[]);
+        drop(app.on_people(PeopleMsg::OpenProfile("alice".into())));
+        // This read captured the old identity before the follow operation.
+        let stale = app.people.profile.as_ref().unwrap().req;
+        let original = app.people.following.request;
+        app.people.profile.as_mut().unwrap().busy = true;
+        backend.follow("alice".into(), true).await.unwrap();
+        assert!(!app.follows_user("alice"), "an unconfirmed completion must not optimistically recolor");
+        let task = app.on_people_data(PeopleData::Followed("alice".into(),
+            Err(BackendError("identity refresh failed after the follow was posted".into()))));
+        assert!(app.people.profile.as_ref().unwrap().loading);
+        assert_ne!(app.people.following.request, original);
+        let mut actions = iced_runtime::task::into_stream(task).unwrap();
+        while let Some(action) = actions.next().await {
+            if let Action::Output(message) = action { drop(app.update(message)); }
+        }
+        assert!(app.follows_user("alice"));
+        assert!(app.people.ids["alice"].following);
+        let panel = app.people.profile.as_ref().unwrap();
+        assert!(!panel.busy && !panel.loading);
+        assert!(panel.action_error.as_deref().is_some_and(|e| e.contains("identity refresh failed")));
+        drop(app.on_people_data(PeopleData::Profile("alice".into(), stale,
+            Ok(Profile { username: "alice".into(), following: false, ..Default::default() }))));
+        assert!(app.people.ids["alice"].following);
+    }
+
+    #[tokio::test]
+    async fn a_refused_follow_reconciliation_does_not_guess_success_or_replace_another_profile() {
+        use iced_runtime::Action;
+        let (mut app, _) = app("me");
+        ready(&mut app, &[]);
+        drop(app.on_people(PeopleMsg::OpenProfile("carol".into())));
+        let request = app.people.profile.as_ref().unwrap().req;
+        let task = app.on_people_data(PeopleData::Followed("alice".into(), Err(BackendError("refused".into()))));
+        let mut actions = iced_runtime::task::into_stream(task).unwrap();
+        while let Some(action) = actions.next().await {
+            if let Action::Output(message) = action { drop(app.update(message)); }
+        }
+        assert!(!app.follows_user("alice"));
+        let panel = app.people.profile.as_ref().unwrap();
+        assert_eq!((panel.username.as_str(), panel.req), ("carol", request));
+        assert!(panel.action_error.is_none());
+    }
+
 }

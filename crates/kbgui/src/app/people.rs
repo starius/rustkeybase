@@ -377,6 +377,16 @@ impl App {
                     self.people.ids.insert(u, p);
                     return Task::batch([self.load_follow_counts(), following]);
                 }
+                // The signed follow change can succeed before a later identity read fails.
+                // Keep the error visible, but reconcile from fresh reads rather than
+                // assuming that the server left the old follow state unchanged.
+                self.people.pending.remove(&u);
+                self.invalidate_follow_history();
+                let following = self.load_following(true);
+                let profile = if self.people.profile.as_ref().is_some_and(|p| p.username == u) {
+                    Task::batch([self.load_profile(), self.load_follow_counts()])
+                } else { Task::none() };
+                return Task::batch([following, profile]);
             }
             PeopleData::Devices(req, _) | PeopleData::RandomPw(req, _) if req != self.people.devices.refresh => {}
             PeopleData::Readiness(req, _) if req != self.people.devices.readiness_req => {}

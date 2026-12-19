@@ -457,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_follow_does_not_invalidate_the_cached_parent_list() {
+    fn uncertain_follow_error_refreshes_the_cached_parent_list_without_guessing_success() {
         let mut app = app();
         let owner = open(&mut app, "me");
         let count_request = app.people.profile.as_ref().unwrap().follows.request;
@@ -486,12 +486,37 @@ mod tests {
             "user000".into(),
             Err(BackendError("refused".into())),
         )));
+        let parent = app.people.profile_history.last().unwrap();
+        assert!(parent.follows.counts.is_none() && parent.follows.loading);
+        assert!(parent.follows.list.as_ref().unwrap().stale);
+        assert_eq!(parent.follows.list.as_ref().unwrap().visible(), users(1));
         drop(app.profile_follows_update(ProfileFollowMsg::Back(child)));
         let restored = app.people.profile.as_ref().unwrap();
-        assert_eq!(restored.follows.request, count_request);
+        let fresh_counts = restored.follows.request;
+        let fresh_list = restored.follows.list.as_ref().unwrap().request;
+        assert_ne!(fresh_counts, count_request);
+        assert_ne!(fresh_list, request);
+        assert!(restored.follows.loading && restored.follows.counts.is_none());
+        assert!(restored.follows.list.as_ref().unwrap().users.is_none());
+        // A generic error may have happened after the follow was posted. The old
+        // snapshots must not be presented as confirmed state on returning here.
+        drop(app.profile_follows_data(FollowData::Counts(owner, count_request,
+            Ok(FollowCounts { followers: 2, following: 99 }))));
+        drop(app.profile_follows_data(FollowData::List(owner, request,
+            FollowDirection::Following, Ok(users(99)))));
+        let restored = app.people.profile.as_ref().unwrap();
+        assert!(restored.follows.counts.is_none());
+        assert!(restored.follows.list.as_ref().unwrap().users.is_none());
+
+        // If the server refused the change, fresh reads can confirm the old state.
+        drop(app.profile_follows_data(FollowData::Counts(owner, fresh_counts,
+            Ok(FollowCounts { followers: 2, following: 1 }))));
+        drop(app.profile_follows_data(FollowData::List(owner, fresh_list,
+            FollowDirection::Following, Ok(users(1)))));
+        let restored = app.people.profile.as_ref().unwrap();
         assert_eq!(restored.follows.counts.unwrap().following, 1);
-        assert_eq!(restored.follows.list.as_ref().unwrap().request, request);
-        assert!(!restored.follows.list.as_ref().unwrap().stale);
+        assert_eq!(restored.follows.list.as_ref().unwrap().visible(), users(1));
+        assert!(!restored.follows.loading);
     }
 }
 
@@ -502,7 +527,7 @@ pub struct FollowList {
     pub users: Option<Vec<FollowUser>>,
     pub error: Option<String>,
     pub offset: usize,
-    /// A successful follow change occurred while this list was in profile history.
+    /// A follow change may have occurred while this list was in profile history.
     stale: bool,
 }
 
