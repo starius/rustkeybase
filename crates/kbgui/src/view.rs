@@ -1747,6 +1747,7 @@ impl App {
     fn reactions<'a>(&self, id: MsgId, rs: &'a [(String, Vec<String>)]) -> El<'a> {
         let Some(conv) = &self.selected else { return space().into() };
         let p = self.pal();
+        let context = self.conversation_context(conv);
         let pill = |content: El<'a>, mine: bool| {
             let (bgc, border) = if mine { (p.blue_lighter2, p.blue) } else { (p.white, p.black_10) };
             container(content).center_y(26).padding([0, 6]).style(style::rounded(bgc, 4.0, Some(border)))
@@ -1763,12 +1764,16 @@ impl App {
                 .padding(0)
                 .on_press(Msg::React(conv.clone(), id, emoji.clone()))
                 .style(style::plain(None));
-            tip(p, b.into(), format!("{} by {}", emoji, users.join(", ")))
+            search::sender_menu::identified(
+                tip(p, b.into(), format!("{} by {}", emoji, users.join(", "))),
+                format!("reaction:{context:?}:{id}:{emoji}"),
+            )
         });
         let add = button(pill(icon(Icon::Reacji, 16.0, p.black_50), false).center_x(37))
             .padding(0)
             .on_press(Msg::OpenPicker(conv.clone(), id))
             .style(style::plain(None));
+        let add = search::sender_menu::identified(add.into(), format!("add-reaction:{context:?}:{id}"));
         row(pills).push(add).spacing(4).wrap().into()
     }
 

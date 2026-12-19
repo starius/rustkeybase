@@ -180,6 +180,55 @@ mod tests {
     use super::*;
     use crate::mock::MockBackend;
 
+    #[test]
+    fn a_reaction_push_cannot_retarget_a_held_pill() {
+        use crate::app::press_test_util::PointerUi;
+        use iced::mouse;
+        fn reactions(messages: Vec<Msg>) -> Vec<String> {
+            messages.into_iter().flat_map(|message| match message {
+                Msg::React(_, _, emoji) => vec![emoji],
+                Msg::InConversation(_, message) => reactions(vec![*message]),
+                _ => Vec::new(),
+            }).collect()
+        }
+        let backend = std::sync::Arc::new(MockBackend::new());
+        let (mut app, initial) = App::new(Handle(backend.clone()));
+        drop(initial);
+        drop(app.enter_main(Account { username: "me".into() }));
+        let conv = ConvId("reaction-press".into());
+        app.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
+        app.selected = Some(conv.clone());
+        app.drafts.insert(conv.clone(), text_editor::Content::new());
+        let mut message = ChatMessage {
+            id: 8, sender: "alice".into(), sender_device: String::new(), outbox_id: None,
+            ts: 1_700_000_000_000, body: Body::Text("A message with reactions".into()),
+            edited: false, verification: Verification::Verified,
+            reactions: [":+1:", ":joy:", ":tada:"].into_iter()
+                .map(|emoji| (emoji.into(), vec!["alice".into()])).collect(),
+            reply_to: None, explode: None, sender_is_bot: false, bot: None,
+        };
+        let mut thread = Thread::default();
+        thread.msgs.data = Some(vec![message.clone()]);
+        app.threads.insert(conv.clone(), thread);
+        drop(app.update(Msg::Ignore));
+        let mut ui = PointerUi::new();
+        let joy = emoji::shortcodes_glyph(":joy:").unwrap();
+        let point = ui.label(&app, &joy);
+        drop(ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point));
+        // A live update removes the preceding pill, moving :tada: into the held slot.
+        message.reactions.remove(0);
+        drop(app.update(Msg::Data(app.generation, Box::new(Data::Event(Event::Changed(conv.clone(), message))))));
+        let emitted = reactions(ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point));
+        assert!(emitted.is_empty(), "the replacement reaction was never pressed: {emitted:?}");
+        let tada = emoji::shortcodes_glyph(":tada:").unwrap();
+        let point = ui.label(&app, &tada);
+        drop(ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point));
+        let emitted = ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point);
+        assert_eq!(reactions(emitted.clone()), [":tada:"]);
+        for event in emitted { drop(app.update(event)); }
+        assert_eq!(backend.reaction_requests(), [(conv, 8, ":tada:".into())]);
+    }
+
     fn app() -> (App, std::sync::Arc<MockBackend>, ConvId) {
         let backend = std::sync::Arc::new(MockBackend::new());
         let (mut a, _) = App::new(Handle(backend.clone()));
