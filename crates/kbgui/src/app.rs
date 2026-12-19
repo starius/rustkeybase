@@ -574,6 +574,8 @@ pub struct App {
     pub inbox_view: (f32, f32),
     /// A message a chat link asked for, shown once its conversation has loaded.
     pending_jump: Option<(ConvId, MsgId)>,
+    /// One fully blocked PageUp, belonging to this in-flight older-page request.
+    pending_page_up: Option<u64>,
     /// Profile pictures (in memory only) and whether they are shown.
     pub avatars: avatars::Avatars,
     /// Editing or replying, per conversation.
@@ -1048,6 +1050,7 @@ impl App {
             text_selection: None,
             inbox_view: (0.0, 0.0),
             pending_jump: None,
+            pending_page_up: None,
             avatars: Default::default(),
             compose: HashMap::new(),
             stash: HashMap::new(),
@@ -1211,6 +1214,7 @@ impl App {
     }
 
     pub fn set_foreground(&mut self, active: bool, window_focused: bool) -> Task<Msg> {
+        if !active { self.pending_page_up = None; }
         if self.foreground != active { self.text_selection = None; }
         self.foreground = active;
         self.focused = active && window_focused;
@@ -1519,6 +1523,7 @@ impl App {
     fn load_thread(&mut self, id: ConvId) -> Task<Msg> {
         let req = self.req();
         let t = self.threads.entry(id.clone()).or_default();
+        if self.pending_page_up == Some(t.older_req) { self.pending_page_up = None; }
         t.msgs.start(req);
         // Cancel paging, but keep the displayed window's boundaries until replacement.
         // A detached window must not append new pushes or mark a gap read on failure.
@@ -1729,6 +1734,7 @@ impl App {
         // message/notification or credential completion. The event stream is only a wakeup.
         let terminal = self.backend.device_revocation().map(|token| self.on_revoked(RevokedMsg::Detected(token))).unwrap_or_else(Task::none);
         let updated = self.update_inner(msg);
+        self.keep_pending_page_up();
         // A modal opened by a keyboard shortcut replaces a sender popup too.
         if self.has_modal() {
             self.all_from_open = false;
@@ -1863,6 +1869,7 @@ impl App {
             }
             Msg::Resync => return self.resync(),
             Msg::Filter(s) => {
+                self.pending_page_up = None;
                 self.filter = s;
                 self.all_filter_changed();
                 return self.want_avatars();
@@ -1951,6 +1958,7 @@ impl App {
                 let is_edit = action.is_edit();
                 let before = self.draft_mention_token(&id);
                 let Some(c) = self.drafts.get_mut(&id) else { return Task::none() };
+                self.pending_page_up = None;
                 c.perform(action);
                 let empty = c.text().trim().is_empty();
                 let after = self.draft_mention_token(&id);
@@ -2384,6 +2392,7 @@ impl App {
             }
             Msg::Tab(back) => {
                 self.text_selection = None;
+                self.pending_page_up = None;
                 if self.has_modal() {
                     use iced::advanced::widget::{Id, operation as widget_operation};
                     let modal = Id::new(crate::view::MODAL_ID);
@@ -2416,11 +2425,13 @@ impl App {
                     && (!self.is_signed_in() || self.secret_clip.closing || self.people.tab != Tab::Chat || self.has_modal()) {
                     return Task::none();
                 }
+                self.pending_page_up = None;
                 self.filter_active = false;
                 let task = self.search_update(m);
                 return Task::batch([task, self.want_avatars()]);
             }
             Msg::All(m) => {
+                self.pending_page_up = None;
                 let task = self.all_update(m);
                 return Task::batch([task, self.want_avatars()]);
             }
@@ -2619,6 +2630,9 @@ impl App {
                 if t.older_req != req || !t.older_loading {
                     return Task::none();
                 }
+                let pending = self.pending_page_up == Some(req);
+                if pending { self.pending_page_up = None; }
+                let first_visible = t.msgs.data.iter().flatten().find(|m| m.body != Body::Deleted).map(|m| m.id);
                 t.older_loading = false;
                 match r {
                     Ok((msgs, next)) => {
@@ -2637,7 +2651,10 @@ impl App {
                             }
                         }
                         t.msgs.touch();
-                        return self.cap_window(&id, false);
+                        let new_first = t.msgs.data.iter().flatten().find(|m| m.body != Body::Deleted).map(|m| m.id);
+                        let added_visible = new_first.is_some_and(|new| first_visible.is_none_or(|old| new < old));
+                        let replay = pending && added_visible && self.scrolling_chat().as_ref() == Some(&id);
+                        return self.cap_window_with_page_up(&id, false, replay);
                     }
                     Err(e) => t.older_error = Some(e.0),
                 }
@@ -2765,6 +2782,7 @@ impl App {
             banner.zeroize();
         }
         self.pending_jump = None;
+        self.pending_page_up = None;
         self.team_join = None;
         self.avatars.clear();
         self.avatars.shown = None;

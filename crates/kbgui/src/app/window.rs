@@ -390,6 +390,7 @@ impl App {
     pub(super) fn scrolled(&mut self, id: ConvId, vp: scrollable::Viewport) -> Task<Msg> {
         let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
         let d = vp.absolute_offset().y;
+        if d < t.from_bottom - 1.5 && self.pending_page_up == Some(t.older_req) { self.pending_page_up = None; }
         (t.view_h, t.view_w, t.content_h) = (vp.bounds().height, vp.bounds().width, vp.content_bounds().height);
         // Scrolled away from a jump: it is over.
         if t.jump.is_some_and(|j| (j.at - d).abs() > 1.5) {
@@ -453,6 +454,7 @@ impl App {
     pub(super) fn jump_to(&mut self, conv: ConvId, msg: MsgId, from_top: Option<f32>) -> Task<Msg> {
         let me = self.me.clone();
         let Some(t) = self.threads.get_mut(&conv) else { return Task::none() };
+        if self.pending_page_up == Some(t.older_req) { self.pending_page_up = None; }
         let loaded = t.first_last().is_some_and(|(a, b)| a <= msg && msg <= b)
             || (t.first_last().is_some_and(|(_, b)| msg > b) && !t.newer)
             || (t.first_last().is_some_and(|(a, _)| msg < a) && !t.more);
@@ -595,17 +597,23 @@ impl App {
     /// other end (`newer`: newer messages came, the oldest go) or else the other side, never
     /// what is laid out.
     pub(super) fn cap_window(&mut self, conv: &ConvId, newer: bool) -> Task<Msg> {
+        self.cap_window_with_page_up(conv, newer, false)
+    }
+
+    pub(super) fn cap_window_with_page_up(&mut self, conv: &ConvId, newer: bool, page_up: bool) -> Task<Msg> {
         let me = self.me.clone();
         let Some(t) = self.threads.get_mut(conv) else { return Task::none() };
+        // The widget knows the newly laid-out content height. The model still has the old
+        // viewport, so let its normal Scrolled event record the actual clamped position.
+        let mut task = if page_up { scroll_by(conv, 0.9 * t.viewport_h()) } else { Task::none() };
         let len = t.msgs.data.as_ref().map_or(0, Vec::len);
         if len <= MAX_LOADED {
-            return Task::none();
+            return task;
         }
         t.sync_rows(&me);
         let excess = len - MAX_LOADED;
         let p = t.positions();
         let n = t.rows.len();
-        let mut task = Task::none();
         // How many of the oldest rows are above what is laid out, and of the newest below it.
         let above = t.from_bottom + t.viewport_h() + MARGIN_PX;
         let old_k = (0..n).take(excess).take_while(|&i| p.bottom(i) > above).count();
@@ -615,7 +623,7 @@ impl App {
         // the oldest rows while messages arrive: the window lets go of the live end, and "Jump
         // to recent messages" reloads it).
         let drop_oldest = match (newer, old_k, new_k) {
-            (_, 0, 0) => return Task::none(),
+            (_, 0, 0) => return task,
             (true, 0, _) => false,
             (false, _, 0) => true,
             (side, _, _) => side,
@@ -636,7 +644,7 @@ impl App {
             if let Some(j) = &mut t.jump {
                 j.at -= removed;
             }
-            task = scroll_by(conv, -removed);
+            task = if page_up { scroll_to(conv, t.from_bottom).chain(task) } else { scroll_by(conv, -removed) };
             gone
         };
         kbcore::log_debug!("thread window: dropped {} messages", gone.len());
@@ -666,6 +674,7 @@ impl App {
     /// `conv` is no longer open: keep only its newest messages, or drop a detached window.
     pub(super) fn background(&mut self, conv: ConvId) -> Task<Msg> {
         let Some(t) = self.threads.get_mut(&conv) else { return Task::none() };
+        if self.pending_page_up == Some(t.older_req) { self.pending_page_up = None; }
         t.jump = None;
         let gone = if t.newer || t.around.is_some() {
             let mut t = self.threads.remove(&conv).expect("checked above");
@@ -697,6 +706,7 @@ impl App {
     /// Show the newest messages: reload them if the window does not hold them.
     pub(super) fn go_recent(&mut self, conv: ConvId) -> Task<Msg> {
         let Some(t) = self.threads.get_mut(&conv) else { return to_bottom(&conv) };
+        if self.pending_page_up == Some(t.older_req) { self.pending_page_up = None; }
         t.jump = None;
         t.from_bottom = 0.0;
         if t.newer || t.around.is_some() {

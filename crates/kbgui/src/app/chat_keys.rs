@@ -41,7 +41,7 @@ impl Operation<bool> for AnyFocus {
 }
 
 impl App {
-    fn scrolling_chat(&self) -> Option<ConvId> {
+    pub(super) fn scrolling_chat(&self) -> Option<ConvId> {
         if !self.foreground || !self.is_signed_in() || self.suspended || self.secret_clip.closing
             || self.people.tab != Tab::Chat || self.has_modal() || self.all_from_open
             || self.search.as_ref().is_some_and(|search| search.from_open) || self.explode_menu
@@ -51,6 +51,14 @@ impl App {
             || !self.threads.get(conv).is_some_and(|thread| thread.msgs.data.is_some())
         { return None; }
         Some(conv.clone())
+    }
+
+    pub(super) fn keep_pending_page_up(&mut self) {
+        if let Some(request) = self.pending_page_up
+            && self.scrolling_chat().and_then(|conv| self.threads.get(&conv))
+                .is_none_or(|thread| thread.older_req != request || !thread.older_loading) {
+            self.pending_page_up = None;
+        }
     }
 
     pub(super) fn chat_scroll_update(&mut self, message: ChatScrollMsg) -> Task<Msg> {
@@ -71,12 +79,19 @@ impl App {
             }
             ChatScrollMsg::Apply(key) => key,
         };
+        self.pending_page_up = None;
         if key == ScrollKey::End { return self.go_recent(conv); }
         let thread = self.threads.get_mut(&conv).expect("checked above");
         if thread.around.is_some() { return Task::none(); }
         thread.jump = None;
         let height = thread.viewport_h();
         let max = (thread.content_h - height).max(0.0);
+        if key == ScrollKey::PageUp && thread.from_bottom >= max - 0.5 && thread.more && thread.older_error.is_none() {
+            // Coalesce repeated keys at this boundary; a single accepted page consumes it.
+            let load = self.load_older(conv.clone());
+            self.pending_page_up = self.threads.get(&conv).filter(|thread| thread.older_loading).map(|thread| thread.older_req);
+            return load;
+        }
         match key {
             ScrollKey::PageUp | ScrollKey::PageDown => {
                 // One page with a little context retained at the edge.
@@ -170,6 +185,232 @@ mod tests {
         let view: iced::widget::Scrollable<'_, Msg, Theme, Renderer> = iced::widget::scrollable(iced::widget::space().height(2000))
             .anchor_bottom().height(300).width(600).id(thread_id(conv));
         UserInterface::build(view, Size::new(600.0, 300.0), Cache::new(), renderer)
+    }
+
+    fn history_message(id: MsgId) -> ChatMessage {
+        ChatMessage {
+            id, sender: "alice".into(), sender_device: String::new(), outbox_id: None,
+            ts: 1_700_000_000_000 + id as i64 * 1000, body: Body::Text("history".into()),
+            edited: false, verification: Verification::Verified, reactions: vec![], reply_to: None,
+            explode: None, sender_is_bot: false, bot: None,
+        }
+    }
+
+    fn history_height(app: &App, conv: &ConvId) -> f32 {
+        let thread = &app.threads[conv];
+        thread.positions().span(0..thread.rows.len()) + 8.0
+    }
+
+    fn history_ui(conv: &ConvId, height: f32, cache: Cache, renderer: &mut Renderer) -> Ui<'static> {
+        let target = conv.clone();
+        let view: iced::widget::Scrollable<'_, Msg, Theme, Renderer> = iced::widget::scrollable(iced::widget::space().height(height))
+            .anchor_bottom().height(300).width(600).id(thread_id(conv)).on_scroll(move |vp| Msg::Scrolled(target.clone(), vp));
+        UserInterface::build(view, Size::new(600.0, 300.0), cache, renderer)
+    }
+
+    fn loaded_history(count: u64, latest_height: Option<f32>) -> (App, ConvId, f32) {
+        let (mut app, conv) = fixture();
+        let thread = app.threads.get_mut(&conv).unwrap();
+        thread.msgs.data = Some((1000..1000 + count).map(history_message).collect());
+        thread.msgs.touch();
+        thread.more = true;
+        thread.cursor = Some(1000);
+        thread.sync_rows("me");
+        if let Some(height) = latest_height {
+            let last = *thread.rows.last().unwrap();
+            thread.heights.set(&last, height);
+        }
+        let height = history_height(&app, &conv);
+        let thread = app.threads.get_mut(&conv).unwrap();
+        thread.content_h = height;
+        thread.from_bottom = height - 300.0;
+        (app, conv, height)
+    }
+
+    fn pending_history(count: u64, latest_height: Option<f32>) -> (App, ConvId, u64, f32) {
+        let (mut app, conv, height) = loaded_history(count, latest_height);
+        drop(app.load_older_for_test(&conv));
+        let request = app.threads[&conv].older_req;
+        let blocked = app.chat_scroll_update(ChatScrollMsg::Composer(ScrollKey::PageUp));
+        assert_eq!(blocked.units(), 0, "a blocked key must not also queue a normal scroll into the expanded page");
+        assert_eq!(app.pending_page_up, Some(request));
+        (app, conv, request, height)
+    }
+
+    #[tokio::test]
+    async fn a_blocked_key_starts_one_missing_prefetch_without_a_second_deferred_scroll() {
+        let (mut app, conv, initial_height) = loaded_history(20, None);
+        let mut renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+        let mut ui = history_ui(&conv, initial_height, Cache::new(), &mut renderer);
+        run(&mut ui, &renderer, operation::scroll_to(thread_id(&conv), scrollable::AbsoluteOffset { x: None, y: Some(initial_height - 300.0) })).await;
+        let cache = ui.into_cache();
+        let load = app.chat_scroll_update(ChatScrollMsg::Composer(ScrollKey::PageUp));
+        assert!(app.threads[&conv].older_loading);
+        let request = app.threads[&conv].older_req;
+        assert_eq!(app.pending_page_up, Some(request));
+        assert_eq!(app.chat_scroll_update(ChatScrollMsg::Composer(ScrollKey::PageUp)).units(), 0);
+        assert_eq!(app.threads[&conv].older_req, request);
+        let page = app.update(Msg::Data(app.generation, Box::new(Data::Older(conv.clone(), request,
+            Ok(((980..1000).map(history_message).collect(), Some(980)))))));
+        let height = history_height(&app, &conv);
+        let mut ui = history_ui(&conv, height, cache, &mut renderer);
+        // Even if the initial task is polled after expansion, it must contain only the
+        // fetch, not the original scroll_by in addition to the page's deferred movement.
+        drop(run(&mut ui, &renderer, load).await);
+        assert!((height - 300.0 - translation(&mut ui, &renderer, &conv) - (initial_height - 300.0)).abs() < 0.1);
+        run(&mut ui, &renderer, page).await;
+        assert!((height - 300.0 - translation(&mut ui, &renderer, &conv) - (initial_height - 300.0 + 270.0)).abs() < 0.1);
+
+        let (mut failed, conv, _) = loaded_history(20, None);
+        failed.threads.get_mut(&conv).unwrap().older_error = Some("synthetic page failure".into());
+        drop(failed.chat_scroll_update(ChatScrollMsg::Composer(ScrollKey::PageUp)));
+        assert!(!failed.threads[&conv].older_loading, "only the explicit Retry action retries a failed request");
+        assert!(failed.pending_page_up.is_none());
+
+        let (mut reading, conv, _) = loaded_history(20, None);
+        reading.set_draft(&conv, "An unrelated unsent draft");
+        drop(reading.chat_scroll_update(ChatScrollMsg::Apply(ScrollKey::PageUp)));
+        assert!(reading.threads[&conv].older_loading, "reading from the message pane does not require an empty draft");
+        assert_eq!(reading.pending_page_up, Some(reading.threads[&conv].older_req));
+    }
+
+    #[tokio::test]
+    async fn blocked_page_up_moves_the_widget_once_after_the_inflight_older_page_arrives() {
+        let (mut app, conv) = fixture();
+        let thread = app.threads.get_mut(&conv).unwrap();
+        thread.msgs.data = Some((100..120).map(history_message).collect());
+        thread.msgs.touch();
+        thread.more = true;
+        thread.cursor = Some(100);
+        thread.sync_rows("me");
+        let initial_height = history_height(&app, &conv);
+        let initial_max = initial_height - 300.0;
+        let thread = app.threads.get_mut(&conv).unwrap();
+        thread.content_h = initial_height;
+        thread.from_bottom = initial_max;
+        drop(app.load_older_for_test(&conv));
+        let request = app.threads[&conv].older_req;
+        let mut renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+        let mut ui = history_ui(&conv, initial_height, Cache::new(), &mut renderer);
+        run(&mut ui, &renderer, operation::scroll_to(thread_id(&conv), scrollable::AbsoluteOffset { x: None, y: Some(initial_max) })).await;
+        assert_eq!(translation(&mut ui, &renderer, &conv), 0.0, "the viewport is already at the loaded history's top");
+        run(&mut ui, &renderer, app.chat_scroll_update(ChatScrollMsg::Composer(ScrollKey::PageUp))).await;
+        assert_eq!(translation(&mut ui, &renderer, &conv), 0.0, "the key is blocked until more history exists");
+        let cache = ui.into_cache();
+        let page = app.update(Msg::Data(app.generation, Box::new(Data::Older(conv.clone(), request,
+            Ok(((80..100).map(history_message).collect(), Some(80)))))));
+        assert_eq!(app.threads[&conv].content_h, initial_height, "the old content height remains until the widget reports its new viewport");
+        let height = history_height(&app, &conv);
+        let mut ui = history_ui(&conv, height, cache, &mut renderer);
+        run(&mut ui, &renderer, page).await;
+        let actual_offset = height - 300.0 - translation(&mut ui, &renderer, &conv);
+        assert!((actual_offset - (initial_max + 270.0)).abs() < 0.1,
+            "the original blocked PageUp must resume after its page arrives: offset={actual_offset}, before={initial_max}");
+    }
+
+    #[tokio::test]
+    async fn pending_page_up_is_coalesced_consumed_once_and_clamped_by_the_new_widget_content() {
+        for case in ["empty", "deleted", "short", "failure"] {
+            let (mut app, conv, request, initial_height) = pending_history(20, None);
+            for _ in 0..3 {
+                assert_eq!(app.chat_scroll_update(ChatScrollMsg::Composer(ScrollKey::PageUp)).units(), 0);
+                assert_eq!(app.pending_page_up, Some(request));
+            }
+            // A stale page cannot consume the current request's intent.
+            drop(app.update(Msg::Data(app.generation, Box::new(Data::Older(conv.clone(), request.wrapping_sub(1),
+                Ok((vec![history_message(998)], Some(998))))))));
+            assert_eq!(app.pending_page_up, Some(request));
+            let mut renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+            let mut ui = history_ui(&conv, initial_height, Cache::new(), &mut renderer);
+            run(&mut ui, &renderer, operation::scroll_to(thread_id(&conv), scrollable::AbsoluteOffset { x: None, y: Some(initial_height - 300.0) })).await;
+            let cache = ui.into_cache();
+            let mut deleted = history_message(999);
+            deleted.body = Body::Deleted;
+            let response = match case {
+                "failure" => Err(BackendError("synthetic page failure".into())),
+                "empty" => Ok((vec![], Some(999))),
+                "deleted" => Ok((vec![deleted], Some(999))),
+                _ => Ok((vec![history_message(999)], Some(999))),
+            };
+            let page = app.update(Msg::Data(app.generation, Box::new(Data::Older(conv.clone(), request, response))));
+            assert!(app.pending_page_up.is_none());
+            assert!(!app.threads[&conv].older_loading);
+            assert_eq!(app.threads[&conv].older_req, request, "no empty-page request chain");
+            let height = history_height(&app, &conv);
+            let mut ui = history_ui(&conv, height, cache, &mut renderer);
+            run(&mut ui, &renderer, page).await;
+            let actual = height - 300.0 - translation(&mut ui, &renderer, &conv);
+            let expected = if case == "short" { height - 300.0 } else { initial_height - 300.0 };
+            assert!((actual - expected).abs() < 0.1, "case={case}, actual={actual}, expected={expected}");
+            let duplicate = app.update(Msg::Data(app.generation, Box::new(Data::Older(conv.clone(), request,
+                Ok((vec![history_message(998)], Some(998)))))));
+            run(&mut ui, &renderer, duplicate).await;
+            assert!((height - 300.0 - translation(&mut ui, &renderer, &conv) - expected).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn contrary_navigation_retires_a_blocked_page_up_before_the_page_arrives() {
+        for action in ["down", "end", "home", "tab", "modal", "account", "reload", "jump", "chat", "focus", "edit", "search", "filter"] {
+            let (mut app, conv, request, _) = pending_history(20, None);
+            match action {
+                "down" => drop(app.update(Msg::ChatScroll(ChatScrollMsg::Composer(ScrollKey::PageDown)))),
+                "end" => drop(app.update(Msg::ChatScroll(ChatScrollMsg::Composer(ScrollKey::End)))),
+                "home" => drop(app.update(Msg::ChatScroll(ChatScrollMsg::Composer(ScrollKey::Home)))),
+                "tab" => {
+                    drop(app.update(Msg::People(PeopleMsg::SetTab(Tab::Devices))));
+                    drop(app.update(Msg::People(PeopleMsg::SetTab(Tab::Chat))));
+                }
+                "modal" => { drop(app.update(Msg::ToggleAbout)); drop(app.update(Msg::ToggleAbout)); }
+                "account" => { drop(app.set_foreground(false, true)); drop(app.set_foreground(true, true)); }
+                "reload" => drop(app.update(Msg::RetryThread(conv.clone()))),
+                "jump" => drop(app.update(Msg::JumpTo(1002))),
+                "chat" => { drop(app.update(Msg::Select(ConvId("another-chat".into())))); drop(app.update(Msg::Select(conv.clone()))); }
+                "focus" => drop(app.update(Msg::Tab(false))),
+                "edit" => drop(app.update(Msg::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('x'))))),
+                "search" => drop(app.update(Msg::Search(SearchMsg::Toggle))),
+                "filter" => drop(app.update(Msg::Filter("another chat".into()))),
+                _ => unreachable!(),
+            }
+            assert!(app.pending_page_up.is_none(), "action={action}");
+            let page = app.on_data(Data::Older(conv.clone(), request, Ok((vec![history_message(999)], Some(999)))));
+            assert_eq!(page.units(), 0, "a canceled key cannot resume after action={action}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scrolling_down_in_the_widget_cancels_the_waiting_page_up() {
+        let (mut app, conv, _, height) = pending_history(20, None);
+        let mut renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+        let mut ui = history_ui(&conv, height, Cache::new(), &mut renderer);
+        run(&mut ui, &renderer, operation::scroll_to(thread_id(&conv), scrollable::AbsoluteOffset { x: None, y: Some(height - 300.0) })).await;
+        let mut messages = Vec::new();
+        let _ = ui.update(&[iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -60.0 },
+        })], iced::mouse::Cursor::Available(iced::Point::new(100.0, 100.0)), &mut renderer,
+            &mut iced::advanced::clipboard::Null, &mut messages);
+        assert!(!messages.is_empty(), "the actual wheel changed the viewport");
+        for message in messages { drop(app.update(message)); }
+        assert!(app.pending_page_up.is_none());
+        assert!(app.threads[&conv].from_bottom < height - 300.0);
+    }
+
+    #[tokio::test]
+    async fn deferred_page_up_restores_the_post_trim_anchor_before_short_page_clamping() {
+        let (mut app, conv, request, initial_height) = pending_history(1500, Some(600.0));
+        let mut renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+        let mut ui = history_ui(&conv, initial_height, Cache::new(), &mut renderer);
+        run(&mut ui, &renderer, operation::scroll_to(thread_id(&conv), scrollable::AbsoluteOffset { x: None, y: Some(initial_height - 300.0) })).await;
+        let cache = ui.into_cache();
+        let page = app.update(Msg::Data(app.generation, Box::new(Data::Older(conv.clone(), request,
+            Ok((vec![history_message(999)], Some(999)))))));
+        assert_eq!(app.threads[&conv].msgs.data.as_ref().unwrap().len(), 1500);
+        assert!(app.threads[&conv].newer, "the large newest row was trimmed");
+        let height = history_height(&app, &conv);
+        assert!(height < initial_height, "the trimmed row is taller than the added short page");
+        let mut ui = history_ui(&conv, height, cache, &mut renderer);
+        run(&mut ui, &renderer, page).await;
+        assert!(translation(&mut ui, &renderer, &conv).abs() < 0.1, "all available older content should be shown without an extra clamp from trimming");
     }
 
     #[test]
