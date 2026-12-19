@@ -151,9 +151,8 @@ impl App {
         }
         if matches!(message.body, Body::Deleted) {
             // Deletion is permanent even when learned from an older page whose request
-            // was superseded. Discard its decoded image and reject any late preview.
-            self.deleted.insert((conv.clone(), message.id));
-            self.drop_preview(conv, message.id);
+            // was superseded. Retire every held copy and composer reference as well.
+            self.purge_deleted(conv, message.id);
         }
     }
 

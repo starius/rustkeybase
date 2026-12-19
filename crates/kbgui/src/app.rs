@@ -1311,7 +1311,7 @@ impl App {
     /// threads, and the search hits follow it.
     fn changed(&mut self, conv: &ConvId, m: &ChatMessage) {
         if matches!(m.body, Body::Deleted) {
-            self.deleted.insert((conv.clone(), m.id));
+            self.purge_deleted(conv, m.id);
         }
         self.note_attention(conv, m);
         self.search_follow(conv, m);
@@ -1336,21 +1336,37 @@ impl App {
         }
         self.edit_deadlines.remove(&(conv.clone(), id));
         self.exploded.insert((conv.clone(), id));
-        match self.compose.get(conv) {
-            Some(Compose::Edit(t)) if *t == id => {
-                if let Some(q) = self.failed_edit.get_mut(conv) {
-                    for (_, text) in q.iter_mut().filter(|(t, _)| *t == id) {
-                        text.zeroize();
-                    }
-                    q.retain(|(t, _)| *t != id);
-                }
-                self.end_edit(conv);
+        self.purge_composition_target(conv, id);
+        self.drop_preview(conv, id);
+    }
+
+    /// Deletion learned from any verified result also retires copies held by newer requests.
+    fn purge_deleted(&mut self, conv: &ConvId, id: MsgId) {
+        self.deleted.insert((conv.clone(), id));
+        self.search_gone(conv, id);
+        self.all_gone(conv, id);
+        if let Some(thread) = self.threads.get_mut(conv) {
+            let mut shown_changed = false;
+            for message in thread.msgs.data.iter_mut().flatten().filter(|message| message.id == id && !matches!(message.body, Body::Deleted)) {
+                window::wipe(message);
+                message.body = Body::Deleted;
+                message.reactions.clear();
+                shown_changed = true;
             }
-            Some(Compose::Reply(t)) if *t == id => {
-                self.compose.remove(conv);
+            for message in thread.other_copies().filter(|message| message.id == id && !matches!(message.body, Body::Deleted)) {
+                window::wipe(message);
+                message.body = Body::Deleted;
+                message.reactions.clear();
             }
-            _ => {}
+            if shown_changed { thread.msgs.touch(); }
         }
+        self.edit_deadlines.remove(&(conv.clone(), id));
+        self.purge_composition_target(conv, id);
+        self.drop_preview(conv, id);
+    }
+
+    /// Stop referencing a gone message without losing the unrelated draft put aside for it.
+    fn purge_composition_target(&mut self, conv: &ConvId, id: MsgId) {
         if let Some(q) = self.failed_edit.get_mut(conv) {
             for (_, text) in q.iter_mut().filter(|(t, _)| *t == id) {
                 text.zeroize();
@@ -1362,7 +1378,11 @@ impl App {
         {
             *c = None;
         }
-        self.drop_preview(conv, id);
+        match self.compose.get(conv) {
+            Some(Compose::Edit(target)) if *target == id => self.end_edit(conv),
+            Some(Compose::Reply(target)) if *target == id => { self.compose.remove(conv); }
+            _ => {}
+        }
     }
 
     pub fn conv(&self, id: &ConvId) -> Option<&ConvSummary> {
@@ -2606,10 +2626,10 @@ impl App {
             },
             Data::Edited(id, target, mut text, deadline, r) => match r {
                 Ok(msgs) => return self.on_data(Data::Changed(id, Ok(msgs))),
-                // The message exploded meanwhile (also if its thread is gone): the edit is not
-                // kept.
+                // A gone message (also if its thread is gone) cannot reopen an edit.
                 Err(_)
                     if self.is_exploded(&id, target)
+                        || self.deleted.contains(&(id.clone(), target))
                         || deadline.is_some_and(|d| d <= crate::view::now_ms()) =>
                 {
                     text.zeroize();
@@ -3341,6 +3361,107 @@ pub(crate) mod tests {
         t.msgs.data = Some(vec![text(2, "alice"), text(3, "me"), text(4, "alice"), text(5, "alice")]);
         a.threads.insert(id.clone(), t);
         (a, id, other)
+    }
+
+    #[test]
+    fn gone_edit_targets_restore_the_draft_without_restoring_a_stashed_reply_to_them() {
+        for deleted in [true, false] {
+            let (mut app, conv, _) = opened();
+            app.set_draft(&conv, "unfinished ordinary draft");
+            app.compose.insert(conv.clone(), Compose::Reply(3));
+            drop(app.update_inner(Msg::StartEdit(3)));
+            app.set_draft(&conv, "unfinished edit");
+            app.failed_edit.entry(conv.clone()).or_default().push_back((3, "older failed edit".into()));
+            let mut gone = text(3, "me");
+            gone.body = if deleted { Body::Deleted } else { Body::Exploded { by: None } };
+            drop(app.on_data(Data::Event(Event::Changed(conv.clone(), gone))));
+
+            assert!(!app.compose.contains_key(&conv));
+            assert!(!app.stash.contains_key(&conv));
+            assert!(app.failed_edit[&conv].is_empty());
+            assert_eq!(app.drafts[&conv].text().trim_end(), "unfinished ordinary draft");
+            assert_eq!(app.deleted.contains(&(conv.clone(), 3)), deleted);
+            assert_eq!(app.exploded.contains(&(conv.clone(), 3)), !deleted);
+        }
+    }
+
+    #[test]
+    fn deletion_retires_matching_replies_and_failed_edits_without_changing_other_drafts() {
+        let (mut app, conv, other) = opened();
+        app.set_draft(&conv, "reply draft");
+        app.set_draft(&other, "another chat's draft");
+        app.compose.insert(conv.clone(), Compose::Reply(2));
+        app.failed_edit.insert(conv.clone(), [(2, "gone edit".into()), (3, "unrelated edit".into())].into());
+        let mut gone = text(2, "alice");
+        gone.body = Body::Deleted;
+        drop(app.on_data(Data::Changed(conv.clone(), Ok(vec![gone.clone()]))));
+        assert!(!app.compose.contains_key(&conv));
+        assert_eq!(app.failed_edit[&conv].iter().map(|(id, _)| *id).collect::<Vec<_>>(), [3]);
+        assert_eq!(app.drafts[&conv].text().trim_end(), "reply draft");
+        assert_eq!(app.drafts[&other].text().trim_end(), "another chat's draft");
+
+        // A reply put aside for an unrelated active edit must not be restored either.
+        app.failed_edit.clear();
+        app.compose.insert(conv.clone(), Compose::Reply(2));
+        drop(app.update_inner(Msg::StartEdit(3)));
+        let editing = app.drafts[&conv].text();
+        drop(app.on_data(Data::Changed(conv.clone(), Ok(vec![gone]))));
+        assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)));
+        assert_eq!(app.drafts[&conv].text(), editing);
+        app.end_edit(&conv);
+        assert!(!app.compose.contains_key(&conv));
+        assert_eq!(app.drafts[&conv].text().trim_end(), "reply draft");
+    }
+
+    #[test]
+    fn a_late_edit_failure_cannot_reopen_a_deleted_target_after_its_thread_is_gone() {
+        let (mut app, conv, _) = opened();
+        drop(app.update_inner(Msg::StartEdit(3)));
+        app.set_draft(&conv, "submitted edit");
+        drop(app.update_inner(Msg::Send));
+        let mut gone = text(3, "me");
+        gone.body = Body::Deleted;
+        drop(app.on_data(Data::Event(Event::Changed(conv.clone(), gone))));
+        app.threads.remove(&conv);
+        app.set_draft(&conv, "new ordinary draft");
+
+        drop(app.on_data(Data::Edited(conv.clone(), 3, "submitted edit".into(), None, Err(BackendError("late failure".into())))));
+
+        assert!(!app.compose.contains_key(&conv));
+        assert!(!app.failed_edit.contains_key(&conv));
+        assert_eq!(app.drafts[&conv].text().trim_end(), "new ordinary draft");
+        assert!(app.banner.is_none());
+    }
+
+    #[test]
+    fn a_stale_deleted_page_wipes_retained_copies_and_search_hits_before_it_is_rejected() {
+        let (mut app, conv, _) = opened();
+        drop(app.search_update(SearchMsg::Toggle));
+        drop(app.search_update(SearchMsg::Input("m3".into())));
+        drop(app.search_update(SearchMsg::Submit));
+        assert_eq!(app.search.as_ref().unwrap().hits.len(), 1);
+        let original = app.msg(&conv, 3).unwrap().clone();
+        drop(app.load_thread(conv.clone()));
+        let stale = app.threads[&conv].msgs.in_flight.unwrap();
+        drop(app.load_thread(conv.clone()));
+        let thread = app.threads.get_mut(&conv).unwrap();
+        let current = thread.msgs.in_flight;
+        thread.msgs.push_pending(original.clone());
+        thread.below.insert(3, original.clone());
+        thread.during.insert(3, original.clone());
+        let mut gone = original.clone();
+        gone.body = Body::Deleted;
+
+        drop(app.on_data(Data::Thread(conv.clone(), stale, Ok((vec![gone], None)))));
+
+        let thread = app.threads.get_mut(&conv).unwrap();
+        assert_eq!(thread.msgs.in_flight, current, "the newer load remains in flight");
+        assert!(thread.msgs.data.iter().flatten().filter(|message| message.id == 3).all(|message| message.body == Body::Deleted));
+        assert!(thread.other_copies().filter(|message| message.id == 3).all(|message| message.body == Body::Deleted));
+        assert!(app.search.as_ref().unwrap().hits.is_empty());
+        assert!(app.deleted.contains(&(conv.clone(), 3)) && !app.exploded.contains(&(conv.clone(), 3)));
+        drop(app.on_data(Data::Changed(conv.clone(), Ok(vec![original]))));
+        assert_eq!(app.msg(&conv, 3).unwrap().body, Body::Deleted, "later old plaintext stays gone");
     }
 
     /// Steps of a read-marker scenario on `opened()`.
