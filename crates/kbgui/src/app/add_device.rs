@@ -37,6 +37,8 @@ pub enum AddStage {
     Code { handle: AddDevice, phone: bool, qr: Option<image::Handle>, input: Zeroizing<String>, busy: bool, entered: bool },
     /// The new device connected: add it?
     Confirm { handle: AddDevice, dev: NewDevice, busy: bool },
+    /// Approval consumed this exchange, but the device may already have been added.
+    ApprovalFailed { name: String },
     /// A new paper key's phrase, shown once (wiped as the stage is dropped).
     PaperShown { phrase: Secret, wrote: bool },
 }
@@ -357,20 +359,22 @@ impl App {
             }
             AddMsg::Finished(n, r) => {
                 let Some(f) = self.add_flow(n) else { return Task::none() };
+                let AddStage::Confirm { handle, dev, busy: true } = &f.stage else { return Task::none() };
                 match r {
                     Ok(dev) => {
                         self.people.devices.add = None;
                         self.people.devices.added = Some(dev);
                         self.people.devices.revoked = None;
-                        return self.update(Msg::People(PeopleMsg::ReloadDevices));
                     }
                     Err(e) => {
-                        if let AddStage::Confirm { busy, .. } = &mut f.stage {
-                            *busy = false;
-                        }
+                        // The backend takes the connected device before attempting approval.
+                        // A retry needs a fresh pairing, even when the outcome is uncertain.
+                        handle.0.cancel();
+                        f.stage = AddStage::ApprovalFailed { name: dev.name.clone() };
                         f.error = Some(clean(e));
                     }
                 }
+                return self.update(Msg::People(PeopleMsg::ReloadDevices));
             }
         }
         Task::none()
@@ -460,6 +464,36 @@ mod tests {
         let _ = a.add_update(AddMsg::Finished(n, Ok(dev.clone())));
         assert!(a.people.devices.add.is_none());
         assert_eq!(a.people.devices.added, Some(dev));
+    }
+
+    #[test]
+    fn a_failed_approval_retires_the_exchange_and_refreshes_devices_before_a_retry() {
+        let mut a = app();
+        let fake = Arc::new(Fake { cancelled: false.into() });
+        let dev = NewDevice { name: "Laptop".into(), typ: "desktop".into() };
+        let n = a.req();
+        a.people.devices.add = Some(AddFlow {
+            attempt: n,
+            stage: AddStage::Confirm { handle: AddDevice(fake.clone()), dev, busy: false },
+            error: None,
+            paper: false,
+        });
+        drop(a.add_update(AddMsg::Confirm(true)));
+        assert!(matches!(stage(&a), AddStage::Confirm { busy: true, .. }));
+        drop(a.add_update(AddMsg::Finished(n, Err(BackendError("device: connection lost".into())))));
+        assert!(fake.cancelled.load(SeqCst));
+        assert!(a.people.devices.loading && a.people.devices.added.is_none());
+        assert!(matches!(stage(&a), AddStage::ApprovalFailed { name } if name == "Laptop"));
+        // A queued click cannot reapprove the consumed exchange or replace its error.
+        drop(a.add_update(AddMsg::Confirm(true)));
+        drop(a.add_update(AddMsg::Choose(false)));
+        assert!(matches!(stage(&a), AddStage::ApprovalFailed { .. }));
+        assert_eq!(a.people.devices.add.as_ref().unwrap().error.as_deref(), Some("connection lost"));
+        drop(a.add_update(AddMsg::Close));
+        assert!(a.people.devices.add.is_none());
+        drop(a.add_update(AddMsg::Open));
+        assert_ne!(attempt(&a), n);
+        assert!(matches!(stage(&a), AddStage::Checking));
     }
 
     #[test]

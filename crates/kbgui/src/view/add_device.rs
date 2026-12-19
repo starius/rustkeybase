@@ -189,6 +189,11 @@ impl App {
                     (!*busy).then_some(Msg::Add(AddMsg::Confirm(true))),
                 ));
             }
+            AddStage::ApprovalFailed { name } => {
+                col = col.push(t("Couldn’t confirm the new device", 20.0, style::BOLD, p.black))
+                    .push(body(format!("“{name}” may already have been added. Close this dialog and check your device list before starting a new pairing.")));
+                actions = actions.push(close("Close", true));
+            }
         }
         if let Some(e) = &f.error {
             col = col.push(t(e.clone(), 13.0, style::SEMIBOLD, p.red_dark));
