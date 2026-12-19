@@ -1043,6 +1043,59 @@ mod app_tests {
     }
 
     #[test]
+    fn old_changes_during_an_initial_load_do_not_bridge_a_gap_in_the_newest_page() {
+        let (mut a, conv) = app();
+        a.threads.remove(&conv);
+        drop(a.load_thread(conv.clone()));
+        let request = a.threads[&conv].msgs.in_flight.unwrap();
+        drop(a.on_event(Event::Changed(conv.clone(), msg(100, "before preview"))));
+        drop(a.on_data(Data::ThreadCached(conv.clone(), request, Ok(Some((
+            vec![msg(900, "cached")], Some(890),
+        ))))));
+        assert_eq!(ids(&a, &conv), [900]);
+        drop(a.on_event(Event::Changed(conv.clone(), msg(100, "latest edit"))));
+        drop(a.on_event(Event::Changed(conv.clone(), msg(900, "on page"))));
+        assert_eq!(ids(&a, &conv), [900]);
+        drop(a.on_data(Data::Thread(conv.clone(), request, Ok((
+            vec![msg(900, "stale"), msg(910, "tail")], Some(900),
+        )))));
+        assert_eq!(ids(&a, &conv), [900, 910]);
+        assert_eq!(a.msg(&conv, 900).unwrap().body, Body::Text("on page".into()));
+
+        // A lone reaction on message 100 cannot make message 500 look loaded.
+        drop(a.jump_to(conv.clone(), 500, None));
+        let around = around_req(&a, &conv);
+        drop(a.on_data(Data::Around(conv.clone(), around, Ok((vec![], None, None)))));
+        drop(a.load_older_for_test(&conv));
+        let older = a.threads[&conv].older_req;
+        drop(a.on_data(Data::Older(conv.clone(), older, Ok((vec![msg(100, "old body")], None)))));
+        assert_eq!(a.msg(&conv, 100).unwrap().body, Body::Text("latest edit".into()));
+        assert!(a.threads[&conv].below.is_empty());
+    }
+
+    #[test]
+    fn old_changes_wait_for_the_window_that_survives_a_reload() {
+        for failed in [false, true] {
+            let (mut a, conv) = app();
+            drop(a.load_thread(conv.clone()));
+            let request = a.threads[&conv].msgs.in_flight.unwrap();
+            drop(a.on_event(Event::Changed(conv.clone(), msg(100, "edited"))));
+            assert!(a.msg(&conv, 100).is_none());
+            if failed {
+                drop(a.on_data(Data::Thread(conv.clone(), request, Err(BackendError("offline".into())))));
+                assert!(a.msg(&conv, 100).is_none());
+                drop(a.load_older_for_test(&conv));
+                let older = a.threads[&conv].older_req;
+                drop(a.on_data(Data::Older(conv.clone(), older, Ok((vec![msg(100, "old")], None)))));
+            } else {
+                // A full-history result has no lower cursor and permits all pending changes.
+                drop(a.on_data(Data::Thread(conv.clone(), request, Ok((vec![msg(100, "old")], None)))));
+            }
+            assert_eq!(a.msg(&conv, 100).unwrap().body, Body::Text("edited".into()));
+        }
+    }
+
+    #[test]
     fn a_successful_full_reload_clears_the_previous_pages_error_and_restores_paging() {
         let (mut a, conv) = app();
         drop(a.load_older_for_test(&conv));

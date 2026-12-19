@@ -293,11 +293,11 @@ impl<T: Merge + Clone> Loadable<T> {
 
     /// Show `v` for request `req` while it is still in flight, if nothing is shown (the pushes
     /// kept for it stay kept); false otherwise.
-    fn preview(&mut self, req: u64, mut v: Vec<T>) -> bool {
+    fn preview(&mut self, req: u64, mut v: Vec<T>, include: impl Fn(&T) -> bool) -> bool {
         if self.in_flight != Some(req) || self.data.is_some() {
             return false;
         }
-        for p in &self.pending {
+        for p in self.pending.iter().filter(|item| include(item)) {
             T::merge(&mut v, p.clone());
         }
         self.version += 1;
@@ -433,15 +433,24 @@ impl Thread {
     /// page brings its current state anyway).
     fn change(&mut self, m: ChatMessage) {
         self.note_during(&m);
-        let first = self.msgs.data.as_ref().and_then(|d| d.first()).map(|f| f.id);
+        let first = self.cursor.or_else(|| self.msgs.data.as_ref()?.first().map(|m| m.id));
         let last = self.msgs.data.as_ref().and_then(|d| d.last()).map(|f| f.id);
         match (first, last) {
-            (Some(f), _) if m.id < f && !self.msgs.loading() => {
-                self.below.insert(m.id, m);
+            (Some(f), _) if m.id < f => {
+                if self.msgs.loading() { self.msgs.push_pending(m); }
+                else { self.below.insert(m.id, m); }
             }
             (_, Some(l)) if self.newer && m.id > l => self.msgs.push_pending(m),
             _ => self.msgs.push(m),
         }
+    }
+
+    /// Old edit and reaction targets can arrive while a newest-page fetch is in flight.
+    /// Keep them for older pages without extending the displayed window across a gap.
+    fn defer_older_changes(&mut self, cursor: Option<MsgId>) {
+        let Some(first) = cursor else { return };
+        let split = self.msgs.pending.partition_point(|m| m.id < first);
+        self.below.extend(self.msgs.pending.drain(..split).map(|m| (m.id, m)));
     }
 }
 
@@ -2442,7 +2451,7 @@ impl App {
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
                 // Only while the thread's own load is still on its way, and nothing is shown.
                 if let Ok(Some((msgs, cursor))) = r
-                    && t.msgs.preview(req, msgs)
+                    && t.msgs.preview(req, msgs, |m| cursor.is_none_or(|first| m.id >= first))
                 {
                     t.previewed = true;
                     // This may remain the displayed page if the network sync fails.
@@ -2464,8 +2473,16 @@ impl App {
                     t.msgs.data = None;
                 }
                 let (r, cursor) = match r {
-                    Ok((msgs, cursor)) => (Ok(msgs), cursor),
-                    Err(e) => (Err(e), None),
+                    Ok((msgs, cursor)) => {
+                        t.below.clear();
+                        t.defer_older_changes(cursor);
+                        (Ok(msgs), cursor)
+                    }
+                    Err(e) => {
+                        // The old (possibly cached) window remains in place.
+                        t.defer_older_changes(t.cursor);
+                        (Err(e), None)
+                    }
                 };
                 if !t.msgs.finish(req, r) {
                     return Task::none();
@@ -2482,7 +2499,6 @@ impl App {
                     t.newer = false;
                     t.newer_cursor = None;
                     t.newer_error = None;
-                    t.below.clear();
                 }
                 if self.selected.as_ref() == Some(&id) {
                     let mut tasks = vec![self.mark_read()];
