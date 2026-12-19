@@ -370,6 +370,23 @@ impl Thread {
 }
 
 impl App {
+    /// Fetching the last page keeps the viewport above its new rows. Only acknowledge
+    /// them when the user reaches the live end of this conversation.
+    fn read_visible_tail(&mut self, id: &ConvId) -> Task<Msg> {
+        let Some(t) = self.threads.get(id) else { return Task::none() };
+        if self.selected.as_ref() != Some(id) || t.newer || t.around.is_some() || t.msgs.loading() {
+            return Task::none();
+        }
+        // A newer server summary can still report unread messages past the loaded tail.
+        // Repeated viewport notifications must not queue the same marker again.
+        if let Some(intent) = self.reads.get(id).and_then(|state| state.intent)
+            && t.msgs.data.as_ref().and_then(|rows| rows.last()).is_some_and(|last| intent.op == super::ReadMarker::Read(last.id))
+        {
+            return Task::none();
+        }
+        self.mark_read()
+    }
+
     pub(super) fn scrolled(&mut self, id: ConvId, vp: scrollable::Viewport) -> Task<Msg> {
         let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
         let d = vp.absolute_offset().y;
@@ -384,6 +401,9 @@ impl App {
         let older = to_top < near && t.more && !t.older_loading && t.older_error.is_none();
         let newer = d < near && t.newer && !t.newer_loading && t.newer_error.is_none();
         let mut tasks = Vec::new();
+        if d == 0.0 {
+            tasks.push(self.read_visible_tail(&id));
+        }
         if older {
             tasks.push(self.load_older(id.clone()));
         }
@@ -682,7 +702,7 @@ impl App {
         if t.newer || t.around.is_some() {
             return Task::batch([self.load_thread(conv.clone()), to_bottom(&conv)]);
         }
-        to_bottom(&conv)
+        Task::batch([to_bottom(&conv), self.read_visible_tail(&conv)])
     }
 
     /// A thread just loaded: show its first unread message near the top (or the bottom if
@@ -882,6 +902,112 @@ mod app_tests {
 
     fn ids(a: &App, conv: &ConvId) -> Vec<MsgId> {
         a.threads[conv].msgs.data.as_ref().unwrap().iter().map(|m| m.id).collect()
+    }
+
+    /// Wheel the same bottom-anchored scrollable as the thread, first up and then
+    /// back to the bottom. Keep the actual viewport payloads for delayed callbacks.
+    fn scroll_viewports() -> [iced::widget::scrollable::Viewport; 2] {
+        use iced::{Renderer, Size, Theme, mouse};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        let mut renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+        let view = iced::widget::scrollable(iced::widget::space().height(2000))
+            .anchor_bottom().height(300).width(600).on_scroll(|vp| vp);
+        let mut ui: UserInterface<'_, _, Theme, Renderer> = UserInterface::build(
+            view, Size::new(600.0, 300.0), Cache::new(), &mut renderer,
+        );
+        let events = [200.0, -200.0].map(|y| iced::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
+        }));
+        let mut viewports = Vec::new();
+        let _ = ui.update(&events, mouse::Cursor::Available(iced::Point::new(45.0, 90.0)), &mut renderer,
+            &mut iced::advanced::clipboard::Null, &mut viewports);
+        assert_eq!(viewports[0].absolute_offset().y, 200.0);
+        assert_eq!(viewports[1].absolute_offset().y, 0.0);
+        [viewports[0], viewports[1]]
+    }
+
+    fn unread_window() -> (App, ConvId) {
+        let (mut a, conv) = app();
+        let mut summary = super::super::tests::summary(&conv);
+        (summary.read_upto, summary.max_id, summary.unread, summary.unread_total) = (900, 1000, true, Some(1));
+        a.inbox.data = Some(vec![summary]);
+        a.foreground = true;
+        a.focused = true;
+        a.notify = Some(NotifyLevel::Off);
+        (a, conv)
+    }
+
+    #[tokio::test]
+    async fn paging_to_the_live_end_marks_read_only_when_scrolled_to_the_new_rows() {
+        let [above, bottom] = scroll_viewports();
+        for end_key in [false, true] {
+            let (mut a, conv) = unread_window();
+            drop(a.jump_to(conv.clone(), 100, None));
+            let around = around_req(&a, &conv);
+            drop(a.on_data(Data::Around(conv.clone(), around, Ok((
+                vec![msg(100, "first"), msg(150, "last")], Some(93), Some(160),
+            )))));
+            drop(a.update(Msg::Scrolled(conv.clone(), bottom)));
+            let t = &a.threads[&conv];
+            assert!(t.newer_loading && !a.reads.contains_key(&conv));
+            let req = t.newer_req;
+            drop(a.on_data(Data::Newer(conv.clone(), req, Ok((vec![msg(1000, "newest")], None)))));
+            assert!(!a.threads[&conv].newer);
+            assert!(a.threads[&conv].from_bottom > 0.0);
+            drop(a.update(Msg::Scrolled(conv.clone(), above)));
+            assert!(a.conv(&conv).unwrap().unread && !a.reads.contains_key(&conv));
+            if end_key {
+                drop(a.update(Msg::ChatScroll(ChatScrollMsg::Apply(ScrollKey::End))));
+            } else {
+                drop(a.update(Msg::Scrolled(conv.clone(), bottom)));
+            }
+            assert_eq!(a.conv(&conv).unwrap().read_upto, 1000);
+            assert!(!a.conv(&conv).unwrap().unread);
+            assert_eq!(a.reads[&conv].intent.unwrap().op, ReadMarker::Read(1000));
+            // A newer summary and a duplicate callback cannot queue the same write again.
+            a.read_server_update(&conv, Some(1001));
+            assert!(a.conv(&conv).unwrap().unread);
+            drop(a.update(Msg::Scrolled(conv.clone(), bottom)));
+            assert_eq!(a.reads[&conv].next, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bottom_callback_cannot_mark_a_hidden_unsettled_or_explicitly_unread_thread() {
+        let [_, bottom] = scroll_viewports();
+        let (mut a, conv) = unread_window();
+        let check = |a: &mut App| {
+            drop(a.update(Msg::Scrolled(conv.clone(), bottom)));
+            assert_eq!(a.conv(&conv).unwrap().read_upto, 900);
+            assert!(a.reads.is_empty());
+        };
+        a.foreground = false;
+        check(&mut a);
+        a.foreground = true;
+        a.focused = false;
+        check(&mut a);
+        a.focused = true;
+        a.people.tab = Tab::Devices;
+        check(&mut a);
+        a.people.tab = Tab::Chat;
+        a.about = true;
+        check(&mut a);
+        a.about = false;
+        let other = ConvId("also-unread".into());
+        let mut summary = a.conv(&conv).unwrap().clone();
+        summary.id = other.clone();
+        a.inbox.data.as_mut().unwrap().push(summary);
+        a.threads.entry(other.clone()).or_default().msgs.data = Some(vec![msg(1000, "another chat")]);
+        a.selected = Some(other);
+        check(&mut a);
+        a.selected = Some(conv.clone());
+        a.kept_unread = Some((conv.clone(), 1000));
+        check(&mut a);
+        a.kept_unread = None;
+        drop(a.jump_to(conv.clone(), 100, None));
+        check(&mut a);
+        drop(a.load_thread(conv.clone()));
+        check(&mut a);
     }
 
     #[test]
