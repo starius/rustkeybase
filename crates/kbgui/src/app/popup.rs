@@ -10,7 +10,7 @@ use iced::{Point, Size, Task, window};
 use zeroize::Zeroizing;
 
 use super::{App, Msg, Tab};
-use crate::backend::ConvId;
+use crate::backend::{ConvId, MsgId};
 
 /// Popups shown at once; a new one replaces the oldest.
 pub const MAX: usize = 3;
@@ -29,6 +29,8 @@ pub struct Popup {
     /// Its place in the stack (0: the top).
     slot: usize,
     pub conv: ConvId,
+    /// Only message previews follow edits and tombstones. Delivery notices are separate.
+    pub(super) message: Option<MsgId>,
     pub title: Zeroizing<String>,
     pub body: Zeroizing<String>,
     pub hovered: bool,
@@ -82,8 +84,12 @@ fn expire(window: window::Id, timer: u64, after: Duration) -> Task<Msg> {
 }
 
 impl App {
-    /// Show a popup for a new message in `conv`.
+    /// Show a notice that is not a preview of a particular message.
     pub(crate) fn popup(&mut self, conv: ConvId, title: String, body: String) -> Task<Msg> {
+        self.popup_for(conv, None, title, body)
+    }
+
+    pub(super) fn popup_for(&mut self, conv: ConvId, message: Option<MsgId>, title: String, body: String) -> Task<Msg> {
         let mut tasks = Vec::new();
         if self.popups.len() >= MAX {
             let old = self.popups.remove(0);
@@ -95,6 +101,7 @@ impl App {
             window: id,
             slot,
             conv,
+            message,
             title: Zeroizing::new(title),
             body: Zeroizing::new(body),
             hovered: false,
@@ -311,6 +318,55 @@ mod tests {
         assert!(a.popup_of(w0).is_some());
         let _ = a.on_popup(PopupMsg::Expire(w0, 2));
         assert!(a.popup_of(w0).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_deletion_closes_even_a_hovered_popup_for_only_that_message() {
+        use iced::futures::StreamExt;
+        let mut a = app(NotifyLevel::Full);
+        says(&mut a, "alice", 42, "a private preview");
+        says(&mut a, "alice", 43, "the next message");
+        says(&mut a, "team", 42, "same id in another chat");
+        let target = a.popups[0].window;
+        let keep = [a.popups[1].window, a.popups[2].window];
+        drop(a.update(Msg::Popup(PopupMsg::Hover(target, true))));
+        drop(a.update(Msg::Popup(PopupMsg::Expire(target, 0))));
+        assert_eq!(&*a.popup_of(target).unwrap().body, "a private preview");
+        let mut tombstone = msg(42, "");
+        tombstone.body = Body::Deleted;
+        let change = Data::Event(Event::Changed(ConvId("alice".into()), tombstone));
+        let task = a.update(Msg::Data(a.generation, Box::new(change)));
+        assert_eq!(a.popup_windows(), keep);
+        let mut actions = iced_runtime::task::into_stream(task).unwrap();
+        let mut closed = Vec::new();
+        while let Some(action) = actions.next().await {
+            if let iced_runtime::Action::Window(window::Action::Close(id)) = action { closed.push(id); }
+        }
+        assert_eq!(closed, [target]);
+        drop(a.update(Msg::Popup(PopupMsg::Open(target))));
+        assert!(a.selected.is_none(), "a queued click on a retired popup cannot navigate");
+    }
+
+    #[test]
+    fn a_retracted_or_replaced_preview_does_not_survive_the_update() {
+        for kind in ["exploded", "edited", "warning", "unavailable"] {
+            let mut a = app(NotifyLevel::Full);
+            says(&mut a, "alice", 42, "original wording");
+            let generation = a.generation;
+            let change = |m| Msg::Data(generation, Box::new(Data::Event(Event::Changed(ConvId("alice".into()), m))));
+            drop(a.update(change(msg(42, "original wording"))));
+            assert_eq!(a.popups.len(), 1, "an unchanged body should keep its popup");
+            let mut updated = msg(42, "revised wording");
+            match kind {
+                "exploded" => updated.body = Body::Exploded { by: None },
+                "edited" => updated.edited = true,
+                "warning" => updated.verification = Verification::Warning("device state changed".into()),
+                "unavailable" => updated.body = Body::Placeholder("unavailable".into()),
+                _ => unreachable!(),
+            }
+            drop(a.update(change(updated)));
+            assert!(a.popups.is_empty(), "{kind}");
+        }
     }
 
     #[test]

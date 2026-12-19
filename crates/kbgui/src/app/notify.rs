@@ -72,11 +72,18 @@ pub(super) fn mention_flags(message: &ChatMessage, me: &str) -> Option<(bool, bo
 }
 
 impl App {
+    fn notification_popup(&mut self, origin: NotificationOrigin, summary: String, body: String) -> Task<Msg> {
+        match origin {
+            NotificationOrigin::Message { conv, id, .. } => self.popup_for(conv, Some(id), summary, body),
+            NotificationOrigin::Scheduled { conv, .. } => self.popup(conv, summary, body),
+        }
+    }
+
     /// Auto delivery falls back for this same notification when the desktop has no
     /// service/bus, rather than losing it and using popups only for later messages.
     pub(super) fn show_notification(&mut self, origin: NotificationOrigin, summary: String, body: String) -> Task<Msg> {
         if self.notifier.unavailable() {
-            return self.popup(origin.conv().clone(), summary, body);
+            return self.notification_popup(origin, summary, body);
         }
         self.spawn(self.notifier.show(summary, body), move |fallback| Data::NativeFallback(origin, fallback))
     }
@@ -116,7 +123,7 @@ impl App {
                     || !self.scheduled_notification_current(conv, id) { return Task::none(); }
             }
         }
-        self.popup(origin.conv().clone(), std::mem::take(&mut *fallback.summary), std::mem::take(&mut *fallback.body))
+        self.notification_popup(origin, std::mem::take(&mut *fallback.summary), std::mem::take(&mut *fallback.body))
     }
 
     /// Another-device updates and our readback both invalidate jobs queued under the old
@@ -132,14 +139,21 @@ impl App {
 
     pub(super) fn dismiss_chat_notifications(&mut self, gone: impl Fn(&ConvId) -> bool) {
         drop(self.notifier.fence());
-        let popups = std::mem::take(&mut self.popups);
-        for popup in popups {
-            if gone(&popup.conv) {
+        self.dismiss_popups(|chat, _| gone(chat));
+    }
+
+    pub(super) fn dismiss_message_popups(&mut self, conv: &ConvId, id: MsgId) {
+        self.dismiss_popups(|chat, message| chat == conv && message == Some(id));
+    }
+
+    fn dismiss_popups(&mut self, gone: impl Fn(&ConvId, Option<MsgId>) -> bool) {
+        self.popups.retain(|popup| {
+            if gone(&popup.conv, popup.message) {
                 self.popups_closing.push(popup.window);
-            } else {
-                self.popups.push(popup);
+                return false;
             }
-        }
+            true
+        });
     }
 }
 
@@ -502,6 +516,22 @@ mod tests {
                 "edited wording"
             } else { "New message from alice" });
         }
+    }
+
+    #[tokio::test]
+    async fn a_page_tombstone_retires_a_native_fallback_preview_but_not_a_delivery_notice() {
+        let (mut app, conv) = native_app();
+        let original = message(Body::Text("private preview".into()));
+        for event in outputs(app.notify(&conv, &original)).await { drop(app.update(event)); }
+        assert_eq!(&*app.popups[0].body, "private preview");
+        let receipt = NotificationOrigin::Scheduled { conv: conv.clone(), id: [4; 16] };
+        drop(app.show_notification(receipt, "Delivery".into(), "Scheduled message sent".into()));
+        let delivery = app.popups[1].window;
+        // Even a superseded page carrying a tombstone must retire the matching preview.
+        let page = Data::Older(conv, 99, Ok((vec![message(Body::Deleted)], None)));
+        drop(app.update(Msg::Data(app.generation, Box::new(page))));
+        assert_eq!(app.popup_windows(), [delivery]);
+        assert_eq!(&*app.popups[0].body, "Scheduled message sent");
     }
 
     #[tokio::test]

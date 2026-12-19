@@ -1320,6 +1320,8 @@ impl App {
     fn changed(&mut self, conv: &ConvId, m: &ChatMessage) {
         if matches!(m.body, Body::Deleted) {
             self.purge_deleted(conv, m.id);
+        } else if m.edited || matches!(m.verification, Verification::Warning(_)) || matches!(m.body, Body::Placeholder(_)) {
+            self.dismiss_message_popups(conv, m.id);
         }
         self.note_attention(conv, m);
         self.search_follow(conv, m);
@@ -1327,6 +1329,7 @@ impl App {
     }
 
     fn purge_exploded(&mut self, conv: &ConvId, id: MsgId) {
+        self.dismiss_message_popups(conv, id);
         self.search_gone(conv, id);
         self.all_gone(conv, id);
         // An expired result may belong to a page that is no longer current: clear the
@@ -1352,6 +1355,7 @@ impl App {
     /// Deletion learned from any verified result also retires copies held by newer requests.
     fn purge_deleted(&mut self, conv: &ConvId, id: MsgId) {
         self.deleted.insert((conv.clone(), id));
+        self.dismiss_message_popups(conv, id);
         self.search_gone(conv, id);
         self.all_gone(conv, id);
         if let Some(thread) = self.threads.get_mut(conv) {
