@@ -161,9 +161,16 @@ impl App {
     }
 
     fn accept_outgoing_message(&mut self, conv: &ConvId, message: &mut ChatMessage) {
+        if let Some(id) = self.normalize_outgoing_message(conv, message) {
+            self.acknowledge_upload(conv, id);
+        }
+    }
+
+    fn normalize_outgoing_message(&mut self, conv: &ConvId, message: &mut ChatMessage) -> Option<OutboxId> {
         // Metadata is forwarded only from an authenticated original header. Never use an
         // unsigned outer-header id, another sender's id, or a request's guessed message id.
-        if message.sender == self.me && let Some(id) = message.outbox_id {
+        let accepted = (message.sender == self.me).then_some(message.outbox_id).flatten();
+        if let Some(id) = accepted {
             self.acknowledge_outgoing(conv, id);
         }
         let expired = message.explode.is_some_and(|at| at <= crate::view::now_ms());
@@ -181,6 +188,7 @@ impl App {
             self.purge_deleted(conv, message.id);
         }
         self.settle_quoted_parent(conv, message);
+        accepted
     }
 
     pub(super) fn normalize_outbox_data(&mut self, data: &mut Data) {
@@ -206,7 +214,9 @@ impl App {
                 for message in hits { self.settle_quoted_parent(&conv, message); }
             }
             Data::Attach(attach::AttachData::Upload(conv, _, transfer)) => {
-                if let Transfer::Done(Ok(message)) = &mut **transfer { self.accept_outgoing_message(conv, message); }
+                // Its own completion still needs the row to install the returned message
+                // through the normal upload settlement path.
+                if let Transfer::Done(Ok(message)) = &mut **transfer { let _ = self.normalize_outgoing_message(conv, message); }
             }
             _ => {}
         }

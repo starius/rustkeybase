@@ -488,6 +488,15 @@ impl App {
         task
     }
 
+    /// An authenticated own message proves this upload was posted even if its direct
+    /// response failed. Retire the local row and any remaining transfer/readback work.
+    pub(super) fn acknowledge_upload(&mut self, conv: &ConvId, id: OutboxId) {
+        let Some(uploads) = self.files.uploads.get_mut(conv) else { return; };
+        let Some(index) = uploads.iter().position(|upload| upload.id == id) else { return; };
+        let mut upload = uploads.remove(index);
+        if let Some(handle) = upload.handle.take() { handle.abort(); }
+    }
+
     /// Queue `files` for `conv`'s upload dialog (opening it).
     fn add_files(&mut self, conv: ConvId, paths: Vec<PathBuf>) -> Task<Msg> {
         if self.files.dialog.is_none() {
@@ -1427,6 +1436,95 @@ mod tests {
             explode: None, sender_is_bot: false, bot: None,
         };
         AttachData::Upload(conv.clone(), id, Box::new(Transfer::Done(Ok(message))))
+    }
+
+    fn posted_upload(a: &mut App, conv: &ConvId, message_id: MsgId) -> (OutboxId, ChatMessage) {
+        match completed_upload(a, conv, message_id) {
+            AttachData::Upload(_, id, transfer) => match *transfer {
+                Transfer::Done(Ok(message)) => (id, message),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn an_authenticated_own_message_retires_an_upload_before_or_after_its_ambiguous_error() {
+        for error_first in [false, true] {
+            let mut a = app("me", "chat");
+            let conv = ConvId("chat".into());
+            image_thread(&mut a, &conv, 2);
+            let (id, message) = posted_upload(&mut a, &conv, 100);
+            let pending = a.start_upload(conv.clone(), id);
+            let handle = a.files.uploads[&conv][0].handle.as_ref().unwrap().clone();
+            if error_first {
+                drop(a.on_data(Data::Attach(AttachData::Upload(conv.clone(), id,
+                    Box::new(Transfer::Done(Err(BackendError("post response lost".into()))))))));
+                assert!(a.files.uploads[&conv][0].error.is_some());
+            }
+            drop(a.on_data(Data::Event(Event::NewMessage(conv.clone(), message.clone()))));
+            assert!(a.files.uploads[&conv].is_empty());
+            if !error_first { assert!(handle.is_aborted(), "accepted push cancels remaining transfer/readback work"); }
+            drop(a.on_data(Data::Attach(AttachData::Upload(conv.clone(), id,
+                Box::new(Transfer::Done(Err(BackendError("late post response lost".into()))))))));
+            drop(a.on_data(Data::Event(Event::NewMessage(conv.clone(), message))));
+            assert!(a.files.uploads[&conv].is_empty(), "late errors cannot restore a delivered row");
+            assert_eq!(a.on_attach(AttachMsg::RetryUpload(conv.clone(), id)).units(), 0);
+            assert_eq!(a.threads[&conv].msgs.data.as_ref().unwrap().iter().filter(|m| m.id == 100).count(), 1);
+            drop(pending); // No transfer was polled or posted.
+        }
+    }
+
+    #[test]
+    fn upload_reconciliation_requires_our_authenticated_header_and_the_exact_conversation_and_id() {
+        for mismatch in ["sender", "unsigned", "conversation", "outbox"] {
+            let mut a = app("me", "chat");
+            let conv = ConvId("chat".into());
+            let (id, mut message) = posted_upload(&mut a, &conv, 100);
+            let pending = a.start_upload(conv.clone(), id);
+            let handle = a.files.uploads[&conv][0].handle.as_ref().unwrap().clone();
+            let mut incoming = conv.clone();
+            match mismatch {
+                "sender" => message.sender = "someone_else".into(),
+                "unsigned" => message.outbox_id = None,
+                "conversation" => incoming = ConvId("other-chat".into()),
+                "outbox" => message.outbox_id = Some(OutboxId([9; 16])),
+                _ => unreachable!(),
+            }
+            drop(a.on_data(Data::Event(Event::NewMessage(incoming, message))));
+            assert_eq!(a.files.uploads[&conv].len(), 1, "{mismatch}");
+            assert!(!handle.is_aborted(), "{mismatch}");
+            drop(a.on_attach(AttachMsg::CancelUpload(conv.clone(), id)));
+            assert!(handle.is_aborted());
+            drop(pending);
+        }
+    }
+
+    #[test]
+    fn a_verified_readback_reconciles_uploads_without_installing_a_stale_history_window() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        image_thread(&mut a, &conv, 2);
+        a.threads.get_mut(&conv).unwrap().newer = true;
+        a.threads.get_mut(&conv).unwrap().newer_cursor = Some(2);
+        let (id, message) = posted_upload(&mut a, &conv, 100);
+        let pending = a.start_upload(conv.clone(), id);
+        let handle = a.files.uploads[&conv][0].handle.as_ref().unwrap().clone();
+        drop(a.on_data(Data::Thread(conv.clone(), 999, Ok((vec![message], Some(50))))));
+        assert!(a.files.uploads[&conv].is_empty());
+        assert!(handle.is_aborted());
+        assert_eq!(a.threads[&conv].msgs.data.as_ref().unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(a.threads[&conv].newer);
+        assert_eq!(a.threads[&conv].newer_cursor, Some(2));
+        drop(pending);
+
+        // Its own successful response must retain the row through normalization so
+        // the existing upload handler can install and settle the returned message.
+        a.threads.get_mut(&conv).unwrap().newer = false;
+        let completion = completed_upload(&mut a, &conv, 101);
+        drop(a.on_data(Data::Attach(completion)));
+        assert!(a.files.uploads[&conv].is_empty());
+        assert!(matches!(a.msg(&conv, 101).map(|m| &m.body), Some(Body::Attachment(_))));
     }
 
     async fn has_widget_action(task: Task<Msg>) -> bool {
