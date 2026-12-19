@@ -42,6 +42,8 @@ use people::to_profile;
 
 pub(crate) type El<'a> = Element<'a, Msg>;
 
+pub(crate) const MODAL_ID: &str = "app-modal";
+
 const TAB_WIDTH: f32 = 160.0;
 const INBOX_WIDTH: f32 = 260.0;
 const INFO_WIDTH: f32 = 320.0;
@@ -467,7 +469,7 @@ impl App {
     /// A dialog centered over a shade; a click on the shade sends `close`.
     fn modal<'a>(&self, dialog: El<'a>, close: Msg) -> El<'a> {
         let p = self.pal();
-        let dialog = container(dialog).max_width(560).padding(24).style(style::rounded(p.white, 8.0, Some(p.black_10)));
+        let dialog = container(dialog).id(MODAL_ID).max_width(560).padding(24).style(style::rounded(p.white, 8.0, Some(p.black_10)));
         let shade = Color { a: 0.5, ..Color::BLACK };
         iced::widget::opaque(mouse_area(container(iced::widget::opaque(dialog)).center(Fill).style(style::bg(shade))).on_press(close))
     }
@@ -1853,7 +1855,7 @@ impl App {
             .padding(Padding { top: 6.0, bottom: 4.0, left: 6.0, right: 6.0 })
             .max_height(160)
             .style(style::editor(p));
-        let editor = if route_cancel.is_none() { editor.on_action(Msg::Edit) } else { editor };
+        let editor = if route_cancel.is_none() && !self.has_modal() { editor.on_action(Msg::Edit) } else { editor };
         let mut col = Column::new();
         if let Some(cancel) = route_cancel {
             col = col.push(row![

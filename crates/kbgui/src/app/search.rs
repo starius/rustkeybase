@@ -636,6 +636,33 @@ mod tests {
         (a, conv)
     }
 
+    #[test]
+    fn raw_search_shortcuts_only_change_the_visible_chat() {
+        let (mut app, _) = app_with_thread(false);
+        search(&mut app, "hello");
+        let context = app.search.as_ref().unwrap().context();
+        assert_eq!(app.search.as_ref().unwrap().selected, Some(0));
+        for tab in [Tab::Chat, Tab::Devices, Tab::Settings, Tab::Scheduled] {
+            app.people.tab = tab;
+            app.about = tab == Tab::Chat;
+            app.filter_active = true;
+            for shortcut in [SearchMsg::Step(true), SearchMsg::Step(false), SearchMsg::Toggle] {
+                drop(app.update(Msg::OnWindow(app.main_window, Box::new(Msg::Search(shortcut)))));
+                let search = app.search.as_ref().unwrap();
+                assert_eq!((search.context(), search.selected), (context, Some(0)));
+                assert_eq!(search.input, "hello");
+                assert!(app.filter_active);
+            }
+        }
+        app.people.tab = Tab::Chat;
+        app.about = false;
+        drop(app.update(Msg::OnWindow(app.main_window, Box::new(Msg::Search(SearchMsg::Step(true))))));
+        assert_eq!(app.search.as_ref().unwrap().selected, Some(1));
+        assert!(!app.filter_active);
+        drop(app.update(Msg::OnWindow(app.main_window, Box::new(Msg::Search(SearchMsg::Toggle)))));
+        assert!(app.search.is_none());
+    }
+
     fn ids(a: &App) -> Vec<MsgId> {
         a.search.as_ref().unwrap().hits.iter().map(|m| m.id).collect()
     }

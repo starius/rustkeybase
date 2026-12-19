@@ -593,6 +593,12 @@ impl App {
                 if self.secret_clip.closing || !matches!(self.screen, Screen::Main) || self.session.is_none() {
                     return Task::none();
                 }
+                let modal = self.modal_close_message();
+                let upload_visible = matches!(&modal,
+                    Some(Msg::Attach(AttachMsg::Dialog(_, close))) if matches!(&**close, AttachMsg::Cancel));
+                if self.people.tab != Tab::Chat || modal.is_some() && !upload_visible {
+                    return Task::none();
+                }
                 let Some(conv) = self
                     .files
                     .dialog
@@ -1144,6 +1150,48 @@ mod tests {
     }
     impl Drop for TempFile {
         fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+
+    #[test]
+    fn window_file_drops_belong_to_the_visible_chat_or_upload_dialog() {
+        let file = TempFile::new();
+        let mut app = app("me", "chat");
+        let drop_file = |app: &mut App| {
+            drop(app.update(Msg::OnWindow(app.main_window, Box::new(Msg::Attach(AttachMsg::Dropped(file.0.clone()))))));
+        };
+        app.about = true;
+        drop_file(&mut app);
+        assert!(app.files.dialog.is_none());
+        app.about = false;
+        for tab in [Tab::Devices, Tab::Settings, Tab::Scheduled] {
+            app.people.tab = tab;
+            drop_file(&mut app);
+            assert!(app.files.dialog.is_none());
+        }
+        app.people.tab = Tab::Chat;
+        drop(app.on_people(PeopleMsg::OpenProfile("bob".into())));
+        drop_file(&mut app);
+        assert!(app.files.dialog.is_none());
+        drop(app.on_people(PeopleMsg::CloseProfile));
+        drop_file(&mut app);
+        let dialog = app.files.dialog.as_ref().unwrap();
+        let epoch = dialog.epoch;
+        assert_eq!(dialog.files, [(file.0.clone(), String::new())]);
+        drop_file(&mut app);
+        assert_eq!(app.files.dialog.as_ref().unwrap().files.len(), 2, "more dropped files join the visible upload");
+        // An existing upload behind a profile does not make that upload visible.
+        drop(app.on_people(PeopleMsg::OpenProfile("bob".into())));
+        drop_file(&mut app);
+        assert_eq!(app.files.dialog.as_ref().unwrap().epoch, epoch);
+        assert_eq!(app.files.dialog.as_ref().unwrap().files.len(), 2);
+        drop(app.on_people(PeopleMsg::CloseProfile));
+        let context = app.file_context(PickMode::Open).unwrap();
+        app.files.last_dir = Some(std::env::temp_dir());
+        drop(app.show_picker(context));
+        assert!(app.files.picker.is_some());
+        drop_file(&mut app);
+        assert!(app.files.picker.is_some());
+        assert_eq!(app.files.dialog.as_ref().unwrap().files.len(), 2, "the file browser owns its selection");
     }
 
     #[test]

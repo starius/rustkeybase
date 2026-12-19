@@ -2264,7 +2264,11 @@ impl App {
                     self.new_chat.take_if(|n| !n.starting);
                     return Task::none();
                 }
-                if self.session.is_some() && self.new_chat.is_none() {
+                if !self.is_signed_in() || self.secret_clip.closing
+                    || self.modal_close_message().is_some_and(|close| !matches!(close, Msg::NewChat(false))) {
+                    return Task::none();
+                }
+                if self.new_chat.is_none() {
                     self.new_chat = Some(NewChat::default());
                 }
                 return operation::focus(NEW_CHAT_ID);
@@ -2377,6 +2381,15 @@ impl App {
             }
             Msg::Tab(back) => {
                 self.text_selection = None;
+                if self.has_modal() {
+                    use iced::advanced::widget::{Id, operation as widget_operation};
+                    let modal = Id::new(crate::view::MODAL_ID);
+                    return if back {
+                        iced_runtime::task::effect(iced_runtime::Action::widget(widget_operation::scope(modal, widget_operation::focusable::focus_previous())))
+                    } else {
+                        iced_runtime::task::effect(iced_runtime::Action::widget(widget_operation::scope(modal, widget_operation::focusable::focus_next())))
+                    };
+                }
                 return if back { operation::focus_previous() } else { operation::focus_next() };
             }
             Msg::Attach(m) => return self.on_attach(m),
@@ -2396,6 +2409,10 @@ impl App {
             Msg::Scheduled(generation, message) if generation == self.generation => return self.scheduled_update(message),
             Msg::Scheduled(..) => {},
             Msg::Search(m) => {
+                if matches!(&m, SearchMsg::Toggle | SearchMsg::Step(_))
+                    && (!self.is_signed_in() || self.secret_clip.closing || self.people.tab != Tab::Chat || self.has_modal()) {
+                    return Task::none();
+                }
                 self.filter_active = false;
                 let task = self.search_update(m);
                 return Task::batch([task, self.want_avatars()]);

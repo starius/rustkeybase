@@ -180,6 +180,58 @@ fn fixture() -> (App, ConvId, Renderer) {
     (app, conv, Renderer::new(crate::style::REGULAR, 14.0.into()))
 }
 
+#[tokio::test]
+async fn chat_shortcuts_leave_the_visible_modal_and_its_input_focused() {
+    let (mut app, conv, mut renderer) = fixture();
+    drop(app.update(Msg::Select(conv.clone())));
+    drop(deliver_first_page(&mut app, &conv));
+    drop(app.search_update(SearchMsg::Toggle));
+    drop(app.search_update(SearchMsg::Input("Keep this query".into())));
+    let context = app.search.as_ref().unwrap().context();
+    let opening = app.update(Msg::Team(TeamMsg::Dialog(Some(crate::teams::DialogKind::Team))));
+    let mut ui = build(&app, Cache::new(), &mut renderer);
+    run(&mut ui, &renderer, opening).await;
+    assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(crate::teams::DIALOG_NAME_ID))]);
+    let mut cache = ui.into_cache();
+    for shortcut in [Msg::NewChat(true), Msg::Search(SearchMsg::Toggle), Msg::Search(SearchMsg::Step(true))] {
+        app.filter_active = true;
+        let task = app.update(Msg::OnWindow(app.main_window, Box::new(shortcut)));
+        let mut ui = build(&app, cache, &mut renderer);
+        run(&mut ui, &renderer, task).await;
+        assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(crate::teams::DIALOG_NAME_ID))]);
+        cache = ui.into_cache();
+        assert!(app.new_chat.is_none() && app.dialog.is_some());
+        assert_eq!(app.search.as_ref().unwrap().context(), context);
+        assert_eq!(app.search.as_ref().unwrap().input, "Keep this query");
+        assert!(app.filter_active, "a blocked shortcut cannot transfer focus ownership from the inbox");
+    }
+    // Escape retains the visible modal's normal dismissal path.
+    drop(app.update(Msg::CancelCompose));
+    assert!(app.dialog.is_none() && app.new_chat.is_none());
+}
+
+#[tokio::test]
+async fn new_chat_shortcut_refocuses_its_own_dialog_and_cannot_hide_a_lower_priority_modal() {
+    let (mut app, _, mut renderer) = fixture();
+    app.about = true;
+    drop(app.update(Msg::OnWindow(app.main_window, Box::new(Msg::NewChat(true)))));
+    assert!(app.about && app.new_chat.is_none());
+    app.about = false;
+    drop(app.update(Msg::NewChat(true)));
+    drop(app.update(Msg::NewChatQuery("alice".into())));
+    let task = app.update(Msg::OnWindow(app.main_window, Box::new(Msg::NewChat(true))));
+    let mut ui = build(&app, Cache::new(), &mut renderer);
+    run(&mut ui, &renderer, task).await;
+    assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(NEW_CHAT_ID))]);
+    drop(ui);
+    assert_eq!(app.new_chat.as_ref().unwrap().query, "alice");
+    // A higher-priority modal must win even if a New chat model already exists.
+    drop(app.on_people(PeopleMsg::OpenProfile("bob".into())));
+    assert!(app.people.profile.is_some());
+    drop(app.update(Msg::OnWindow(app.main_window, Box::new(Msg::NewChat(true)))));
+    assert_eq!(app.new_chat.as_ref().unwrap().query, "alice");
+}
+
 fn deliver_first_page(app: &mut App, conv: &ConvId) -> Task<Msg> {
     let thread = &app.threads[conv];
     assert!(thread.msgs.data.is_none(), "exercise the first-load completion path");
@@ -296,4 +348,90 @@ async fn composer_arrow_and_enter_keys_insert_a_mention_without_sending() {
     }
     assert_eq!(app.drafts[&conv].text(), "Hello @bob ");
     assert!(app.outboxes.is_empty(), "the selection Enter must not send the draft");
+}
+
+#[tokio::test]
+async fn modal_tab_cannot_focus_and_send_from_the_hidden_composer() {
+    use iced::keyboard::{self, key};
+    let (mut app, conv, mut renderer) = fixture();
+    drop(app.update(Msg::Select(conv.clone())));
+    drop(deliver_first_page(&mut app, &conv));
+    app.set_draft(&conv, "A private unfinished draft");
+    let opening = app.update(Msg::Team(TeamMsg::Dialog(Some(crate::teams::DialogKind::Team))));
+    let mut ui = build(&app, Cache::new(), &mut renderer);
+    run(&mut ui, &renderer, opening).await;
+    assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(crate::teams::DIALOG_NAME_ID))]);
+    let cache = ui.into_cache();
+    let tab = app.update(Msg::OnWindow(app.main_window, Box::new(Msg::Tab(true))));
+    let mut ui = build(&app, cache, &mut renderer);
+    run(&mut ui, &renderer, tab).await;
+    let focused = probe(&mut ui, &renderer).focused;
+    assert!(!focused.contains(&Some(Id::new(COMPOSER_ID))), "modal Tab must stay within the dialog");
+    let enter = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::default(), text: None, repeat: false,
+    });
+    let mut messages = Vec::new();
+    let _ = ui.update(&[enter], mouse::Cursor::Unavailable, &mut renderer,
+        &mut iced::advanced::clipboard::Null, &mut messages);
+    drop(ui);
+    for message in messages { drop(app.update(message)); }
+    assert!(app.outboxes.is_empty(), "modal Tab/Enter must not send a hidden draft; focus was {focused:?}");
+    assert_eq!(app.drafts[&conv].text(), "A private unfinished draft");
+    assert!(app.dialog.is_some());
+}
+
+#[tokio::test]
+async fn modal_tab_still_moves_between_the_dialogs_fields() {
+    let (mut app, conv, mut renderer) = fixture();
+    drop(app.update(Msg::Select(conv.clone())));
+    drop(deliver_first_page(&mut app, &conv));
+    let opening = app.update(Msg::Team(TeamMsg::Dialog(Some(crate::teams::DialogKind::Channel("example".into())))));
+    let mut ui = build(&app, Cache::new(), &mut renderer);
+    run(&mut ui, &renderer, opening).await;
+    assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(crate::teams::DIALOG_NAME_ID))]);
+    let cache = ui.into_cache();
+    let forward = app.update(Msg::Tab(false));
+    let mut ui = build(&app, cache, &mut renderer);
+    run(&mut ui, &renderer, forward).await;
+    assert_eq!(probe(&mut ui, &renderer).focused, [None], "Tab reaches the dialog's description field");
+    let cache = ui.into_cache();
+    let backward = app.update(Msg::Tab(true));
+    let mut ui = build(&app, cache, &mut renderer);
+    run(&mut ui, &renderer, backward).await;
+    assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(crate::teams::DIALOG_NAME_ID))]);
+}
+
+#[tokio::test]
+async fn a_modal_prevents_a_retained_composer_focus_from_copying_or_sending() {
+    use iced::keyboard::{self, key};
+    let (mut app, conv, mut renderer) = fixture();
+    drop(app.update(Msg::Select(conv.clone())));
+    drop(deliver_first_page(&mut app, &conv));
+    app.set_draft(&conv, "Private text behind the modal");
+    let mut ui = build(&app, Cache::new(), &mut renderer);
+    run(&mut ui, &renderer, operation::focus(COMPOSER_ID)).await;
+    let mut messages = Vec::new();
+    let mut clipboard = CopyClipboard::default();
+    let _ = ui.update(&[control_key("a")], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+    let cache = ui.into_cache();
+    for message in messages { drop(app.update(message)); }
+    // A modal can retain the page's widget state, including its previous focus/selection.
+    drop(app.update(Msg::ToggleAbout));
+    let mut ui = build(&app, cache, &mut renderer);
+    let enter = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::default(), text: None, repeat: false,
+    });
+    let mut messages = Vec::new();
+    let _ = ui.update(&[control_key("c"), enter], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+    drop(ui);
+    for message in messages { drop(app.update(message)); }
+    assert!(clipboard.0.is_empty());
+    assert!(app.outboxes.is_empty());
+    assert_eq!(app.drafts[&conv].text(), "Private text behind the modal");
 }
