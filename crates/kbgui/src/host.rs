@@ -1010,7 +1010,9 @@ impl Host {
                 .style(style::plain(if selected { Some(p.blue_grey) } else { None })));
         }
         let add = button(text("+ Add account").size(15)).padding(12).width(Fill);
-        choices = choices.push(if self.live_count() < MAX_ACCOUNTS { add.on_press(Msg::AddAccount(self.epoch)) } else { add });
+        // An unfinished login already owns its slot and has no separate selector row.
+        let can_add = self.live_count() < MAX_ACCOUNTS || self.entries.iter().any(|entry| self.unfinished(entry));
+        choices = choices.push(if can_add { add.on_press(Msg::AddAccount(self.epoch)) } else { add });
         container(scrollable(choices).height(iced::Length::Shrink)).max_height(440).padding(6)
             .style(style::rounded(p.white, 8.0, Some(p.black_20))).into()
     }

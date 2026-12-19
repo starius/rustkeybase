@@ -11,6 +11,66 @@ fn visible(host: &Host) -> Vec<AccountId> {
         .collect()
 }
 
+/// Click a visible label in the actual account selector, including its enabled state.
+fn menu_click(host: &Host, label: &str) -> Vec<Msg> {
+    use iced::advanced::widget::{Id, Operation};
+    use iced::{Rectangle, Size, mouse};
+    use iced_runtime::user_interface::{Cache, UserInterface};
+    struct Label<'a>(&'a str, Option<Rectangle>);
+    impl Operation for Label<'_> {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+            if value == self.0 { self.1 = Some(bounds); }
+        }
+    }
+    let mut renderer = iced::Renderer::new(style::REGULAR, 14.0.into());
+    let mut ui = UserInterface::build(host.account_menu(), Size::new(500.0, 480.0), Cache::new(), &mut renderer);
+    let mut found = Label(label, None);
+    ui.operate(&renderer, &mut found);
+    let cursor = mouse::Cursor::Available(found.1.expect("menu item is rendered").center());
+    let events = [iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))];
+    let mut messages = Vec::new();
+    let _ = ui.update(&events, cursor, &mut renderer, &mut iced::advanced::clipboard::Null, &mut messages);
+    messages
+}
+
+#[tokio::test]
+async fn add_account_can_resume_the_last_slot_while_the_registry_is_full() {
+    let mut host = super::tests::host();
+    let original = host.active.unwrap();
+    // Other named accounts are still preparing in the background.
+    while host.entries.len() < MAX_ACCOUNTS - 1 {
+        let name = format!("loading{}", host.entries.len());
+        let store = host.store.as_mut().unwrap();
+        let id = store.create_account().unwrap().id;
+        store.set_username(id, &name).unwrap();
+        let record = store.entries().iter().find(|r| r.id == id).unwrap().clone();
+        let (entry, _) = host.make_entry(&record, false).unwrap();
+        host.entries.push(entry);
+    }
+    drop(host.add_account());
+    let pending = host.active.unwrap();
+    assert_ne!(pending, original);
+    let index = host.index(pending).unwrap();
+    host.entries[index].app.screen = Screen::Signup(Box::default());
+    drop(host.switch(original));
+    host.menu = true;
+    assert_eq!(host.live_count(), MAX_ACCOUNTS);
+    assert!(!visible(&host).contains(&pending));
+    let resume = menu_click(&host, "+ Add account").pop().unwrap();
+    assert!(matches!(resume, Msg::AddAccount(_)));
+    drop(host.update(resume));
+    assert_eq!(host.active, Some(pending));
+    assert!(matches!(host.entries[index].app.screen, Screen::Signup(_)));
+    assert_eq!(host.store.as_ref().unwrap().entries().len(), MAX_ACCOUNTS);
+
+    // With no unfinished flow, the capacity limit still disables the button.
+    drop(host.update(Msg::Background(pending, AppMsg::LoggedIn(Ok(crate::backend::Account { username: "lastuser".into() })))));
+    host.menu = true;
+    assert!(menu_click(&host, "+ Add account").is_empty());
+}
+
 #[tokio::test]
 async fn only_completed_accounts_appear_and_add_account_resumes_an_unfinished_flow() {
     let (mut host, _) = profiles(&["rosteralice", "rosterbob"]).await;
