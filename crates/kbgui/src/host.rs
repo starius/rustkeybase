@@ -834,7 +834,10 @@ impl Host {
             Action::Clipboard(clipboard::Action::Write { target, mut contents }) => {
                 let clearing = contents.is_empty();
                 if (clearing && effect.clipboard_generation == app::clipboard_generation()) || (!clearing && current) {
-                    if !clearing { app::note_clipboard_write(); }
+                    if !clearing {
+                        app::note_clipboard_write();
+                        self.entries[index].app.secret_clip.admitted_write(&contents);
+                    }
                     Some(Action::Clipboard(clipboard::Action::Write { target, contents }))
                 } else { contents.zeroize(); None }
             }
@@ -1751,28 +1754,36 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn closing_a_secret_modal_rejects_its_unadmitted_copy_without_changing_screen_variant() {
+    async fn queued_secret_copy(host: &mut Host) -> Effect {
+        let copy = host.update(Msg::Ui(host.entries[0].id, host.epoch, AppMsg::SecretClip(app::SecretClipMsg::Copy)));
+        let mut stream = iced_runtime::task::into_stream(copy).unwrap();
+        loop {
+            let action = tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().expect("copy action");
+            if let Action::Output(Msg::Effect(_, _, effect)) = action {
+                let writing = effect.action.lock().unwrap().as_ref().is_some_and(|action|
+                    matches!(action, Action::Clipboard(clipboard::Action::Write { .. })));
+                if writing { return effect }
+            }
+        }
+    }
+
+    fn showing_paper(phrase: &str) -> Host {
         let mut host = host();
-        let a = host.entries[0].id;
-        let phrase = "synthetic paper phrase for host effect isolation";
         host.entries[0].app.people.tab = app::Tab::Devices;
         host.entries[0].app.people.devices.add = Some(app::AddFlow {
             attempt: 9, stage: app::AddStage::PaperShown { phrase: phrase.to_owned().into(), wrote: true },
             error: None, paper: true,
         });
+        host
+    }
+
+    #[tokio::test]
+    async fn closing_a_secret_modal_rejects_its_unadmitted_copy_without_changing_screen_variant() {
+        let phrase = "synthetic paper phrase for host effect isolation";
+        let mut host = showing_paper(phrase);
+        let a = host.entries[0].id;
         let epoch = host.epoch;
-        let copy = host.update(Msg::Ui(a, epoch, AppMsg::SecretClip(app::SecretClipMsg::Copy)));
-        let mut stream = iced_runtime::task::into_stream(copy).unwrap();
-        let effect = loop {
-            let action = tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().expect("copy action");
-            if let Action::Output(Msg::Effect(_, _, effect)) = action {
-                let writing = effect.action.lock().unwrap().as_ref().is_some_and(|action|
-                    matches!(action, Action::Clipboard(clipboard::Action::Write { .. })));
-                if writing { break effect }
-            }
-        };
-        drop(stream);
+        let effect = queued_secret_copy(&mut host).await;
         assert!(host.entries[0].app.secret_clip.shown.is_some());
         assert!(matches!(host.entries[0].app.screen, Screen::Main));
         drop(host.update(Msg::Ui(a, epoch, AppMsg::Add(app::AddMsg::Close))));
@@ -1781,6 +1792,63 @@ mod tests {
         assert_ne!(host.epoch, epoch);
         assert!(!format!("{effect:?}").contains(phrase));
         assert!(actions(host.update(Msg::Effect(a, epoch, effect))).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_full_copy_still_clears_the_previously_copied_selection() {
+        use app::SecretClipMsg::{Checked, SelectionCopied};
+        const PHRASE: &str = "synthetic paper phrase";
+        const PART: &str = "paper";
+        for (admit, current, clear) in [
+            (false, PART, true), (false, "unrelated text", false),
+            (true, PHRASE, true), (true, PART, false),
+        ] {
+            // Other parallel tests can legitimately invalidate a clipboard check.
+            // Retry only when an intervening write prevented a required clear.
+            for attempt in 0..8 {
+                let mut host = showing_paper(PHRASE);
+                let a = host.entries[0].id;
+                let epoch = host.epoch;
+                app::note_clipboard_write(); // Selectable wrote the substring before its report.
+                drop(host.update(Msg::Ui(a, epoch, AppMsg::SecretClip(SelectionCopied(app::Fingerprint::of(PART))))));
+                let write = Msg::Effect(a, epoch, queued_secret_copy(&mut host).await);
+                if admit {
+                    let sent = actions(host.update(write.clone())).await;
+                    assert!(sent.iter().any(|action| matches!(action,
+                        Action::Clipboard(clipboard::Action::Write { contents, .. }) if contents == PHRASE)));
+                    drop(host.update(Msg::ClipboardDone));
+                }
+                let start = app::clipboard_generation();
+                let closed = host.update(Msg::Ui(a, epoch, AppMsg::Add(app::AddMsg::Close)));
+                if !admit { assert!(actions(host.update(write)).await.is_empty()); }
+                let mut cleanup = iced_runtime::task::into_stream(closed).expect("cleanup");
+                let (mut reads, mut clears) = (0, 0_u8);
+                loop {
+                    let action = tokio::time::timeout(Duration::from_secs(1), cleanup.next()).await.unwrap().expect("clipboard check completion");
+                    match action {
+                        Action::Output(msg @ Msg::Effect(..)) => for effect in actions(host.update(msg)).await {
+                            match effect {
+                                Action::Clipboard(clipboard::Action::Read { channel, .. }) => {
+                                    reads += 1;
+                                    channel.send(Some(current.to_owned())).unwrap();
+                                }
+                                Action::Clipboard(clipboard::Action::Write { contents, .. }) => {
+                                    assert!(contents.is_empty());
+                                    clears += 1;
+                                }
+                                _ => {}
+                            }
+                        },
+                        Action::Output(Msg::Background(_, AppMsg::SecretClip(Checked))) => break,
+                        _ => {}
+                    }
+                }
+                assert_eq!(reads, 1);
+                if clear && clears == 0 && start != app::clipboard_generation() && attempt < 7 { continue; }
+                assert_eq!(clears, u8::from(clear));
+                break;
+            }
+        }
     }
 
     #[tokio::test]

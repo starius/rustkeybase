@@ -136,6 +136,15 @@ impl SecretClips {
     pub fn state(&self) -> Option<ClipState> {
         self.shown.as_ref().map(|c| c.state)
     }
+
+    /// Once the host admits a full-phrase write, cleanup must follow that write
+    /// instead of any earlier selection. The host drains admitted writes before reads.
+    pub(crate) fn admitted_write(&mut self, text: &str) {
+        if let Some(copy) = &mut self.shown
+            && copy.fp.is_some() && copy.source.matches(text) {
+            copy.fp = Some(copy.source.clone());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -209,10 +218,17 @@ impl App {
                     return Task::none();
                 }
                 let Some(phrase) = self.shown_secret() else { return Task::none() };
-                let fp = Fingerprint::of(phrase);
                 // Handed over to the clipboard: not ours to wipe from here on.
                 let text = phrase.to_string();
-                note_clipboard_write();
+                // A switch or close may reject this effect. Until admission, keep
+                // watching the selection that is actually on the clipboard.
+                let fp = if self.embedded {
+                    self.secret_clip.shown.as_mut().and_then(|c| c.fp.take())
+                        .unwrap_or_else(|| Fingerprint::of(&text))
+                } else {
+                    note_clipboard_write();
+                    Fingerprint::of(&text)
+                };
                 let watch = self.watch_copy(fp);
                 Task::batch([iced::clipboard::write(text), watch])
             }
