@@ -380,11 +380,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Selectable<'_, Message
                 wrapping,
                 }
             }
-            if state.spans != *spans {
+            // Iced's span equality omits link destinations.
+            if state.spans.len() != spans.len()
+                || state.spans.iter().zip(spans).any(|(old, new)| old != new || old.link != new.link) {
                 state.paragraph = Paragraph::with_spans(text(spans.as_slice(), bounds, size, font, wrapping));
                 state.spans = spans.iter().cloned().map(Span::to_static).collect();
-                // The selection pointed into the old text.
+                // Selection and pointer targets belonged to the old text and links.
                 state.clear();
+                state.pressed_link = None;
+                state.hovered_link = None;
+                state.last_click = None;
             } else {
                 match state.paragraph.compare(text((), bounds, size, font, wrapping)) {
                     iced::advanced::text::Difference::None => {}
@@ -764,6 +769,43 @@ impl<'a, Message: Clone + 'a> From<Selectable<'a, Message>> for Element<'a, Mess
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_link_cancels_the_held_click_without_disabling_fresh_clicks() {
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        let key = SelKey { kind: 0, id: 8, block: 0 };
+        let look = Look { selection: Color::BLACK, menu_bg: Color::BLACK, menu_hover: Color::BLACK, menu_border: Color::BLACK, menu_text: Color::BLACK };
+        let view = |label: &'static str, url: &'static str| -> Element<'static, String, Theme, Renderer> {
+            selectable(vec![iced::widget::span(label).link(url.to_owned())], look, key, Some(key), |_| "selection".to_owned())
+                .on_link(|url| url).width(Length::Fill).into()
+        };
+        let at = Point::new(6.0, 7.0);
+        let cursor = mouse::Cursor::Available(at);
+        let mut renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+        for (label, next, replacement) in [
+            ("https://old.test", "https://old.test", false),
+            ("https://new.test", "https://new.test", true),
+            ("https://old.test", "https://new.test", true),
+        ] {
+            let mut messages = Vec::new();
+            let mut ui = UserInterface::build(view("https://old.test", "https://old.test"), Size::new(400.0, 80.0), Cache::new(), &mut renderer);
+            let _ = ui.update(&[Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))], cursor,
+                &mut renderer, &mut clipboard::Null, &mut messages);
+            let mut ui = UserInterface::build(view(label, next), Size::new(400.0, 80.0), ui.into_cache(), &mut renderer);
+            let _ = ui.update(&[Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))], cursor,
+                &mut renderer, &mut clipboard::Null, &mut messages);
+            if replacement {
+                assert!(messages.is_empty(), "the edited URL was never pressed: {messages:?}");
+                let _ = ui.update(&[
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ], cursor, &mut renderer, &mut clipboard::Null, &mut messages);
+                assert_eq!(messages, [next], "a fresh click must open the edited link");
+            } else {
+                assert_eq!(messages, [next], "an unchanged link retains its ordinary click");
+            }
+        }
+    }
 
     #[test]
     fn changing_widget_identity_clears_a_pending_click_even_when_the_text_is_identical() {
