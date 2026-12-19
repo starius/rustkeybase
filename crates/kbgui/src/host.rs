@@ -996,6 +996,7 @@ impl Host {
                 line = line.push(badge);
             } else if entry.activity { line = line.push(text("●").color(p.orange)); }
             if matches!(entry.app.screen, Screen::Revoked(_)) { line = line.push(text("Revoked").size(12).color(p.red_dark)); }
+            if matches!(entry.app.screen, Screen::VaultError(_)) { line = line.push(text("Unlock failed").size(12).color(p.red_dark)); }
             let selected = self.active == Some(entry.id);
             if selected {
                 if entry.app.is_signed_in() && !entry.app.suspended && entry.collision.is_none() {

@@ -72,6 +72,40 @@ async fn add_account_can_resume_the_last_slot_while_the_registry_is_full() {
 }
 
 #[tokio::test]
+async fn a_background_vault_failure_keeps_the_named_accounts_retry_page_reachable() {
+    let (mut host, _) = profiles(&["rosteralice", "rosterbob"]).await;
+    let first = host.entries[0].id;
+    let failed = host.entries[1].id;
+    host.auth.session.as_ref().unwrap().remove_account(failed).unwrap();
+    open_profiles(&mut host).await;
+    assert_eq!(host.active, Some(first));
+    assert!(host.entries[0].app.is_signed_in());
+    assert!(matches!(host.entries[1].app.screen, Screen::VaultError(_)));
+    assert_eq!(visible(&host), [first, failed]);
+    assert!(!host.unfinished(&host.entries[1]));
+
+    host.menu = true;
+    let select = menu_click(&host, "Unlock failed").pop().unwrap();
+    assert!(matches!(select, Msg::Switch(_, id) if id == failed));
+    drop(host.update(select));
+    assert_eq!(host.active, Some(failed));
+    let retry = host.update(Msg::Ui(failed, host.epoch, AppMsg::RetryVault));
+    assert!(host.auth.preparing.is_some_and(|(id, _)| id == failed));
+    drive(&mut host, retry).await;
+    assert!(matches!(host.entries[1].app.screen, Screen::VaultError(_)));
+    assert!(host.auth.session.as_ref().unwrap().get_account_key(failed).unwrap().is_none());
+    assert!(host.entries[0].app.is_signed_in());
+
+    // An anonymous interrupted setup still resumes via Add account, with no phantom row.
+    drop(host.add_account());
+    let pending = host.active.unwrap();
+    let index = host.index(pending).unwrap();
+    host.entries[index].app.screen = Screen::VaultError("setup failed".into());
+    assert!(host.unfinished(&host.entries[index]));
+    assert_eq!(visible(&host), [first, failed]);
+}
+
+#[tokio::test]
 async fn only_completed_accounts_appear_and_add_account_resumes_an_unfinished_flow() {
     let (mut host, _) = profiles(&["rosteralice", "rosterbob"]).await;
     open_profiles(&mut host).await;

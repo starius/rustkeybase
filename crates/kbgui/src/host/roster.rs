@@ -1,4 +1,4 @@
-//! The selector lists signed-in accounts and revocations awaiting acknowledgement.
+//! The selector lists signed-in accounts, named vault errors and unacknowledged revocations.
 //! Pending provisioning and dismissed revoked vaults remain durable recovery data.
 use super::*;
 
@@ -13,9 +13,11 @@ impl Host {
     }
 
     pub(super) fn selector_entry(&self, entry: &Entry) -> bool {
+        // A background failure must leave the registered account's Retry page reachable.
+        let failed_unlock = entry.app.account_label.is_some() && matches!(entry.app.screen, Screen::VaultError(_));
         !entry.retired
             && !self.dismissed(entry.id)
-            && (entry.app.is_signed_in() && entry.collision.is_none()
+            && ((entry.app.is_signed_in() || failed_unlock) && entry.collision.is_none()
                 || matches!(entry.app.screen, Screen::Revoked(_)))
     }
 
