@@ -2950,6 +2950,7 @@ impl App {
                 return Task::batch([task, self.bound(&id), self.mark_read(), notified]);
             }
             Event::ConvUpdated(s) => self.apply_summary(s),
+            Event::ConvMetadataUpdated(s) => self.apply_metadata_summary(s),
             // Events were lost: refetch.
             Event::Resync => return self.resync(),
             Event::TeamWarning(w) => self.banner = Some(w),

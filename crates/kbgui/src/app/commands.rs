@@ -455,7 +455,7 @@ impl App {
 
     pub(crate) fn on_command_done(&mut self, r: Res<CommandDone>) -> Task<Msg> {
         match r {
-            Ok(CommandDone::Conv(s)) => self.apply_summary(s),
+            Ok(CommandDone::Conv(s)) => self.apply_metadata_summary(s),
             Ok(CommandDone::Open(s)) => {
                 let id = s.id.clone();
                 self.apply_summary(s);

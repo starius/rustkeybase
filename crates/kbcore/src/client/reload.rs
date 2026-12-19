@@ -295,7 +295,7 @@ impl Online {
             };
             let Ok(team) = self.conv_team(&conv, 0).await else { continue };
             if team.members.keys().any(|uv| uv.split('%').next() == Some(uid)) {
-                self.emit(super::Event::ConvUpdated(self.summary(&conv).await));
+                self.emit(super::Event::ConvMetadataUpdated(self.summary(&conv).await));
             }
         }
         Ok(())

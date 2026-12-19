@@ -50,6 +50,14 @@ impl Badges {
 }
 
 impl App {
+    /// Metadata can update known membership, including a join waiting for the initial
+    /// inbox load. A removed row is absent from both displayed and pending summaries.
+    pub(crate) fn apply_metadata_summary(&mut self, summary: ConvSummary) {
+        if self.inbox.data.iter().flatten().chain(&self.inbox.pending).any(|known| known.id == summary.id) {
+            self.apply_summary(summary);
+        }
+    }
+
     pub(crate) fn record_inbox_summary(&mut self, id: &ConvId) {
         self.inbox_badges.remove(id);
     }
@@ -162,6 +170,86 @@ mod tests {
             assert!(app.popups_closing.contains(&windows[0]));
             assert_eq!(app.on_popup(PopupMsg::Open(windows[0])).units(), 0);
             assert!(app.selected.is_none());
+        }
+    }
+
+    #[test]
+    fn late_metadata_results_and_events_cannot_restore_a_removed_conversation() {
+        use crate::teams::{TeamData, TeamMsg};
+        for removal in 0..3 {
+            for result in 0..4 {
+                let mut app = app();
+                let conv = ConvId("one".into());
+                app.selected = Some(conv.clone());
+                drop(app.open_info(conv.clone(), InfoTab::Settings));
+                drop(app.team_update(TeamMsg::Mute(true)));
+                let operation = app.info.as_ref().unwrap().operation();
+                let mut earlier = app.conv(&conv).unwrap().clone();
+                earlier.muted = true;
+                match removal {
+                    0 => { let mut left = earlier.clone(); left.left = true; app.apply_summary(left); }
+                    1 => app.remove_inbox_chat(&conv),
+                    _ => {
+                        let request = load(&mut app);
+                        drop(app.on_data(Data::Inbox(request, Ok(vec![summary("other", "another")]))));
+                    }
+                }
+                assert!(app.conv(&conv).is_none() && app.selected.is_none());
+                drop(match result {
+                    0 => app.team_data(TeamData::Conv(operation, Ok(earlier))),
+                    1 => app.team_data(TeamData::Notifications(operation, Ok(earlier))),
+                    2 => app.on_command_done(Ok(CommandDone::Conv(earlier))),
+                    _ => app.on_event(Event::ConvMetadataUpdated(earlier)),
+                });
+                assert!(app.conv(&conv).is_none(), "metadata is not evidence that we rejoined");
+                assert!(app.selected.is_none() && app.info.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_updates_an_accepted_pending_membership_but_cannot_restore_a_removed_one() {
+        for removed in [false, true] {
+            let mut app = app();
+            app.inbox.data = None;
+            let request = load(&mut app);
+            let original = summary("joined", "team");
+            app.apply_summary(original.clone());
+            let mut updated = original.clone();
+            updated.muted = true;
+            app.apply_metadata_summary(updated.clone());
+            assert!(app.inbox.pending.iter().any(|summary| summary.id == original.id && summary.muted));
+            if removed {
+                app.remove_inbox_chat(&original.id);
+                app.apply_metadata_summary(updated);
+                assert!(app.inbox.pending.is_empty());
+            }
+            drop(app.on_data(Data::Inbox(request, Ok(vec![original.clone()]))));
+            if removed { assert!(app.conv(&original.id).is_none()); }
+            else { assert!(app.conv(&original.id).unwrap().muted); }
+        }
+    }
+
+    #[test]
+    fn explicit_joins_and_membership_pushes_can_restore_an_absent_conversation() {
+        use crate::teams::{TeamData, TeamMsg};
+        for command in [false, true] {
+            let mut app = app();
+            let conv = ConvId("one".into());
+            let joined = app.conv(&conv).unwrap().clone();
+            app.remove_inbox_chat(&conv);
+            drop(app.open_info(ConvId("other".into()), InfoTab::Channels));
+            if command {
+                drop(app.on_command_done(Ok(CommandDone::Open(joined.clone()))));
+            } else {
+                drop(app.team_update(TeamMsg::Join(conv.clone())));
+                let operation = app.info.as_ref().unwrap().operation();
+                drop(app.team_data(TeamData::Joined(operation, conv.clone(), Ok(joined.clone()))));
+            }
+            assert!(app.conv(&conv).is_some());
+            app.remove_inbox_chat(&conv);
+            drop(app.on_event(Event::ConvUpdated(joined)));
+            assert!(app.conv(&conv).is_some());
         }
     }
 

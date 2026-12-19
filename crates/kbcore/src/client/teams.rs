@@ -1029,7 +1029,7 @@ impl Online {
         channels::set_status(&self.rpc().await?, conv_id, status).await?;
         let conv = self.refresh_conversation(conv_id).await?;
         let s = self.summary(&conv).await;
-        self.emit(Event::ConvUpdated(s.clone()));
+        self.emit(Event::ConvMetadataUpdated(s.clone()));
         Ok(s)
     }
 
@@ -1045,7 +1045,7 @@ impl Online {
         .await?;
         let conv = self.refresh_conversation(conv_id).await?;
         let s = self.summary(&conv).await;
-        self.emit(Event::ConvUpdated(s.clone()));
+        self.emit(Event::ConvMetadataUpdated(s.clone()));
         Ok(s)
     }
 }

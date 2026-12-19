@@ -24,7 +24,7 @@ impl Client {
             notifications::set(&o.rpc().await?, &id, settings).await?;
             let conv = o.refresh_conversation(&id).await?;
             let summary = o.summary(&conv).await;
-            o.emit(Event::ConvUpdated(summary.clone()));
+            o.emit(Event::ConvMetadataUpdated(summary.clone()));
             Ok(summary)
         }))
         .await

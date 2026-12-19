@@ -419,6 +419,9 @@ pub enum Event {
     /// deletion (then `body` is [`MsgBody::Deleted`]).
     Changed(String, ChatMessage),
     ConvUpdated(ConvSummary),
+    /// A local preference/description readback or cached snippet refresh. This is not
+    /// evidence of new membership and must not restore a conversation already removed.
+    ConvMetadataUpdated(ConvSummary),
     Connection(ConnState),
     /// The server's unread badge count of a conversation.
     Unread(String, u32),

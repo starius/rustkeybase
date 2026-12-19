@@ -196,8 +196,10 @@ pub enum TeamData {
     /// A member change or description save finished.
     Changed(PanelOperation, Res<()>),
     LeftTeam(PanelOperation, String, Res<()>),
-    /// A conversation changed (joined, muted, hidden, new headline).
+    /// A preference or headline changed; this cannot establish new membership.
     Conv(PanelOperation, Res<ConvSummary>),
+    /// An explicit join may add the requested conversation back into the inbox.
+    Joined(PanelOperation, ConvId, Res<ConvSummary>),
     /// Notification settings read back from the server after an explicit change.
     Notifications(PanelOperation, Res<ConvSummary>),
     LeftChannel(PanelOperation, ConvId, Res<()>),
@@ -446,8 +448,8 @@ impl App {
             }
             TeamMsg::Join(conv) => {
                 let Some((_, operation)) = self.begin_panel() else { return Task::none() };
-                let fut = self.backend.join_channel(conv);
-                return self.spawn(fut, move |r| team_data(TeamData::Conv(operation, r)));
+                let fut = self.backend.join_channel(conv.clone());
+                return self.spawn(fut, move |r| team_data(TeamData::Joined(operation, conv, r)));
             }
             TeamMsg::Open(conv) => {
                 // Another device can leave this channel while the team's panel stays open.
@@ -575,18 +577,30 @@ impl App {
             TeamData::Conv(operation, r) => {
                 let current = self.finish_panel(&operation);
                 match r {
-                    Ok(s) => {
+                    Ok(s) if s.id == operation.conv => {
                         // The operation really changed this conversation, whichever panel is open.
+                        self.apply_metadata_summary(s);
+                        if current { return self.load_team(); }
+                    }
+                    Ok(_) => self.panel_failed(&operation, current, BackendError("The settings response belongs to another conversation.".into())),
+                    Err(e) => self.panel_failed(&operation, current, e),
+                }
+            }
+            TeamData::Joined(operation, target, r) => {
+                let current = self.finish_panel(&operation);
+                match r {
+                    Ok(s) if s.id == target => {
                         self.apply_summary(s);
                         if current { return self.load_team(); }
                     }
+                    Ok(_) => self.panel_failed(&operation, current, BackendError("The join response belongs to another conversation.".into())),
                     Err(e) => self.panel_failed(&operation, current, e),
                 }
             }
             TeamData::Notifications(operation, r) => {
                 let current = self.finish_panel(&operation);
                 match r {
-                    Ok(s) if s.id == operation.conv => self.apply_summary(s),
+                    Ok(s) if s.id == operation.conv => self.apply_metadata_summary(s),
                     Ok(_) => self.panel_failed(&operation, current, BackendError("The settings response belongs to another conversation.".into())),
                     Err(e) => self.panel_failed(&operation, current, e),
                 }
@@ -632,7 +646,7 @@ impl App {
         Task::none()
     }
 
-    /// A pushed or returned conversation summary: channels we left leave the inbox.
+    /// A membership-bearing conversation summary: channels we left leave the inbox.
     pub fn apply_summary(&mut self, s: ConvSummary) {
         self.record_inbox_summary(&s.id);
         if s.left {
@@ -805,6 +819,23 @@ mod tests {
         assert!(a.conv(&ConvId("g".into())).unwrap().muted);
         assert!(a.info.as_ref().unwrap().busy);
         assert_eq!(a.info.as_ref().unwrap().conv, ConvId("x".into()));
+    }
+
+    #[test]
+    fn conversation_and_join_readbacks_must_match_their_requested_target() {
+        for join in [false, true] {
+            let mut a = app();
+            let conv = ConvId("g".into());
+            drop(a.open_info(conv.clone(), InfoTab::Settings));
+            drop(a.team_update(if join { TeamMsg::Join(conv.clone()) } else { TeamMsg::Mute(true) }));
+            let operation = a.info.as_ref().unwrap().operation();
+            let mut wrong = summary("x", "u", "general");
+            wrong.muted = true;
+            drop(a.team_data(if join { TeamData::Joined(operation, conv, Ok(wrong)) }
+                else { TeamData::Conv(operation, Ok(wrong)) }));
+            assert!(!a.conv(&ConvId("x".into())).unwrap().muted);
+            assert!(a.info.as_ref().unwrap().error.as_deref().is_some_and(|error| error.contains("another conversation")));
+        }
     }
 
     #[test]

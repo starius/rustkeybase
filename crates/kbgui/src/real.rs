@@ -851,6 +851,7 @@ impl Backend for RealBackend {
                 Ok(kc::Event::UnreadTotal(id, n)) => Event::UnreadTotal(ConvId(id), n),
                 Ok(kc::Event::Typing { conv, username, typing }) => Event::Typing(ConvId(conv), username, typing),
                 Ok(kc::Event::ConvUpdated(s)) => Event::ConvUpdated(summary(s)),
+                Ok(kc::Event::ConvMetadataUpdated(s)) => Event::ConvMetadataUpdated(summary(s)),
                 Ok(kc::Event::Connection(s)) => Event::Connection(conn(s)),
                 Ok(kc::Event::TeamWarning { team, message }) => Event::TeamWarning(format!("{team}: {message}")),
                 Ok(kc::Event::TeamWarningCleared { team, message }) => Event::TeamWarningCleared(format!("{team}: {message}")),
