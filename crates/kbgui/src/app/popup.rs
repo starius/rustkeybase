@@ -465,7 +465,7 @@ mod tests {
         let mut a = app(NotifyLevel::Off);
         let _ = a.update(Msg::Filter("private medical search".into()));
         a.banner = Some("old-account operation failed".into());
-        a.pending_jump = Some((ConvId("alice".into()), 7));
+        a.pending_jump = Some((ConvId("alice".into()), crate::app::links::Landing::Message(7)));
         let _ = a.update(Msg::Lock);
         assert_eq!((a.filter.as_str(), a.banner.as_deref()), ("", None));
         assert!(a.pending_jump.is_none());

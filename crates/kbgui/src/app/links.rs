@@ -10,6 +10,12 @@ use crate::backend::{ConvId, ConvSummary, MsgId};
 
 const PREFIX: &str = "keybase://chat/";
 
+#[derive(Clone, Copy)]
+pub(super) enum Landing {
+    Message(MsgId),
+    Recent,
+}
+
 /// The link to message `id` of `c`.
 pub fn message_link(c: &ConvSummary, id: MsgId) -> String {
     let conv = if c.is_team {
@@ -97,20 +103,19 @@ impl App {
             .find(|c| matches(c, &target, &me))
             .map(|c| c.id.clone());
         let Some(conv) = found else { return self.show_toast("Not in your conversations") };
-        self.pending_jump = id.map(|id| (conv.clone(), id));
+        self.pending_jump = id.map(|id| (conv.clone(), Landing::Message(id)));
         let select = self.update(Msg::Select(conv));
         Task::batch([select, self.try_pending_jump()])
     }
 
-    /// Whether a chat link is about to jump in conversation `conv` (so selecting it must not
-    /// snap to the bottom).
+    /// Whether explicit navigation in `conv` supersedes the usual bottom or unread landing.
     pub(super) fn link_jump_to(&self, conv: &ConvId) -> bool {
         self.pending_jump.as_ref().is_some_and(|(c, _)| c == conv)
     }
 
-    /// The jump a chat link asked for, once its conversation's thread has loaded.
+    /// Apply the latest navigation once the thread has loaded.
     pub(super) fn try_pending_jump(&mut self) -> Task<Msg> {
-        let Some((conv, id)) = self.pending_jump.clone() else { return Task::none() };
+        let Some((conv, landing)) = self.pending_jump.clone() else { return Task::none() };
         if self.selected.as_ref() != Some(&conv) {
             self.pending_jump = None;
             return Task::none();
@@ -120,7 +125,10 @@ impl App {
             return Task::none();
         }
         self.pending_jump = None;
-        self.jump_to(conv, id, None)
+        match landing {
+            Landing::Message(id) => self.jump_to(conv, id, None),
+            Landing::Recent => super::to_bottom(&conv),
+        }
     }
 
     /// "Copy link" of message `id` of the open conversation.
@@ -221,7 +229,7 @@ pub(crate) mod tests {
         };
         t.msgs.data = Some((1..=9).map(msg).collect());
         a.threads.insert(id.clone(), t);
-        a.pending_jump = Some((id.clone(), 5));
+        a.pending_jump = Some((id.clone(), Landing::Message(5)));
         assert!(a.link_jump_to(&id) && !a.link_jump_to(&ConvId("other".into())));
         a.pending_jump = None;
         let _ = a.open_chat_link("keybase://chat/bob,me/5");

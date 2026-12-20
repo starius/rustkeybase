@@ -276,7 +276,7 @@ mod tests {
         let file = app.files.picking.clone().unwrap();
         app.hovered = Some(5);
         app.kept_unread = Some((conv.clone(), 5));
-        app.pending_jump = Some((conv.clone(), 5));
+        app.pending_jump = Some((conv.clone(), links::Landing::Message(5)));
 
         let mut left = app.conv(&conv).unwrap().clone();
         left.left = true;

@@ -447,7 +447,7 @@ impl App {
                 if self.conv(&conv).is_none() {
                     return self.show_toast("Not in your conversations");
                 }
-                self.pending_jump = Some((conv.clone(), id));
+                self.pending_jump = Some((conv.clone(), links::Landing::Message(id)));
                 let generation = self.session.as_ref().map(|s| s.generation);
                 let select = self.update(Msg::Select(conv.clone()));
                 if self.secret_clip.closing || !matches!(self.screen, Screen::Main)
@@ -715,6 +715,24 @@ mod tests {
 
     fn plan(convs: &[&str]) -> AllEvent {
         AllEvent::Plan(AllPlan { convs: convs.iter().map(|c| ConvState::new(c.to_string())).collect() })
+    }
+
+    #[test]
+    fn leaving_and_reopening_a_loading_chat_retires_its_old_global_search_jump() {
+        let mut a = with_threads(app());
+        let (x, y) = (ConvId("x".into()), ConvId("y".into()));
+        a.threads.remove(&x);
+        let id = start(&mut a, "hello");
+        a.all_event(id, Some(conv_ev("x", AllCursor::Done, vec![msg(1, "hello first")])));
+        drop(a.all_update(AllMsg::Open(x.clone(), 1)));
+        let request = a.threads[&x].msgs.in_flight.unwrap();
+        assert!(a.link_jump_to(&x));
+        drop(a.update(Msg::Select(y)));
+        drop(a.update(Msg::Select(x.clone())));
+        let synced = Data::Thread(x.clone(), request, Ok((vec![msg(9, "recent")], Some(9))));
+        drop(a.update(Msg::Data(a.generation, Box::new(synced))));
+        assert!(a.threads[&x].around.is_none(), "ordinary navigation superseded the old search result");
+        assert!(a.pending_jump.is_none());
     }
 
     #[test]

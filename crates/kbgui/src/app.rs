@@ -572,8 +572,8 @@ pub struct App {
     pub text_selection: Option<crate::selectable::SelKey>,
     /// The inbox list's scroll offset and height (for the pictures in view).
     pub inbox_view: (f32, f32),
-    /// A message a chat link asked for, shown once its conversation has loaded.
-    pending_jump: Option<(ConvId, MsgId)>,
+    /// The latest explicit destination to show once the thread has synced.
+    pending_jump: Option<(ConvId, links::Landing)>,
     /// One fully blocked PageUp, belonging to this in-flight older-page request.
     pending_page_up: Option<u64>,
     /// Profile pictures (in memory only) and whether they are shown.
@@ -1882,6 +1882,7 @@ impl App {
                 return self.want_avatars();
             }
             Msg::Select(id) | Msg::SelectForSearch(id) => {
+                self.pending_jump.take_if(|(conv, _)| *conv != id);
                 if self.selected.as_ref() == Some(&id) {
                     if self.people.tab != Tab::Chat { return self.on_people(PeopleMsg::SetTab(Tab::Chat)); }
                     return if self.viewing_chat(&id) { self.read_scheduled(&id) } else { Task::none() };
@@ -2601,7 +2602,8 @@ impl App {
                 if self.selected.as_ref() == Some(&id) {
                     let mut tasks = vec![self.mark_read()];
                     if first {
-                        tasks.push(self.show_unread(&id));
+                        // A destination chosen while the first page loaded takes precedence.
+                        if !self.link_jump_to(&id) { tasks.push(self.show_unread(&id)); }
                         // A delayed first page must not take focus from a search or modal.
                         let searching = self.search.as_ref().is_some_and(|s| s.conv == id);
                         if self.people.tab == Tab::Chat && !searching && !self.filter_active && !self.has_modal() {

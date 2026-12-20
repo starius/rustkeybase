@@ -717,6 +717,26 @@ mod tests {
     }
 
     #[test]
+    fn a_local_hit_chosen_before_the_thread_arrives_is_shown_after_sync() {
+        for explicit in [false, true] {
+            let (mut a, conv) = app_with_thread(true);
+            a.threads.remove(&conv);
+            drop(a.load_thread(conv.clone()));
+            let request = a.threads[&conv].msgs.in_flight.unwrap();
+            search(&mut a, "hello");
+            page(&mut a, vec![msg(4, "hello first"), msg(2, "hello older")], 7, None);
+            if explicit { drop(a.search_update(SearchMsg::Select(2))); }
+            let chosen = if explicit { 2 } else { 4 };
+            assert_eq!(a.search.as_ref().unwrap().selected_id(), Some(chosen));
+            assert!(a.threads[&conv].around.is_none());
+            let synced = Data::Thread(conv.clone(), request, Ok((vec![msg(7, "recent")], Some(7))));
+            drop(a.update(Msg::Data(a.generation, Box::new(synced))));
+            assert_eq!(a.threads[&conv].around.map(|(_, id)| id), Some(chosen));
+            assert!(a.pending_jump.is_none());
+        }
+    }
+
+    #[test]
     fn selecting_a_loaded_hit_supersedes_a_pending_jump_to_an_older_result() {
         for failed in [false, true] {
             let (mut a, conv) = app_with_thread(true);

@@ -19,7 +19,7 @@ use iced::Task;
 use iced::widget::{operation, scrollable};
 use zeroize::Zeroize;
 
-use super::{App, Data, Merge, Msg, PAGE_AT_PX, Res, STICK_PX, thread_id, Tab, Thread, to_bottom};
+use super::{App, Data, Merge, Msg, PAGE_AT_PX, Res, STICK_PX, links::Landing, thread_id, Tab, Thread, to_bottom};
 use crate::backend::{Body, ChatMessage, ConvId, MsgId};
 
 /// Rows this far above and below the viewport are laid out too (measured before they show).
@@ -454,6 +454,10 @@ impl App {
     pub(super) fn jump_to(&mut self, conv: ConvId, msg: MsgId, from_top: Option<f32>) -> Task<Msg> {
         let me = self.me.clone();
         let Some(t) = self.threads.get_mut(&conv) else { return Task::none() };
+        if t.msgs.loading() && self.selected.as_ref() == Some(&conv) {
+            // Aim in the preview when possible, then reapply the choice to the synced page.
+            self.pending_jump = Some((conv.clone(), Landing::Message(msg)));
+        }
         if self.pending_page_up == Some(t.older_req) { self.pending_page_up = None; }
         let loaded = t.first_last().is_some_and(|(a, b)| a <= msg && msg <= b)
             || (t.first_last().is_some_and(|(_, b)| msg > b) && !t.newer)
@@ -709,6 +713,9 @@ impl App {
     /// Show the newest messages: reload them if the window does not hold them.
     pub(super) fn go_recent(&mut self, conv: ConvId) -> Task<Msg> {
         let Some(t) = self.threads.get_mut(&conv) else { return to_bottom(&conv) };
+        if t.msgs.loading() && self.selected.as_ref() == Some(&conv) {
+            self.pending_jump = Some((conv.clone(), Landing::Recent));
+        }
         if self.pending_page_up == Some(t.older_req) { self.pending_page_up = None; }
         t.jump = None;
         t.from_bottom = 0.0;
@@ -948,6 +955,49 @@ mod app_tests {
         a.focused = true;
         a.notify = Some(NotifyLevel::Off);
         (a, conv)
+    }
+
+    #[test]
+    fn navigation_from_a_cached_preview_survives_the_first_synced_page() {
+        for action in ["quote", "older quote", "end", "link", "background send", "normal"] {
+            let (mut a, conv) = unread_window();
+            a.threads.remove(&conv);
+            a.selected = None;
+            a.new_chat = None;
+            a.conv_mut(&conv).unwrap().participants = vec!["alice".into(), "me".into()];
+            let url = if action == "normal" { "keybase://chat/alice" } else { "keybase://chat/alice/100" };
+            drop(a.open_chat_link(url));
+            let request = a.threads[&conv].msgs.in_flight.unwrap();
+            let page = || ((900..=1000).map(|id| msg(id, "message")).collect(), Some(900));
+            let cached = Data::ThreadCached(conv.clone(), request, Ok(Some(page())));
+            drop(a.update(Msg::Data(a.generation, Box::new(cached))));
+            assert!(a.threads[&conv].previewed && a.threads[&conv].msgs.loading());
+            match action {
+                "quote" => {
+                    drop(a.update(Msg::JumpTo(930)));
+                    assert_eq!(a.threads[&conv].jump.unwrap().id, 930);
+                }
+                "older quote" => drop(a.update(Msg::JumpTo(200))),
+                "end" => drop(a.update(Msg::ChatScroll(ChatScrollMsg::Apply(ScrollKey::End)))),
+                "background send" => {
+                    // A resolved /msg can send elsewhere after the user has left its source.
+                    let other = ConvId("other".into());
+                    drop(a.load_thread(other.clone()));
+                    drop(a.send_text_with_id(other, OutboxId([1; 16]), "test".into(), None, None));
+                    assert_eq!(a.selected.as_ref(), Some(&conv));
+                }
+                _ => {}
+            }
+            let synced = Data::Thread(conv.clone(), request, Ok(page()));
+            drop(a.update(Msg::Data(a.generation, Box::new(synced))));
+            let t = &a.threads[&conv];
+            assert!(a.pending_jump.is_none());
+            let fetch = match action { "link" | "background send" => Some(100), "older quote" => Some(200), _ => None };
+            assert_eq!(t.around.map(|(_, id)| id), fetch, "{action}");
+            let landing = match action { "quote" => Some(930), "normal" => Some(901), _ => None };
+            assert_eq!(t.jump.map(|jump| jump.id), landing, "{action}");
+            if action == "end" { assert_eq!(t.from_bottom, 0.0); }
+        }
     }
 
     #[tokio::test]
