@@ -1146,23 +1146,8 @@ impl App {
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), .. }) => {
                 Some(Msg::CancelCompose)
             }
-            // Ctrl/Cmd+N: new chat (the official shortcut).
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Character(c), modifiers, .. })
-                if modifiers.command() && c.as_str() == "n" =>
-            {
-                Some(Msg::NewChat(true))
-            }
-            // Ctrl/Cmd+F: search in the conversation; Ctrl+G / Ctrl+Shift+G: older / newer hit.
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Character(c), modifiers, .. })
-                if modifiers.command() && c.as_str() == "f" =>
-            {
-                Some(Msg::Search(SearchMsg::Toggle))
-            }
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: Key::Character(c), modifiers, .. })
-                if modifiers.command() && c.as_str().eq_ignore_ascii_case("g") =>
-            {
-                Some(Msg::Search(SearchMsg::Step(!modifiers.shift())))
-            }
+            // The Main view consumes these before a printable key can edit its fields.
+            event @ iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. }) => window_shortcut(&event),
             iced::Event::Window(iced::window::Event::FileDropped(p)) => Some(Msg::Attach(AttachMsg::Dropped(p))),
             _ => None,
             };
@@ -3059,16 +3044,28 @@ fn to_bottom<T>(conv: &ConvId) -> Task<T> {
     operation::snap_to(thread_id(conv), scrollable::RelativeOffset::START)
 }
 
+/// Shared by the Main view's input boundary and the subscription that owns the action.
+pub(crate) fn window_shortcut(event: &iced::Event) -> Option<Msg> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) = event else { return None };
+    if !modifiers.command() || modifiers.alt() { return None; }
+    match key.to_latin(*physical_key) {
+        Some('n') => Some(Msg::NewChat(true)),
+        Some('f') => Some(Msg::Search(SearchMsg::Toggle)),
+        Some('g' | 'G') => Some(Msg::Search(SearchMsg::Step(!modifiers.shift()))),
+        _ => None,
+    }
+}
+
 /// Composer keys: Enter sends, Shift+Enter inserts a newline; Up in an empty
 /// composer edits our last message, Esc stops editing/replying.
 pub fn composer_keys(empty: bool, composing: bool, suggesting: bool, mentioning: bool) -> impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
     move |kp| {
         let focused = matches!(kp.status, text_editor::Status::Focused { .. });
         if focused && kp.modifiers.command() && !kp.modifiers.alt() {
-            let format = match &kp.key {
-                Key::Character(key) if key.eq_ignore_ascii_case("b") => Some(Format::Bold),
-                Key::Character(key) if key.eq_ignore_ascii_case("i") => Some(Format::Italic),
-                Key::Character(key) if key.eq_ignore_ascii_case("s") => Some(Format::Strike),
+            let format = match kp.key.to_latin(kp.physical_key) {
+                Some('b' | 'B') => Some(Format::Bold),
+                Some('i' | 'I') => Some(Format::Italic),
+                Some('s' | 'S') => Some(Format::Strike),
                 _ => None,
             };
             if let Some(format) = format { return Some(text_editor::Binding::Custom(Msg::Format(format))); }

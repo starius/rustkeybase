@@ -318,8 +318,8 @@ fn whole(buffer: &Buffer) -> (Cursor, Cursor) {
 }
 
 fn is_copy(event: &Event) -> bool {
-    matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Character(c), modifiers, .. })
-        if modifiers.command() && c.as_str().eq_ignore_ascii_case("c"))
+    matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. })
+        if modifiers.command() && !modifiers.alt() && key.to_latin(*physical_key).is_some_and(|c| c.eq_ignore_ascii_case(&'c')))
 }
 
 impl<Message> Selectable<'_, Message> {
@@ -769,6 +769,51 @@ impl<'a, Message: Clone + 'a> From<Selectable<'a, Message>> for Element<'a, Mess
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copying_selected_text_uses_non_latin_shortcuts_without_overriding_latin_layouts() {
+        use iced::keyboard::{Location, Modifiers, key};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        #[derive(Default)]
+        struct Copies(Vec<String>);
+        impl Clipboard for Copies {
+            fn read(&self, _: clipboard::Kind) -> Option<String> { self.0.last().cloned() }
+            fn write(&mut self, _: clipboard::Kind, value: String) { self.0.push(value); }
+        }
+        let selection = SelKey { kind: 0, id: 8, block: 0 };
+        let look = Look { selection: Color::BLACK, menu_bg: Color::BLACK, menu_hover: Color::BLACK, menu_border: Color::BLACK, menu_text: Color::BLACK };
+        let view = selectable(vec![iced::widget::span("selected message")], look, selection, Some(selection), |_| ())
+            .width(Length::Fill);
+        let mut renderer = Renderer::new(crate::style::REGULAR, 14.0.into());
+        let mut ui = UserInterface::build(view, Size::new(400.0, 80.0), Cache::new(), &mut renderer);
+        let mut clipboard = Copies::default();
+        let mut messages = Vec::new();
+        let cursor = mouse::Cursor::Available(Point::new(6.0, 7.0));
+        for _ in 0..3 {
+            let _ = ui.update(&[
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ], cursor, &mut renderer, &mut clipboard, &mut messages);
+        }
+        for (logical, physical, modifiers, copies) in [
+            ("c", key::Physical::Code(key::Code::KeyQ), Modifiers::CTRL, true),
+            ("q", key::Physical::Code(key::Code::KeyC), Modifiers::CTRL, false),
+            ("с", key::Physical::Code(key::Code::KeyC), Modifiers::CTRL, true),
+            ("С", key::Physical::Code(key::Code::KeyC), Modifiers::CTRL, true),
+            ("с", key::Physical::Code(key::Code::KeyC), Modifiers::empty(), false),
+            ("с", key::Physical::Code(key::Code::KeyC), Modifiers::CTRL | Modifiers::ALT, false),
+            ("с", key::Physical::Unidentified(key::NativeCode::Unidentified), Modifiers::CTRL, false),
+        ] {
+            clipboard.0.clear();
+            let event = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Character(logical.into()), modified_key: Key::Character(logical.into()), physical_key: physical,
+                location: Location::Standard, modifiers, text: None, repeat: false,
+            });
+            let _ = ui.update(&[event], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+            let expected = if copies { vec!["selected message".to_owned()] } else { Vec::new() };
+            assert_eq!(clipboard.0, expected, "logical={logical}, physical={physical:?}");
+        }
+    }
 
     #[test]
     fn editing_a_link_cancels_the_held_click_without_disabling_fresh_clicks() {

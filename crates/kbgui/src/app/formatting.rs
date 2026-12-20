@@ -453,4 +453,31 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn composer_formatting_uses_non_latin_shortcuts_without_overriding_latin_layouts() {
+        use iced::keyboard::{Modifiers, key};
+        for (logical, physical, modifiers, focused, expected) in [
+            ("и", key::Code::KeyB, Modifiers::CTRL, true, Some(Format::Bold)),
+            ("ш", key::Code::KeyI, Modifiers::CTRL, true, Some(Format::Italic)),
+            ("ы", key::Code::KeyS, Modifiers::CTRL, true, Some(Format::Strike)),
+            ("b", key::Code::KeyQ, Modifiers::CTRL, true, Some(Format::Bold)),
+            ("B", key::Code::KeyQ, Modifiers::CTRL, true, Some(Format::Bold)),
+            ("q", key::Code::KeyB, Modifiers::CTRL, true, None),
+            ("и", key::Code::KeyB, Modifiers::empty(), true, None),
+            ("и", key::Code::KeyB, Modifiers::CTRL | Modifiers::ALT, true, None),
+            ("и", key::Code::KeyB, Modifiers::CTRL, false, None),
+        ] {
+            let press = text_editor::KeyPress {
+                key: Key::Character(logical.into()), modified_key: Key::Character(logical.into()),
+                physical_key: key::Physical::Code(physical), modifiers, text: None,
+                status: if focused { text_editor::Status::Focused { is_hovered: false } } else { text_editor::Status::Active },
+            };
+            let actual = match composer_keys(false, false, false, false)(press) {
+                Some(text_editor::Binding::Custom(Msg::Format(format))) => Some(format),
+                _ => None,
+            };
+            assert_eq!(actual, expected, "logical={logical}, physical={physical:?}");
+        }
+    }
 }

@@ -24,6 +24,110 @@ fn control_key(character: &str) -> iced::Event {
     })
 }
 
+#[tokio::test]
+async fn window_shortcuts_use_non_latin_keys_without_overriding_latin_layouts() {
+    use iced::advanced::subscription::{self, Event};
+    use iced::keyboard::{Location, Modifiers, key};
+    let (app, _, _) = fixture();
+    let window = iced::window::Id::unique();
+    let cases = [
+        ("n", key::Code::KeyQ, Modifiers::CTRL, Some(0)),
+        ("f", key::Code::KeyQ, Modifiers::CTRL, Some(1)),
+        ("q", key::Code::KeyF, Modifiers::CTRL, None),
+        ("т", key::Code::KeyN, Modifiers::CTRL, Some(0)),
+        ("а", key::Code::KeyF, Modifiers::CTRL, Some(1)),
+        ("п", key::Code::KeyG, Modifiers::CTRL, Some(2)),
+        ("П", key::Code::KeyG, Modifiers::CTRL | Modifiers::SHIFT, Some(3)),
+        ("G", key::Code::KeyQ, Modifiers::CTRL | Modifiers::SHIFT, Some(3)),
+        ("F", key::Code::KeyF, Modifiers::CTRL | Modifiers::SHIFT, None),
+        ("а", key::Code::KeyF, Modifiers::empty(), None),
+        ("а", key::Code::KeyF, Modifiers::CTRL | Modifiers::ALT, None),
+    ];
+    let events = cases.into_iter().map(move |(logical, physical, modifiers, _)| Event::Interaction {
+        window, status: iced::event::Status::Captured,
+        event: iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: Key::Character(logical.into()), modified_key: Key::Character(logical.into()),
+            physical_key: key::Physical::Code(physical), location: Location::Standard,
+            modifiers, text: None, repeat: false,
+        }),
+    });
+    let recipe = subscription::into_recipes(app.ui_subscription()).pop().unwrap();
+    let messages = recipe.stream(iced::futures::stream::iter(events).boxed()).collect::<Vec<_>>().await;
+    let actual = messages.into_iter().map(|message| match message {
+        Msg::OnWindow(id, message) if id == window => match *message {
+            Msg::NewChat(true) => 0,
+            Msg::Search(SearchMsg::Toggle) => 1,
+            Msg::Search(SearchMsg::Step(true)) => 2,
+            Msg::Search(SearchMsg::Step(false)) => 3,
+            _ => panic!("unexpected window shortcut"),
+        },
+        _ => panic!("shortcuts retain their originating window"),
+    }).collect::<Vec<_>>();
+    let expected = cases.into_iter().filter_map(|(_, _, _, expected)| expected).collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn window_shortcuts_do_not_replace_focused_chat_fields_with_cyrillic_text() {
+    use iced::advanced::subscription::{self, Event};
+    use iced::keyboard::{Location, Modifiers, key};
+    let press = |logical: &str, physical, modifiers, text: Option<&str>| iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: Key::Character(logical.into()), modified_key: Key::Character(logical.into()),
+        physical_key: key::Physical::Code(physical), location: Location::Standard,
+        modifiers, text: text.map(Into::into), repeat: false,
+    });
+    for field in [COMPOSER_ID, SEARCH_ID] {
+        for (logical, physical, modifiers, action) in [
+            ("а", key::Code::KeyF, Modifiers::CTRL, Some(1)),
+            ("п", key::Code::KeyG, Modifiers::CTRL, Some(2)),
+            ("т", key::Code::KeyN, Modifiers::CTRL, Some(0)),
+            ("а", key::Code::KeyF, Modifiers::empty(), None),
+            ("а", key::Code::KeyF, Modifiers::CTRL | Modifiers::ALT, None),
+        ] {
+            let (mut app, conv, mut renderer) = fixture();
+            drop(app.update(Msg::Select(conv.clone())));
+            drop(deliver_first_page(&mut app, &conv));
+            app.set_draft(&conv, "untouched draft");
+            drop(app.search_update(SearchMsg::Toggle));
+            drop(app.search_update(SearchMsg::Input("untouched query".into())));
+            let mut ui = build(&app, Cache::new(), &mut renderer);
+            run(&mut ui, &renderer, operation::focus(field)).await;
+            assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(field))]);
+            let keypress = press(logical, physical, modifiers, Some(logical));
+            // Text can remain printable on command-modified non-Latin key events.
+            let events = [
+                iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::CTRL)),
+                press("a", key::Code::KeyA, Modifiers::CTRL, None),
+                iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)),
+                keypress.clone(),
+            ];
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer,
+                &mut iced::advanced::clipboard::Null, &mut messages);
+            drop(ui);
+            for message in messages { drop(app.update(message)); }
+            let edits = action.is_none();
+            let draft = if edits && field == COMPOSER_ID { logical } else { "untouched draft" };
+            let query = if edits && field == SEARCH_ID { logical } else { "untouched query" };
+            assert_eq!(app.drafts[&conv].text(), draft, "field={field}, key={logical}, modifiers={modifiers:?}");
+            assert_eq!(app.search.as_ref().unwrap().input, query, "field={field}, key={logical}, modifiers={modifiers:?}");
+            let recipe = subscription::into_recipes(app.ui_subscription()).pop().unwrap();
+            let input = Event::Interaction { window: app.main_window, event: keypress, status: *statuses.last().unwrap() };
+            let messages = recipe.stream(iced::futures::stream::iter([input]).boxed()).collect::<Vec<_>>().await;
+            assert_eq!(messages.len(), usize::from(action.is_some()));
+            for message in messages { drop(app.update(message)); }
+            match action {
+                Some(0) => assert!(app.new_chat.is_some()),
+                Some(1) => assert!(app.search.is_none()),
+                Some(2) => assert_eq!(app.search.as_ref().unwrap().input, "untouched query"),
+                None => {},
+                _ => unreachable!(),
+            }
+            assert_eq!(app.drafts[&conv].text(), draft);
+        }
+    }
+}
+
 async fn focus_with_tab(app: &mut App, mut cache: Cache, renderer: &mut Renderer, target: &'static str, back: bool) -> Cache {
     for _ in 0..5 {
         let task = app.update(Msg::Tab(back));

@@ -32,6 +32,7 @@ mod search;
 mod secret;
 mod signup;
 mod team_join;
+mod window_shortcuts;
 #[cfg(test)]
 mod channel_settings_tests;
 #[cfg(test)]
@@ -318,7 +319,7 @@ impl App {
             Screen::DeviceLink(pg) => self.device_link_view(pg),
             Screen::Signup(pg) => self.signup_view(pg),
             Screen::Finishing { busy, error } => self.finishing_view(*busy, error.as_deref()),
-            Screen::Main => self.main_view(),
+            Screen::Main => window_shortcuts::guard(self.main_view()),
         };
         let body = if matches!(self.screen, Screen::Main) {
             body
