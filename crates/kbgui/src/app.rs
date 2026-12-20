@@ -1330,6 +1330,7 @@ impl App {
     }
 
     fn purge_exploded(&mut self, conv: &ConvId, id: MsgId) {
+        self.attention_gone(conv, id);
         self.dismiss_message_popups(conv, id);
         self.search_gone(conv, id);
         self.all_gone(conv, id);
@@ -1356,6 +1357,7 @@ impl App {
     /// Deletion learned from any verified result also retires copies held by newer requests.
     fn purge_deleted(&mut self, conv: &ConvId, id: MsgId) {
         self.deleted.insert((conv.clone(), id));
+        self.attention_gone(conv, id);
         self.dismiss_message_popups(conv, id);
         self.search_gone(conv, id);
         self.all_gone(conv, id);

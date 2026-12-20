@@ -114,6 +114,17 @@ impl App {
         }
     }
 
+    /// Expiry or a page tombstone can retire a mention without a Changed push. Keep the
+    /// unread high-water mark: an earlier ordinary message may still be awaiting a badge.
+    pub(super) fn attention_gone(&mut self, conv: &ConvId, id: MsgId) {
+        if let Some(live) = self.attention.live.get_mut(conv)
+            && live.mentions.remove(&id).is_some()
+        {
+            // A badge request already in flight can still include the retired mention.
+            live.at = self.next_req;
+        }
+    }
+
     pub(super) fn attention_total(&mut self, id: &ConvId, total: Option<u32>) {
         if total == Some(0) && self.reads.get(id).is_none_or(|read| read.intent.is_none()) {
             self.attention.live.remove(id);

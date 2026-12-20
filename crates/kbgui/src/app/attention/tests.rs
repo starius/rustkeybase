@@ -201,6 +201,89 @@ fn live_attention_is_cleared_by_deletes_remote_reads_and_session_lock() {
 }
 
 #[test]
+fn expired_or_deleted_mentions_do_not_keep_an_ordinary_unread_chat_orange() {
+    for expired in [true, false] {
+        let (mut app, id) = app(NotificationMode::Mentions);
+        app.threads.entry(id.clone()).or_default().msgs.data = Some(vec![]);
+        let mut mention = message(11, "@me");
+        if expired { mention.explode = Some(i64::MAX); }
+        incoming(&mut app, &id, mention);
+        incoming(&mut app, &id, message(12, "ordinary text"));
+        drop(app.on_event(Event::Unread(id.clone(), 0)));
+        drop(app.on_event(Event::UnreadTotal(id.clone(), Some(1))));
+        assert!(app.account_has_attention());
+
+        if expired {
+            app.threads.get_mut(&id).unwrap().msgs.data.as_mut().unwrap()[0].explode = Some(1);
+            drop(app.update(Msg::Tick));
+            assert!(matches!(app.msg(&id, 11).unwrap().body, Body::Exploded { .. }));
+        } else {
+            drop(app.load_thread(id.clone()));
+            let old = app.threads[&id].msgs.in_flight.unwrap();
+            drop(app.load_thread(id.clone()));
+            let gone = ChatMessage { body: Body::Deleted, ..message(11, "") };
+            drop(app.on_data(Data::Thread(id.clone(), old, Ok((vec![gone], None)))));
+            assert!(app.threads[&id].msgs.loading(), "a stale page only supplies the deletion");
+            assert_eq!(app.msg(&id, 11).unwrap().body, Body::Deleted);
+        }
+
+        let chat = app.conv(&id).unwrap();
+        assert!(app.chat_has_unread(chat));
+        assert_eq!((chat.unread_count, chat.unread_total), (0, Some(1)));
+        assert!(!app.chat_has_attention(chat), "expired={expired}");
+        assert!(!app.account_has_attention());
+    }
+}
+
+#[test]
+fn retiring_a_live_mention_preserves_unrelated_unread_evidence_before_a_badge_arrives() {
+    let (mut app, id) = app(NotificationMode::Mentions);
+    let other = ConvId("other".into());
+    let mut second = app.conv(&id).unwrap().clone();
+    second.id = other.clone();
+    app.inbox.data.as_mut().unwrap().push(second);
+    app.conv_mut(&id).unwrap().unread_total = None;
+    incoming(&mut app, &id, message(11, "ordinary text"));
+    incoming(&mut app, &id, message(12, "@me"));
+    incoming(&mut app, &id, message(13, "@me"));
+    incoming(&mut app, &other, message(13, "@me"));
+    app.purge_deleted(&id, 13);
+    assert!(app.chat_has_attention(app.conv(&id).unwrap()), "the earlier mention is still unread");
+    app.purge_exploded(&id, 12);
+    assert!(!app.chat_has_attention(app.conv(&id).unwrap()));
+    assert!(app.chat_has_unread(app.conv(&id).unwrap()), "ordinary live evidence still makes the title bold");
+    assert!(app.chat_has_attention(app.conv(&other).unwrap()), "same message id in another chat");
+    drop(app.on_event(Event::UnreadTotal(id.clone(), Some(0))));
+    assert!(!app.chat_has_unread(app.conv(&id).unwrap()));
+}
+
+#[test]
+fn badge_refresh_cannot_restore_an_expired_mention_or_be_starved_by_duplicate_expiry() {
+    let (mut app, id) = app(NotificationMode::AnyActivity);
+    incoming(&mut app, &id, message(11, "@me"));
+    let mut policy = app.conv(&id).unwrap().clone();
+    policy.notifications.desktop = NotificationMode::Mentions;
+    policy.unread_total = Some(2);
+    app.apply_summary(policy);
+    drop(app.refresh_attention());
+    let old = app.attention.request.unwrap();
+
+    app.purge_exploded(&id, 11);
+    let count = |desktop, total| kbcore::client::UnreadBadge { conv: id.0.clone(), desktop, total: Some(total) };
+    drop(app.attention_done(old, Ok(vec![count(1, 2)])));
+    assert!(!app.account_has_attention());
+    assert!(app.attention.invalid_badges.contains_key(&id), "retry the pre-expiry request");
+
+    drop(app.attention_retry(old));
+    let fresh = app.attention.request.unwrap();
+    assert!(fresh > old);
+    app.purge_exploded(&id, 11);
+    drop(app.attention_done(fresh, Ok(vec![count(0, 1)])));
+    assert_eq!(app.conv(&id).unwrap().unread_total, Some(1));
+    assert!(app.attention.invalid_badges.is_empty() && app.attention.request.is_none());
+}
+
+#[test]
 fn scheduled_receipts_are_mentions_and_never_or_mute_still_suppress_orange_attention() {
     let (mut app, id) = app(NotificationMode::Mentions);
     app.schedules
