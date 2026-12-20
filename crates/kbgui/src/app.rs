@@ -1969,7 +1969,8 @@ impl App {
                 let members = self.load_mention_members(&id);
                 let names = self.load_mention_names();
                 let pictures = if self.mention_token(&id).is_some() { self.want_avatars() } else { Task::none() };
-                let list_top = if self.mention_token(&id).is_some() && (is_edit || before != after) {
+                let list_top = if (is_edit || before != after)
+                    && (self.mention_token(&id).is_some() || !self.suggestions(&id).is_empty()) {
                     operation::snap_to(mention_list_id(&id), scrollable::RelativeOffset::START)
                 } else { Task::none() };
                 return Task::batch([typing, members, names, pictures, list_top]);

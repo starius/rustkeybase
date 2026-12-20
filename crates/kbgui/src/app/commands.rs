@@ -272,12 +272,11 @@ impl App {
                 } else {
                     (self.suggest_sel + n - 1) % n
                 };
-                if self.mention_token(&conv).is_some() {
-                    let snap = operation::snap_to(mention_list_id(&conv), scrollable::RelativeOffset {
-                        x: 0.0, y: self.suggest_sel as f32 / n.saturating_sub(1).max(1) as f32,
-                    });
-                    return Task::batch([snap, self.mention_names_selection(n)]);
-                }
+                let snap = operation::snap_to(mention_list_id(&conv), scrollable::RelativeOffset {
+                    x: 0.0, y: self.suggest_sel as f32 / n.saturating_sub(1).max(1) as f32,
+                });
+                let names = if self.mention_token(&conv).is_some() { self.mention_names_selection(n) } else { Task::none() };
+                return Task::batch([snap, names]);
             }
             SuggestMsg::Move(_) => {}
             SuggestMsg::Scrolled(offset) => return self.mention_names_scrolled(offset),
@@ -632,6 +631,100 @@ mod tests {
         a.selected = Some(id.clone());
         a.set_draft(&id, text);
         a.suggest_closed = None;
+    }
+
+    fn scrolling_commands(bots: bool) -> (App, ConvId) {
+        let mut a = app();
+        drop(a.enter_main(Account { username: "me".into() }));
+        let conv = ConvId("r".into());
+        a.selected = Some(conv.clone());
+        let mut thread = Thread::default();
+        thread.msgs.data = Some(Vec::new());
+        a.threads.insert(conv.clone(), thread);
+        a.set_draft(&conv, if bots { "!" } else { "/" });
+        if bots {
+            a.bot_cmds.insert(conv.clone(), BotCommands {
+                commands: (0..40).map(|i| BotCommand {
+                    bot: "helperbot".into(), name: format!("command{i:03}"),
+                    description: "A bot command".into(), usage: String::new(), help: None, listening: true,
+                }).collect(), ..Default::default()
+            });
+        }
+        (a, conv)
+    }
+
+    async fn command_popup(a: &App, conv: &ConvId, cache: iced_runtime::user_interface::Cache,
+        renderer: &mut iced::Renderer, task: Task<Msg>, prefix: &str,
+    ) -> (iced_runtime::user_interface::Cache, bool, f32) {
+        use iced::advanced::widget::{Id, Operation, operation::{Outcome, scrollable::Scrollable}};
+        use iced::{Rectangle, Size, Vector};
+        struct Probe<'a> { id: Id, prefix: &'a str, viewport: Option<Rectangle>, text: Option<Rectangle>, offset: f32 }
+        impl Operation for Probe<'_> {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+            fn scrollable(&mut self, id: Option<&Id>, bounds: Rectangle, _: Rectangle, translation: Vector, _: &mut dyn Scrollable) {
+                if id == Some(&self.id) { self.viewport = Some(bounds); self.offset = translation.y; }
+            }
+            fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+                if text.starts_with(self.prefix) { self.text = Some(bounds); }
+            }
+        }
+        let mut ui = iced_runtime::user_interface::UserInterface::build(a.view(),
+            Size::new(1100.0, 720.0), cache, renderer);
+        if let Some(mut actions) = iced_runtime::task::into_stream(task) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(action) = actions.next().await {
+                    if let iced_runtime::Action::Widget(mut operation) = action {
+                        loop {
+                            ui.operate(renderer, operation.as_mut());
+                            match operation.finish() { Outcome::Chain(next) => operation = next, _ => break }
+                        }
+                    }
+                }
+            }).await.expect("finite suggestion operations");
+        }
+        let mut probe = Probe { id: mention_list_id(conv), prefix, viewport: None, text: None, offset: 0.0 };
+        ui.operate(renderer, &mut probe);
+        let viewport = probe.viewport.expect("suggestion scrollable");
+        let text = probe.text.expect("suggestion title");
+        let visible = text.y - probe.offset >= viewport.y - 0.5
+            && text.y + text.height - probe.offset <= viewport.y + viewport.height + 0.5;
+        (ui.into_cache(), visible, probe.offset)
+    }
+
+    #[tokio::test]
+    async fn command_suggestion_arrows_keep_the_selected_choice_visible() {
+        use iced_runtime::user_interface::Cache;
+        for bots in [false, true] {
+            let (mut a, conv) = scrolling_commands(bots);
+            let mut renderer = iced::Renderer::new(crate::style::REGULAR, 14.0.into());
+            let (cache, visible, _) = command_popup(&a, &conv, Cache::new(), &mut renderer, Task::none(),
+                if bots { "!command000" } else { "/headline" }).await;
+            assert!(visible, "the first choice starts in view");
+            let task = a.on_suggest(SuggestMsg::Move(false));
+            let (cache, visible, offset) = command_popup(&a, &conv, cache, &mut renderer, task,
+                if bots { "!command039" } else { "/unhide" }).await;
+            assert!(visible && offset > 0.0, "Up must reveal the final command instead of selecting it offscreen");
+            let task = a.on_suggest(SuggestMsg::Move(true));
+            let (_, visible, offset) = command_popup(&a, &conv, cache, &mut renderer, task,
+                if bots { "!command000" } else { "/headline" }).await;
+            assert!(visible && offset.abs() < 0.5, "wrapping Down restores the first command");
+        }
+    }
+
+    #[tokio::test]
+    async fn editing_a_bot_filter_resets_the_selected_command_into_view() {
+        use iced_runtime::user_interface::Cache;
+        let (mut a, conv) = scrolling_commands(true);
+        a.suggest_sel = 39;
+        let mut renderer = iced::Renderer::new(crate::style::REGULAR, 14.0.into());
+        let (cache, visible, offset) = command_popup(&a, &conv, Cache::new(), &mut renderer,
+            operation::snap_to(mention_list_id(&conv), scrollable::RelativeOffset::END), "!command039").await;
+        assert!(visible && offset > 0.0);
+        let task = a.update_inner(Msg::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('a'))));
+        assert_eq!(a.suggest_sel, 0);
+        assert_eq!(a.suggestions(&conv).len(), 40);
+        let (_, visible, offset) = command_popup(&a, &conv, cache, &mut renderer, task, "!command000").await;
+        assert!(visible && offset.abs() < 0.5, "the newly selected first result must be visible after editing the filter");
     }
 
     #[test]
