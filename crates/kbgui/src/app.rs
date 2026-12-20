@@ -608,6 +608,8 @@ pub struct App {
     /// Read-marker updates under way or not yet shown by the server, per conversation
     /// (see `read`).
     reads: HashMap<ConvId, read::ReadState>,
+    /// Failed automatic reads wait before retrying; kept apart from optimistic markers.
+    read_retries: HashMap<ConvId, u64>,
     pub new_chat: Option<NewChat>,
     /// The info panel of the open conversation (members, channels, settings).
     pub info: Option<Info>,
@@ -710,6 +712,7 @@ pub enum Data {
     Add(AddMsg),
     Done,
     ReadMarker(ConvId, ReadMarker, Res<()>),
+    ReadRetry(ConvId, u64),
     /// Profile pictures of users (or teams) asked for at avatar generation `g`.
     Avatars(u64, bool, Vec<String>, Res<Vec<(String, Option<Image>)>>),
     /// The "Show profile pictures" setting, loaded.
@@ -1064,6 +1067,7 @@ impl App {
             confirm_delete: None,
             kept_unread: None,
             reads: HashMap::new(),
+            read_retries: HashMap::new(),
             new_chat: None,
             info: None,
             dialog: None,
@@ -1577,6 +1581,7 @@ impl App {
     /// window has focus: reading happens on screen).
     fn mark_read(&mut self) -> Task<Msg> {
         let Some(id) = self.selected.clone() else { return Task::none() };
+        if self.read_retries.contains_key(&id) { return Task::none(); }
         if !self.viewing_chat(&id) || self.kept_unread.as_ref().is_some_and(|(k, _)| *k == id) {
             return Task::none();
         }
@@ -2755,6 +2760,7 @@ impl App {
             Data::Add(m) => return self.add_update(m),
             Data::Done => {}
             Data::ReadMarker(id, op, r) => return self.read_marker_done(id, op, r),
+            Data::ReadRetry(id, request) => return self.read_retry(id, request),
             Data::Avatars(g, team, names, r) => self.avatars_loaded(g, team, names, r),
             Data::AvatarsShown(r) => return self.avatars_setting(r),
             Data::AvatarsSaved(n, on, r) => return self.avatars_saved(n, on, r),
@@ -2815,6 +2821,7 @@ impl App {
         self.confirm_delete = None;
         self.kept_unread = None;
         self.reads.clear();
+        self.read_retries.clear();
         self.new_chat = None;
         self.info = None;
         self.dialog = None;
