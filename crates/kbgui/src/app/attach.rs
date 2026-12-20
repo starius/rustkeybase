@@ -595,7 +595,13 @@ impl App {
                 self.files.picking = None;
                 self.native_picker_finished();
                 if self.selected.as_ref() == Some(&context.conv) && !paths.is_empty() {
-                    return self.add_files(context.conv, paths);
+                    let first_new = self.files.dialog.as_ref().map_or(0, |dialog| dialog.files.len());
+                    let added = self.add_files(context.conv, paths);
+                    if let Some(directory) = self.files.dialog.as_ref().and_then(|dialog| dialog.files.get(first_new))
+                        .and_then(|(path, _)| path.parent()).filter(|path| !path.as_os_str().is_empty()) {
+                        self.files.last_dir = Some(directory.to_path_buf());
+                    }
+                    return added;
                 }
             }
             AttachMsg::Dropped(p) => {
@@ -1384,6 +1390,41 @@ mod tests {
         let chooser = a.on_attach(AttachMsg::SaveAs(1));
         assert_eq!(a.files.picking.as_ref().unwrap().save_path, Some(directory.join("photo.png")));
         drop((download, chooser)); // No transfer or native chooser was polled.
+    }
+
+    #[test]
+    fn accepted_native_attachment_remembers_its_directory_after_acceptance_guards() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        let file = TempFile::new();
+        let invalid = file.0.join("not-a-file");
+        let previous = PathBuf::from("previous-attach-directory");
+        a.files.last_dir = Some(previous.clone());
+        let stale = open(&mut a);
+        let current = a.file_context(PickMode::Open).unwrap();
+        drop(a.on_attach(AttachMsg::Picked(stale, vec![file.0.clone()])));
+        assert_eq!(a.files.last_dir.as_ref(), Some(&previous));
+        drop(a.on_attach(AttachMsg::Picked(current, vec![])));
+        assert_eq!(a.files.last_dir.as_ref(), Some(&previous));
+
+        let current = a.file_context(PickMode::Open).unwrap();
+        a.selected = Some(ConvId("different-chat".into()));
+        drop(a.on_attach(AttachMsg::Picked(current, vec![file.0.clone()])));
+        assert_eq!(a.files.last_dir.as_ref(), Some(&previous));
+        assert!(a.files.dialog.as_ref().unwrap().files.is_empty());
+        a.selected = Some(conv);
+        let current = a.file_context(PickMode::Open).unwrap();
+        drop(a.on_attach(AttachMsg::Picked(current, vec![invalid.clone()])));
+        assert_eq!(a.files.last_dir.as_ref(), Some(&previous), "a rejected path is not a chosen directory");
+
+        let current = a.file_context(PickMode::Open).unwrap();
+        drop(a.on_attach(AttachMsg::Picked(current, vec![invalid, file.0.clone()])));
+        let chosen = file.0.parent().unwrap().to_path_buf();
+        assert_eq!(a.files.last_dir.as_ref(), Some(&chosen));
+        assert_eq!(a.files.dialog.as_ref().unwrap().files[0].0, file.0);
+        let next = a.file_context(PickMode::Open).unwrap();
+        drop(a.show_picker(next));
+        assert_eq!(a.files.picker.as_ref().unwrap().dir, chosen, "the next attach browser starts in the accepted file's directory");
     }
 
     #[tokio::test]
