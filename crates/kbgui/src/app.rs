@@ -1281,12 +1281,13 @@ impl App {
         self.foreground = active;
         self.focused = active && window_focused;
         let typing = if !active {
-            self.close_attachment_dialogs();
+            self.suspend_attachment_dialog();
             self.all_from_open = false;
             if let Some(search) = &mut self.search { search.from_open = false; }
             self.typing_sent.as_ref().map(|(conv, _)| conv.clone())
                 .map_or_else(Task::none, |conv| self.typing_update(&conv, false))
         } else { Task::none() };
+        let attachment = self.resume_attachment_dialog();
         let clipboard = self.secret_clip_check();
         let read = if self.focused { self.mark_read() } else { Task::none() };
         let scheduled = self.selected.clone().filter(|conv| self.viewing_chat(conv)).map_or_else(Task::none, |conv| self.read_scheduled(&conv));
@@ -1294,7 +1295,7 @@ impl App {
         let pictures = self.want_avatars();
         let names = self.load_mention_names();
         let previews = self.fetch_previews();
-        Task::batch([typing, clipboard, read, popups, pictures, names, previews, scheduled])
+        Task::batch([typing, attachment, clipboard, read, popups, pictures, names, previews, scheduled])
     }
 
     /// Restore typing after an explicit account switch, only when its chat has a
@@ -1855,6 +1856,7 @@ impl App {
         let terminal = self.backend.device_revocation().map(|token| self.on_revoked(RevokedMsg::Detected(token))).unwrap_or_else(Task::none);
         let updated = self.update_inner(msg);
         self.keep_pending_page_up();
+        let attachment = self.resume_attachment_dialog();
         // A modal opened by a keyboard shortcut replaces a sender popup too.
         if self.has_modal() {
             self.all_from_open = false;
@@ -1886,7 +1888,7 @@ impl App {
         let typing = self.typing_sent.as_ref().map(|(conv, _)| conv.clone())
             .filter(|conv| !self.viewing_chat(conv))
             .map_or_else(Task::none, |conv| self.typing_update(&conv, false));
-        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention, deferred, typing])
+        Task::batch([task, attachment, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention, deferred, typing])
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
@@ -2013,7 +2015,7 @@ impl App {
                 }
                 self.text_selection = None;
                 self.filter_active = false;
-                self.close_attachment_dialogs();
+                self.suspend_attachment_dialog();
                 // The thread left keeps only its newest messages.
                 let left = self.selected.replace(id.clone()).map(|old| self.background(old)).unwrap_or_else(Task::none);
                 self.confirm_delete = None;
@@ -2031,7 +2033,8 @@ impl App {
                     _ => Task::none(),
                 };
                 if self.conv(&id).is_some_and(|c| c.error.is_some()) {
-                    return Task::batch([info, bots, left]); // shown as an error; Retry resyncs
+                    let attachment = self.resume_attachment_dialog();
+                    return Task::batch([info, bots, left, attachment]); // shown as an error; Retry resyncs
                 }
                 if let Some(t) = self.threads.get_mut(&id) {
                     (t.from_bottom, t.content_h, t.jump) = (0.0, 0.0, None);
@@ -2039,6 +2042,7 @@ impl App {
                 self.hovered = None;
                 self.picker = None;
                 self.people.tab = Tab::Chat;
+                let attachment = self.resume_attachment_dialog();
                 // In the background: never delays the thread.
                 let ids = self.identify_members(&id);
                 let mentions = Task::batch([
@@ -2049,9 +2053,9 @@ impl App {
                 // A chat link's jump scrolls instead: a snap to the bottom batched with it could
                 // run after it and undo it.
                 let snap = if self.link_jump_to(&id) { Task::none() } else { to_bottom(&id) };
-                let focus_id = if search_selection { SEARCH_ID } else { COMPOSER_ID };
+                let focus_id = if self.files.dialog.is_some() { attach::CAPTION_ID } else if search_selection { SEARCH_ID } else { COMPOSER_ID };
                 let scheduled = if self.viewing_chat(&id) { self.read_scheduled(&id) } else { Task::none() };
-                let focus = Task::batch([operation::focus(focus_id), snap, info, bots, ids, mentions, left, scheduled]);
+                let focus = Task::batch([operation::focus(focus_id), snap, info, bots, ids, mentions, left, scheduled, attachment]);
                 return match self.threads.get(&id) {
                     Some(t) if t.msgs.data.is_some() => Task::batch([focus, self.mark_read()]),
                     Some(t) if t.msgs.loading() => focus,

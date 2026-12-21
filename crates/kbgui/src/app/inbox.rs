@@ -88,6 +88,7 @@ impl App {
     /// Leaving invalidates open controls and notification actions for the affected chats.
     pub(super) fn close_left_chats(&mut self, gone: impl Fn(&ConvId) -> bool) {
         self.dismiss_chat_notifications(&gone);
+        self.files.drafts.retain(|conv, _| !gone(conv));
         if self.selected.as_ref().is_some_and(&gone) {
             self.selected = None;
             self.hovered = None;

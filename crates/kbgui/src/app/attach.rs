@@ -110,6 +110,9 @@ pub struct Files {
     pub downloads: HashMap<(ConvId, MsgId), Download>,
     pub uploads: HashMap<ConvId, Vec<Upload>>,
     pub dialog: Option<Dialog>,
+    /// Unsent selections belonging to chats outside the visible account/chat.
+    /// Decoded pixels and chooser callbacks are never retained here.
+    pub(super) drafts: HashMap<ConvId, Dialog>,
     /// The built-in file browser, when open.
     pub picker: Option<FilePicker>,
     /// The one native/built-in picker whose result may still be accepted.
@@ -369,6 +372,35 @@ impl App {
         self.files.picker = None;
         self.files.picking = None;
         self.native_picker_finished();
+    }
+
+    pub(super) fn suspend_attachment_dialog(&mut self) {
+        self.files.picker = None;
+        self.files.picking = None;
+        self.native_picker_finished();
+        let Some(mut dialog) = self.files.dialog.take() else { return; };
+        if let Some(handle) = dialog.preview_handle.take() { handle.abort(); }
+        dialog.previews.clear();
+        if dialog.index < dialog.files.len() || !dialog.path.is_empty() {
+            self.files.drafts.insert(dialog.conv.clone(), dialog);
+        }
+    }
+
+    /// Restore unsent work only in its owning account/chat. A fresh epoch retires
+    /// callbacks rendered before the switch, including Cancel and decoded previews.
+    pub(super) fn resume_attachment_dialog(&mut self) -> Task<Msg> {
+        if !self.foreground || self.suspended || self.secret_clip.closing || self.session.is_none()
+            || !matches!(self.screen, Screen::Main) || self.people.tab != Tab::Chat || self.has_modal() {
+            return Task::none();
+        }
+        let Some(conv) = self.selected.as_ref() else { return Task::none(); };
+        let Some(mut dialog) = self.files.drafts.remove(conv) else { return Task::none(); };
+        dialog.epoch = self.req();
+        self.files.dialog = Some(dialog);
+        // Keep the accepted versions until the user explicitly chooses the file
+        // again; merely returning to an account cannot authorize changed bytes.
+        self.upload_sources_current(true);
+        Task::batch([self.refresh_local_preview(), operation::focus(CAPTION_ID)])
     }
 
     /// Run a session-scoped stream (cancelled on lock); the handle aborts it.
@@ -1374,6 +1406,99 @@ mod tests {
         assert!(handle.is_aborted(), "Cancel must still own the first retry's handle");
         assert!(a.files.uploads[&conv].is_empty());
         drop(retry); // No transfer was polled or posted.
+    }
+
+    #[test]
+    fn upload_dialog_selection_and_captions_survive_account_and_conversation_switches() {
+        let mut a = app("me", "chat");
+        let chat = ConvId("chat".into());
+        let other = ConvId("other".into());
+        let file = TempFile::new();
+        let second = TempFile::new();
+        drop(a.add_files(chat.clone(), vec![file.0.clone(), second.0.clone()]));
+        drop(a.on_attach(AttachMsg::Caption("first account caption".into())));
+        let stale_send = a.files.dialog.as_ref().unwrap().message(AttachMsg::SendAll);
+        drop(a.on_attach(AttachMsg::Browse));
+        let stale_picker = a.files.picking.clone().unwrap();
+        drop(a.set_foreground(false, false));
+        assert!(a.files.dialog.is_none() && a.files.picking.is_none());
+        drop(a.set_foreground(true, false));
+        let dialog = a.files.dialog.as_ref().expect("switching accounts must preserve unfinished attachments");
+        assert_eq!(dialog.conv, chat);
+        assert_eq!(dialog.files, vec![(file.0.clone(), "first account caption".into()), (second.0.clone(), String::new())]);
+        drop(a.update(stale_send));
+        drop(a.on_attach(AttachMsg::Picked(stale_picker, vec![file.0.clone()])));
+        assert!(a.files.uploads.is_empty(), "pre-switch send and chooser callbacks are retired");
+        assert_eq!(a.files.dialog.as_ref().unwrap().files.len(), 2);
+        drop(a.update(Msg::Select(other.clone())));
+        assert!(a.files.dialog.is_none());
+        drop(a.add_files(other.clone(), vec![second.0.clone()]));
+        drop(a.on_attach(AttachMsg::Caption("other conversation caption".into())));
+        drop(a.update(Msg::Select(chat.clone())));
+        assert_eq!(a.files.dialog.as_ref().unwrap().files[0].1, "first account caption");
+        drop(a.update(Msg::Select(other.clone())));
+        assert_eq!(a.files.dialog.as_ref().unwrap().files[0].1, "other conversation caption");
+        drop(a.on_attach(AttachMsg::Cancel));
+        drop(a.set_foreground(false, false));
+        drop(a.set_foreground(true, false));
+        assert!(a.files.dialog.is_none(), "explicit Cancel still discards that dialog");
+        drop(a.update(Msg::Select(chat)));
+        assert!(a.files.dialog.is_some());
+        drop(a.update(Msg::Lock));
+        drop(a.enter_main(Account { username: "me".into() }));
+        drop(a.update(Msg::Select(ConvId("chat".into()))));
+        assert!(a.files.dialog.is_none(), "locking discards every account-local dialog");
+    }
+
+    #[test]
+    fn suspended_upload_dialogs_drop_previews_and_cannot_survive_leaving_the_chat() {
+        let mut a = app("me", "chat");
+        let chat = ConvId("chat".into());
+        let source = TempFile::new();
+        let image = TempFile(source.0.with_extension("png"));
+        std::fs::write(&image.0, b"synthetic unpolled image").unwrap();
+        let preview = a.add_files(chat.clone(), vec![image.0.clone()]);
+        let dialog = a.files.dialog.as_ref().unwrap();
+        let previous_epoch = dialog.epoch;
+        let stale_cancel = dialog.message(AttachMsg::Cancel);
+        let version = dialog.versions[&image.0];
+        let handle = dialog.preview_handle.as_ref().unwrap().clone();
+        drop(a.set_foreground(false, false));
+        assert!(handle.is_aborted());
+        assert!(a.files.drafts[&chat].previews.is_empty());
+        drop(a.set_foreground(true, false));
+        assert_ne!(a.files.dialog.as_ref().unwrap().epoch, previous_epoch);
+        drop(a.update(stale_cancel));
+        drop(a.on_attach(AttachMsg::LocalPreview(previous_epoch, image.0.clone(), version,
+            Some(Image { width: 1, height: 1, rgba: vec![0; 4] }))));
+        assert!(a.files.dialog.as_ref().unwrap().previews[&image.0].is_none());
+        drop(a.set_foreground(false, false));
+        a.close_left_chats(|id| id == &chat);
+        assert!(!a.files.drafts.contains_key(&chat));
+        a.selected = Some(chat);
+        drop(a.set_foreground(true, false));
+        assert!(a.files.dialog.is_none());
+        drop(preview); // Neither the old decoder nor any upload was polled.
+    }
+
+    #[test]
+    fn resumed_upload_dialog_revalidates_the_original_versions_before_sending() {
+        let mut a = app("me", "chat");
+        let chat = ConvId("chat".into());
+        let file = TempFile::new();
+        drop(a.add_files(chat.clone(), vec![file.0.clone()]));
+        drop(a.on_attach(AttachMsg::Caption("do not lose this caption".into())));
+        drop(a.set_foreground(false, false));
+        std::fs::write(&file.0, b"a different source replaced the selected file while away").unwrap();
+        drop(a.set_foreground(true, false));
+        let dialog = a.files.dialog.as_ref().expect("retain the selection for review");
+        assert_eq!(dialog.files[0].1, "do not lose this caption");
+        assert!(dialog.error.is_some(), "a changed file is flagged immediately on resume");
+        drop(a.on_attach(AttachMsg::SendAll));
+        assert!(a.files.uploads.is_empty(), "resuming cannot accept a new version silently");
+        drop(a.add_files(chat.clone(), vec![file.0.clone()]));
+        drop(a.on_attach(AttachMsg::SendAll));
+        assert_eq!(a.files.uploads[&chat][0].title, "do not lose this caption");
     }
 
     #[test]
