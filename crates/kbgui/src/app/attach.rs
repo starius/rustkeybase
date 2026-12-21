@@ -401,7 +401,7 @@ impl App {
         self.files.dialog = Some(dialog);
         // Keep the accepted versions until the user explicitly chooses the file
         // again; merely returning to an account cannot authorize changed bytes.
-        self.upload_sources_current(0);
+        self.upload_sources_current();
         Task::batch([self.refresh_local_preview(), operation::focus(CAPTION_ID)])
     }
 
@@ -683,7 +683,7 @@ impl App {
     }
 
     /// Check every source in the exact set being confirmed before queuing any upload.
-    fn upload_sources_current(&mut self, from: usize) -> bool {
+    fn upload_sources_current(&mut self) -> bool {
         let Some(conv) = self.files.dialog.as_ref().map(|dialog| dialog.conv.clone()) else { return false; };
         let error = if !self.can_compose_in(&conv) {
             Some("Conversation details must be available and allow sending before files can be sent.")
@@ -695,7 +695,7 @@ impl App {
             dialog.error = Some(error.into());
             return false;
         }
-        for (index, (path, _)) in dialog.files.iter().enumerate().skip(from) {
+        for (index, (path, _)) in dialog.files.iter().enumerate() {
             let current = std::fs::metadata(path).ok().filter(|metadata| metadata.is_file())
                 .map(|metadata| FileVersion::from_metadata(&metadata));
             if current.is_none() || dialog.versions.get(path).copied() != current {
@@ -707,28 +707,17 @@ impl App {
         true
     }
 
-    fn send_dialog_files(&mut self, from: usize) -> Task<Msg> {
-        if self.files.dialog.as_ref().is_none_or(|d| from >= d.files.len()) { return Task::none(); }
-        if !self.upload_sources_current(from) { return self.refresh_local_preview(); }
-        let Some(mut dialog) = self.files.dialog.take() else { return Task::none(); };
-        let task = (from..dialog.files.len()).fold(Task::none(), |task, index| {
+    fn send_dialog_files(&mut self) -> Task<Msg> {
+        if self.files.dialog.as_ref().is_none_or(|d| d.files.is_empty()) { return Task::none(); }
+        if !self.upload_sources_current() { return self.refresh_local_preview(); }
+        let Some(dialog) = self.files.dialog.take() else { return Task::none(); };
+        let task = (0..dialog.files.len()).fold(Task::none(), |task, index| {
             // A transfer finishes posting before the next one starts. Task::batch
             // could reorder attachments when their upload times differ.
             task.chain(self.send_file(&dialog, index))
         });
         self.close_attachment_dialogs();
-        if from == 0 {
-            return Task::batch([task, operation::focus(COMPOSER_ID)]);
-        }
-        // Send all confirms the current file and those after it. Earlier staged
-        // files remain available for review, sending, or explicit cancellation.
-        dialog.files.truncate(from);
-        dialog.index = 0;
-        dialog.source_revision += 1;
-        dialog.versions.retain(|path, _| dialog.files.iter().any(|(file, _)| file == path));
-        dialog.error = None;
-        self.files.dialog = Some(dialog);
-        Task::batch([task, self.refresh_local_preview(), operation::focus(CAPTION_ID)])
+        Task::batch([task, operation::focus(COMPOSER_ID)])
     }
 
     pub(super) fn on_attach(&mut self, m: AttachMsg) -> Task<Msg> {
@@ -853,11 +842,10 @@ impl App {
                     d.error = None;
                     return Task::batch([self.refresh_local_preview(), operation::focus(CAPTION_ID)]);
                 }
-                return self.send_dialog_files(0);
+                return self.send_dialog_files();
             }
             AttachMsg::SendAll => {
-                let Some(from) = self.files.dialog.as_ref().map(|d| d.index) else { return Task::none(); };
-                return self.send_dialog_files(from);
+                return self.send_dialog_files();
             }
             AttachMsg::Cancel => self.close_attachment_dialogs(),
             AttachMsg::Download(id) => {
@@ -1575,27 +1563,46 @@ mod tests {
     }
 
     #[test]
-    fn send_all_sends_the_current_suffix_and_keeps_earlier_staged_files() {
+    fn send_all_from_the_middle_queues_every_staged_file_in_order() {
         let mut a = app("me", "chat");
         let conv = ConvId("chat".into());
         let first = TempFile::new();
         let second = TempFile::new();
         let third = TempFile::new();
         drop(a.add_files(conv.clone(), vec![first.0.clone(), second.0.clone(), third.0.clone()]));
-        drop(a.on_attach(AttachMsg::Caption("keep this earlier caption".into())));
+        drop(a.on_attach(AttachMsg::Caption("first caption".into())));
         let stale_caption = a.files.dialog.as_ref().unwrap().message(AttachMsg::Caption("stale first caption".into()));
         drop(a.on_attach(AttachMsg::Next));
         drop(a.on_attach(AttachMsg::Caption("second caption".into())));
         drop(a.on_attach(AttachMsg::SendAll)); // No transfer is polled in this state test.
         assert_eq!(a.files.uploads[&conv].iter().map(|u| (&u.path, u.title.as_str())).collect::<Vec<_>>(),
-            vec![(&second.0, "second caption"), (&third.0, "")]);
-        let dialog = a.files.dialog.as_ref().unwrap();
-        assert_eq!(dialog.files, vec![(first.0.clone(), "keep this earlier caption".into())]);
-        assert_eq!(dialog.index, 0);
+            vec![(&first.0, "first caption"), (&second.0, "second caption"), (&third.0, "")]);
+        assert!(a.files.dialog.is_none(), "Send all confirms every staged row");
         drop(a.update(stale_caption));
-        assert_eq!(a.files.dialog.as_ref().unwrap().files[0].1, "keep this earlier caption");
+        assert_eq!(a.files.uploads[&conv][0].title, "first caption");
         drop(a.on_attach(AttachMsg::Cancel));
-        assert_eq!(a.files.uploads[&conv].len(), 2, "cancel does not submit the earlier file");
+        assert_eq!(a.files.uploads[&conv].len(), 3);
+    }
+
+    #[test]
+    fn send_all_from_the_middle_rechecks_earlier_sources_before_any_upload() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        let files = [TempFile::new(), TempFile::new(), TempFile::new()];
+        drop(a.add_files(conv, files.iter().map(|f| f.0.clone()).collect()));
+        drop(a.on_attach(AttachMsg::Caption("first caption".into())));
+        drop(a.on_attach(AttachMsg::Next));
+        drop(a.on_attach(AttachMsg::Caption("second caption".into())));
+        std::fs::write(&files[0].0, b"changed while reviewing file two").unwrap();
+        let send = a.files.dialog.as_ref().unwrap().message(AttachMsg::SendAll);
+        drop(a.update(send));
+        assert!(a.files.uploads.is_empty());
+        let dialog = a.files.dialog.as_ref().unwrap();
+        assert_eq!(dialog.files.len(), 3);
+        assert_eq!(dialog.index, 0);
+        assert_eq!(dialog.files[0].1, "first caption");
+        assert_eq!(dialog.files[1].1, "second caption");
+        assert!(dialog.error.as_deref().unwrap().starts_with("Nothing was sent:"));
     }
 
     #[test]
