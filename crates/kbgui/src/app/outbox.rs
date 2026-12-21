@@ -10,6 +10,7 @@ pub struct Outgoing {
     /// Protocol lifetime, unchanged on retry; the local copy's deadline is independent.
     pub explode: Option<u64>,
     pub error: Option<String>,
+    pub rejected: bool,
     serial: u64,
     deadline: Option<Instant>,
     handle: Option<iced::task::Handle>,
@@ -19,7 +20,7 @@ impl Outgoing {
     pub(super) fn new(id: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>, serial: u64) -> Self {
         let now = Instant::now();
         let deadline = explode.map(|l| now.checked_add(Duration::from_secs(l)).unwrap_or(now));
-        Self { id, text, reply_to, explode, error: None, serial, deadline, handle: None }
+        Self { id, text, reply_to, explode, error: None, rejected: false, serial, deadline, handle: None }
     }
 
     pub fn remaining(&self) -> Option<i64> {
@@ -87,18 +88,25 @@ impl App {
             text.zeroize();
             return Task::none();
         };
+        // A refusal of a later retry says nothing about an earlier unconfirmed post.
+        let retry = o.handle.is_some();
         if let Some(handle) = o.handle.take() { handle.abort(); }
         if kbcore::chat::disabled_composer_command(&text) {
+            o.rejected = true;
             o.error = Some("This slash command is disabled. Restore the text and choose its destination or action explicitly.".into());
             let mut text = text;
             text.zeroize();
             return Task::none();
         }
+        if kbcore::chat::check_composer_text(&text, reply_to).is_err() {
+            o.rejected = true;
+            o.error = Some("This message exceeds Keybase's byte limit. Restore the full draft and shorten it before sending.".into());
+            let mut text = text;
+            text.zeroize();
+            return Task::none();
+        }
         let deadline = o.deadline;
-        let future = match explode {
-            Some(l) => self.backend.send_exploding(conv.clone(), out, text, reply_to, l),
-            None => self.backend.send(conv.clone(), out, text, reply_to),
-        };
+        let future = self.backend.checked_send(conv.clone(), out, text, reply_to, explode);
         let future = async move {
             match deadline {
                 Some(d) => tokio::time::timeout_at(d.into(), future).await.unwrap_or_else(|_| Err(BackendError("Outgoing local copy expired before delivery was confirmed.".into()))),
@@ -106,11 +114,44 @@ impl App {
             }
         };
         let c = conv.clone();
-        let (task, handle) = self.spawn(future, move |r| Data::Sent(c, out, r)).abortable();
+        let (task, handle) = self.spawn(future, move |result| match result {
+            Ok(SendOutcome::Sent(message)) => Data::Sent(c, out, Ok(*message)),
+            Ok(SendOutcome::TooLong) if !retry => Data::SendTooLong(c, out),
+            Ok(SendOutcome::TooLong) => Data::Sent(c, out, Err(BackendError("This retry exceeds Keybase's byte limit; an earlier attempt may already have been delivered. Check the chat before retrying the original message.".into()))),
+            Err(error) => Data::Sent(c, out, Err(error)),
+        }).abortable();
         if let Some(o) = self.outboxes.get_mut(&conv).and_then(|v| v.iter_mut().find(|o| o.id == out)) {
             o.handle = Some(handle.abort_on_drop());
         }
         task
+    }
+
+    pub(super) fn reject_outgoing(&mut self, conv: &ConvId, out: OutboxId, error: &str) {
+        if let Some(message) = self.outboxes.get_mut(conv).and_then(|messages| messages.iter_mut().find(|m| m.id == out)) {
+            if let Some(handle) = message.handle.take() { handle.abort(); }
+            message.rejected = true;
+            message.error = Some(error.into());
+        }
+    }
+
+    pub(crate) fn can_restore_outgoing(&self, conv: &ConvId) -> bool {
+        self.selected.as_ref() == Some(conv) && self.is_signed_in() && !self.has_modal()
+            && !self.compose.contains_key(conv)
+            && self.drafts.get(conv).is_none_or(|draft| draft.is_empty())
+    }
+
+    pub(super) fn restore_outgoing(&mut self, conv: ConvId, out: OutboxId) -> Task<Msg> {
+        self.expire_outgoing(Instant::now());
+        if !self.can_restore_outgoing(&conv) { return Task::none(); }
+        let Some(message) = self.outboxes.get(&conv).and_then(|messages| messages.iter().find(|m| m.id == out && m.rejected)) else { return Task::none() };
+        let (text, reply_to, lifetime) = (message.text.clone(), message.reply_to, message.explode);
+        self.set_draft(&conv, &text);
+        if let Some(reply) = reply_to.filter(|id| !self.target_gone(&conv, *id)) { self.compose.insert(conv.clone(), Compose::Reply(reply)); }
+        if let Some(seconds) = lifetime {
+            self.explode.entry(conv.clone()).and_modify(|current| *current = (*current).min(seconds)).or_insert(seconds);
+        }
+        self.acknowledge_outgoing(&conv, out);
+        operation::focus(COMPOSER_ID)
     }
 
     pub(super) fn expire_outgoing(&mut self, now: Instant) {

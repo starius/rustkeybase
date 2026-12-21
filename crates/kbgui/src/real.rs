@@ -46,6 +46,14 @@ fn backend_err(at: &std::panic::Location, e: kbcore::Error) -> BackendError {
     BackendError(e.to_string())
 }
 
+fn checked_send_result(result: kbcore::Result<kc::ChatMessage>) -> kbcore::Result<SendOutcome> {
+    match result {
+        Ok(sent) => Ok(SendOutcome::Sent(Box::new(message(sent)))),
+        Err(kbcore::Error::MessageTooLong) => Ok(SendOutcome::TooLong),
+        Err(error) => Err(error),
+    }
+}
+
 fn conn(c: ConnState) -> Connection {
     match c {
         ConnState::Connecting => Connection::Connecting,
@@ -511,6 +519,18 @@ impl Backend for RealBackend {
         }
     }
 
+    fn checked_send(&self, conv: ConvId, outbox_id: OutboxId, text: String,
+        reply_to: Option<MsgId>, lifetime: Option<u64>) -> BoxFuture<SendOutcome> {
+        let text = Secret::new(text);
+        self.with(move |client| async move {
+            let result = match lifetime {
+                Some(seconds) => client.send_exploding(&conv.0, outbox_id.0, &text, reply_to, seconds).await,
+                None => client.send(&conv.0, outbox_id.0, &text, reply_to).await,
+            };
+            checked_send_result(result)
+        })
+    }
+
     fn send(&self, conv: ConvId, outbox_id: OutboxId, text: String, reply_to: Option<MsgId>) -> BoxFuture<ChatMessage> {
         let text = Secret::new(text);
         self.with(move |c| async move { Ok(message(c.send(&conv.0, outbox_id.0, &text, reply_to).await?)) })
@@ -964,4 +984,16 @@ impl kbcore::search::all::Source for AllSource {
 
 fn gui_page(p: kbcore::search::all::Page<kc::ChatMessage>) -> kbcore::search::all::Page<ChatMessage> {
     kbcore::search::all::Page { hits: messages(p.hits), scanned: p.scanned, oldest: p.oldest, next: p.next }
+}
+
+#[cfg(test)]
+mod send_size_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_typed_local_length_error_is_a_definitive_send_rejection() {
+        assert!(matches!(checked_send_result(Err(kbcore::Error::MessageTooLong)), Ok(SendOutcome::TooLong)));
+        let remote = kbcore::Error::Decode("remote says message is too long".into());
+        assert!(matches!(checked_send_result(Err(remote)), Err(kbcore::Error::Decode(_))));
+    }
 }

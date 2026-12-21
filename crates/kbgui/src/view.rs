@@ -1361,10 +1361,18 @@ impl App {
                 c = c.push(
                     row![
                         t(format!("Failed to send: {e}"), 12.0, style::SEMIBOLD, p.red_dark),
-                        button(t("Retry", 12.0, style::BOLD, p.blue_dark))
-                            .padding(0)
-                            .on_press(Msg::Resend(id.clone(), o.id))
-                            .style(style::plain(None)),
+                        if o.rejected {
+                            row![
+                                button(t("Restore draft", 12.0, style::BOLD, p.blue_dark)).padding(0)
+                                    .on_press_maybe(self.can_restore_outgoing(id).then(|| Msg::RestoreOutgoing(id.clone(), o.id)))
+                                    .style(style::plain(None)),
+                                button(t("Copy full text", 12.0, style::BOLD, p.blue_dark)).padding(0)
+                                    .on_press(Msg::CopyOutgoing(id.clone(), o.id)).style(style::plain(None)),
+                            ].spacing(8)
+                        } else {
+                            row![button(t("Retry", 12.0, style::BOLD, p.blue_dark)).padding(0)
+                                .on_press(Msg::Resend(id.clone(), o.id)).style(style::plain(None))]
+                        },
                     ]
                     .spacing(8),
                 );

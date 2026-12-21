@@ -2302,6 +2302,14 @@ fn find_bytes(h: &[u8], n: &[u8]) -> Option<usize> {
     h.windows(n.len()).position(|w| w == n)
 }
 
+/// Check a visible chat text before the GUI hands its only editable copy to an
+/// outbox. The backend checks again after resolving mentions and reply metadata.
+pub fn check_composer_text(text: &str, reply_to: Option<u64>) -> Result<()> {
+    if text.len() > 10_000 { return Err(Error::MessageTooLong); }
+    Draft::text(text, reply_to.map(|id| (id, "00000000000000000000000000000000")))?
+        .check_text_bounds(TOPIC_CHAT)
+}
+
 /// Commands removed from the GUI must never become literal outgoing messages in
 /// an existing scheduled queue. Unknown slash-prefixed prose remains ordinary text.
 pub fn disabled_composer_command(text: &str) -> bool {

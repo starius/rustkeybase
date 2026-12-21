@@ -52,6 +52,13 @@ pub struct JoinOutcome {
     pub verification_error: Option<String>,
 }
 
+/// A definitive local size rejection is distinct from an ambiguous transport failure.
+#[derive(Clone, Debug)]
+pub enum SendOutcome {
+    Sent(Box<ChatMessage>),
+    TooLong,
+}
+
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send>>;
 pub type EventStream = Pin<Box<dyn Stream<Item = Event> + Send>>;
 /// Replayed terminal identities, independent of the currently displayed account session.
@@ -725,6 +732,15 @@ pub trait Backend: Send + Sync + 'static {
         reply_to: Option<MsgId>,
         lifetime: u64,
     ) -> BoxFuture<ChatMessage>;
+    /// Preserve a typed local refusal while keeping ordinary backend errors unchanged.
+    fn checked_send(&self, conv: ConvId, outbox_id: OutboxId, text: String,
+        reply_to: Option<MsgId>, lifetime: Option<u64>) -> BoxFuture<SendOutcome> {
+        let request = match lifetime {
+            Some(seconds) => self.send_exploding(conv, outbox_id, text, reply_to, seconds),
+            None => self.send(conv, outbox_id, text, reply_to),
+        };
+        Box::pin(async move { request.await.map(|message| SendOutcome::Sent(Box::new(message))) })
+    }
     /// Effective local deadlines learned while preparing sends (including tighter retention
     /// first seen by the core). This reads an initialized session only, without networking.
     fn outgoing_deadlines(&self, requested: Vec<(ConvId, OutboxId)>, forget: Vec<(ConvId, OutboxId)>) -> BoxFuture<Vec<OutgoingDeadline>>;

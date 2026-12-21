@@ -673,6 +673,7 @@ pub enum Data {
     /// or not it succeeded (a failed change may have saved part of it).
     CacheChanged(u64, Res<()>, Res<CacheStatus>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
+    SendTooLong(ConvId, OutboxId),
     OutgoingDeadlines(DeadlineQuery, Res<Vec<OutgoingDeadline>>),
     Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     Newer(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
@@ -843,6 +844,8 @@ pub enum Msg {
     /// The cache's size, and the full bar.
     Cache(CacheMsg),
     Resend(ConvId, OutboxId),
+    RestoreOutgoing(ConvId, OutboxId),
+    CopyOutgoing(ConvId, OutboxId),
     ToggleTheme,
     ToggleAbout,
     /// Handled by the multi-account host.
@@ -1983,6 +1986,10 @@ impl App {
                     self.banner = Some("This slash command is disabled. Choose the destination or action explicitly in the app.".into());
                     return Task::none();
                 }
+                if matches!(compose, Some(Compose::Edit(_))) && kbcore::chat::check_composer_text(&text, None).is_err() {
+                    self.banner = Some("This message is too long (maximum 10,000 UTF-8 bytes). Shorten the text before saving.".into());
+                    return Task::none();
+                }
                 if let Some(Compose::Edit(target)) = compose {
                     self.end_edit(&id);
                     let unchanged = self.msg(&id, target).is_some_and(|m| m.body == Body::Text(text.clone()));
@@ -1993,25 +2000,46 @@ impl App {
                     let fut = self.backend.edit(id.clone(), target, text.clone());
                     return self.spawn(fut, move |r| Data::Edited(id, target, text, deadline, r));
                 }
+                // Resolve only local text transforms before checking what will be sent.
+                let (command, sending) = match self.slash_command(&id, &text) {
+                    Some((task, result)) => (task, result),
+                    None => (Task::none(), Some(text)),
+                };
+                if let Some(sending) = &sending {
+                    if kbcore::chat::disabled_composer_command(sending) {
+                        self.banner = Some("This slash command is disabled. Choose its destination or action explicitly in the app.".into());
+                        return Task::none();
+                    }
+                    let reply_to = match compose { Some(Compose::Reply(id)) => Some(id), _ => None };
+                    if kbcore::chat::check_composer_text(sending, reply_to).is_err() {
+                        self.banner = Some("This message is too long (maximum 10,000 UTF-8 bytes). Shorten the text before sending.".into());
+                        return Task::none();
+                    }
+                }
                 self.drafts.insert(id.clone(), text_editor::Content::new());
                 self.compose.remove(&id);
                 let stop = self.typing_update(&id, false);
-                // Built-in commands run here; /me and /shrug turn into the text to send.
-                let text = match self.slash_command(&id, &text) {
-                    Some((task, None)) => return Task::batch([stop, task]),
-                    Some((task, Some(t))) => return Task::batch([stop, task, self.send_text(id, t, compose)]),
-                    None => text,
-                };
-                return Task::batch([stop, self.send_text(id, text, compose)]);
+                let send = sending.map_or_else(Task::none, |text| self.send_text(id, text, compose));
+                return Task::batch([stop, command, send]);
             }
             Msg::Resend(id, out) => {
                 self.expire_outgoing(Instant::now());
                 let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) else {
                     return Task::none();
                 };
+                if o.rejected { return Task::none(); }
                 o.error = None;
                 let (text, reply_to, explode) = (o.text.clone(), o.reply_to, o.explode);
                 return self.send(id, out, text, reply_to, explode);
+            }
+            Msg::RestoreOutgoing(conv, out) => return self.restore_outgoing(conv, out),
+            Msg::CopyOutgoing(conv, out) => {
+                self.expire_outgoing(Instant::now());
+                if self.selected.as_ref() == Some(&conv) && self.is_signed_in()
+                    && let Some(message) = self.outboxes.get(&conv).and_then(|messages| messages.iter().find(|m| m.id == out && m.rejected)) {
+                    let text = message.text.clone();
+                    return self.update_inner(Msg::CopyValue(text));
+                }
             }
             Msg::Hover(h) => self.hovered = Some(h),
             Msg::Unhover(h) => {
@@ -2671,6 +2699,9 @@ impl App {
                 }
                 Err(e) => self.banner = Some(e.0),
             },
+            Data::SendTooLong(conv, out) => {
+                self.reject_outgoing(&conv, out, "This message exceeds Keybase's byte limit after mentions are encoded. Restore the full draft and shorten it before sending.");
+            }
             Data::Edited(id, target, mut text, deadline, r) => match r {
                 Ok(msgs) => return self.on_data(Data::Changed(id, Ok(msgs))),
                 // A gone message (also if its thread is gone) cannot reopen an edit.
@@ -3441,6 +3472,89 @@ pub(crate) mod tests {
         t.msgs.data = Some(vec![text(2, "alice"), text(3, "me"), text(4, "alice"), text(5, "alice")]);
         a.threads.insert(id.clone(), t);
         (a, id, other)
+    }
+
+    #[test]
+    fn oversized_and_transformed_messages_stay_in_the_original_composer() {
+        for original in ["x".repeat(10_001), "😀".repeat(2_501), format!("/shrug {}", "x".repeat(9_997))] {
+            let (mut app, conv, _) = opened();
+            let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+            app.backend = Handle(backend.clone());
+            app.set_draft(&conv, &original);
+            let exact = app.drafts[&conv].text();
+            drop(app.update(Msg::Send));
+            assert_eq!(app.drafts[&conv].text(), exact, "invalid text must remain fully editable");
+            assert!(app.outboxes.is_empty() && backend.send_requests().is_empty());
+            assert!(app.banner.as_deref().is_some_and(|message| message.contains("too long")));
+        }
+        let (mut app, conv, _) = opened();
+        app.set_draft(&conv, "unfinished ordinary draft");
+        drop(app.update(Msg::StartEdit(3)));
+        app.set_draft(&conv, &"x".repeat(10_001));
+        let exact = app.drafts[&conv].text();
+        drop(app.update(Msg::Send));
+        assert_eq!(app.drafts[&conv].text(), exact);
+        assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)));
+        assert_eq!(app.stash[&conv].0.trim_end(), "unfinished ordinary draft");
+    }
+
+    #[tokio::test]
+    async fn definitive_length_rejection_preserves_full_text_without_overwriting_new_work() {
+        use iced_runtime::{Action, clipboard};
+        for text in ["mentions expanded beyond the encoded limit".to_string(), "x".repeat(17 * 1024)] {
+            let (mut app, conv, other) = opened();
+            let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+            app.backend = Handle(backend.clone());
+            app.set_draft(&conv, "newer unfinished draft");
+            app.set_draft(&other, "another chat's text");
+            let out = OutboxId([8; 16]);
+            app.outboxes.insert(conv.clone(), vec![Outgoing::new(out, text.clone(), Some(2), Some(86_400), 1)]);
+            drop(app.on_data(Data::SendTooLong(conv.clone(), out)));
+            assert!(app.outboxes[&conv][0].rejected);
+            drop(app.update(Msg::Resend(conv.clone(), out)));
+            assert!(backend.send_requests().is_empty(), "known rejected payloads cannot be retried blindly");
+            drop(app.update(Msg::RestoreOutgoing(conv.clone(), out)));
+            assert_eq!(app.drafts[&conv].text().trim_end(), "newer unfinished draft");
+            assert_eq!(app.outboxes[&conv][0].text, text);
+            let mut effects = iced_runtime::task::into_stream(app.update(Msg::CopyOutgoing(conv.clone(), out))).unwrap();
+            let mut copied = false;
+            while let Some(action) = effects.next().await {
+                if let Action::Clipboard(clipboard::Action::Write { contents, .. }) = action {
+                    assert_eq!(contents, text);
+                    copied = true;
+                    break;
+                }
+            }
+            assert!(copied, "full text is available even when its rendered preview is bounded");
+            app.set_draft(&conv, "");
+            app.explode.insert(conv.clone(), 30);
+            drop(app.update(Msg::RestoreOutgoing(conv.clone(), out)));
+            assert_eq!(app.explode.get(&conv), Some(&30), "restoring must not replace a newer shorter timer");
+            assert_eq!(app.drafts[&conv].text().trim_end(), text);
+            assert_eq!(app.compose.get(&conv), Some(&Compose::Reply(2)));
+            assert!(app.outboxes[&conv].is_empty());
+            assert_eq!(app.drafts[&other].text().trim_end(), "another chat's text");
+        }
+    }
+
+    #[test]
+    fn legacy_oversized_outboxes_are_rejected_before_backend_retry_and_valid_limits_still_send() {
+        let (mut app, conv, _) = opened();
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        app.backend = Handle(backend.clone());
+        let out = OutboxId([9; 16]);
+        app.outboxes.insert(conv.clone(), vec![Outgoing::new(out, "x".repeat(10_001), None, None, 1)]);
+        drop(app.update(Msg::Resend(conv.clone(), out)));
+        assert!(app.outboxes[&conv][0].rejected && backend.send_requests().is_empty());
+        app.set_draft(&conv, &"x".repeat(10_000));
+        drop(app.update(Msg::Send));
+        assert_eq!(backend.send_requests().len(), 1);
+        assert!(app.drafts[&conv].is_empty());
+        let (mut app, conv, _) = opened();
+        app.set_draft(&conv, "/shrug /dm @alice secret");
+        drop(app.update(Msg::Send));
+        assert_eq!(app.drafts[&conv].text().trim_end(), "/shrug /dm @alice secret");
+        assert!(app.outboxes.is_empty());
     }
 
     #[test]
