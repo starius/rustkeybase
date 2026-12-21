@@ -264,12 +264,7 @@ impl super::Client {
         let online = self.online().await?;
         online
             .guard(super::timed("unread badges", async {
-                let session = online
-                    .api
-                    .session()
-                    .ok_or_else(|| super::client_err("no session"))?
-                    .clone();
-                let counts = crate::chat::unread_counts_all(&online.rpc().await?, &session).await?;
+                let counts = crate::chat::unread_badge_snapshot(&online.rpc().await?).await?;
                 // Use the same lock order as badge pushes.
                 let mut desktop = online.unread.lock().unwrap();
                 let mut total = online.unread_total.lock().unwrap();
@@ -299,6 +294,124 @@ mod badge_tests {
                 }],
             },
         }
+    }
+
+    async fn badge_client() -> (
+        std::path::PathBuf, std::sync::Arc<super::super::Online>,
+        super::super::Client, tokio::io::DuplexStream,
+    ) {
+        use super::super::{Client, Lock, tests::dispatcher_session};
+        use crate::{api::Session, conn::ChatConn, crypto::SigningKey, rpc::Rpc};
+        use std::sync::Arc;
+        let (rpc, server) = Rpc::test_connection();
+        let (directory, mut online, _) = dispatcher_session(ChatConn::in_memory(rpc));
+        // Keep a valid synthetic session so the old syncAll implementation reaches
+        // the fake server, rather than failing before the relevant RPC is sent.
+        let session = Arc::new(Session::new(&"11".repeat(16), &"22".repeat(16),
+            SigningKey::from_seed(&[4; 32])).unwrap());
+        let api = online.api.with_session(session);
+        Arc::get_mut(&mut online).unwrap().api = api;
+        let client = Client::new(directory.join("vault.bin"));
+        *client.shared.state.lock().await = Lock::Unlocked {
+            store: online.store.clone(),
+            session: Arc::new(tokio::sync::OnceCell::new_with(Some(online.clone()))),
+        };
+        (directory, online, client, server)
+    }
+
+    fn wire_badges(version: u64, sync: i64, counts: Option<(u32, u32)>) -> crate::msgpack::Value {
+        use crate::msgpack::{Value, bin, map};
+        let updates = counts.into_iter().map(|(desktop, total)| map([
+            ("convID", bin(vec![1; 32])), ("diff", false.into()),
+            ("unreadMessages", total.into()),
+            ("unreadNotifyingMessages", Value::Map(vec![(0.into(), desktop.into())])),
+        ])).collect();
+        map([
+            ("inboxVers", version.into()), ("ignore", false.into()),
+            ("inboxSyncStatus", sync.into()), ("updates", Value::Array(updates)),
+        ])
+    }
+
+    async fn refresh_wire_badges(
+        client: &super::super::Client, server: &mut tokio::io::DuplexStream,
+        mut reply: crate::msgpack::Value,
+    ) -> crate::Result<Vec<UnreadBadge>> {
+        use crate::{chat::tests::{action_request, action_response}, msgpack::{Value, map}};
+        let (result, (method, argument)) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(client.unread_badges(), async {
+                let request = action_request(server).await;
+                let method = request[2].as_str().unwrap().to_string();
+                let argument = request[3].as_array().unwrap()[0].clone();
+                if method == "chat.1.remote.syncAll" {
+                    // Match the live failure: a valid absolute update map but nonzero
+                    // INCREMENTAL coverage, which cannot replace all attention counts.
+                    let Value::Map(fields) = &mut reply else { unreachable!() };
+                    fields.iter_mut().find(|(key, _)| key.as_str() == Some("inboxSyncStatus")).unwrap().1 = 1.into();
+                    reply = map([("badge", reply)]);
+                }
+                action_response(server, &request, reply).await;
+                (method, argument)
+            })
+        }).await.expect("badge refresh and its RPC reply must finish");
+        assert_eq!(method, "chat.1.remote.GetUnreadUpdateFull");
+        assert_eq!(argument, map([("inboxVers", 0.into())]), "no session token or connection-sync arguments");
+        result
+    }
+
+    #[tokio::test]
+    async fn policy_badge_refreshes_use_full_snapshots_on_the_existing_connection() {
+        let (directory, online, client, mut server) = badge_client().await;
+        let conv = vec![1; 32];
+        // Muting changes important activity, not the unread-message total.
+        for (version, counts) in [(10, Some((2, 8))), (11, Some((0, 8))),
+            (12, Some((2, 8))), (13, Some((3, 9))), (14, None)] {
+            let result = refresh_wire_badges(&client, &mut server, wire_badges(version, 2, counts)).await.unwrap();
+            match counts {
+                Some((desktop, total)) => {
+                    assert_eq!(result, vec![UnreadBadge { conv: hex::encode(&conv), desktop, total: Some(total) }]);
+                    assert_eq!(online.unread.lock().unwrap()[&conv], desktop);
+                    assert_eq!(online.unread_total.lock().unwrap().get(&conv), Some(total));
+                }
+                None => {
+                    assert!(result.is_empty());
+                    assert!(online.unread.lock().unwrap().is_empty());
+                    assert_eq!(online.unread_total.lock().unwrap().get(&conv), Some(0), "CLEAR establishes zero for absent chats");
+                }
+            }
+        }
+        client.lock().await;
+        drop((online, client, server));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsafe_badge_replies_leave_both_prior_count_caches_unchanged() {
+        use crate::msgpack::Value;
+        let (directory, online, client, mut server) = badge_client().await;
+        let conv = vec![1; 32];
+        refresh_wire_badges(&client, &mut server, wire_badges(100, 2, Some((2, 8)))).await.unwrap();
+        for case in ["ignored", "incremental", "missing updates", "wrong updates type", "wrong counter map", "stale"] {
+            let mut reply = wire_badges(if case == "stale" { 99 } else { 101 },
+                if case == "incremental" { 1 } else { 2 }, Some((9, 99)));
+            let Value::Map(fields) = &mut reply else { unreachable!() };
+            match case {
+                "ignored" => fields.iter_mut().find(|(key, _)| key.as_str() == Some("ignore")).unwrap().1 = true.into(),
+                "missing updates" => fields.retain(|(key, _)| key.as_str() != Some("updates")),
+                "wrong updates type" => fields.iter_mut().find(|(key, _)| key.as_str() == Some("updates")).unwrap().1 = "invalid".into(),
+                "wrong counter map" => {
+                    let Value::Array(updates) = &mut fields.iter_mut().find(|(key, _)| key.as_str() == Some("updates")).unwrap().1 else { unreachable!() };
+                    let Value::Map(update) = &mut updates[0] else { unreachable!() };
+                    update.iter_mut().find(|(key, _)| key.as_str() == Some("unreadNotifyingMessages")).unwrap().1 = Value::Nil;
+                }
+                _ => {},
+            }
+            assert!(refresh_wire_badges(&client, &mut server, reply).await.is_err(), "{case}");
+            assert_eq!(online.unread.lock().unwrap()[&conv], 2, "{case}");
+            assert_eq!(online.unread_total.lock().unwrap().get(&conv), Some(8), "{case}");
+        }
+        client.lock().await;
+        drop((online, client, server));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

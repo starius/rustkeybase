@@ -664,6 +664,17 @@ pub async fn unread_counts_all(rpc: &Rpc, session: &Session) -> Result<UnreadCou
     Ok(unread_snapshot(badge))
 }
 
+/// Request a full badge snapshot on the authenticated connection. syncAll can
+/// return incremental badges even at inbox version zero. The caller checks coverage.
+pub(crate) async fn unread_badge_snapshot(rpc: &Rpc) -> Result<UnreadCounts> {
+    let badge = rpc.call(
+        "chat.1.remote.GetUnreadUpdateFull",
+        msgpack::map([("inboxVers", Value::from(0))]),
+        INBOX_TIMEOUT,
+    ).await?;
+    Ok(unread_snapshot(&badge))
+}
+
 fn unread_snapshot(badge: &Value) -> UnreadCounts {
     let updates_valid = matches!(field(badge, "updates"), Some(Value::Array(_) | Value::Nil));
     let mut counts = UnreadCounts {
