@@ -71,7 +71,90 @@ pub(super) fn mention_flags(message: &ChatMessage, me: &str) -> Option<(bool, bo
         channel != kbcore::chat::CHANNEL_MENTION_NONE))
 }
 
+const MAX_DEFERRED: usize = 128;
+const DEFERRED_TTL: std::time::Duration = std::time::Duration::from_secs(90);
+
+#[derive(Default)]
+pub(super) struct Deferred {
+    messages: std::collections::VecDeque<DeferredMessage>,
+}
+
+struct DeferredMessage {
+    conv: ConvId,
+    message: ChatMessage,
+    session: u64,
+    preferences: u64,
+    queued: std::time::Instant,
+}
+
+impl Drop for DeferredMessage {
+    fn drop(&mut self) { super::window::wipe(&mut self.message); }
+}
+
 impl App {
+    pub(super) fn has_deferred_notifications(&self) -> bool {
+        !self.deferred_notifications.messages.is_empty()
+    }
+
+    pub(super) fn defer_notification(&mut self, conv: &ConvId, message: &ChatMessage) {
+        let Some(session) = self.session.as_ref() else { return; };
+        if let Some(existing) = self.deferred_notifications.messages.iter_mut()
+            .find(|pending| pending.conv == *conv && pending.message.id == message.id) {
+            let deadline = match (existing.message.explode, message.explode) {
+                (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b),
+            };
+            super::window::wipe(&mut existing.message);
+            existing.message = message.clone();
+            existing.message.explode = deadline;
+            return;
+        }
+        if self.deferred_notifications.messages.len() == MAX_DEFERRED {
+            self.deferred_notifications.messages.pop_front();
+        }
+        self.deferred_notifications.messages.push_back(DeferredMessage {
+            conv: conv.clone(), message: message.clone(), session: session.generation,
+            preferences: self.notify_gen, queued: std::time::Instant::now(),
+        });
+    }
+
+    pub(super) fn update_deferred_notification(&mut self, conv: &ConvId, message: &ChatMessage) {
+        self.deferred_notifications.messages.retain_mut(|pending| {
+            if pending.conv != *conv || pending.message.id != message.id { return true; }
+            if matches!(message.body, Body::Deleted | Body::Exploded { .. }) { return false; }
+            let deadline = match (pending.message.explode, message.explode) {
+                (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b),
+            };
+            super::window::wipe(&mut pending.message);
+            pending.message = message.clone();
+            pending.message.explode = deadline;
+            true
+        });
+    }
+
+    pub(super) fn flush_deferred_notifications(&mut self) -> Task<Msg> {
+        let messages = std::mem::take(&mut self.deferred_notifications.messages);
+        let mut tasks = Vec::new();
+        for pending in messages {
+            let message = &pending.message;
+            if self.session.as_ref().is_none_or(|session| session.generation != pending.session)
+                || self.notify_gen != pending.preferences || matches!(self.notify, None | Some(NotifyLevel::Off))
+                || self.suspended || self.logout_busy || self.secret_clip.closing || !self.is_signed_in()
+                || pending.queued.elapsed() >= DEFERRED_TTL
+                || message.explode.is_some_and(|at| at <= crate::view::now_ms())
+                || self.target_gone(&pending.conv, message.id)
+                || message.sender.eq_ignore_ascii_case(&self.me) || self.viewing_chat(&pending.conv) {
+                continue;
+            }
+            if self.conv(&pending.conv).is_some() {
+                // notify rechecks the current privacy, read marker and chat policy.
+                tasks.push(self.notify(&pending.conv, message));
+            } else {
+                self.deferred_notifications.messages.push_back(pending);
+            }
+        }
+        Task::batch(tasks)
+    }
+
     fn notification_popup(&mut self, origin: NotificationOrigin, summary: String, body: String) -> Task<Msg> {
         match origin {
             NotificationOrigin::Message { conv, id, .. } => self.popup_for(conv, Some(id), summary, body),
@@ -137,7 +220,12 @@ impl App {
         self.dismiss_chat_notifications(|id| id == &summary.id);
     }
 
+    pub(super) fn retire_deferred_notifications(&mut self, gone: impl Fn(&ConvId) -> bool) {
+        self.deferred_notifications.messages.retain(|pending| !gone(&pending.conv));
+    }
+
     pub(super) fn dismiss_chat_notifications(&mut self, gone: impl Fn(&ConvId) -> bool) {
+        self.retire_deferred_notifications(&gone);
         drop(self.notifier.fence());
         self.dismiss_popups(|chat, _| gone(chat));
     }
@@ -456,8 +544,13 @@ mod tests {
         for change in ["privacy", "muted", "left", "read", "viewed", "deleted", "exploded", "expired", "warning", "suspended", "logout", "closing", "session"] {
             let (mut app, conv) = native_app();
             let mut original = message(Body::Text("original private body".into()));
-            if change == "expired" { original.explode = Some(crate::view::now_ms() - 1); }
-            let messages = outputs(app.notify(&conv, &original)).await;
+            if change == "expired" {
+                original.explode = Some(crate::view::now_ms() - 1);
+                assert!(outputs(app.notify(&conv, &original)).await.is_empty(), "expired messages never reach the worker");
+                assert!(app.popups.is_empty());
+                original.explode = Some(crate::view::now_ms() + 60_000);
+            }
+            let mut messages = outputs(app.notify(&conv, &original)).await;
             assert_eq!(messages.len(), 1, "{change}");
             match change {
                 "privacy" => { drop(app.update(Msg::SetNotify(NotifyLevel::SenderOnly))); }
@@ -472,7 +565,14 @@ mod tests {
                 }
                 "deleted" => app.purge_deleted(&conv, original.id),
                 "exploded" => app.purge_exploded(&conv, original.id),
-                "expired" => {}
+                "expired" => {
+                    // Advance the captured origin's deadline deterministically:
+                    // the valid enqueue may expire before its fallback arrives.
+                    let Msg::Data(_, data) = &mut messages[0] else { panic!("expected a scoped fallback"); };
+                    let Data::NativeFallback(NotificationOrigin::Message { expires, .. }, _) = data.as_mut()
+                        else { panic!("expected the message's authenticated origin"); };
+                    *expires = Some(crate::view::now_ms() - 1);
+                }
                 "warning" => {
                     let mut current = original.clone();
                     current.verification = Verification::Warning("device state changed".into());

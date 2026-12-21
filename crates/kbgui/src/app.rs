@@ -578,6 +578,7 @@ pub struct App {
     pub logout_error: Option<String>,
     /// The notification setting; `None` (nothing is notified) until loaded from the vault.
     pub notify: Option<NotifyLevel>,
+    deferred_notifications: notify::Deferred,
     /// A privacy change is being saved (including its reload after a failure).
     pub notify_busy: bool,
     /// The app's window (the others are notification popups).
@@ -1104,6 +1105,7 @@ impl App {
             logout_busy: false,
             logout_error: None,
             notify: None,
+            deferred_notifications: Default::default(),
             notify_busy: false,
             main_window,
             popups: Vec::new(),
@@ -1195,7 +1197,7 @@ impl App {
             subs.push(iced::time::every(cache::REFRESH).map(|_| Msg::Cache(CacheMsg::Refresh)));
         }
         // Typing indicators expire; exploding messages count down and explode.
-        if !self.suspended && (!self.typing.is_empty() || self.has_expiring_attention() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing() || self.schedules.messages.iter().any(|m| matches!(m.status, crate::scheduled::ScheduledStatus::Pending | crate::scheduled::ScheduledStatus::Sending | crate::scheduled::ScheduledStatus::RetryPending | crate::scheduled::ScheduledStatus::Uncertain))) {
+        if !self.suspended && (!self.typing.is_empty() || self.has_deferred_notifications() || self.has_expiring_attention() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing() || self.schedules.messages.iter().any(|m| matches!(m.status, crate::scheduled::ScheduledStatus::Pending | crate::scheduled::ScheduledStatus::Sending | crate::scheduled::ScheduledStatus::RetryPending | crate::scheduled::ScheduledStatus::Uncertain))) {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
         Subscription::batch(subs)
@@ -1380,6 +1382,7 @@ impl App {
     /// A pushed or returned change of message `m` of `conv`: deletes are remembered apart from
     /// threads, and the search hits follow it.
     fn changed(&mut self, conv: &ConvId, m: &ChatMessage) {
+        self.update_deferred_notification(conv, m);
         if matches!(m.body, Body::Deleted) {
             self.purge_deleted(conv, m.id);
         } else if m.edited || matches!(m.verification, Verification::Warning(_)) || matches!(m.body, Body::Placeholder(_)) {
@@ -1644,6 +1647,7 @@ impl App {
     /// Refetch after possibly missed pushes: the inbox and the open thread;
     /// other threads are dropped and reloaded when opened. Outboxes survive.
     fn resync(&mut self) -> Task<Msg> {
+        self.deferred_notifications = Default::default();
         let selected = self.selected.clone();
         self.threads.retain(|id, _| Some(id) == selected.as_ref());
         self.bot_cmds_req.clear();
@@ -1753,6 +1757,7 @@ impl App {
     /// The notification policy changed (what they show or where): queued desktop notifications
     /// are dropped and the popups shown so far close (their text wiped).
     fn notify_policy_changed(&mut self) -> Task<Msg> {
+        self.deferred_notifications = Default::default();
         Task::batch([self.bump_notify_fence(), self.close_popups()])
     }
 
@@ -1814,11 +1819,16 @@ impl App {
             None | Some(NotifyLevel::Off) => return Task::none(),
             Some(level) => level,
         };
-        if self.suspended || self.secret_clip.closing || self.logout_busy || self.session.is_none() || m.sender == self.me || self.viewing_chat(conv) {
+        if self.suspended || self.secret_clip.closing || self.logout_busy || self.session.is_none()
+            || m.sender.eq_ignore_ascii_case(&self.me) || self.viewing_chat(conv)
+            || self.target_gone(conv, m.id) || m.explode.is_some_and(|at| at <= crate::view::now_ms()) {
             return Task::none();
         }
         let Some(text) = notification_text(m) else { return Task::none() };
-        let Some(c) = self.conv(conv) else { return Task::none() };
+        let Some(c) = self.conv(conv) else {
+            self.defer_notification(conv, m);
+            return Task::none();
+        };
         if c.muted || c.read_upto >= m.id || !notify::desktop_allowed(c, m, &self.me) {
             return Task::none();
         }
@@ -1871,11 +1881,12 @@ impl App {
         let outbox = self.flush_outbox_metadata();
         let scheduled = Task::batch([self.scheduled_attention(), self.schedule_refresh_if_needed()]);
         let attention = self.refresh_attention();
+        let deferred = self.flush_deferred_notifications();
         // Navigation, a modal, or losing window focus ends typing in the old chat.
         let typing = self.typing_sent.as_ref().map(|(conv, _)| conv.clone())
             .filter(|conv| !self.viewing_chat(conv))
             .map_or_else(Task::none, |conv| self.typing_update(&conv, false));
-        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention, typing])
+        Task::batch([task, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention, deferred, typing])
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
@@ -2954,6 +2965,7 @@ impl App {
     /// generation) and forget everything in memory.
     fn end_session(&mut self) {
         self.retire_auth();
+        self.deferred_notifications = Default::default();
         self.session = None;
         self.startup_retry = Default::default();
         self.schedules = Schedules::default();
@@ -3097,6 +3109,7 @@ impl App {
             Event::Connection(c) => return Task::batch([self.set_connection(c), self.mark_read()]),
             Event::HistoryDeleted(id, upto) => self.purge_history(&id, upto),
             Event::ThreadStale(id) => {
+                self.retire_deferred_notifications(|conv| conv == &id);
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
                 // A detached window already needs a newer page before it can show
                 // live messages. Preserve its viewport unless a pre-gap fetch could

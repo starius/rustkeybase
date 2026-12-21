@@ -389,6 +389,94 @@ mod tests {
     }
 
     #[test]
+    fn leaving_an_unknown_chat_retires_deferred_alerts_before_a_later_rejoin() {
+        let mut a = app(NotifyLevel::Full);
+        let id = ConvId("new".into());
+        says(&mut a, "new", 11, "hello @me");
+        assert!(a.has_deferred_notifications());
+        a.close_left_chats(|conv| conv == &id);
+        assert!(!a.has_deferred_notifications());
+        let summary = conv("new", false, None, &["alice", "me"]);
+        drop(a.update(Msg::Data(a.generation, Box::new(Data::Event(Event::ConvUpdated(summary))))));
+        assert!(a.popups.is_empty());
+    }
+
+    #[test]
+    fn unresolved_live_gaps_retire_deferred_bodies_even_without_a_loaded_thread() {
+        for resync in [false, true] {
+            let mut a = app(NotifyLevel::Full);
+            let id = ConvId("new".into());
+            says(&mut a, "new", 11, "hello @me");
+            assert!(a.has_deferred_notifications());
+            let event = if resync { Event::Resync } else { Event::ThreadStale(id) };
+            drop(a.update(Msg::Data(a.generation, Box::new(Data::Event(event)))));
+            assert!(!a.has_deferred_notifications());
+            let summary = conv("new", false, None, &["alice", "me"]);
+            drop(a.update(Msg::Data(a.generation, Box::new(Data::Event(Event::ConvUpdated(summary))))));
+            assert!(a.popups.is_empty(), "unresolved gaps cannot later reveal retained bodies");
+        }
+    }
+
+    #[test]
+    fn first_message_during_initial_inbox_load_waits_for_the_merged_summary() {
+        let mut a = app(NotifyLevel::Full);
+        a.inbox.data = None;
+        a.inbox.start(42);
+        says(&mut a, "new", 11, "hello @me");
+        says(&mut a, "new", 11, "hello @me");
+        let generation = a.generation;
+        let summary = conv("new", false, None, &["alice", "me"]);
+        drop(a.update(Msg::Data(generation, Box::new(Data::Event(Event::ConvUpdated(summary))))));
+        assert!(a.has_deferred_notifications() && a.popups.is_empty());
+        drop(a.update(Msg::Data(generation, Box::new(Data::Inbox(42, Ok(vec![]))))));
+        assert_eq!(a.popups.len(), 1, "duplicate push evidence is delivered once after the inbox merge");
+        assert!(!a.has_deferred_notifications());
+        assert!(a.chat_has_attention(a.conv(&ConvId("new".into())).unwrap()));
+    }
+
+    #[test]
+    fn deferred_first_messages_recheck_current_privacy_read_state_policy_and_identity() {
+        for state in ["read", "muted", "never", "deleted", "expired", "off", "unknown", "session"] {
+            let mut a = app(NotifyLevel::Full);
+            let id = ConvId("new".into());
+            says(&mut a, "new", 11, "hello @me");
+            assert!(a.has_deferred_notifications());
+            let mut summary = conv("new", false, None, &["alice", "me"]);
+            match state {
+                "read" => summary.read_upto = 11,
+                "muted" => summary.muted = true,
+                "never" => summary.notifications.desktop = NotificationMode::Never,
+                "deleted" | "expired" => {
+                    let mut replacement = msg(11, "hello @me");
+                    if state == "deleted" { replacement.body = Body::Deleted; }
+                    else { replacement.explode = Some(1); }
+                    drop(a.update(Msg::Data(a.generation, Box::new(Data::Event(Event::Changed(id.clone(), replacement))))));
+                }
+                "off" => a.notify = Some(NotifyLevel::Off),
+                "unknown" => a.notify = None,
+                "session" => {
+                    a.end_session();
+                    drop(a.enter_main(Account { username: "me".into() }));
+                }
+                _ => unreachable!(),
+            }
+            drop(a.update(Msg::Data(a.generation, Box::new(Data::Event(Event::ConvUpdated(summary))))));
+            assert!(a.popups.is_empty(), "{state}");
+            assert!(!a.has_deferred_notifications(), "{state}");
+        }
+        // Missing privacy preferences deliberately discard events, rather than
+        // retaining text to be delivered when a later preference fetch finishes.
+        let mut a = app(NotifyLevel::Full);
+        a.notify = None;
+        says(&mut a, "new", 11, "must stay private");
+        assert!(!a.has_deferred_notifications());
+        a.notify = Some(NotifyLevel::Full);
+        let summary = conv("new", false, None, &["alice", "me"]);
+        drop(a.update(Msg::Data(a.generation, Box::new(Data::Event(Event::ConvUpdated(summary))))));
+        assert!(a.popups.is_empty());
+    }
+
+    #[test]
     fn popups_stack_down_from_the_top_right_corner() {
         let screen = Size::new(1920.0, 1080.0);
         let at = |k: usize| SLOTS[k](SIZE, screen);
@@ -408,6 +496,18 @@ mod tests {
         a.notify = Some(NotifyLevel::SenderOnly);
         says(&mut a, "alice", 2, "y");
         assert_eq!(a.popups.len(), 1);
+    }
+
+    #[test]
+    fn first_message_waits_for_its_conversation_summary_and_keeps_attention() {
+        let mut a = app(NotifyLevel::Full);
+        says(&mut a, "new", 11, "first private message");
+        assert!(a.popups.is_empty());
+        let generation = a.generation;
+        let summary = conv("new", false, None, &["alice", "me"]);
+        drop(a.update(Msg::Data(generation, Box::new(Data::Event(Event::ConvUpdated(summary))))));
+        assert_eq!(a.popups.len(), 1, "the first message must not be lost before metadata exists");
+        assert!(a.chat_has_attention(a.conv(&ConvId("new".into())).unwrap()));
     }
 
     #[test]
