@@ -15,7 +15,8 @@ pub(super) struct Runtime {
     opened_at_ms: i64,
     recovered: AtomicBool,
     active: AtomicBool,
-    next_attempt: Mutex<Option<Instant>>,
+    next_attempt: Mutex<HashMap<(ScheduledId, u64), Instant>>,
+    service_retry: Mutex<Option<Instant>>,
     deadline: watch::Sender<Option<Instant>>,
 }
 
@@ -25,9 +26,24 @@ impl Runtime {
             opened_at_ms: chat::now_ms(),
             recovered: AtomicBool::new(false),
             active: AtomicBool::new(false),
-            next_attempt: Mutex::new(None),
+            next_attempt: Mutex::new(HashMap::new()),
+            service_retry: Mutex::new(None),
             deadline: watch::channel(None).0,
         }
+    }
+
+    fn defer_service(&self, error: &Error) {
+        if service_throttled(error) {
+            let until = Instant::now() + RETRY_DELAY;
+            let mut deadline = self.service_retry.lock().unwrap();
+            *deadline = Some(deadline.map_or(until, |current| current.max(until)));
+        }
+    }
+
+    fn service_limited(&self) -> bool {
+        let mut deadline = self.service_retry.lock().unwrap();
+        if deadline.is_some_and(|until| until > Instant::now()) { true }
+        else { *deadline = None; false }
     }
 }
 
@@ -658,38 +674,10 @@ impl Client {
                     sent: None,
                 };
                 let now = chat::now_ms();
-                let next = store.read(|d| {
-                    let current = owner(d)?;
-                    Ok::<_, Error>(
-                        d.scheduled
-                            .messages
-                            .values()
-                            .filter(|m| {
-                                m.owner == current
-                                    && m.message.send_at_ms <= now
-                                    && matches!(
-                                        m.message.status,
-                                        ScheduledStatus::Pending | ScheduledStatus::RetryPending
-                                    )
-                            })
-                            .min_by_key(|m| {
-                                (m.message.send_at_ms, m.message.created_at_ms, m.message.id)
-                            })
-                            .cloned(),
-                    )
-                })?;
+                let next = store.next_scheduled(now)?;
                 let Some(candidate) = next else {
                     return Ok(outcome);
                 };
-                if store
-                    .scheduled
-                    .next_attempt
-                    .lock()
-                    .unwrap()
-                    .is_some_and(|at| at > Instant::now())
-                {
-                    return Ok(outcome);
-                }
                 let Some(online) = cell.get().cloned() else {
                     return Ok(outcome);
                 };
@@ -732,51 +720,7 @@ impl Client {
                     if store.closed() || online.is_closed() {
                         return Err(error);
                     }
-                    *store.scheduled.next_attempt.lock().unwrap() =
-                        Some(Instant::now() + RETRY_DELAY);
-                    let transient = transient_preparation(&error);
-                    let reason = if matches!(&error, Error::ReplyUnavailable) {
-                        if candidate.message.status == ScheduledStatus::RetryPending {
-                            "The original delivery is uncertain and its reply is unavailable. Check the chat; copy its full text before removing the local copy if needed.".into()
-                        } else {
-                            "The reply target is unavailable. Edit this scheduled message and remove its reply before sending.".into()
-                        }
-                    } else { format!("Scheduled delivery is delayed: {}.", error.kind()) };
-                    let mut changed = false;
-                    store
-                        .update(|d| {
-                            let current = owner(d)?;
-                            let Some(stored) = d
-                                .scheduled
-                                .messages
-                                .get_mut(&candidate.message.id)
-                                .filter(|m| {
-                                    m.owner == current
-                                        && m.message.revision == candidate.message.revision
-                                })
-                            else {
-                                return Ok(false);
-                            };
-                            let status = if transient {
-                                stored.message.status
-                            } else if stored.message.status == ScheduledStatus::RetryPending {
-                                ScheduledStatus::Uncertain
-                            } else {
-                                ScheduledStatus::Review
-                            };
-                            if stored.message.status != status
-                                || stored.message.error.as_ref() != Some(&reason)
-                            {
-                                stored.message.status = status;
-                                stored.message.overdue = false;
-                                stored.message.error = Some(reason);
-                                bump(&mut stored.message)?;
-                                changed = true;
-                            }
-                            Ok(changed)
-                        })
-                        .await?;
-                    outcome.changed |= changed;
+                    outcome.changed |= preparation_failed(&store, &candidate, &error).await?;
                     return Ok(outcome);
                 }
                 let claimed = claim_message(&store, &candidate).await?;
@@ -816,8 +760,7 @@ impl Client {
                         outcome.sent = Some(ScheduledSent { receipt, message });
                     }
                     Err(error) => {
-                        *store.scheduled.next_attempt.lock().unwrap() =
-                            Some(Instant::now() + RETRY_DELAY);
+                        store.scheduled.defer_service(&error);
                         record_scheduled_send_failure(&store, &claimed, candidate.message.status, &error).await?;
                     }
                 }
@@ -860,6 +803,76 @@ async fn record_scheduled_send_failure(store: &Arc<Store>, claimed: &StoredMessa
         }
         Ok(true)
     }).await
+}
+
+impl Store {
+    /// Keep a conversation's own order while letting other chat heads proceed.
+    fn next_scheduled(&self, now: i64) -> Result<Option<StoredMessage>> {
+        self.read(|data| {
+            let current = owner(data)?;
+            if self.scheduled.service_limited() { return Ok(None); }
+            let eligible = |message: &&StoredMessage| message.owner == current
+                && matches!(message.message.status, ScheduledStatus::Pending | ScheduledStatus::RetryPending);
+            let current_versions: BTreeSet<_> = data.scheduled.messages.values().filter(eligible)
+                .map(|message| (message.message.id, message.message.revision)).collect();
+            let mut attempts = self.scheduled.next_attempt.lock().unwrap();
+            attempts.retain(|version, _| current_versions.contains(version));
+            let mut heads: HashMap<&str, &StoredMessage> = HashMap::new();
+            let order = |message: &StoredMessage| (message.message.send_at_ms, message.message.created_at_ms, message.message.id);
+            for message in data.scheduled.messages.values().filter(eligible)
+                .filter(|message| message.message.send_at_ms <= now) {
+                let head = heads.entry(&message.message.conv).or_insert(message);
+                if order(message) < order(head) { *head = message; }
+            }
+            let clock = Instant::now();
+            let retry_at = |message: &StoredMessage| attempts.get(&(message.message.id, message.message.revision)).copied();
+            // Untried heads win even if a sparse poll arrives after a failed
+            // head's delay. Retried heads then rotate by their next-attempt time.
+            Ok(heads.into_values().filter(|message| retry_at(message).is_none_or(|at| at <= clock))
+                .min_by_key(|message| (retry_at(message), order(message))).cloned())
+        })
+    }
+}
+
+async fn preparation_failed(store: &Arc<Store>, candidate: &StoredMessage, error: &Error) -> Result<bool> {
+    store.scheduled.defer_service(error);
+    let transient = transient_preparation(error);
+    let reason = if matches!(&error, Error::ReplyUnavailable) {
+        if candidate.message.status == ScheduledStatus::RetryPending {
+            "The original delivery is uncertain and its reply is unavailable. Check the chat; copy its full text before removing the local copy if needed.".into()
+        } else {
+            "The reply target is unavailable. Edit this scheduled message and remove its reply before sending.".into()
+        }
+    } else { format!("Scheduled delivery is delayed: {}.", error.kind()) };
+    let mut changed = false;
+    let mut retry_revision = None;
+    store.update(|data| {
+        let current = owner(data)?;
+        if candidate.owner != current { return Ok(false); }
+        let Some(stored) = data.scheduled.messages.get_mut(&candidate.message.id)
+            .filter(|stored| stored.owner == current && stored.message.revision == candidate.message.revision)
+        else { return Ok(false); };
+        let status = if transient { stored.message.status }
+            else if stored.message.status == ScheduledStatus::RetryPending { ScheduledStatus::Uncertain }
+            else { ScheduledStatus::Review };
+        if stored.message.status != status || stored.message.error.as_ref() != Some(&reason) {
+            stored.message.status = status;
+            stored.message.overdue = false;
+            stored.message.error = Some(reason);
+            bump(&mut stored.message)?;
+            changed = true;
+        }
+        if transient { retry_revision = Some(stored.message.revision); }
+        Ok(changed)
+    }).await?;
+    if let Some(revision) = retry_revision {
+        store.scheduled.next_attempt.lock().unwrap().insert((candidate.message.id, revision), Instant::now() + RETRY_DELAY);
+    }
+    Ok(changed)
+}
+
+fn service_throttled(error: &Error) -> bool {
+    matches!(error, Error::Api { status, .. } if matches!(status.http, 429 | 503) || matches!(status.code, 210 | 602))
 }
 
 fn transient_preparation(error: &Error) -> bool {
@@ -1249,6 +1262,147 @@ mod tests {
             reply_to: None,
             lifetime: None,
         }
+    }
+
+    #[tokio::test]
+    async fn unavailable_reply_preparation_preserves_recovery_without_blocking_other_chats() {
+        for retry in [false, true] {
+            let f = Fixture::new().await;
+            let at = chat::now_ms() + 60_000;
+            let mut original = draft("first line\ncomplete second line\ncomplete third line");
+            original.reply_to = Some(42);
+            let first = f.client.schedule_message(CONV, &original, at).await.unwrap();
+            let other = f.client.schedule_message(&"22".repeat(32), &draft("another chat"), at + 1).await.unwrap();
+            let store = f.store().await;
+            if retry {
+                store.update(|data| {
+                    let stored = data.scheduled.messages.get_mut(&first.id).unwrap();
+                    stored.message.status = ScheduledStatus::Uncertain;
+                    bump(&mut stored.message)?;
+                    Ok(true)
+                }).await.unwrap();
+                let revision = store.read(|data| data.scheduled.messages[&first.id].message.revision);
+                f.client.retry_scheduled_message(first.id, revision).await.unwrap();
+            }
+            let candidate = store.next_scheduled(at + 10).unwrap().unwrap();
+            assert_eq!(candidate.message.id, first.id);
+            assert!(preparation_failed(&store, &candidate, &Error::ReplyUnavailable).await.unwrap());
+            let current = store.read(|data| data.scheduled.messages[&first.id].message.clone());
+            assert_eq!(current.status, if retry { ScheduledStatus::Uncertain } else { ScheduledStatus::Review });
+            assert_eq!(current.draft, original);
+            let reason = current.error.as_deref().unwrap();
+            if retry {
+                assert!(reason.contains("uncertain") && reason.contains("copy"));
+                assert!(!reason.contains("Edit"), "an immutable retry must not promise editing");
+            } else {
+                assert!(reason.contains("Edit") && reason.contains("remove its reply"));
+            }
+            assert!(!store.scheduled.next_attempt.lock().unwrap().contains_key(&(current.id, current.revision)));
+            assert_eq!(store.next_scheduled(at + 10).unwrap().unwrap().message.id, other.id);
+            f.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_preparation_failures_do_not_block_other_conversations() {
+        let f = Fixture::new().await;
+        let at = chat::now_ms() + 60_000;
+        let initial = f.client.schedule_message(CONV, &draft("first chat, first message"), at).await.unwrap();
+        let later = f.client.schedule_message(CONV, &draft("first chat, later message"), at + 1).await.unwrap();
+        let other_conv = "22".repeat(32);
+        let other = f.client.schedule_message(&other_conv, &draft("another chat remains usable"), at + 2).await.unwrap();
+        let store = f.store().await;
+        let first = store.next_scheduled(at + 10).unwrap().unwrap();
+        assert_eq!(first.message.id, initial.id);
+        let failure = Error::Login("prepare scheduled message timed out".into());
+        assert!(preparation_failed(&store, &first, &failure).await.unwrap());
+        let delayed = store.read(|data| data.scheduled.messages[&first.message.id].clone());
+        assert_eq!(delayed.message.status, ScheduledStatus::Pending);
+        assert!(delayed.message.revision > first.message.revision);
+        assert!(store.scheduled.next_attempt.lock().unwrap().contains_key(&(delayed.message.id, delayed.message.revision)));
+        assert_eq!(store.next_scheduled(at + 10).unwrap().unwrap().message.id, other.id,
+            "one chat's preparation failure cannot stop another chat");
+        store.update(|data| { data.scheduled.messages.remove(&other.id); Ok(true) }).await.unwrap();
+        assert!(store.next_scheduled(at + 10).unwrap().is_none(), "later messages cannot overtake the blocked head of their own chat");
+        store.scheduled.next_attempt.lock().unwrap().insert((delayed.message.id, delayed.message.revision), Instant::now() - Duration::from_secs(1));
+        assert_eq!(store.next_scheduled(at + 10).unwrap().unwrap().message.id, delayed.message.id);
+        store.update(|data| { data.scheduled.messages.remove(&delayed.message.id); Ok(true) }).await.unwrap();
+        assert_eq!(store.next_scheduled(at + 10).unwrap().unwrap().message.id, later.id);
+        assert!(store.scheduled.next_attempt.lock().unwrap().is_empty(), "removed revisions do not accumulate backoff state");
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn sparse_polls_and_send_now_do_not_starve_other_scheduled_chats() {
+        let f = Fixture::new().await;
+        let at = chat::now_ms() + 60_000;
+        let first = f.client.schedule_message(CONV, &draft("repeatedly failing chat"), at).await.unwrap();
+        let other = f.client.schedule_message(&"22".repeat(32), &draft("another due chat"), at + 1).await.unwrap();
+        let store = f.store().await;
+        let failure = Error::Login("prepare scheduled message timed out".into());
+        let candidate = store.next_scheduled(at + 10).unwrap().unwrap();
+        assert_eq!(candidate.message.id, first.id);
+        preparation_failed(&store, &candidate, &failure).await.unwrap();
+        let delayed = store.read(|data| data.scheduled.messages[&first.id].clone());
+        store.scheduled.next_attempt.lock().unwrap().insert((first.id, delayed.message.revision), Instant::now() - Duration::from_secs(1));
+        let untried = store.next_scheduled(at + 10).unwrap().unwrap();
+        assert_eq!(untried.message.id, other.id, "an untried head wins even if a sparse poll arrives after the earlier retry delay");
+        preparation_failed(&store, &untried, &failure).await.unwrap();
+        assert_eq!(store.next_scheduled(at + 10).unwrap().unwrap().message.id, first.id);
+        let current = store.read(|data| data.scheduled.messages[&other.id].message.clone());
+        let released = f.client.send_scheduled_now(other.id, current.revision).await.unwrap();
+        assert!(released.revision > current.revision);
+        assert_eq!(store.next_scheduled(at + 10).unwrap().unwrap().message.id, other.id,
+            "an explicit Send now creates a fresh revision unaffected by old backoff");
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn stale_preparation_failures_cannot_delay_an_edited_schedule() {
+        let f = Fixture::new().await;
+        let at = chat::now_ms() + 60_000;
+        let first = f.client.schedule_message(CONV, &draft("old scheduled draft"), at).await.unwrap();
+        let store = f.store().await;
+        let old = store.next_scheduled(at + 10).unwrap().unwrap();
+        let updated = f.client.update_scheduled_message(first.id, first.revision, &draft("edited scheduled draft"), at + 1).await.unwrap();
+        assert!(!preparation_failed(&store, &old, &Error::Login("prepare scheduled message timed out".into())).await.unwrap());
+        assert!(store.scheduled.next_attempt.lock().unwrap().is_empty());
+        let next = store.next_scheduled(at + 10).unwrap().unwrap();
+        assert_eq!(next.message.id, first.id);
+        assert_eq!(next.message.revision, updated.revision);
+        assert_eq!(next.message.draft.text.expose(), "edited scheduled draft");
+        assert!(next.message.error.is_none());
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn explicit_scheduler_throttles_pause_all_chats_without_losing_fairness() {
+        let f = Fixture::new().await;
+        let at = chat::now_ms() + 60_000;
+        let first = f.client.schedule_message(CONV, &draft("throttled chat"), at).await.unwrap();
+        let other = f.client.schedule_message(&"22".repeat(32), &draft("another chat"), at + 1).await.unwrap();
+        let store = f.store().await;
+        let candidate = store.next_scheduled(at + 10).unwrap().unwrap();
+        assert_eq!(candidate.message.id, first.id);
+        let throttle = |code, http| Error::Api { endpoint: "chat.1.remote.postRemote".into(),
+            status: crate::error::ApiStatus { code, http, ..Default::default() } };
+        preparation_failed(&store, &candidate, &throttle(210, 0)).await.unwrap();
+        assert_eq!(store.read(|data| data.scheduled.messages[&first.id].message.status), ScheduledStatus::Review,
+            "the service cooldown must not broaden which failures are automatically retried");
+        assert!(store.next_scheduled(at + 10).unwrap().is_none(), "RPC throttles also pause untouched chats");
+        let released = f.client.send_scheduled_now(other.id, other.revision).await.unwrap();
+        assert!(store.next_scheduled(at + 10).unwrap().is_none(), "Send now cannot bypass an explicit service cooldown");
+        *store.scheduled.service_retry.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(store.next_scheduled(at + 10).unwrap().unwrap().message.id, released.id);
+        for error in [throttle(602, 0), throttle(-1, 429), throttle(-1, 503)] {
+            // The same helper is called after a post error as before a claim.
+            store.scheduled.defer_service(&error);
+            assert!(store.next_scheduled(at + 10).unwrap().is_none());
+            *store.scheduled.service_retry.lock().unwrap() = None;
+        }
+        store.scheduled.defer_service(&Error::Login("prepare scheduled message timed out".into()));
+        assert!(store.next_scheduled(at + 10).unwrap().is_some(), "ordinary chat failures remain isolated");
+        f.finish().await;
     }
 
     fn confirmed(message: &ScheduledMessage) -> ChatMessage {
