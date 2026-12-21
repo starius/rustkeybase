@@ -422,12 +422,22 @@ pub enum NotifyLevel {
 /// Team roles as the official client names them, most powerful first.
 pub const ROLES: [&str; 4] = ["owner", "admin", "writer", "reader"];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TeamMember {
     pub username: String,
     /// `owner`, `admin`, `writer`, `reader` (or `bot`, `restricted_bot`). A channel
     /// list may also show `implicit_admin`, a verified admin of an ancestor team.
     pub role: String,
+    /// The displayed incarnation and its last verified membership change.
+    pub user_version: String,
+    pub role_seqno: u64,
+}
+
+#[cfg(test)]
+impl From<&str> for TeamMember {
+    fn from(username: &str) -> Self {
+        Self { username: username.into(), ..Default::default() }
+    }
 }
 
 /// A team's members and description, as its info panel shows them.
@@ -831,8 +841,8 @@ pub trait Backend: Send + Sync + 'static {
     fn accept_team_join(&self, preview: JoinPreview) -> BoxFuture<JoinOutcome>;
     fn add_member(&self, team: String, username: String, role: String) -> BoxFuture<()>;
     /// Remove a member (the team key is rotated).
-    fn remove_member(&self, team: String, username: String) -> BoxFuture<()>;
-    fn set_role(&self, team: String, username: String, role: String) -> BoxFuture<()>;
+    fn remove_member(&self, team: String, member: TeamMember) -> BoxFuture<()>;
+    fn set_role(&self, team: String, member: TeamMember, role: String) -> BoxFuture<()>;
     fn leave_team(&self, team: String) -> BoxFuture<()>;
     /// Forget a membership change of ours that did not apply.
     fn dismiss_failed_change(&self, team: String) -> BoxFuture<()>;

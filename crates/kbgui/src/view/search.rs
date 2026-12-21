@@ -635,7 +635,7 @@ mod sender_tests {
         app.inbox.data = Some(vec![conversation]);
         drop(app.open_info(conv.clone(), crate::teams::InfoTab::Members));
         app.info.as_mut().unwrap().team_info = Some(Ok(TeamInfo {
-            members: vec![TeamMember { username: "older_sender".into(), role: "writer".into() }],
+            members: vec![TeamMember { username: "older_sender".into(), role: "writer".into(), ..Default::default() }],
             ..Default::default()
         }));
         assert!(app.search_sender_names(Some(&conv), "").contains(&"older_sender".into()));

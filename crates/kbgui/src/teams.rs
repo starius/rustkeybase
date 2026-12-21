@@ -26,7 +26,7 @@ pub enum InfoTab {
 /// Actions that ask first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirm {
-    Remove(String),
+    Remove(TeamMember),
     LeaveTeam,
     LeaveChannel(ConvId),
 }
@@ -164,7 +164,7 @@ pub enum TeamMsg {
     AddUser(String),
     AddRole(String),
     AddMember,
-    SetRole(String, String),
+    SetRole(TeamMember, String),
     Ask(Option<Confirm>),
     Confirmed,
     EditDesc(Option<String>),
@@ -756,7 +756,7 @@ mod tests {
             let first = app.info.as_ref().unwrap().members_req;
             let mut names = vec!["bob", "carol", "dave", "erin", "frank", "george", "harry", "iris", "jane", "me"];
             if remove_first { names.insert(0, "alice"); }
-            let members = |names: &[&str]| names.iter().map(|name| TeamMember { username: (*name).into(), role: "writer".into() }).collect();
+            let members = |names: &[&str]| names.iter().map(|name| TeamMember { username: (*name).into(), role: "writer".into(), ..Default::default() }).collect();
             drop(app.team_data(TeamData::Members(first, conv.clone(), Ok(members(&names)))));
             drop(app.team_update(TeamMsg::ReloadMembers));
             let refresh = app.info.as_ref().unwrap().members_req;
@@ -888,8 +888,8 @@ mod tests {
     fn a_team_refresh_cannot_retarget_an_open_member_role_menu() {
         use crate::app::press_test_util::PointerUi;
         use iced::{Point, mouse};
-        fn changes(messages: &[Msg]) -> Vec<(String, String)> {
-            fn change(message: &Msg) -> Option<(String, String)> {
+        fn changes(messages: &[Msg]) -> Vec<(TeamMember, String)> {
+            fn change(message: &Msg) -> Option<(TeamMember, String)> {
                 match message {
                     Msg::Team(TeamMsg::SetRole(user, role)) => Some((user.clone(), role.clone())),
                     Msg::InTeamPanel(_, inner) => change(inner),
@@ -904,13 +904,13 @@ mod tests {
             Point::new(role.x, role.y + if role.y < 360.0 { 2.0 * option_height } else { -3.0 * option_height })
         };
         for refreshed in [false, true] {
-            let member = |name: &str| TeamMember { username: name.into(), role: "reader".into() };
+            let member = |name: &str| TeamMember { username: name.into(), role: "reader".into(), user_version: format!("{name}%1"), role_seqno: 3 };
             let mut app = app();
             drop(app.update(Msg::LoggedIn(Ok(Account { username: "me".into() }))));
             app.selected = Some(ConvId("g".into()));
             drop(app.open_info(ConvId("g".into()), InfoTab::Team));
             let initial = app.info.as_ref().unwrap().req;
-            let mut team = TeamInfo { name: "t".into(), my_role: "owner".into(), members: vec![member("bob"), member("carol"), TeamMember { username: "me".into(), role: "owner".into() }], ..Default::default() };
+            let mut team = TeamInfo { name: "t".into(), my_role: "owner".into(), members: vec![member("bob"), member("carol"), TeamMember { username: "me".into(), role: "owner".into(), ..Default::default() }], ..Default::default() };
             drop(app.team_data(TeamData::Info(initial, Ok(team.clone()))));
             // A successful membership edit reloads the team while the cached list remains usable.
             drop(app.team_update(TeamMsg::AddUser("aaron".into())));
@@ -933,7 +933,7 @@ mod tests {
             let _ = ui.event(&app, mouse::Event::CursorMoved { position: target }, target);
             let messages = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), target);
             if !refreshed {
-                assert_eq!(changes(&messages), [("bob".into(), "admin".into())], "the no-refresh control establishes the real menu coordinates");
+                assert_eq!(changes(&messages), [(member("bob"), "admin".into())], "the no-refresh control establishes the real menu coordinates");
                 continue;
             }
             assert!(changes(&messages).is_empty(), "the old Bob menu must not mutate a replacement member: {:?}", changes(&messages));
@@ -946,7 +946,7 @@ mod tests {
             let target = admin_point(role);
             let _ = ui.event(&app, mouse::Event::CursorMoved { position: target }, target);
             let messages = ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), target);
-            assert_eq!(changes(&messages), [("bob".into(), "admin".into())]);
+            assert_eq!(changes(&messages), [(member("bob"), "admin".into())]);
         }
     }
 
@@ -1228,7 +1228,7 @@ mod tests {
         drop(app.open_info(ConvId("r".into()), InfoTab::Members));
         let second = app.info.as_ref().unwrap().members_req;
         assert_ne!(first, second);
-        let alice = vec![TeamMember { username: "alice".into(), role: "reader".into() }];
+        let alice = vec![TeamMember { username: "alice".into(), role: "reader".into(), ..Default::default() }];
         drop(app.team_data(TeamData::Members(first, ConvId("g".into()), Ok(alice.clone()))));
         assert!(app.info.as_ref().unwrap().channel_members.is_none());
         drop(app.team_data(TeamData::Members(second, ConvId("g".into()), Ok(alice.clone()))));

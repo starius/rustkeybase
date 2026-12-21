@@ -115,6 +115,9 @@ pub struct TeamMember {
     /// `owner`, `admin`, `writer`, `reader`, `bot` or `restricted_bot`. Channel lists
     /// additionally use `implicit_admin` for a verified admin of an ancestor team.
     pub role: String,
+    /// The displayed incarnation and its last verified membership change.
+    pub user_version: String,
+    pub role_seqno: u64,
 }
 
 /// A named team as its info panel shows it.
@@ -185,13 +188,22 @@ struct MemberChange {
     team: String,
     user_version: String,
     expected: Role,
+    expected_seqno: Option<u64>,
     role: Role,
     operation: MemberOperation,
 }
 
 impl MemberChange {
     fn new(team: &Team, user_version: String, role: Role, operation: MemberOperation) -> Self {
-        Self { team: team.id.clone(), expected: team.role(&user_version), user_version, role, operation }
+        Self { team: team.id.clone(), expected: team.role(&user_version), expected_seqno: team.last_role_change(&user_version).map(|(seqno, _)| seqno), user_version, role, operation }
+    }
+
+    fn displayed(team: &Team, member: &TeamMember, role: Role, operation: MemberOperation) -> Result<Self> {
+        Ok(Self {
+            team: team.id.clone(), user_version: member.user_version.clone(),
+            expected: teamops::parse_role(&member.role)?, expected_seqno: Some(member.role_seqno),
+            role, operation,
+        })
     }
 
     /// This is the final admission to the generic membership writer, using the
@@ -202,7 +214,9 @@ impl MemberChange {
             MemberOperation::SetRole => self.expected != Role::None && self.role != Role::None,
             MemberOperation::Remove => self.expected != Role::None && self.role == Role::None,
         };
-        if !allowed || team.id != self.team || team.role(&self.user_version) != self.expected {
+        if !allowed || team.id != self.team || team.role(&self.user_version) != self.expected
+            || team.last_role_change(&self.user_version).map(|(seqno, _)| seqno) != self.expected_seqno
+        {
             return Err(Error::Team("membership changed while this action was prepared; refresh the members and try again".into()));
         }
         Ok(Change { set: [(self.user_version, self.role)].into() })
@@ -514,12 +528,13 @@ impl Online {
             let user = self.user(&uid).await?;
             let uv = format!("{}%{}", user.uid, user.subchain_start);
             if let Some((role, implicit)) = roles.get(&uv) {
-                members.push((*role, user.username, *implicit));
+                members.push((*role, user.username, *implicit, uv));
             }
         }
         members.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        Ok(members.into_iter().map(|(role, username, implicit)| TeamMember {
+        Ok(members.into_iter().map(|(role, username, implicit, uv)| TeamMember {
             username, role: if implicit { "implicit_admin".into() } else { role_str(role) },
+            role_seqno: team.last_role_change(&uv).map_or(0, |(seqno, _)| seqno), user_version: uv,
         }).collect())
     }
 
@@ -538,7 +553,7 @@ impl Online {
                     .map(|u| u.username)
                     .unwrap_or_else(|_| uid.into()),
             };
-            members.push((*role, username));
+            members.push((*role, username, uv.clone()));
         }
         members.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let description = teamops::description(&self.api, &t.id)
@@ -560,9 +575,10 @@ impl Online {
                 .read(|d| d.pending_links.get(&t.id).is_some_and(|p| !p.failed)),
             members: members
                 .into_iter()
-                .map(|(r, username)| TeamMember {
+                .map(|(r, username, uv)| TeamMember {
                     username,
                     role: role_str(r),
+                    role_seqno: t.last_role_change(&uv).map_or(0, |(seqno, _)| seqno), user_version: uv,
                 })
                 .collect(),
         })
@@ -879,6 +895,12 @@ impl Online {
             MemberChange::new(&t, uv, Role::None, MemberOperation::Remove),
         )
         .await
+    }
+
+    async fn change_displayed_member(&self, name: &str, member: &TeamMember, role: Role, operation: MemberOperation) -> Result<()> {
+        let team = self.named_team(name, false).await?;
+        let change = MemberChange::displayed(&team, member, role, operation)?;
+        self.change_members(name, change).await
     }
 
     async fn leave_team(&self, name: &str) -> Result<()> {
@@ -1222,6 +1244,22 @@ impl Client {
         .await
     }
 
+    /// Change the displayed membership only if that incarnation and role-change
+    /// sequence still match the final verified snapshot under the team's write lock.
+    pub async fn set_role_if_unchanged(&self, team: &str, member: &TeamMember, role: &str) -> Result<()> {
+        let role = teamops::parse_role(role)?;
+        self.team_op("change role", async |o| {
+            o.change_displayed_member(team, member, role, MemberOperation::SetRole).await
+        }).await
+    }
+
+    /// Remove exactly the membership the user reviewed, rotating the team key.
+    pub async fn remove_member_if_unchanged(&self, team: &str, member: &TeamMember) -> Result<()> {
+        self.team_op("remove member", async |o| {
+            o.change_displayed_member(team, member, Role::None, MemberOperation::Remove).await
+        }).await
+    }
+
     /// Forget a membership change of ours that did not apply (see [`TeamInfo::failed_change`]).
     pub async fn dismiss_failed_change(&self, team: &str) -> Result<()> {
         self.team_op("dismiss change", async |o| {
@@ -1495,6 +1533,34 @@ mod tests {
         other.id = "different-team".into();
         let selected = MemberChange::new(&writer, "bob%1".into(), Role::Reader, MemberOperation::SetRole);
         assert!(selected.prepare(&other).is_err());
+    }
+
+    #[test]
+    fn displayed_membership_must_precede_both_backend_snapshots() {
+        let mut team = Team::default();
+        team.id = "same-team".into();
+        team.set_test_role("bob%1", Role::Admin, 3);
+        let displayed = TeamMember {
+            username: "bob".into(), role: "admin".into(), user_version: "bob%1".into(), role_seqno: 3,
+        };
+        // Bob is demoted before the first lookup: both backend reads agree on
+        // reader, but Alice's intended demotion to writer must not promote him.
+        team.set_test_role("bob%1", Role::Reader, 4);
+        let selected = MemberChange::displayed(&team, &displayed, Role::Writer, MemberOperation::SetRole).unwrap();
+        assert!(selected.prepare(&team).is_err());
+        // A remove/re-add restoring the old role must also require review.
+        team.set_test_role("bob%1", Role::None, 5);
+        team.set_test_role("bob%1", Role::Admin, 6);
+        let selected = MemberChange::displayed(&team, &displayed, Role::None, MemberOperation::Remove).unwrap();
+        assert!(selected.prepare(&team).is_err());
+        let current = TeamMember { role_seqno: 6, ..displayed.clone() };
+        let selected = MemberChange::displayed(&team, &current, Role::Writer, MemberOperation::SetRole).unwrap();
+        assert_eq!(selected.prepare(&team).unwrap().set["bob%1"], Role::Writer);
+        // Resetting the same username does not transfer authorization to its new UV.
+        team.members.remove("bob%1");
+        team.members.insert("bob%2".into(), Role::Admin);
+        let selected = MemberChange::displayed(&team, &current, Role::None, MemberOperation::Remove).unwrap();
+        assert!(selected.prepare(&team).is_err());
     }
 
     #[test]

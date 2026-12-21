@@ -170,6 +170,7 @@ fn channel_members_and_team_administration_have_separate_data_and_scope_labels()
     info.channel_members = Some(Ok(vec![TeamMember {
         username: "channel_alice".into(),
         role: "reader".into(),
+        ..Default::default()
     }]));
     info.members_loading = false;
     info.team_info = Some(Ok(TeamInfo {
@@ -179,10 +180,12 @@ fn channel_members_and_team_administration_have_separate_data_and_scope_labels()
             TeamMember {
                 username: "channel_alice".into(),
                 role: "reader".into(),
+                ..Default::default()
             },
             TeamMember {
                 username: "team_only_bob".into(),
                 role: "owner".into(),
+                ..Default::default()
             },
         ],
         ..Default::default()

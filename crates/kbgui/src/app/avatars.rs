@@ -788,7 +788,7 @@ mod tests {
         let conv = c.id.clone();
         a.inbox.data = Some(vec![c]); a.selected = Some(conv.clone());
         drop(a.open_info(conv, InfoTab::Members));
-        let member = |name: &str| TeamMember { username: name.into(), role: "reader".into() };
+        let member = |name: &str| TeamMember { username: name.into(), role: "reader".into(), ..Default::default() };
         let info = a.info.as_mut().unwrap();
         info.channel_members = Some(Ok(vec![member("visible_channel_member")]));
         info.team_info = Some(Ok(TeamInfo { members: vec![member("visible_channel_member"), member("team_only_member")], ..Default::default() }));

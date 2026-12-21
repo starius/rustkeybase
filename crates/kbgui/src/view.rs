@@ -2274,8 +2274,8 @@ impl App {
         for m in &ti.members {
             let editable = admin && (owner || m.role != "owner") && ROLES.contains(&m.role.as_str());
             let role: El<'a> = if editable && m.username != self.me {
-                let u = m.username.clone();
-                let r2 = m.username.clone();
+                let u = m.clone();
+                let r2 = m.clone();
                 row![
                     pick_list(roles.clone(), Some(m.role.clone()), move |r| Msg::Team(TeamMsg::SetRole(u.clone(), r)))
                         .text_size(12)
@@ -2296,7 +2296,7 @@ impl App {
                 member(&m.username, role),
                 format!("team-member:{}:{}:{}", self.me, ti.name, m.username),
             ));
-            if info.confirm.as_ref() == Some(&Confirm::Remove(m.username.clone())) {
+            if info.confirm.as_ref() == Some(&Confirm::Remove(m.clone())) {
                 col = col.push(self.confirm_box(
                     format!("Remove {} from {}? The team key is rotated so they can't read new messages.", m.username, ti.name),
                     "Remove",

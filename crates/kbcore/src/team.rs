@@ -647,6 +647,10 @@ pub(crate) fn open_kbfs_keyset(
 
 #[cfg(test)]
 impl Team {
+    pub(crate) fn set_test_role(&mut self, uv: &str, role: Role, seqno: u64) {
+        set_role(self, uv, role, seqno);
+    }
+
     /// An implicit private team with the given chat keys, legacy KBFS chat keys and KBFS TLFs.
     pub(crate) fn with_test_keys(
         id: &str,

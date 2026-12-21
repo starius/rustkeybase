@@ -715,7 +715,9 @@ impl Backend for RealBackend {
                 subteams: t.subteams,
                 implicit_admin: t.implicit_admin,
                 warning: t.audit_warning,
-                members: t.members.into_iter().map(|m| TeamMember { username: m.username, role: m.role }).collect(),
+                members: t.members.into_iter().map(|m| TeamMember {
+                    username: m.username, role: m.role, user_version: m.user_version, role_seqno: m.role_seqno,
+                }).collect(),
             })
         })
     }
@@ -723,7 +725,7 @@ impl Backend for RealBackend {
     fn channel_members(&self, conv: ConvId) -> BoxFuture<Vec<TeamMember>> {
         self.with(move |c| async move {
             Ok(c.channel_members(&conv.0).await?.into_iter().map(|member| TeamMember {
-                username: member.username, role: member.role,
+                username: member.username, role: member.role, user_version: member.user_version, role_seqno: member.role_seqno,
             }).collect())
         })
     }
@@ -736,12 +738,22 @@ impl Backend for RealBackend {
         self.with(move |c| async move { c.add_member(&team, &username, &role).await })
     }
 
-    fn remove_member(&self, team: String, username: String) -> BoxFuture<()> {
-        self.with(move |c| async move { c.remove_member(&team, &username).await })
+    fn remove_member(&self, team: String, member: TeamMember) -> BoxFuture<()> {
+        self.with(move |c| async move {
+            let member = kbcore::client::TeamMember {
+                username: member.username, role: member.role, user_version: member.user_version, role_seqno: member.role_seqno,
+            };
+            c.remove_member_if_unchanged(&team, &member).await
+        })
     }
 
-    fn set_role(&self, team: String, username: String, role: String) -> BoxFuture<()> {
-        self.with(move |c| async move { c.set_role(&team, &username, &role).await })
+    fn set_role(&self, team: String, member: TeamMember, role: String) -> BoxFuture<()> {
+        self.with(move |c| async move {
+            let member = kbcore::client::TeamMember {
+                username: member.username, role: member.role, user_version: member.user_version, role_seqno: member.role_seqno,
+            };
+            c.set_role_if_unchanged(&team, &member, &role).await
+        })
     }
 
     fn leave_team(&self, team: String) -> BoxFuture<()> {

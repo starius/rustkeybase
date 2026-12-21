@@ -198,7 +198,7 @@ mod tests {
     }
 
     fn members(names: &[&str]) -> Vec<TeamMember> {
-        names.iter().map(|name| TeamMember { username: (*name).into(), role: "writer".into() }).collect()
+        names.iter().map(|name| TeamMember { username: (*name).into(), role: "writer".into(), ..Default::default() }).collect()
     }
 
     fn names(app: &App, conv: &ConvId) -> Vec<String> {

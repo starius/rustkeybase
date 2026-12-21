@@ -602,7 +602,7 @@ impl Backend for MockBackend {
             let t = st.team(&team)?;
             let my_role = t.members.iter().find(|m| m.0 == me).map_or("none".into(), |m| m.1.clone());
             let mut members: Vec<TeamMember> =
-                t.members.iter().map(|(u, r)| TeamMember { username: u.clone(), role: r.clone() }).collect();
+                t.members.iter().map(|(u, r)| TeamMember { username: u.clone(), role: r.clone(), ..Default::default() }).collect();
             let rank = |r: &str| ROLES.iter().position(|x| *x == r).unwrap_or(9);
             members.sort_by(|a, b| rank(&a.role).cmp(&rank(&b.role)).then(a.username.cmp(&b.username)));
             Ok(TeamInfo { name: team, description: t.description.clone(), my_role, members, ..Default::default() })
@@ -619,7 +619,7 @@ impl Backend for MockBackend {
             let team = st.team(&summary.name)?;
             let mut members: Vec<_> = team.members.iter()
                 .filter(|(username, _)| summary.channel.as_deref() == Some("general") || selected.contains(username))
-                .map(|(username, role)| TeamMember { username: username.clone(), role: role.clone() }).collect();
+                .map(|(username, role)| TeamMember { username: username.clone(), role: role.clone(), ..Default::default() }).collect();
             let rank = |role: &str| ROLES.iter().position(|known| *known == role).unwrap_or(9);
             members.sort_by(|a, b| rank(&a.role).cmp(&rank(&b.role)).then(a.username.cmp(&b.username)));
             Ok(members)
@@ -655,22 +655,26 @@ impl Backend for MockBackend {
         })
     }
 
-    fn remove_member(&self, team: String, username: String) -> BoxFuture<()> {
+    fn remove_member(&self, team: String, member: TeamMember) -> BoxFuture<()> {
         self.call(move |st| {
             let t = st.admin_team(&team)?;
-            t.members.retain(|m| m.0 != username);
+            if !t.members.iter().any(|m| m.0 == member.username && m.1 == member.role) {
+                return fail("membership changed; refresh the members and try again");
+            }
+            t.members.retain(|m| m.0 != member.username);
             Ok(())
         })
     }
 
-    fn set_role(&self, team: String, username: String, role: String) -> BoxFuture<()> {
+    fn set_role(&self, team: String, member: TeamMember, role: String) -> BoxFuture<()> {
         #[cfg(test)]
-        self.st.lock().unwrap().team_role_requests.push((team.clone(), username.clone(), role.clone()));
+        self.st.lock().unwrap().team_role_requests.push((team.clone(), member.username.clone(), role.clone()));
         self.call(move |st| {
             let t = st.admin_team(&team)?;
-            if let Some(m) = t.members.iter_mut().find(|m| m.0 == username) {
-                m.1 = role;
-            }
+            let Some(m) = t.members.iter_mut().find(|m| m.0 == member.username && m.1 == member.role) else {
+                return fail("membership changed; refresh the members and try again");
+            };
+            m.1 = role;
             Ok(())
         })
     }
