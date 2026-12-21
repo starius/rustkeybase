@@ -192,6 +192,7 @@ pub fn safe_filename(name: &str) -> String {
     let mut clean = clean
         .trim_matches(|c: char| c == '.' || c.is_whitespace())
         .to_string();
+    clean = bounded_filename(&clean);
     let stem = clean
         .split('.')
         .next()
@@ -203,6 +204,7 @@ pub fn safe_filename(name: &str) -> String {
             && stem.as_bytes()[3].is_ascii_digit());
     if reserved {
         clean.insert(0, '_');
+        clean = bounded_filename(&clean);
     }
     let single = {
         let mut c = Path::new(&clean).components();
@@ -212,6 +214,27 @@ pub fn safe_filename(name: &str) -> String {
         "attachment".into()
     } else {
         clean
+    }
+}
+
+/// Bound the default basename in UTF-8 bytes, retaining a normal extension.
+fn bounded_filename(name: &str) -> String {
+    const LIMIT: usize = 255;
+    if name.len() <= LIMIT { return name.to_string(); }
+    let prefix = |text: &str, max: usize| {
+        let mut end = text.len().min(max);
+        while !text.is_char_boundary(end) { end -= 1; }
+        text[..end].to_string()
+    };
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    match path.extension().and_then(|s| s.to_str()) {
+        Some(extension) => {
+            let first = stem.chars().next().map_or(0, char::len_utf8);
+            let extension = prefix(extension, LIMIT.saturating_sub(1 + first));
+            format!("{}.{}", prefix(stem, LIMIT - 1 - extension.len()), extension)
+        }
+        None => prefix(stem, LIMIT),
     }
 }
 
@@ -947,6 +970,25 @@ mod tests {
         assert_eq!(safe_filename("nul.txt"), "_nul.txt");
         assert_eq!(safe_filename("COM1"), "_COM1");
         assert_eq!(safe_filename("a?b*.png "), "a_b_.png");
+    }
+
+    #[test]
+    fn oversized_remote_download_names_fit_a_filesystem_component() {
+        for (remote, extension) in [
+            (format!("{}.pdf", "a".repeat(300)), Some("pdf")),
+            (format!("{}.png", "é".repeat(200)), Some("png")),
+            (format!("x.{}", "界".repeat(100)), None),
+            (format!("CONsuffix.{}", "a".repeat(251)), None),
+        ] {
+            let name = safe_filename(&remote);
+            assert!(name.len() <= 255, "the remote basename must fit: {} bytes", name.len());
+            assert!(!name.starts_with('.'));
+            if let Some(extension) = extension { assert_eq!(Path::new(&name).extension().unwrap(), extension); }
+            let stem = name.split('.').next().unwrap().to_ascii_uppercase();
+            assert!(!matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL"));
+        }
+        assert_eq!(safe_filename("photo.jpg"), "photo.jpg");
+        assert_eq!(safe_filename(&format!("{}.txt", "a".repeat(251))).len(), 255);
     }
 
     fn app(account: &str, conv: &str) -> App {
