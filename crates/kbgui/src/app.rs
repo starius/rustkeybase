@@ -1509,6 +1509,7 @@ impl App {
 
     /// A surviving reply must not keep the gone parent's plaintext in its quoted preview.
     fn purge_quoted_parent(&mut self, conv: &ConvId, id: MsgId) {
+        self.purge_deferred_quoted_parent(conv, id);
         if let Some(thread) = self.threads.get_mut(conv) {
             let mut shown_changed = false;
             for message in thread.msgs.data.iter_mut().flatten() {

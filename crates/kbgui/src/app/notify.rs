@@ -152,6 +152,12 @@ impl App {
         });
     }
 
+    pub(super) fn purge_deferred_quoted_parent(&mut self, conv: &ConvId, id: MsgId) {
+        for pending in self.deferred_notifications.messages.iter_mut().filter(|pending| pending.conv == *conv) {
+            super::forget_quoted_parent(&mut pending.message, id);
+        }
+    }
+
     pub(super) fn flush_deferred_notifications(&mut self) -> Task<Msg> {
         let messages = std::mem::take(&mut self.deferred_notifications.messages);
         let mut tasks = Vec::new();
@@ -538,6 +544,21 @@ mod tests {
         assert_eq!(delivered.ids.len(), MAX_NOTIFIED);
         assert_eq!(delivered.order.len(), MAX_NOTIFIED);
         assert!(delivered.claim(&conv, 1), "only the oldest remembered ID is evicted");
+    }
+
+    #[test]
+    fn deleting_a_parent_wipes_its_deferred_reply_quote_under_both_privacy_levels() {
+        for level in [NotifyLevel::Full, NotifyLevel::SenderOnly] {
+            let (mut app, conv) = native_app();
+            app.notify = Some(level);
+            let mut reply = message(Body::Text("surviving reply".into()));
+            reply.reply_to = Some(ReplyRef { id: 3, parent: Some(("bob".into(), "deleted plaintext".into())), warnings: vec![] });
+            app.defer_notification(&conv, &reply);
+            app.purge_deleted(&conv, 3);
+            let pending = &app.deferred_notifications.messages[0].message;
+            assert!(pending.reply_to.as_ref().unwrap().parent.is_none());
+            assert_eq!(pending.body, Body::Text("surviving reply".into()));
+        }
     }
 
     #[tokio::test]
