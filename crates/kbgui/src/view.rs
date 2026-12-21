@@ -41,6 +41,8 @@ mod formatting_tests;
 mod nav_attention_tests;
 #[cfg(test)]
 mod inbox_identity_tests;
+#[cfg(test)]
+mod inbox_visibility_tests;
 use people::to_profile;
 
 pub(crate) type El<'a> = Element<'a, Msg>;
@@ -891,13 +893,15 @@ impl App {
     }
 
     /// The inbox as shown: 1:1 and group chats newest first, then each big team (by name)
-    /// with its channels (by name). Hidden conversations are only found by the filter (as the
-    /// official inbox search).
+    /// with its channels (by name). The official inbox lists private chats. Keep public
+    /// metadata for explicit destinations and drafts, but omit it from these rows.
+    /// Hidden private conversations are only found by the name filter.
     pub(crate) fn inbox_groups<'a>(&self, convs: &'a [ConvSummary]) -> (Vec<&'a ConvSummary>, Vec<(&'a str, Vec<&'a ConvSummary>)>) {
         let needle = self.filter.to_lowercase();
         let mut visible: Vec<&ConvSummary> = convs
             .iter()
-            .filter(|c| (!c.hidden || !needle.is_empty()) && display_name(c).to_lowercase().contains(&needle))
+            .filter(|c| !c.public && (!c.hidden || !needle.is_empty())
+                && display_name(c).to_lowercase().contains(&needle))
             .collect();
         visible.sort_by_key(|c| std::cmp::Reverse(c.last_ts));
         let (big, small): (Vec<&ConvSummary>, Vec<&ConvSummary>) = visible.into_iter().partition(|c| c.channel.is_some());
