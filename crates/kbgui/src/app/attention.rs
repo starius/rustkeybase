@@ -125,6 +125,13 @@ impl App {
         }
     }
 
+    pub(super) fn purge_history_attention(&mut self, conv: &ConvId, upto: MsgId) {
+        if let Some(live) = self.attention.live.get_mut(conv) {
+            live.mentions.retain(|id, _| *id >= upto);
+            if live.last < upto { live.last = 0; }
+        }
+    }
+
     pub(super) fn attention_total(&mut self, id: &ConvId, total: Option<u32>) {
         if total == Some(0) && self.reads.get(id).is_none_or(|read| read.intent.is_none()) {
             self.attention.live.remove(id);

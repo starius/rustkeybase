@@ -353,6 +353,31 @@ impl<T: Merge + Clone> Loadable<T> {
     }
 }
 
+/// Keep known deletions for the session, even after a thread is evicted.
+/// A history cutoff is exclusive and independent for each conversation.
+#[derive(Default)]
+pub(crate) struct Deletions {
+    ids: std::collections::HashSet<(ConvId, MsgId)>,
+    before: HashMap<ConvId, MsgId>,
+}
+
+impl Deletions {
+    fn by_history(&self, conv: &ConvId, id: MsgId) -> bool {
+        self.before.get(conv).is_some_and(|upto| id < *upto)
+    }
+
+    fn contains(&self, key: &(ConvId, MsgId)) -> bool {
+        self.by_history(&key.0, key.1) || self.ids.contains(key)
+    }
+
+    fn insert(&mut self, key: (ConvId, MsgId)) {
+        if !self.by_history(&key.0, key.1) { self.ids.insert(key); }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool { self.ids.is_empty() && self.before.is_empty() }
+}
+
 #[derive(Debug, Default)]
 pub struct Thread {
     pub msgs: Loadable<ChatMessage>,
@@ -614,7 +639,7 @@ pub struct App {
     exploded: std::collections::HashSet<(ConvId, MsgId)>,
     /// Messages seen deleted, likewise kept apart from threads: a page fetched before the
     /// delete does not bring them back.
-    deleted: std::collections::HashSet<(ConvId, MsgId)>,
+    deleted: Deletions,
     /// Emoji picker for a message, and its search text.
     pub picker: Option<ReacjiContext>,
     pub picker_query: String,
@@ -1103,7 +1128,7 @@ impl App {
             failed_edit: HashMap::new(),
             edit_deadlines: HashMap::new(),
             exploded: std::collections::HashSet::new(),
-            deleted: std::collections::HashSet::new(),
+            deleted: Deletions::default(),
             picker: None,
             picker_query: String::new(),
             reacji: Reacji::default(),
@@ -1382,7 +1407,7 @@ impl App {
         self.edit_deadlines.remove(&(conv.clone(), id));
         self.exploded.insert((conv.clone(), id));
         self.purge_quoted_parent(conv, id);
-        self.purge_message_actions(conv, id);
+        self.purge_message_actions(conv, |target| target == id);
         self.drop_preview(conv, id);
     }
 
@@ -1410,28 +1435,53 @@ impl App {
         }
         self.edit_deadlines.remove(&(conv.clone(), id));
         self.purge_quoted_parent(conv, id);
-        self.purge_message_actions(conv, id);
+        self.purge_message_actions(conv, |target| target == id);
         self.drop_preview(conv, id);
     }
 
+    fn purge_history(&mut self, conv: &ConvId, upto: MsgId) {
+        let before = self.deleted.before.entry(conv.clone()).or_default();
+        if upto <= *before { return; }
+        *before = upto;
+        if let Some(t) = self.threads.get_mut(conv) {
+            if let Some(rows) = &mut t.msgs.data { rows.retain_mut(|m| keep_history(m, upto)); }
+            t.msgs.pending.retain_mut(|m| keep_history(m, upto));
+            t.below.retain(|_, m| keep_history(m, upto));
+            t.during.retain(|_, m| keep_history(m, upto));
+            t.heights.retain(|id| id >= upto);
+            t.msgs.touch();
+            t.sync_rows(&self.me);
+        }
+        if let Some(s) = self.search.as_mut().filter(|s| &s.conv == conv) { s.purge_history(upto); }
+        if let Some(all) = &mut self.all { all.purge_history(conv, upto); }
+        self.edit_deadlines.retain(|(c, id), _| c != conv || *id >= upto);
+        self.purge_message_actions(conv, |target| target < upto);
+        self.pending_jump.take_if(|(c, landing)| c == conv && matches!(landing, links::Landing::Message(id) if *id < upto));
+        self.dismiss_popups(|chat, message| chat == conv && message.is_some_and(|id| id < upto));
+        self.purge_history_attention(conv, upto);
+        let gone: Vec<_> = self.files.previews.keys()
+            .filter_map(|(c, id)| (c == conv && *id < upto).then_some(*id)).collect();
+        for id in gone { self.drop_preview(conv, id); }
+    }
+
     /// Stop referencing a gone message without losing the unrelated draft put aside for it.
-    fn purge_message_actions(&mut self, conv: &ConvId, id: MsgId) {
-        self.picker.take_if(|picker| &picker.conv == conv && picker.target == id);
-        self.confirm_delete.take_if(|confirm| &confirm.origin.conv == conv && confirm.target == id);
+    fn purge_message_actions(&mut self, conv: &ConvId, gone: impl Fn(MsgId) -> bool) {
+        self.picker.take_if(|picker| &picker.conv == conv && gone(picker.target));
+        self.confirm_delete.take_if(|confirm| &confirm.origin.conv == conv && gone(confirm.target));
         if let Some(q) = self.failed_edit.get_mut(conv) {
-            for (_, text) in q.iter_mut().filter(|(t, _)| *t == id) {
+            for (_, text) in q.iter_mut().filter(|(t, _)| gone(*t)) {
                 text.zeroize();
             }
-            q.retain(|(t, _)| *t != id);
+            q.retain(|(t, _)| !gone(*t));
         }
         if let Some((_, c)) = self.stash.get_mut(conv)
-            && matches!(c, Some(Compose::Reply(t) | Compose::Edit(t)) if *t == id)
+            && matches!(c, Some(Compose::Reply(t) | Compose::Edit(t)) if gone(*t))
         {
             *c = None;
         }
         match self.compose.get(conv) {
-            Some(Compose::Edit(target)) if *target == id => self.end_edit(conv),
-            Some(Compose::Reply(target)) if *target == id => {
+            Some(Compose::Edit(target)) if gone(*target) => self.end_edit(conv),
+            Some(Compose::Reply(target)) if gone(*target) => {
                 self.compose.remove(conv);
                 self.replace_composer_intent(conv);
             }
@@ -2912,7 +2962,7 @@ impl App {
         self.failed_edit.clear();
         self.edit_deadlines.clear();
         self.exploded.clear();
-        self.deleted.clear();
+        self.deleted = Deletions::default();
         self.picker = None;
         self.picker_query.zeroize();
         self.reacji.clear_session();
@@ -3019,6 +3069,11 @@ impl App {
     fn on_event(&mut self, ev: Event) -> Task<Msg> {
         match ev {
             Event::Connection(c) => return Task::batch([self.set_connection(c), self.mark_read()]),
+            Event::HistoryDeleted(id, upto) => self.purge_history(&id, upto),
+            Event::NewMessage(id, mut m) | Event::Changed(id, mut m) if self.deleted.by_history(&id, m.id) => {
+                window::wipe(&mut m);
+                return Task::none();
+            }
             Event::Changed(id, m) => {
                 let gone = matches!(m.body, Body::Exploded { .. }).then_some(m.id);
                 self.changed(&id, &m);
@@ -3111,7 +3166,7 @@ fn explode(m: &mut ChatMessage) {
 /// plaintext) even if `m` was fetched before that.
 pub(crate) fn settle(
     exploded: &std::collections::HashSet<(ConvId, MsgId)>,
-    deleted: &std::collections::HashSet<(ConvId, MsgId)>,
+    deleted: &Deletions,
     conv: &ConvId,
     mut m: ChatMessage,
 ) -> ChatMessage {
@@ -3128,6 +3183,18 @@ pub(crate) fn settle(
     m
 }
 
+/// Retire the deleted rows and only the quoted parent of a surviving reply.
+fn keep_history(message: &mut ChatMessage, upto: MsgId) -> bool {
+    if message.id < upto {
+        window::wipe(message);
+        return false;
+    }
+    if let Some(parent) = message.reply_to.as_ref().map(|r| r.id).filter(|id| *id < upto) {
+        forget_quoted_parent(message, parent);
+    }
+    true
+}
+
 fn forget_quoted_parent(message: &mut ChatMessage, parent: MsgId) -> bool {
     let Some(reply) = message.reply_to.as_mut().filter(|reply| reply.id == parent) else { return false };
     if let Some((_, mut plaintext)) = reply.parent.take() {
@@ -3138,7 +3205,7 @@ fn forget_quoted_parent(message: &mut ChatMessage, parent: MsgId) -> bool {
 
 fn settle_quoted_parent(
     exploded: &std::collections::HashSet<(ConvId, MsgId)>,
-    deleted: &std::collections::HashSet<(ConvId, MsgId)>,
+    deleted: &Deletions,
     conv: &ConvId,
     message: &mut ChatMessage,
 ) {
@@ -3830,6 +3897,48 @@ pub(crate) mod tests {
         assert!(app.deleted.contains(&(conv.clone(), 3)) && !app.exploded.contains(&(conv.clone(), 3)));
         drop(app.on_data(Data::Changed(conv.clone(), Ok(vec![original]))));
         assert_eq!(app.msg(&conv, 3).unwrap().body, Body::Deleted, "later old plaintext stays gone");
+    }
+
+    #[test]
+    fn history_deletion_clears_copies_and_composer_targets_and_fences_late_pages() {
+        let (mut app, conv, other) = opened();
+        app.set_draft(&conv, "keep my draft");
+        app.compose.insert(conv.clone(), Compose::Reply(2));
+        app.enter_edit(&conv, 3, "editing");
+        let mut reply = text(4, "alice");
+        reply.reply_to = Some(ReplyRef { id: 2, parent: Some(("alice".into(), "old quote".into())), warnings: vec![] });
+        let stale = || vec![text(2, "alice"), text(3, "me"), reply.clone(), text(5, "alice")];
+        drop(app.load_thread(conv.clone()));
+        let t = app.threads.get_mut(&conv).unwrap();
+        let request = t.msgs.in_flight.unwrap();
+        t.msgs.data = Some(stale());
+        t.msgs.push_pending(text(3, "me"));
+        t.below.insert(2, text(2, "alice"));
+        t.during.insert(3, text(3, "me"));
+        app.files.previews.insert((conv.clone(), 2), Preview::Loading);
+        drop(app.on_data(Data::Event(Event::HistoryDeleted(conv.clone(), 4))));
+        drop(app.on_data(Data::Event(Event::HistoryDeleted(conv.clone(), 3))));
+        assert!(app.msg(&conv, 3).is_none());
+        assert!(app.msg(&conv, 4).unwrap().reply_to.as_ref().unwrap().parent.is_none());
+        assert!(app.threads.get_mut(&conv).unwrap().other_copies().all(|m| m.id >= 4));
+        assert!(app.files.previews.is_empty());
+        assert!(app.target_gone(&conv, 3) && !app.target_gone(&other, 3));
+        assert!(!app.compose.contains_key(&conv));
+        assert_eq!(app.drafts[&conv].text().trim_end(), "keep my draft");
+        drop(app.on_data(Data::Thread(conv.clone(), request, Ok((stale(), Some(2))))));
+        drop(app.on_data(Data::Event(Event::NewMessage(conv.clone(), text(3, "me")))));
+        drop(app.on_data(Data::Sent(conv.clone(), OutboxId([3; 16]), Ok(text(3, "me")))));
+        assert!(app.msg(&conv, 3).is_none());
+        assert!(app.msg(&conv, 4).unwrap().reply_to.as_ref().unwrap().parent.is_none());
+
+        // The cutoff belongs to the session, even before a window exists.
+        drop(app.on_data(Data::Event(Event::HistoryDeleted(other.clone(), 4))));
+        drop(app.load_thread(other.clone()));
+        let request = app.threads[&other].msgs.in_flight.unwrap();
+        drop(app.on_data(Data::ThreadCached(other.clone(), request, Ok(Some((stale(), None))))));
+        assert!(app.msg(&other, 3).is_none() && app.msg(&other, 4).is_some());
+        app.end_session();
+        assert!(!app.target_gone(&conv, 3));
     }
 
     #[test]

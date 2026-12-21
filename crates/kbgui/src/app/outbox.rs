@@ -54,7 +54,13 @@ pub struct DeadlineQuery {
 impl App {
     /// Sent texts and uploaded attachments obey the same window and unread boundaries.
     /// Return whether the completed send may scroll the currently displayed window.
-    pub(super) fn settle_sent_message(&mut self, conv: &ConvId, message: ChatMessage) -> (Task<Msg>, bool) {
+    pub(super) fn settle_sent_message(&mut self, conv: &ConvId, mut message: ChatMessage) -> (Task<Msg>, bool) {
+        // The outbox acknowledgement still stands if history was cleared
+        // while a send or attachment upload was in flight.
+        if self.deleted.by_history(conv, message.id) {
+            window::wipe(&mut message);
+            return (Task::none(), false);
+        }
         // A delayed completion already shown before "Mark as unread" cannot undo it.
         let fenced = self.kept_unread.as_ref().is_some_and(|(id, tail)| id == conv && message.id <= *tail);
         if let Some(thread) = self.threads.get_mut(conv) {
@@ -216,6 +222,14 @@ impl App {
         if let Some(id) = accepted {
             self.acknowledge_outgoing(conv, id);
         }
+        // Preserve an authenticated delivery acknowledgement, but never
+        // display old content or create an individual tombstone per row.
+        if self.deleted.by_history(conv, message.id) {
+            window::wipe(message);
+            message.body = Body::Deleted;
+            message.reactions.clear();
+            return accepted;
+        }
         let expired = message.explode.is_some_and(|at| at <= crate::view::now_ms());
         if expired || matches!(message.body, Body::Exploded { .. }) || self.exploded.contains(&(conv.clone(), message.id)) {
             if !matches!(message.body, Body::Exploded { .. }) { explode(message); }
@@ -241,6 +255,9 @@ impl App {
                 | Data::Around(conv, _, Ok((messages, _, _))) | Data::Changed(conv, Ok(messages))
                 | Data::Edited(conv, _, _, _, Ok(messages)) => {
                     for message in &mut *messages { self.accept_outgoing_message(conv, message); }
+                    if let Some(&upto) = self.deleted.before.get(conv) {
+                        messages.retain(|message| message.id >= upto);
+                    }
                     // A parent tombstone may follow its reply in this very batch.
                     for message in messages { self.settle_quoted_parent(conv, message); }
                 }

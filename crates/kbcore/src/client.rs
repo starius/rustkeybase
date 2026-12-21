@@ -416,6 +416,8 @@ pub enum Event {
     /// The new state of an existing message (same id) after an edit, reaction or verified
     /// deletion (then `body` is [`MsgBody::Deleted`]).
     Changed(String, ChatMessage),
+    /// A verified administrator removed messages strictly below this ID.
+    HistoryDeleted(String, u64),
     ConvUpdated(ConvSummary),
     /// A local preference/description readback or cached snippet refresh. This is not
     /// evidence of new membership and must not restore a conversation already removed.
@@ -2732,7 +2734,17 @@ impl Online {
                     | Body::AttachmentUploaded { target, .. },
                 )) => vec![*target],
                 Some(Ok(Body::Delete { targets })) => targets.clone(),
-                Some(Ok(Body::DeleteHistory { .. })) => vec![], // refetched on ConvUpdated
+                Some(Ok(Body::DeleteHistory { .. })) => {
+                    if let Some(upto) = cached::history_cutoff(&u.items, &u.team) {
+                        if let Some(loaded) = self.loaded.lock().unwrap().get_mut(&conv_id) {
+                            for (_, item) in loaded.items.range_mut(..upto) {
+                                msgcache::purge_item(item);
+                            }
+                        }
+                        self.emit(Event::HistoryDeleted(id.clone(), upto));
+                    }
+                    vec![]
+                }
                 _ => {
                     for m in self.shown(&conv, &u, &u.items).await? {
                         self.emit(Event::NewMessage(id.clone(), m));

@@ -166,6 +166,17 @@ impl Search {
         }
     }
 
+    pub(super) fn purge_history(&mut self, upto: MsgId) {
+        let selected = self.selected_id();
+        self.hits.retain_mut(|m| keep_history(m, upto));
+        self.hit_ids.retain(|id| *id >= upto);
+        self.selected = selected.and_then(|id| self.hits.iter().position(|m| m.id == id));
+        self.changed.retain(|id, change| {
+            if let Some(m) = change { keep_history(m, upto); }
+            *id >= upto
+        });
+    }
+
     pub(super) fn purge_parent(&mut self, parent: MsgId) {
         for message in &mut self.hits { forget_quoted_parent(message, parent); }
         for message in self.changed.values_mut().flatten() { forget_quoted_parent(message, parent); }
@@ -743,6 +754,19 @@ mod tests {
         page(&mut app, vec![fresh], 1, None);
         assert_eq!(ids(&app), [5]);
         drop(click_rendered_hit(&app, "search_result"));
+    }
+
+    #[test]
+    fn history_deletion_retires_local_hits_and_filters_late_results() {
+        let (mut app, conv) = app_with_thread(true);
+        search(&mut app, "hello");
+        assert_eq!(ids(&app), [7, 5]);
+        drop(app.on_event(Event::Changed(conv.clone(), msg(5, "hello edited"))));
+        drop(app.on_event(Event::HistoryDeleted(conv.clone(), 7)));
+        assert_eq!(ids(&app), [7]);
+        page(&mut app, vec![msg(5, "hello edited"), msg(2, "hello old")], 2, None);
+        assert_eq!(ids(&app), [7]);
+        assert_eq!(app.search.as_ref().unwrap().selected_id(), Some(7));
     }
 
     #[test]

@@ -545,6 +545,8 @@ pub enum Event {
     NewMessage(ConvId, ChatMessage),
     /// An existing message was edited, reacted to or deleted (same id).
     Changed(ConvId, ChatMessage),
+    /// A verified administrator removed messages strictly below this ID.
+    HistoryDeleted(ConvId, MsgId),
     /// The unread badge count of a conversation changed.
     Unread(ConvId, u32),
     /// Total unread visible messages, including messages that do not notify on desktop.

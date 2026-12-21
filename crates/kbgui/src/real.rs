@@ -873,6 +873,7 @@ impl Backend for RealBackend {
             let ev = match rx.recv().await {
                 Ok(kc::Event::NewMessage(id, m)) => Event::NewMessage(ConvId(id), message(m)),
                 Ok(kc::Event::Changed(id, m)) => Event::Changed(ConvId(id), message(m)),
+                Ok(kc::Event::HistoryDeleted(id, upto)) => Event::HistoryDeleted(ConvId(id), upto),
                 Ok(kc::Event::Unread(id, n)) => Event::Unread(ConvId(id), n),
                 Ok(kc::Event::UnreadTotal(id, n)) => Event::UnreadTotal(ConvId(id), n),
                 Ok(kc::Event::Typing { conv, username, typing }) => Event::Typing(ConvId(conv), username, typing),

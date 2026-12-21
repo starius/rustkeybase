@@ -190,6 +190,16 @@ impl AllSearch {
         }
     }
 
+    pub(super) fn purge_history(&mut self, conv: &ConvId, upto: MsgId) {
+        self.selected.take_if(|(c, id)| c == conv && *id < upto);
+        self.changed.retain(|(c, id), _| c != conv || *id >= upto);
+        self.changed_order.retain(|(c, id)| c != conv || *id >= upto);
+        if let Some(g) = self.groups.iter_mut().find(|g| &g.conv == conv) {
+            g.hits.retain(|hit| hit.id >= upto);
+        }
+        self.groups.retain(|g| !g.hits.is_empty() || g.failed.is_some());
+    }
+
     fn remove(&mut self, conv: &ConvId, id: MsgId) {
         if self.selected.as_ref().is_some_and(|(c, selected)| c == conv && *selected == id) {
             self.selected = None;
@@ -729,6 +739,20 @@ mod tests {
         drop(a.on_event(Event::Changed(conv, msg(2, "green"))));
         a.all_event(run, Some(conv_ev("x", AllCursor::Done, vec![msg(1, "blue"), msg(2, "blue")])));
         assert_eq!(ids(&a), [("x".into(), vec![1])]);
+    }
+
+    #[test]
+    fn history_deletion_retires_global_hits_without_a_loaded_thread() {
+        let mut a = app();
+        let run = start(&mut a, "hello");
+        for name in ["x", "y"] {
+            a.all_event(run, Some(conv_ev(name, AllCursor::Done, vec![msg(1, "hello")])));
+        }
+        let conv = ConvId("x".into());
+        drop(a.on_event(Event::HistoryDeleted(conv.clone(), 5)));
+        assert_eq!(ids(&a), [("y".into(), vec![1])]);
+        a.all_event(run, Some(conv_ev("x", AllCursor::Done, vec![msg(2, "hello stale"), msg(5, "hello new")])));
+        assert_eq!(ids(&a), [("x".into(), vec![5]), ("y".into(), vec![1])]);
     }
 
     #[test]

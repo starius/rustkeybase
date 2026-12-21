@@ -421,6 +421,18 @@ fn admin_ids(items: &[Item], team: &Team) -> BTreeSet<u64> {
         .collect()
 }
 
+/// Only a verified history delete with the same authority as a cache
+/// purge can invalidate the whole conversation in an open client.
+pub(super) fn history_cutoff(items: &[Item], team: &Team) -> Option<u64> {
+    let admins = admin_ids(items, team);
+    items.iter().filter(|i| admins.contains(&i.id)).filter_map(|i| {
+        match i.msg.as_ref().ok()?.body {
+            Body::DeleteHistory { upto } if upto > 0 => Some(upto),
+            _ => None,
+        }
+    }).max()
+}
+
 /// The superseders the server names for each boxed message.
 fn server_supers(boxed: &[Value]) -> BTreeMap<u64, Vec<u64>> {
     boxed
@@ -1126,6 +1138,19 @@ mod tests {
         };
         let p = e.prepare(vec![Change::Ingest(ing)]).unwrap().unwrap();
         e.finish(p).unwrap();
+    }
+
+    #[test]
+    fn history_cutoffs_require_a_verified_administrator_of_the_signing_incarnation() {
+        let mut team = Team::default();
+        let mut rows = vec![item(81, Body::DeleteHistory { upto: 80 })];
+        team.members.insert(format!("{ALICE}%2"), Role::Admin);
+        team.members.insert(format!("{ALICE}%1"), Role::Writer);
+        assert_eq!(history_cutoff(&rows, &team), None);
+        team.members.insert(format!("{ALICE}%1"), Role::Admin);
+        assert_eq!(history_cutoff(&rows, &team), Some(80));
+        rows[0].msg = Err("not verified".into());
+        assert_eq!(history_cutoff(&rows, &team), None);
     }
 
     #[test]

@@ -146,7 +146,7 @@ impl App {
         self.dismiss_popups(|chat, message| chat == conv && message == Some(id));
     }
 
-    fn dismiss_popups(&mut self, gone: impl Fn(&ConvId, Option<MsgId>) -> bool) {
+    pub(super) fn dismiss_popups(&mut self, gone: impl Fn(&ConvId, Option<MsgId>) -> bool) {
         self.popups.retain(|popup| {
             if gone(&popup.conv, popup.message) {
                 self.popups_closing.push(popup.window);

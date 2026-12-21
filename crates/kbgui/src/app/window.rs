@@ -1336,6 +1336,29 @@ mod app_tests {
     }
 
     #[test]
+    fn history_deletion_is_respected_by_in_flight_older_newer_and_around_pages() {
+        let (mut a, conv) = app();
+        drop(a.load_older_for_test(&conv));
+        let req = a.threads[&conv].older_req;
+        drop(a.on_event(Event::HistoryDeleted(conv.clone(), 850)));
+        drop(a.on_data(Data::Older(conv.clone(), req, Ok((vec![msg(810, "old"), msg(850, "kept")], Some(810))))));
+        assert!(a.msg(&conv, 810).is_none() && a.msg(&conv, 850).is_some());
+
+        drop(a.jump_to(conv.clone(), 800, None));
+        let req = around_req(&a, &conv);
+        drop(a.on_event(Event::HistoryDeleted(conv.clone(), 860)));
+        drop(a.on_data(Data::Around(conv.clone(), req, Ok((
+            vec![msg(820, "old"), msg(860, "kept")], Some(820), Some(870),
+        )))));
+        assert_eq!(ids(&a, &conv), [860]);
+        drop(a.load_newer(conv.clone()));
+        let req = a.threads[&conv].newer_req;
+        drop(a.on_event(Event::HistoryDeleted(conv.clone(), 890)));
+        drop(a.on_data(Data::Newer(conv.clone(), req, Ok((vec![msg(880, "old"), msg(890, "kept")], None)))));
+        assert_eq!(ids(&a, &conv), [890]);
+    }
+
+    #[test]
     fn paging_waits_for_a_jump_and_old_pages_are_dropped() {
         let (mut a, conv) = app();
         // An older page of the old window is in flight when the jump starts.
