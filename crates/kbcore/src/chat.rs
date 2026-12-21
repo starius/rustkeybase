@@ -500,15 +500,29 @@ pub async fn get_thread(
     num: u32,
     next: Option<&[u8]>,
 ) -> Result<(Vec<Value>, Option<Vec<u8>>)> {
+    get_thread_page(rpc, conv_id, num, next, None).await
+}
+
+async fn get_thread_page(
+    rpc: &Rpc,
+    conv_id: &[u8],
+    num: u32,
+    next: Option<&[u8]>,
+    query: Option<Value>,
+) -> Result<(Vec<Value>, Option<Vec<u8>>)> {
     let mut pag = vec![("num", Value::from(num))];
     if let Some(n) = next {
         pag.push(("next", msgpack::bin(n.to_vec())));
     }
-    let arg = msgpack::map([
+    let mut args = vec![
         ("conversationID", msgpack::bin(conv_id.to_vec())),
         ("reason", Value::from(0)),
         ("pagination", msgpack::map(pag)),
-    ]);
+    ];
+    if let Some(query) = query {
+        args.push(("query", query));
+    }
+    let arg = msgpack::map(args);
     let res = rpc
         .call("chat.1.remote.getThreadRemote", arg, CALL_TIMEOUT)
         .await?;
@@ -527,23 +541,11 @@ pub async fn get_thread_typed(
     num: u32,
     types: &[i64],
 ) -> Result<Vec<Value>> {
-    let arg = msgpack::map([
-        ("conversationID", msgpack::bin(conv_id.to_vec())),
-        ("reason", Value::from(0)),
-        (
-            "query",
-            msgpack::map([(
-                "messageTypes",
-                Value::Array(types.iter().map(|&t| Value::from(t)).collect()),
-            )]),
-        ),
-        ("pagination", msgpack::map([("num", Value::from(num))])),
-    ]);
-    let res = rpc
-        .call("chat.1.remote.getThreadRemote", arg, CALL_TIMEOUT)
-        .await?;
-    let thread = field(&res, "thread").ok_or_else(|| chat_err("no thread in reply"))?;
-    Ok(list(thread, "messages").to_vec())
+    let query = msgpack::map([(
+        "messageTypes",
+        Value::Array(types.iter().map(|&t| Value::from(t)).collect()),
+    )]);
+    Ok(get_thread_page(rpc, conv_id, num, None, Some(query)).await?.0)
 }
 
 /// Up to `num` messages older than `before` (`ThreadPager`: the cursor is the msgpack-encoded id of
@@ -717,6 +719,76 @@ pub async fn get_messages(rpc: &Rpc, conv_id: &[u8], ids: &[u64]) -> Result<Vec<
         .call("chat.1.remote.getMessagesRemote", arg, CALL_TIMEOUT)
         .await?;
     Ok(list(&res, "msgs").to_vec())
+}
+
+/// Fetch only the missing action targets, then their superseders and any
+/// deletes of those superseders. Server hints select IDs, never authorize
+/// changes. The caller verifies the returned records like any history page.
+pub(crate) async fn get_action_targets(
+    rpc: &Rpc, conv_id: &[u8], recent: &[Item], targets: &[u64], for_delete: bool,
+) -> Result<Vec<Value>> {
+    // At most the old ten history calls including the recent posting page.
+    let mut budget = 9;
+    let mut have: BTreeSet<u64> = recent.iter().map(|i| i.id).collect();
+    let mut want: BTreeSet<u64> = targets.iter().copied().collect();
+    let mut boxed = Vec::new();
+    for depth in 0..=2 {
+        let missing: Vec<_> = want.difference(&have).copied().collect();
+        if missing.is_empty() { break; }
+        let calls = missing.len().div_ceil(100);
+        if calls > budget { return Err(chat_err("too many related messages to verify")); }
+        budget -= calls;
+        let start = boxed.len();
+        for chunk in missing.chunks(100) {
+            for b in get_messages(rpc, conv_id, chunk).await? {
+                let id = field(&b, "serverHeader").map_or(0, |h| uint(h, "messageID"));
+                if !chunk.contains(&id) || !have.insert(id) {
+                    return Err(chat_err("unexpected message in history response"));
+                }
+                boxed.push(b);
+            }
+        }
+        // An absent original is reported by the normal unavailable-target
+        // checks. Do not act on an original missing a named change.
+        if depth > 0 && missing.iter().any(|id| !have.contains(id)) {
+            return Err(chat_err("a related message could not be fetched"));
+        }
+        want = superseder_ids(&boxed[start..]);
+    }
+
+    // supersededBy names only the latest edit. Like getAllDeletedEdits,
+    // a delete also needs earlier edits and attachment uploads since just
+    // before the original. Keep this filtered query within the same budget.
+    if for_delete && let [target] = targets
+        && let Some(h) = boxed.iter().filter_map(|b| field(b, "serverHeader"))
+            .find(|h| uint(h, "messageID") == *target)
+    {
+        let query = msgpack::map([
+            ("markAsRead", false.into()),
+            ("messageTypes", Value::Array(vec![MT_EDIT.into(), MT_ATTACHMENTUPLOADED.into()])),
+            ("after", int(h, "ctime").saturating_sub(2000).into()),
+        ]);
+        let mut next = None;
+        loop {
+            if budget == 0 { return Err(chat_err("too many related messages to verify")); }
+            budget -= 1;
+            let (page, more) = get_thread_page(rpc, conv_id, 100, next.as_deref(), Some(query.clone())).await?;
+            if page.len() > 100 { return Err(chat_err("oversized history response")); }
+            let mut reached_target = false;
+            for b in page {
+                let id = field(&b, "serverHeader").map_or(0, |h| uint(h, "messageID"));
+                if id == 0 { return Err(chat_err("missing message ID in history response")); }
+                if id <= *target {
+                    reached_target = true;
+                } else if have.insert(id) {
+                    boxed.push(b);
+                }
+            }
+            if reached_target || more.is_none() { break; }
+            next = more;
+        }
+    }
+    Ok(boxed)
 }
 
 /// Uids of the (claimed) senders of boxed messages: the users to load before unboxing.
@@ -5134,6 +5206,118 @@ mod tests {
         let mut wiped = items[0].clone();
         wiped.wipe();
         assert!(matches!(wiped.msg.as_ref().unwrap().body, Body::Empty));
+    }
+
+    async fn action_request(server: &mut tokio::io::DuplexStream) -> Vec<Value> {
+        use tokio::io::AsyncReadExt;
+        let size = match server.read_u8().await.unwrap() {
+            n @ 0..=127 => n as usize,
+            0xcc => server.read_u8().await.unwrap() as usize,
+            0xcd => server.read_u16().await.unwrap() as usize,
+            _ => panic!("unexpected frame size"),
+        };
+        let mut bytes = vec![0; size];
+        server.read_exact(&mut bytes).await.unwrap();
+        msgpack::decode(&bytes).unwrap().as_array().unwrap().clone()
+    }
+
+    async fn action_response(server: &mut tokio::io::DuplexStream, request: &[Value], reply: Value) {
+        use tokio::io::AsyncWriteExt;
+        let response = msgpack::encode(&Value::Array(vec![1.into(), request[1].clone(), Value::Nil, reply]));
+        let mut framed = msgpack::encode(&Value::from(response.len() as u64));
+        framed.extend(response);
+        server.write_all(&framed).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn actions_reach_a_target_more_than_a_thousand_messages_back() {
+        let f = fixture();
+        let mut original = boxed(&f, 100, text("old"), MT_TEXT);
+        let mut reaction = boxed(&f, 102, Draft::reaction(100, ":+1:", f.users.keys().next().unwrap()).unwrap().body, MT_REACTION);
+        for (row, next, reactions) in [(&mut original, 101, vec![102.into()]), (&mut reaction, 103, vec![])] {
+            let mut fields = field(row, "serverHeader").unwrap().as_map().unwrap().clone();
+            fields.push(("supersededBy".into(), Value::from(next)));
+            fields.push(("r".into(), Value::Array(reactions)));
+            set(row, &["serverHeader"], Value::Map(fields));
+        }
+        let edit = boxed(&f, 101, Draft::edit(100, "edited").body, MT_EDIT);
+        let deleted = boxed(&f, 103, Draft::delete(vec![102]).body, MT_DELETE);
+        let tail = unbox(&boxed(&f, 1200, text("recent"), MT_TEXT), &f.conv, &Keys::Public, &f.users);
+        let (rpc, mut server) = Rpc::test_connection();
+        let id = f.conv.id.clone();
+        let task = tokio::spawn(async move {
+            get_action_targets(&rpc, &id, &[tail], &[100, 1200, 100], false).await
+        });
+        for (ids, replies) in [(vec![100], vec![original]), (vec![101, 102], vec![edit, reaction]), (vec![103], vec![deleted])] {
+            let request = action_request(&mut server).await;
+            assert_eq!(request[2].as_str(), Some("chat.1.remote.getMessagesRemote"));
+            let arg = &request[3].as_array().unwrap()[0];
+            assert_eq!(bytes(arg, "conversationID"), f.conv.id);
+            assert_eq!(uints(arg, "messageIDs"), ids);
+            action_response(&mut server, &request, msgpack::map([("msgs", Value::Array(replies))])).await;
+        }
+        let rows = task.await.unwrap().unwrap();
+        let mut items: Vec<_> = rows.iter().map(|b| unbox(b, &f.conv, &Keys::Public, &f.users)).collect();
+        check_thread(&mut items);
+        let me = f.users.keys().next().unwrap();
+        assert_eq!(&target_sender(&items, 100).unwrap(), me);
+        assert!(check_editable(&items, 100, me).is_ok());
+        assert_eq!(delete_ids(&items, 100, me).unwrap(), [100, 101, 102]);
+        let shown = render(&items, None, &f.users);
+        assert_eq!(shown[0].text.as_deref(), Ok("edited"));
+        assert!(shown[0].reactions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_an_old_message_includes_edits_older_than_the_named_latest() {
+        let f = fixture();
+        let mut original = boxed(&f, 100, text("old"), MT_TEXT);
+        let mut header = field(&original, "serverHeader").unwrap().as_map().unwrap().clone();
+        header.push(("supersededBy".into(), 105.into()));
+        set(&mut original, &["serverHeader"], Value::Map(header));
+        let edit = |id, target| boxed(&f, id, Draft::edit(target, "new").body, MT_EDIT);
+        let (rpc, mut server) = Rpc::test_connection();
+        let id = f.conv.id.clone();
+        let task = tokio::spawn(async move {
+            get_action_targets(&rpc, &id, &[], &[100], true).await
+        });
+        for row in [original, edit(105, 100)] {
+            let request = action_request(&mut server).await;
+            action_response(&mut server, &request, msgpack::map([("msgs", Value::Array(vec![row]))])).await;
+        }
+        let request = action_request(&mut server).await;
+        assert_eq!(request[2].as_str(), Some("chat.1.remote.getThreadRemote"));
+        let arg = &request[3].as_array().unwrap()[0];
+        let query = field(arg, "query").unwrap();
+        assert_eq!(uints(query, "messageTypes"), [MT_EDIT as u64, MT_ATTACHMENTUPLOADED as u64]);
+        assert_eq!(int(query, "after"), 1_800_000_000_000 - 2000);
+        assert_eq!(field(query, "markAsRead").and_then(Value::as_bool), Some(false));
+        let thread = msgpack::map([
+            ("messages", Value::Array(vec![edit(105, 100), edit(104, 99)])),
+            ("pagination", msgpack::map([("next", msgpack::bin(vec![1]))])),
+        ]);
+        action_response(&mut server, &request, msgpack::map([("thread", thread)])).await;
+        let request = action_request(&mut server).await;
+        let arg = &request[3].as_array().unwrap()[0];
+        assert_eq!(bytes(field(arg, "pagination").unwrap(), "next"), [1]);
+        let thread = msgpack::map([("messages", Value::Array(vec![edit(101, 100)]))]);
+        action_response(&mut server, &request, msgpack::map([("thread", thread)])).await;
+
+        let rows = task.await.unwrap().unwrap();
+        assert_eq!(rows.len(), 4, "the named latest edit should appear only once");
+        let mut items: Vec<_> = rows.iter().map(|b| unbox(b, &f.conv, &Keys::Public, &f.users)).collect();
+        check_thread(&mut items);
+        items.sort_by_key(|i| i.id);
+        let me = f.users.keys().next().unwrap();
+        assert_eq!(delete_ids(&items, 100, me).unwrap(), [100, 101, 105]);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_action_batch_is_refused_before_any_history_call() {
+        let (rpc, _server) = Rpc::test_connection();
+        let targets = (1..=1001).collect::<Vec<_>>();
+        let result = get_action_targets(&rpc, &[3; 32], &[], &targets, false).await;
+        assert!(result.unwrap_err().to_string().contains("too many related messages"));
     }
 
     #[test]

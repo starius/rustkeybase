@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 impl Online {
     /// The attachment of message `msg` as the app shows it: resolved by `chat::resolve_attachment`
     /// over the loaded thread when it holds the message (what was rendered), else over the
-    /// verified history back to it.
+    /// verified message and its superseders.
     async fn attachment(&self, conv: &Conversation, msg: u64) -> Result<Attachment> {
         let loaded = self.loaded.lock().unwrap().get(&conv.id).and_then(|l| {
             l.items
@@ -17,13 +17,11 @@ impl Online {
         });
         let mut items = match loaded {
             Some(items) => items,
-            None => self.history_to(conv, msg).await?.items,
+            None => {
+                let (_, mut recent) = self.recent(&conv.id).await?;
+                self.action_history(conv, &mut recent, &[msg], false).await?
+            }
         };
-        if !items.iter().any(|i| i.id == msg) {
-            // Older than the history bound: the message itself.
-            let boxed = chat::get_messages(&self.rpc().await?, &conv.id, &[msg]).await?;
-            items.extend(self.unbox(conv, &boxed).await?.items);
-        }
         let users = self
             .loaded
             .lock()

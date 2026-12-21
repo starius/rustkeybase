@@ -251,8 +251,6 @@ const UNBOX_WORKERS: usize = 4;
 const UNBOX_PARALLEL_MIN: usize = 16;
 /// User search results asked for (the official client asks for up to 100; the list shows ~10).
 const SEARCH_RESULTS: usize = 20;
-/// Pages of 100 searched back for the history of a changed message.
-const HISTORY_PAGES: usize = 10;
 /// Advertised bot commands are refetched after this long (Go refreshes on every listing).
 const BOT_COMMANDS_TTL: Duration = Duration::from_secs(120);
 
@@ -1665,28 +1663,26 @@ impl Online {
         Ok((conv, u, cursor))
     }
 
-    /// The thread from the newest message back to `oldest` (bounded), unboxed together.
-    async fn history_to(&self, conv: &Conversation, oldest: u64) -> Result<Unboxed> {
-        let rpc = self.rpc().await?;
-        let (mut boxed, mut next) = (Vec::new(), None);
-        for _ in 0..HISTORY_PAGES {
-            let (page, n) = chat::get_thread(&rpc, &conv.id, 100, next.as_deref()).await?;
-            let done = page.is_empty() || page.iter().filter_map(msg_id).any(|id| id <= oldest);
-            boxed.extend(page);
-            match n {
-                Some(n) if !done => next = Some(n),
-                _ => break,
-            }
+    /// Action targets can be far outside the posting page. Resolve them
+    /// separately so sparse records never become prev pointers or claim
+    /// contiguous cache coverage.
+    async fn action_history(
+        &self, conv: &Conversation, recent: &mut Unboxed, targets: &[u64], for_delete: bool,
+    ) -> Result<Vec<Item>> {
+        let mut items = recent.items.clone();
+        if targets.iter().any(|t| !items.iter().any(|it| it.id == *t)) {
+            let rpc = self.rpc().await?;
+            let boxed = chat::get_action_targets(&rpc, &conv.id, &items, targets, for_delete).await?;
+            let mut extra = self.unbox(conv, &boxed).await?;
+            let known = self.cache_known(conv, &mut extra.items).await;
+            self.cache_items(conv, &extra.team, &extra.items, &boxed, None).await;
+            recent.users.extend(extra.users);
+            recent.team = extra.team;
+            items.extend(extra.items);
+            items.extend(known.into_iter().filter(|i| !recent.items.iter().any(|r| r.id == i.id)));
         }
-        let mut u = self.unbox(conv, &boxed).await?;
-        u.items.sort_by_key(|i| i.id);
-        // Pages from the newest back: a contiguous range.
-        let ids = boxed.iter().filter_map(msg_id);
-        if let (Some(lo), Some(hi)) = (ids.clone().min(), ids.max()) {
-            self.cache_items(conv, &u.team, &u.items, &boxed, Some((lo, hi, lo == 1)))
-                .await;
-        }
-        Ok(u)
+        items.sort_by_key(|i| i.id);
+        Ok(items)
     }
 
     async fn thread(&self, conv_id: &[u8]) -> Result<(Vec<ChatMessage>, Option<u64>)> {
@@ -2341,18 +2337,13 @@ impl Online {
         lifetime: Option<u64>,
     ) -> Result<ChatMessage> {
         let (conv, mut u) = self.recent(conv_id).await?;
-        if let Some(p) = reply_to
-            && !u.items.iter().any(|i| i.id == p)
-        {
-            u = self.history_to(&conv, p).await?;
-        }
+        let mut all = self.action_history(&conv, &mut u, reply_to.as_slice(), false).await?;
         let parent = match reply_to {
-            Some(p) => Some((p, chat::target_sender(&u.items, p).map_err(|_| Error::ReplyUnavailable)?)),
+            Some(p) => Some((p, chat::target_sender(&all, p).map_err(|_| Error::ReplyUnavailable)?)),
             None => None,
         };
         let draft = chat::Draft::text(text, parent.as_ref().map(|(p, uid)| (*p, uid.as_str())))?;
         let item = self.post(&conv, &u, outbox_id, draft, lifetime).await?;
-        let mut all = u.items.clone();
         all.push(item.clone());
         let mut shown = self.shown(&conv, &u, &all).await?;
         shown.retain(|m| m.id == item.id);
@@ -2503,9 +2494,7 @@ impl Online {
         }
         let reply = draft.typ == chat::MT_TEXT;
         if draft.supersedes > 0 && !reply {
-            let target = u.items.iter().find(|i| i.id == draft.supersedes);
-            let bot = target.and_then(|i| i.msg.as_ref().ok()?.bot_uid.clone());
-            return bot.map(|b| hex::decode(b).map_err(client_err)).transpose();
+            return superseded_bot(&u.items, draft.supersedes);
         }
         let text = draft.searchable_text();
         let text = text.as_str();
@@ -2654,14 +2643,20 @@ impl Online {
         &self,
         conv_id: &[u8],
         target: u64,
+        for_delete: bool,
         make: impl FnOnce(&[Item], &str) -> Result<chat::Draft>,
     ) -> Result<Vec<ChatMessage>> {
-        let conv = self.conversation(conv_id).await?;
-        let u = self.history_to(&conv, target).await?;
-        let draft = make(&u.items, &self.me().user.uid)?;
+        let (conv, mut u) = self.recent(conv_id).await?;
+        let items = self.action_history(&conv, &mut u, &[target], for_delete).await?;
+        let mut draft = make(&items, &self.me().user.uid)?;
+        // The target (or a reaction being removed) may be outside the
+        // recent page supplied to post. Inherit its restricted bot here.
+        if !u.team.bot_settings.is_empty() && draft.supersedes > 0 {
+            draft.bot_uid = superseded_bot(&items, draft.supersedes)?;
+        }
         // Edits and reactions of an exploding message explode with it.
         let lifetime = if matches!(draft.typ, chat::MT_EDIT | chat::MT_REACTION) {
-            chat::superseder_lifetime(&u.items, target, chat::now_ms())?
+            chat::superseder_lifetime(&items, target, chat::now_ms())?
         } else {
             None
         };
@@ -2683,8 +2678,7 @@ impl Online {
             && let chat::Body::Delete { targets: t } = &m.body
         {
             for id in t {
-                if let Some(chat::Body::Reaction { target: r, .. }) = u
-                    .items
+                if let Some(chat::Body::Reaction { target: r, .. }) = items
                     .iter()
                     .find(|i| i.id == *id)
                     .and_then(|i| i.msg.as_ref().ok())
@@ -2766,15 +2760,14 @@ impl Online {
         pushed: &Value,
         targets: &[u64],
     ) -> Result<Vec<ChatMessage>> {
-        // Page back until the oldest target is included, so every supersede since then (edits,
-        // reactions, deletes) is applied, and the whole batch goes through one check.
-        let oldest = targets.iter().copied().min().unwrap_or(0);
-        let mut all = self.history_to(conv, oldest).await?;
+        let (_, mut all) = self.recent(&conv.id).await?;
+        all.items = self.action_history(conv, &mut all, targets, false).await?;
         if let Some(p) = msg_id(pushed)
             && !all.items.iter().any(|i| i.id == p)
         {
-            let mut extra = self.unbox(conv, std::slice::from_ref(pushed)).await?;
-            all.items.append(&mut extra.items);
+            let extra = self.unbox(conv, std::slice::from_ref(pushed)).await?;
+            all.users.extend(extra.users);
+            all.items.extend(extra.items);
             all.items.sort_by_key(|i| i.id);
         }
         let shown = self.shown(conv, &all, &all.items).await?;
@@ -2815,6 +2808,12 @@ impl Online {
             })
             .collect())
     }
+}
+
+fn superseded_bot(items: &[Item], target: u64) -> Result<Option<Vec<u8>>> {
+    let target = items.iter().find(|i| i.id == target);
+    let bot = target.and_then(|i| i.msg.as_ref().ok()?.bot_uid.as_ref());
+    bot.map(|b| hex::decode(b).map_err(client_err)).transpose()
 }
 
 fn msg_id(b: &Value) -> Option<u64> {
@@ -4103,7 +4102,7 @@ impl Client {
             chat::check_editable(items, target, me)?;
             Ok(chat::Draft::edit(target, text))
         };
-        o.guard(timed("edit", o.supersede(&id, target, make))).await
+        o.guard(timed("edit", o.supersede(&id, target, false, make))).await
     }
 
     /// Delete our message `target` with its edits, attachment uploads and reactions; then,
@@ -4118,7 +4117,7 @@ impl Client {
             Ok(chat::Draft::delete(ids))
         };
         let shown = o
-            .guard(timed("delete", o.supersede(&id, target, make)))
+            .guard(timed("delete", o.supersede(&id, target, true, make)))
             .await?;
         let assets = assets.into_inner().unwrap_or_default();
         if !assets.is_empty() {
@@ -4141,7 +4140,7 @@ impl Client {
             Some(r) => Ok(chat::Draft::delete(vec![r])),
             None => chat::Draft::reaction(target, emoji, &chat::target_sender(items, target)?),
         };
-        o.guard(timed("reaction", o.supersede(&id, target, make)))
+        o.guard(timed("reaction", o.supersede(&id, target, false, make)))
             .await
     }
 

@@ -705,10 +705,8 @@ impl Client {
                         }
                         let (conversation, mut history) = Box::pin(online.recent(&conv)).await?;
                         if let Some(parent) = candidate.message.draft.reply_to {
-                            if !history.items.iter().any(|message| message.id == parent) {
-                                history = Box::pin(online.history_to(&conversation, parent)).await?;
-                            }
-                            validate_scheduled_reply(&history.items, parent)?;
+                            let items = Box::pin(online.action_history(&conversation, &mut history, &[parent], false)).await?;
+                            validate_scheduled_reply(&items, parent)?;
                         }
                         if conversation.forced_lifetime().is_some() && online.paper_only {
                             return Err(Error::Ephemeral(EXPLODING_PAPER_ONLY_FORCED.into()));
