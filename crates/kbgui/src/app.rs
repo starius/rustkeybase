@@ -840,8 +840,10 @@ pub enum Msg {
     StartReply(MsgId),
     /// "Mark as unread" from this message of the open conversation.
     MarkUnread(MsgId),
-    /// Esc in the composer: stop editing/replying.
+    /// Escape closes transient controls and leaves unsaved edits intact.
     CancelCompose,
+    /// The composer's explicit close button, scoped to its rendered intent.
+    DiscardCompose,
     AskDelete(MsgId),
     ConfirmDelete(u64),
     CancelDelete(u64),
@@ -2273,12 +2275,25 @@ impl App {
                     return self.on_suggest(SuggestMsg::Close);
                 }
                 match self.compose.get(&id) {
-                    Some(Compose::Edit(_)) => self.end_edit(&id),
+                    Some(Compose::Edit(_)) if !self.has_working_edit(&id) => self.end_edit(&id),
+                    Some(Compose::Edit(_)) => {},
                     Some(Compose::Reply(_)) => {
                         self.compose.remove(&id);
                         self.replace_composer_intent(&id);
                     }
                     None if self.search.is_some() => return self.search_update(SearchMsg::Close),
+                    None => {}
+                }
+            }
+            Msg::DiscardCompose => {
+                if self.has_modal() || !matches!(self.screen, Screen::Main) || self.people.tab != Tab::Chat { return Task::none(); }
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                match self.compose.get(&id) {
+                    Some(Compose::Edit(_)) => self.end_edit(&id),
+                    Some(Compose::Reply(_)) => {
+                        self.compose.remove(&id);
+                        self.replace_composer_intent(&id);
+                    }
                     None => {}
                 }
             }
@@ -3328,7 +3343,7 @@ pub(crate) fn window_shortcut(event: &iced::Event) -> Option<Msg> {
 }
 
 /// Composer keys: Enter sends, Shift+Enter inserts a newline; Up in an empty
-/// composer edits our last message, Esc stops editing/replying.
+/// composer edits our last message; Escape preserves unsaved edits.
 pub fn composer_keys(empty: bool, composing: bool, suggesting: bool, mentioning: bool) -> impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
     move |kp| {
         let focused = matches!(kp.status, text_editor::Status::Focused { .. });
@@ -3867,9 +3882,37 @@ pub(crate) mod tests {
             assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)));
             assert_eq!(app.drafts[&conv].text().trim_end(), unsaved);
         }
-        // Escape without a search is still an explicit cancellation of the edit.
+        // Escape outside search must also leave dirty edits intact.
         drop(app.update(Msg::CancelCompose));
+        assert_eq!(app.drafts[&conv].text().trim_end(), unsaved);
+        assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)));
+        let origin = app.composer_context(&conv);
+        drop(app.update(origin.wrap(Msg::DiscardCompose)));
         assert_eq!(app.drafts[&conv].text().trim_end(), "ordinary draft kept underneath");
+        assert!(!app.compose.contains_key(&conv));
+    }
+
+    #[test]
+    fn explicit_edit_cancellation_is_fenced_to_the_rendered_composer() {
+        let (mut app, conv, other) = opened();
+        app.set_draft(&conv, "ordinary draft");
+        drop(app.update(Msg::StartEdit(3)));
+        let old = app.composer_context(&conv);
+        // Escape still dismisses an unchanged edit.
+        drop(app.update(Msg::CancelCompose));
+        assert!(!app.compose.contains_key(&conv));
+        drop(app.update(Msg::StartEdit(3)));
+        app.set_draft(&conv, "replacement edit");
+        drop(app.update(old.wrap(Msg::DiscardCompose)));
+        assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)));
+        assert_eq!(app.drafts[&conv].text().trim_end(), "replacement edit");
+        let current = app.composer_context(&conv);
+        app.selected = Some(other.clone());
+        drop(app.update(current.wrap(Msg::DiscardCompose)));
+        assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)));
+        app.selected = Some(conv.clone());
+        drop(app.update(current.wrap(Msg::DiscardCompose)));
+        assert_eq!(app.drafts[&conv].text().trim_end(), "ordinary draft");
         assert!(!app.compose.contains_key(&conv));
     }
 
@@ -3921,7 +3964,7 @@ pub(crate) mod tests {
                 let (draft, compose) = &app.stash[&conv];
                 assert_eq!(draft.trim_end(), original);
                 assert_eq!(*compose, Some(Compose::Reply(4)));
-                drop(app.update_inner(if submit_recovery { Msg::Send } else { Msg::CancelCompose }));
+                drop(app.update_inner(if submit_recovery { Msg::Send } else { Msg::DiscardCompose }));
                 assert_eq!(app.compose.get(&conv), Some(&Compose::Reply(4)));
                 assert_eq!(app.drafts[&conv].text().trim_end(), original);
                 assert_eq!(app.drafts[&other].text().trim_end(), "other chat draft");

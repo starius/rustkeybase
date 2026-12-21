@@ -471,6 +471,8 @@ async fn a_queued_up_arrow_only_edits_from_a_still_empty_plain_composer() {
     drop(app.update(up.clone()));
     assert!(app.drafts[&conv].is_empty(), "Up must not refill an edit the user cleared");
     drop(app.update(Msg::CancelCompose));
+    assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(8)), "clearing an edit is still unsaved work");
+    drop(app.update(app.composer_context(&conv).wrap(Msg::DiscardCompose)));
     app.drafts.remove(&conv);
     drop(app.update(up.clone()));
     assert!(!app.drafts.contains_key(&conv) && !app.compose.contains_key(&conv));
@@ -708,4 +710,44 @@ async fn typing_after_submit_or_completion_in_the_same_batch_starts_the_next_dra
             assert_eq!(app.outboxes[&conv][0].reply_to, (mode == "reply").then_some(2));
         }
     }
+}
+
+#[tokio::test]
+async fn escape_in_global_search_without_typing_preserves_the_working_message_edit() {
+    use iced::advanced::subscription::{self, Event};
+    use iced::keyboard::{Location, Modifiers, key};
+    let (mut app, conv, mut renderer) = fixture();
+    drop(app.update(Msg::Select(conv.clone())));
+    let request = app.threads[&conv].msgs.in_flight.unwrap();
+    let message = ChatMessage {
+        id: 1, sender: "me".into(), sender_device: String::new(), outbox_id: None, ts: 1,
+        body: Body::Text("original message".into()), edited: false,
+        verification: Verification::Verified, reactions: vec![], reply_to: None, explode: None,
+        sender_is_bot: false, bot: None,
+    };
+    drop(app.on_data(Data::Thread(conv.clone(), request, Ok((vec![message], None)))));
+    app.set_draft(&conv, "ordinary unsent draft");
+    drop(app.update(Msg::StartEdit(1)));
+    app.set_draft(&conv, "unfinished edit");
+    assert!(!app.filter_active && app.search.is_none());
+    let mut ui = build(&app, Cache::new(), &mut renderer);
+    click_global_input(&mut ui, &mut renderer);
+    let escape = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Escape), modified_key: Key::Named(Named::Escape),
+        physical_key: key::Physical::Code(key::Code::Escape), location: Location::Standard,
+        modifiers: Modifiers::empty(), text: None, repeat: false,
+    });
+    let mut messages = Vec::new();
+    let (_, statuses) = ui.update(std::slice::from_ref(&escape), mouse::Cursor::Unavailable, &mut renderer,
+        &mut iced::advanced::clipboard::Null, &mut messages);
+    drop(ui);
+    for message in messages { drop(app.update(message)); }
+    let recipe = subscription::into_recipes(app.ui_subscription()).pop().unwrap();
+    let input = Event::Interaction { window: app.main_window, event: escape, status: statuses[0] };
+    let messages = recipe.stream(iced::futures::stream::iter([input]).boxed()).collect::<Vec<_>>().await;
+    assert!(!messages.is_empty(), "the actual window Escape subscription handles the key");
+    for message in messages { drop(app.update(message)); }
+    assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(1)));
+    assert_eq!(app.drafts[&conv].text().trim_end(), "unfinished edit");
+    assert_eq!(app.stash[&conv].0.trim_end(), "ordinary unsent draft");
 }

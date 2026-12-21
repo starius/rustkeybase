@@ -1881,7 +1881,7 @@ impl App {
             container(
                 row![
                     container(label).width(Fill).clip(true),
-                    button(icon(Icon::Close, 12.0, p.black_50)).on_press(Msg::CancelCompose).style(style::plain(None)),
+                    button(icon(Icon::Close, 12.0, p.black_50)).on_press(self.composer_context(id).wrap(Msg::DiscardCompose)).style(style::plain(None)),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -1890,7 +1890,7 @@ impl App {
             .into()
         };
         match compose {
-            Some(Compose::Edit(_)) => col = col.push(bar(t("Editing message — Esc to cancel", 12.0, style::SEMIBOLD, p.blue_dark).into())),
+            Some(Compose::Edit(_)) => col = col.push(bar(t("Editing message — × to cancel", 12.0, style::SEMIBOLD, p.blue_dark).into())),
             Some(Compose::Reply(r)) => {
                 col = col.push(bar(column![
                     t("Replying to", 11.0, style::SEMIBOLD, p.black_50),
