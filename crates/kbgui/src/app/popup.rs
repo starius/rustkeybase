@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn first_message_during_initial_inbox_load_waits_for_the_merged_summary() {
+    fn first_message_during_initial_inbox_load_uses_the_verified_pending_summary() {
         let mut a = app(NotifyLevel::Full);
         a.inbox.data = None;
         a.inbox.start(42);
@@ -427,9 +427,10 @@ mod tests {
         let generation = a.generation;
         let summary = conv("new", false, None, &["alice", "me"]);
         drop(a.update(Msg::Data(generation, Box::new(Data::Event(Event::ConvUpdated(summary))))));
-        assert!(a.has_deferred_notifications() && a.popups.is_empty());
+        assert!(!a.has_deferred_notifications());
+        assert_eq!(a.popups.len(), 1, "the verified pending summary releases the first alert");
         drop(a.update(Msg::Data(generation, Box::new(Data::Inbox(42, Ok(vec![]))))));
-        assert_eq!(a.popups.len(), 1, "duplicate push evidence is delivered once after the inbox merge");
+        assert_eq!(a.popups.len(), 1, "the inbox merge cannot duplicate an already delivered alert");
         assert!(!a.has_deferred_notifications());
         assert!(a.chat_has_attention(a.conv(&ConvId("new".into())).unwrap()));
     }

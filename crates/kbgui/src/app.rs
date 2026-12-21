@@ -1848,7 +1848,7 @@ impl App {
             return Task::none();
         }
         let Some(text) = notification_text(m) else { return Task::none() };
-        let Some(c) = self.conv(conv) else {
+        let Some(c) = self.notification_summary(conv) else {
             self.defer_notification(conv, m);
             return Task::none();
         };

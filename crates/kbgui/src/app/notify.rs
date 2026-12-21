@@ -113,6 +113,11 @@ impl Drop for DeferredMessage {
 }
 
 impl App {
+    /// A verified push can precede completion of the initial inbox snapshot.
+    pub(super) fn notification_summary(&self, conv: &ConvId) -> Option<&ConvSummary> {
+        self.conv(conv).or_else(|| self.inbox.pending.iter().find(|summary| summary.id == *conv))
+    }
+
     pub(super) fn has_deferred_notifications(&self) -> bool {
         !self.deferred_notifications.messages.is_empty()
     }
@@ -172,7 +177,7 @@ impl App {
                 || message.sender.eq_ignore_ascii_case(&self.me) || self.viewing_chat(&pending.conv) {
                 continue;
             }
-            if self.conv(&pending.conv).is_some() {
+            if self.notification_summary(&pending.conv).is_some() {
                 // notify rechecks the current privacy, read marker and chat policy.
                 tasks.push(self.notify(&pending.conv, message));
             } else {
@@ -205,7 +210,7 @@ impl App {
             || matches!(self.notify, None | Some(NotifyLevel::Off)) || self.viewing_chat(origin.conv()) {
             return Task::none();
         }
-        let Some(chat) = self.conv(origin.conv()) else { return Task::none(); };
+        let Some(chat) = self.notification_summary(origin.conv()) else { return Task::none(); };
         if chat.muted || chat.left || chat.error.is_some() { return Task::none(); }
         match &origin {
             NotificationOrigin::Message { conv, id, mentions, expires } => {
@@ -239,7 +244,7 @@ impl App {
     /// Another-device updates and our readback both invalidate jobs queued under the old
     /// policy. Popups of this conversation are wiped and closed by the normal update tail.
     pub(crate) fn chat_notification_policy_changed(&mut self, summary: &ConvSummary) {
-        let changed = self.conv(&summary.id).is_some_and(|old| {
+        let changed = self.notification_summary(&summary.id).is_some_and(|old| {
             old.notifications != summary.notifications || old.muted != summary.muted || old.left != summary.left
         });
         if !changed { return; }
@@ -559,6 +564,50 @@ mod tests {
             assert!(pending.reply_to.as_ref().unwrap().parent.is_none());
             assert_eq!(pending.body, Body::Text("surviving reply".into()));
         }
+    }
+
+    #[test]
+    fn a_verified_pending_summary_releases_alerts_before_the_initial_inbox_finishes() {
+        for muted in [false, true] {
+            let (mut app, conv) = native_app();
+            app.notifier.unavailable.store(true, SeqCst);
+            let mut summary = app.inbox.data.take().unwrap().pop().unwrap();
+            summary.muted = muted;
+            let message = message(Body::Text("first message while inbox loads".into()));
+            drop(app.notify(&conv, &message));
+            assert!(app.has_deferred_notifications());
+            app.apply_summary(summary);
+            assert!(app.inbox.loading() && app.inbox.data.is_none());
+            drop(app.flush_deferred_notifications());
+            assert!(!app.has_deferred_notifications());
+            assert_eq!(app.popups.len(), usize::from(!muted), "the pending policy is authoritative");
+        }
+    }
+
+    #[test]
+    fn a_pending_only_policy_update_closes_alerts_before_initial_inbox_completion() {
+        let (mut app, conv) = native_app();
+        app.notifier.unavailable.store(true, SeqCst);
+        let mut summary = app.inbox.data.take().unwrap().pop().unwrap();
+        app.apply_summary(summary.clone());
+        drop(app.notify(&conv, &message(Body::Text("first message".into()))));
+        assert_eq!(app.popups.len(), 1);
+        summary.muted = true;
+        let generation = app.notifier.generation();
+        app.apply_summary(summary);
+        assert!(app.popups.is_empty());
+        assert_ne!(app.notifier.generation(), generation, "queued native work sees the same policy fence");
+    }
+
+    #[test]
+    fn displayed_local_read_intent_wins_over_pending_summary_read_metadata() {
+        let (mut app, conv) = native_app();
+        app.notifier.unavailable.store(true, SeqCst);
+        let summary = app.inbox.data.as_ref().unwrap()[0].clone();
+        app.apply_summary(summary);
+        app.conv_mut(&conv).unwrap().read_upto = 5;
+        drop(app.notify(&conv, &message(Body::Text("already read".into()))));
+        assert!(app.popups.is_empty());
     }
 
     #[tokio::test]
