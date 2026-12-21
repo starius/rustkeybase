@@ -440,11 +440,30 @@ pub struct Change {
     pub set: BTreeMap<String, Role>,
 }
 
-/// What a change needs besides the team: the fresh loads of every key box recipient (uid ->
-/// user) and, if the server granted one, the downgrade lease.
+/// What a change needs besides the team: fresh loads of every non-removal target and key box
+/// recipient (uid -> user) and, if the server granted one, the downgrade lease.
 pub struct Prepared<'a> {
     pub users: &'a HashMap<String, User>,
     pub lease: Option<&'a str>,
+}
+
+/// A role assignment concerns the current incarnation even when it needs no key box. A
+/// removal may deliberately target an obsolete membership, so it needs no current match.
+fn check_assigned_members(c: &Change, users: &HashMap<String, User>) -> Result<()> {
+    for (uv, role) in &c.set {
+        if *role == Role::None {
+            continue;
+        }
+        let uid = uv.split('%').next().unwrap_or(uv);
+        let u = users.get(uid).ok_or_else(|| team_err(format!("member {uv} not loaded")))?;
+        if u.eldest.is_none() || format!("{}%{}", u.uid, u.subchain_start) != *uv {
+            return Err(team_err(format!(
+                "{}'s account no longer matches {uv}; refresh the members and try again",
+                u.username
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Who must hold a downgrade lease for this change (`getDowngradedUsers`): removed members and
@@ -571,8 +590,8 @@ pub fn role_name(r: Role) -> &'static str {
 ///   (excluding restricted bots), with the previous seed sealed under it;
 /// - else new members get boxes of the current generation; a pure role change has none.
 ///
-/// `p.users` must hold fresh, Merkle-anchored loads of every recipient (checked with
-/// [`box_recipient`]); `t` must be freshly loaded with its keys open.
+/// `p.users` must hold fresh, Merkle-anchored loads of every non-removal target and recipient
+/// (key recipients checked with [`box_recipient`]); `t` must be freshly loaded with its keys open.
 pub fn build_change(
     s: &Signer,
     t: &Team,
@@ -582,6 +601,7 @@ pub fn build_change(
     p: &Prepared,
 ) -> Result<Built> {
     let my_uv = check_change(t, s.me, c)?;
+    check_assigned_members(c, p.users)?;
     let (admin_team, admin_seqno) =
         admin_location(t, &my_uv).ok_or_else(|| team_err("we are not an admin of this team"))?;
     let mut members = serde_json::Map::new();
@@ -841,7 +861,7 @@ pub fn build_leave(s: &Signer, t: &Team, root: &Root, ctime: i64) -> Result<Buil
 // ---------------------------------------------------------------------------------------------
 // Posting
 
-/// Where verified users come from: cached loads for display, fresh ones for key boxes.
+/// Where verified users come from: cached loads for display, fresh ones for membership writes.
 pub trait Loader: UserSource {
     /// A fresh (uncached) Merkle-anchored load of `uid`, checked against its TOFU pin.
     fn fresh_uid(&self, uid: &str) -> impl Future<Output = Result<User>> + Send;
@@ -1021,8 +1041,9 @@ async fn root_at_least(api: &Api, merkle: &Merkle, min: u64) -> Result<Root> {
     )))
 }
 
-/// Make membership change `c` to the freshly loaded team `t`: load every box recipient fresh,
-/// take a downgrade lease if needed, build, post. The caller reloads the team afterwards.
+/// Make membership change `c` to the freshly loaded team `t`: load every non-removal target
+/// and box recipient fresh, take a downgrade lease if needed, build, post. The caller reloads
+/// the team afterwards.
 pub async fn change(
     api: &Api,
     merkle: &Merkle,
@@ -1033,16 +1054,12 @@ pub async fn change(
 ) -> Result<Posted> {
     check_change(t, s.me, c)?;
     let removing = c.set.values().any(|r| *r == Role::None);
-    let added: Vec<&String> = c
+    // Role changes need a fresh incarnation check even though no keys are boxed for them.
+    let mut uids: BTreeSet<String> = c
         .set
         .iter()
-        .filter(|(uv, r)| **r != Role::None && !t.members.contains_key(*uv))
-        .map(|(uv, _)| uv)
-        .collect();
-    // Go force-polls every recipient; so do we (Merkle-anchored, pinned).
-    let mut uids: BTreeSet<String> = added
-        .iter()
-        .map(|uv| uv.split('%').next().unwrap_or(uv).to_string())
+        .filter(|(_, r)| **r != Role::None)
+        .map(|(uv, _)| uv.split('%').next().unwrap_or(uv).to_string())
         .collect();
     if removing {
         uids.extend(
@@ -1061,7 +1078,9 @@ pub async fn change(
         merkle.expire();
         let loaded =
             futures_util::future::try_join_all(uids.iter().map(|u| loader.fresh_uid(u))).await?;
-        Ok(loaded.into_iter().map(|u| (u.uid.clone(), u)).collect())
+        let users = loaded.into_iter().map(|u| (u.uid.clone(), u)).collect();
+        check_assigned_members(c, &users)?;
+        Ok(users)
     };
     // An early load fails fast (unknown or reset users) before any lease is taken.
     let early = load().await?;
@@ -1461,6 +1480,57 @@ mod tests {
             lease: None,
         };
         assert!(build_change(&signer(&a), &t, &root(), 1, &change, &p).is_err());
+    }
+
+    #[test]
+    fn role_changes_require_the_current_incarnation_but_removals_do_not() {
+        let a = fixture("alice", 10);
+        let b = fixture("bob", 20);
+        let all = [&a, &b];
+        let (id, payload) = build_root_team(&signer(&a), &root(), "acme", 1_800_000_100).unwrap();
+        let mut served = Served { chain: vec![], posts: vec![] };
+        served.push(&payload, &a.user);
+        let t = load(&served, &id, &a, &all);
+        let current = users(&all);
+        let add = Change { set: [(uv(&b), Role::Writer)].into() };
+        let p = Prepared { users: &current, lease: None };
+        served.push(&build_change(&signer(&a), &t, &root(), 2, &add, &p).unwrap().payload, &a.user);
+        let t = load(&served, &id, &a, &all);
+        let promote = Change { set: [(uv(&b), Role::Admin)].into() };
+
+        // A role-only assignment still needs Bob's verified current user version, but
+        // needs no PUK because no key box is being made.
+        let mut loaded = current.clone();
+        loaded.get_mut(&b.user.uid).unwrap().puks.clear();
+        let p = Prepared { users: &loaded, lease: None };
+        let post = build_change(&signer(&a), &t, &root(), 3, &promote, &p).unwrap().payload;
+        assert!(post.get("per_team_key").is_none());
+        loaded.remove(&b.user.uid);
+        let p = Prepared { users: &loaded, lease: None };
+        assert!(build_change(&signer(&a), &t, &root(), 3, &promote, &p).is_err());
+
+        // Bob's old membership remains on the team chain after an account reset.
+        // Neither a new incarnation nor a reset with no new keys may be promoted.
+        let mut reset = b.user.clone();
+        reset.subchain_start = 5;
+        loaded.insert(b.user.uid.clone(), reset);
+        let p = Prepared { users: &loaded, lease: None };
+        assert!(build_change(&signer(&a), &t, &root(), 3, &promote, &p).is_err());
+        loaded.get_mut(&b.user.uid).unwrap().subchain_start = b.user.subchain_start;
+        loaded.get_mut(&b.user.uid).unwrap().eldest = None;
+        let p = Prepared { users: &loaded, lease: None };
+        assert!(build_change(&signer(&a), &t, &root(), 3, &promote, &p).is_err());
+
+        // Removing the obsolete membership still rotates for the remaining members.
+        let remove = Change { set: [(uv(&b), Role::None)].into() };
+        let p = Prepared { users: &loaded, lease: Some("lease") };
+        let post = build_change(&signer(&a), &t, &root(), 3, &remove, &p).unwrap().payload;
+        let boxes = post["per_team_key"]["boxes"].as_object().unwrap();
+        assert_eq!(boxes.len(), 1);
+        assert!(boxes.contains_key(&a.user.uid));
+        served.push(&post, &a.user);
+        let removed = load(&served, &id, &a, &all);
+        assert_eq!(removed.role(&uv(&b)), Role::None);
     }
 
     #[test]
