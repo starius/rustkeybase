@@ -1639,7 +1639,7 @@ impl Online {
                 users.insert(uid, u);
             }
         }
-        let mut ek = self.ek_keys(conv, boxed).await;
+        let mut ek = self.ek_keys(&team, boxed).await;
         ek.deadlines = deadlines.clone();
         let mut items: Vec<Item> = if boxed.len() < UNBOX_PARALLEL_MIN {
             let keys = chat::Keys::of(conv, &team);
@@ -2415,14 +2415,12 @@ impl Online {
         {
             Err(Error::Api { status, .. }) if status.chat_state_can_refresh() => {
                 let conv = self.refresh_conversation(conv_id).await?;
-                let id = hex::encode(&conv.tlfid);
+                let team = self.conv_team(&conv, 0).await?;
                 // (The policy may have just made it exploding.)
-                if (lifetime.is_some() || conv.forced_lifetime().is_some())
-                    && let Ok(team) = self.team(&id).await
-                {
+                if lifetime.is_some() || conv.forced_lifetime().is_some() {
                     self.ek_forget(&team);
                 }
-                self.invalidate_team(&id);
+                self.invalidate_team(&team.id);
                 self.send_once(conv_id, outbox_id, text, reply_to, lifetime)
                     .await
             }

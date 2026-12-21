@@ -198,15 +198,27 @@ impl Online {
         users: &mut HashMap<String, User>,
         deadlines: &BTreeMap<u64, i64>,
     ) {
-        let again = chat::reload_unknown_senders(items, boxed, users, |uid| async move {
-            self.force_user(&uid).await
-        })
-        .await;
+        self.retry_unknown_senders_with(conv, team, boxed, items, users, deadlines,
+            |uid| async move { self.force_user(&uid).await }).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn retry_unknown_senders_with<F: std::future::Future<Output = Option<User>>>(
+        &self,
+        conv: &Conversation,
+        team: &Arc<Team>,
+        boxed: &[Value],
+        items: &mut [Item],
+        users: &mut HashMap<String, User>,
+        deadlines: &BTreeMap<u64, i64>,
+        reload: impl Fn(String) -> F,
+    ) {
+        let again = chat::reload_unknown_senders(items, boxed, users, reload).await;
         if again.is_empty() {
             return;
         }
         let retry: Vec<Value> = again.iter().map(|&i| boxed[i].clone()).collect();
-        let mut ek = self.ek_keys(conv, &retry).await;
+        let mut ek = self.ek_keys(team, &retry).await;
         ek.deadlines = deadlines.clone();
         let keys = chat::Keys::of(conv, team);
         for (&i, b) in again.iter().zip(&retry) {

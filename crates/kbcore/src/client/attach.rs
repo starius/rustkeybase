@@ -119,7 +119,8 @@ impl Online {
         match self.post_shown(conv_id, outbox_id, draft.clone()).await {
             Err(Error::Api { status, .. }) if status.chat_state_can_refresh() => {
                 let conv = self.refresh_conversation(conv_id).await?;
-                self.invalidate_team(&hex::encode(&conv.tlfid));
+                let team = self.conv_team(&conv, 0).await?;
+                self.invalidate_team(&team.id);
                 self.post_shown(conv_id, outbox_id, draft).await
             }
             r => r,

@@ -3,7 +3,7 @@
 //! deletion, and exploding loaded messages on time.
 
 use super::{Event, Loaded, OP_TIMEOUT, Online, to_chat_message};
-use crate::chat::{self, Body, Conversation};
+use crate::chat::{self, Body};
 use crate::crypto::{KID_TYPE_DH, Kid};
 use crate::ephemeral::{Ek, EkHost, EkVault, MAX_PAIRWISE_MEMBERS, UNAVAILABLE};
 use crate::error::{Error, Result};
@@ -115,9 +115,10 @@ impl Online {
         }
     }
 
-    /// The keys to read the exploding messages among `boxed`: the team EKs of the generations
-    /// of those not yet exploded (each looked up at most once a minute if not boxed for us).
-    pub(super) async fn ek_keys(&self, conv: &Conversation, boxed: &[Value]) -> chat::EkKeys<'_> {
+    /// The keys to read the exploding messages among `boxed`, using the conversation's
+    /// verified team (an upgraded KBFS conversation has a different TLF id). Missing
+    /// generations are looked up at most once a minute if not boxed for us.
+    pub(super) async fn ek_keys(&self, verified_team: &Team, boxed: &[Value]) -> chat::EkKeys<'_> {
         let now = chat::now_ms();
         let me = Online::me(self);
         let device_ctime = me
@@ -126,7 +127,7 @@ impl Online {
             .get(&self.keys.dh.kid())
             .map_or(0, |k| k.delegated_ctime.saturating_mul(1000));
         let mut team = HashMap::new();
-        let id = hex::encode(&conv.tlfid);
+        let id = verified_team.id.clone();
         for g in chat::ephemeral_generations(boxed, now) {
             if self.paper_only {
                 team.insert(g, Err(format!("{UNAVAILABLE}: {PAPER_ONLY}")));
@@ -304,4 +305,155 @@ pub(super) fn spawn_ephemeral(o: &Arc<Online>) {
             o.explode_due();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{BoxEk, Conversation, Outgoing, tests::fixture};
+    use crate::client::tests::dispatcher_session;
+    use crate::conn::ChatConn;
+    use crate::crypto::{DhKey, NaclEncryptionInfo, SigningKey, derive_from_secret, sha256};
+    use crate::ephemeral::{EkMeta, StoredBox, StoredDeviceEk};
+    use crate::msgpack::{bin, map};
+    use crate::vault::SecretString;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    struct Upgraded {
+        directory: PathBuf,
+        online: Arc<Online>,
+        conv: Conversation,
+        team: Arc<Team>,
+        sender: User,
+        boxed: Vec<Value>,
+    }
+
+    impl Upgraded {
+        async fn new() -> Self {
+            let (directory, online, _) = dispatcher_session(ChatConn::disconnected_for_test());
+            let mut f = fixture();
+            f.conv.tlfid = vec![7; 16];
+            f.conv.tlfid[15] = 0x16; // Private KBFS TLF, not a team id.
+            f.conv.visibility = chat::VISIBILITY_PRIVATE;
+            f.conv.members_type = chat::MEMBERS_IMPTEAMUPGRADE;
+            f.conv.id = sha256(&[&f.conv.tlfid[..], &f.conv.topic_id, b"1"].concat()).to_vec();
+            let id = "ab".repeat(15) + "24";
+            let mut team = Team::with_test_keys(&id, &[(1, [8; 32])], &[], &[hex::encode(&f.conv.tlfid)]);
+            team.add_test_key_generation(1);
+            let team = Arc::new(team);
+            online.tlf_teams.lock().unwrap().insert(f.conv.tlfid.clone(), id.clone());
+            online.teams.put(&id, team.clone());
+            let mut sender = f.users.values().next().unwrap().clone();
+            sender.tail = Some((2, [2; 32]));
+            online.users.put(&sender.uid, sender.clone());
+
+            // Actual device -> user -> team EK boxes, saved only under the verified
+            // team id. No key is available under the conversation's old TLF id.
+            let device_seed = [21; 32];
+            let user_seed = [22; 32];
+            let team_seed = [23; 32];
+            let meta = |seed: &[u8; 32], reason: &str, generation| EkMeta {
+                kid: DhKey::from_secret(&derive_from_secret(seed, reason)).kid().to_hex(),
+                generation, ctime: chat::now_ms(), ..Default::default()
+            };
+            let box_seed = |seed: &[u8; 32], recipient_seed: &[u8; 32], reason: &str| {
+                let recipient = DhKey::from_secret(&derive_from_secret(recipient_seed, reason));
+                NaclEncryptionInfo::seal(seed, &DhKey::from_secret(&[24; 32]), &recipient.kid())
+                    .unwrap().to_armored()
+            };
+            online.store.update(|state| {
+                state.ephemeral.device.insert(1, StoredDeviceEk {
+                    seed: SecretString::new(hex::encode(device_seed)),
+                    meta: meta(&device_seed, "Derived-Ephemeral-Device-NaCl-DH-1", 1),
+                    unpublished: false,
+                });
+                state.ephemeral.user.insert(1, StoredBox {
+                    boxed: box_seed(&user_seed, &device_seed, "Derived-Ephemeral-Device-NaCl-DH-1"),
+                    parent_generation: 1,
+                    meta: meta(&user_seed, "Derived-Ephemeral-User-NaCl-DH-1", 1),
+                });
+                state.ephemeral.team.entry(id.clone()).or_default().insert(7, StoredBox {
+                    boxed: box_seed(&team_seed, &user_seed, "Derived-Ephemeral-User-NaCl-DH-1"),
+                    parent_generation: 1,
+                    meta: meta(&team_seed, "Derived-Ephemeral-Team-NaCl-DH-1", 7),
+                });
+                Ok(true)
+            }).await.unwrap();
+            let root = map([("seqno", 9.into()), ("hash", bin(vec![3; 64]))]);
+            let signer = SigningKey::from_seed(&[5; 32]);
+            let out = Outgoing {
+                conv: &f.conv, tlf_name: "alice", sender_uid: &sender.uid,
+                sender_device: sender.devices.keys().next().unwrap(), signer: &signer,
+                key: &[8; 32], generation: 1, prev: &[], merkle_root: &root,
+                outbox_id: &[9; 16], max_msgid: 0, supersedes: 0, bot_uid: None, deletes: &[],
+            };
+            let ek = BoxEk { lifetime: 300, generation: 7, seed: &team_seed, macs: None };
+            let mut boxed = chat::box_message_with(&out, chat::MT_TEXT,
+                chat::text_body("synthetic exploding message"), Some(&ek)).unwrap();
+            let Value::Map(fields) = &mut boxed else { unreachable!() };
+            let now = chat::now_ms();
+            fields.push(("serverHeader".into(), map([
+                ("messageID", 1.into()), ("ctime", now.into()), ("n", now.into()),
+            ])));
+            // Old builds' wrong negative cache must not suppress a valid team EK.
+            online.ephemeral.missing.lock().unwrap()
+                .insert((hex::encode(&f.conv.tlfid), 7), Instant::now());
+            Self { directory, online, conv: f.conv, team, sender, boxed: vec![boxed] }
+        }
+
+        fn decrypted(items: &[chat::Item]) {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].msg.as_ref().unwrap().body,
+                Body::Text { body: "synthetic exploding message".into(), reply_to: None });
+            assert!(items[0].explode.is_some());
+        }
+
+        fn finish(self) {
+            self.online.close();
+            drop(self.online);
+            std::fs::remove_dir_all(self.directory).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn upgraded_tlf_reads_exploding_messages_with_the_verified_team_ek() {
+        let f = Upgraded::new().await;
+        assert_ne!(hex::encode(&f.conv.tlfid), f.team.id);
+        let unboxed = f.online.unbox(&f.conv, &f.boxed).await.unwrap();
+        assert_eq!(unboxed.team.id, f.team.id);
+        Upgraded::decrypted(&unboxed.items);
+
+        // The negative cache and its team-change invalidation share that same id.
+        f.online.ephemeral.missing.lock().unwrap().insert((f.team.id.clone(), 7), Instant::now());
+        let unavailable = f.online.unbox(&f.conv, &f.boxed).await.unwrap();
+        assert!(unavailable.items[0].msg.as_ref().unwrap_err().starts_with(UNAVAILABLE));
+        f.online.ephemeral.forget_team(&f.team.id);
+        Upgraded::decrypted(&f.online.unbox(&f.conv, &f.boxed).await.unwrap().items);
+        f.finish();
+    }
+
+    #[tokio::test]
+    async fn upgraded_tlf_unknown_sender_retry_uses_the_verified_team_ek() {
+        let f = Upgraded::new().await;
+        let mut stale = f.sender.clone();
+        stale.tail = Some((1, [1; 32]));
+        stale.devices.clear();
+        let mut users = HashMap::from([(stale.uid.clone(), stale)]);
+        let mut items = {
+            let ek = f.online.ek_keys(&f.team, &f.boxed).await;
+            vec![chat::unbox_with(&f.boxed[0], &f.conv, &chat::Keys::of(&f.conv, &f.team), &users, &ek)]
+        };
+        assert!(items[0].msg.is_err());
+        let calls = std::cell::Cell::new(0);
+        f.online.retry_unknown_senders_with(&f.conv, &f.team, &f.boxed, &mut items,
+            &mut users, &BTreeMap::new(), |uid| {
+                assert_eq!(uid, f.sender.uid);
+                calls.set(calls.get() + 1);
+                std::future::ready(Some(f.sender.clone()))
+            }).await;
+        assert_eq!(calls.get(), 1, "the unknown sender was actually refreshed");
+        Upgraded::decrypted(&items);
+        f.finish();
+    }
 }

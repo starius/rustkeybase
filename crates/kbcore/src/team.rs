@@ -647,6 +647,17 @@ pub(crate) fn open_kbfs_keyset(
 
 #[cfg(test)]
 impl Team {
+    pub(crate) fn add_test_key_generation(&mut self, generation: u32) {
+        self.ptks.insert(generation, PtkPublic {
+            generation,
+            sig_kid: SigningKey::from_seed(&[31; 32]).kid(),
+            enc_kid: DhKey::from_secret(&[32; 32]).kid(),
+            seqno: 1,
+            hidden: false,
+            seed_check: None,
+        });
+    }
+
     pub(crate) fn set_test_role(&mut self, uv: &str, role: Role, seqno: u64) {
         set_role(self, uv, role, seqno);
     }
