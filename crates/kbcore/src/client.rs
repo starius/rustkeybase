@@ -2266,6 +2266,59 @@ impl Online {
         Ok(c)
     }
 
+    /// Fetch only content-changing superseders for the few inbox fields. Reactions
+    /// cannot change a snippet and must not turn a large channel into an inbox scan.
+    async fn summary_messages(
+        &self,
+        conv: &Conversation,
+        ids: &[u64],
+    ) -> Result<(Unboxed, BTreeMap<u64, u64>)> {
+        let rpc = self.rpc().await?;
+        let mut next = ids.to_vec();
+        let mut asked = BTreeSet::new();
+        let mut have = BTreeSet::new();
+        let mut content = BTreeMap::new();
+        let mut boxed = Vec::new();
+        let mut deadlines = BTreeMap::<u64, i64>::new();
+        // Original fields, their edit/delete, then a delete of that change. A
+        // deeper or omitted chain stays unavailable rather than showing old text.
+        for _ in 0..3 {
+            if next.is_empty() {
+                break;
+            }
+            asked.extend(next.iter().copied());
+            for chunk in next.chunks(PAGE as usize) {
+                let messages = chat::get_messages(&rpc, &conv.id, chunk).await?;
+                for (id, at) in receipt_deadlines(&messages, chat::now_ms()) {
+                    deadlines.entry(id).and_modify(|old| *old = (*old).min(at)).or_insert(at);
+                }
+                for message in messages {
+                    let Some(id) = msg_id(&message).filter(|id| chunk.contains(id)) else {
+                        continue;
+                    };
+                    if !have.insert(id) {
+                        return Err(client_err("the server returned duplicate inbox message IDs"));
+                    }
+                    if let Some(next) = crate::msgpack::get(&message, "serverHeader")
+                        .and_then(|header| crate::msgpack::get(header, "supersededBy"))
+                        .and_then(Value::as_u64)
+                        .filter(|id| *id > 0)
+                    {
+                        content.insert(id, next);
+                    }
+                    boxed.push(message);
+                }
+            }
+            next = content
+                .iter()
+                .filter(|(source, target)| target > source)
+                .map(|(_, target)| *target)
+                .filter(|id| !have.contains(id) && !asked.contains(id))
+                .collect::<BTreeSet<_>>().into_iter().collect();
+        }
+        Ok((self.unbox_with_deadlines(conv, &boxed, None, deadlines).await?, content))
+    }
+
     /// Verified name, participants, channel name and snippet.
     async fn fill_summary(&self, conv: &Conversation, s: &mut ConvSummary) -> Result<()> {
         let team = self.conv_team(conv, 0).await?;
@@ -2304,54 +2357,73 @@ impl Online {
             chat::MT_JOIN,
             chat::MT_LEAVE,
         ];
-        let ids: Vec<u64> = [
-            newest(&snippet_types),
-            newest(&[chat::MT_METADATA]).filter(|_| !team.implicit),
-            newest(&[chat::MT_HEADLINE]).filter(|_| !team.implicit),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let snippet = newest(&snippet_types);
+        let metadata = newest(&[chat::MT_METADATA]).filter(|_| !team.implicit);
+        let headline = newest(&[chat::MT_HEADLINE]).filter(|_| !team.implicit);
+        let ids: Vec<u64> = [snippet, metadata, headline]
+            .into_iter()
+            .flatten()
+            .collect();
         if ids.is_empty() {
             return Ok(());
         }
-        let boxed = chat::get_messages(&self.rpc().await?, &conv.id, &ids).await?;
-        for it in self.unbox(conv, &boxed).await?.items {
-            if it.explode.is_some() {
-                // Exploding content stays out of the inbox (and notifications).
-                if it.id == ids[0] {
-                    let who = it.msg.as_ref().map_or("", |m| m.sender_name.as_str());
-                    let gone = it.explode.is_some_and(|x| x.etime <= chat::now_ms());
-                    let what = if gone {
-                        "[exploded]"
-                    } else {
-                        "[exploding message]"
-                    };
-                    s.snippet = format!("{who}: {what}");
+        let (u, content) = self.summary_messages(conv, &ids).await?;
+        for item in &u.items {
+            // Even unusual signed ephemeral metadata must not become a retained
+            // channel name or headline after its lifetime.
+            if item.explode.is_some() { continue; }
+            match item.msg.as_ref().map(|message| &message.body) {
+                Ok(Body::Metadata { title }) if Some(item.id) == metadata => {
+                    s.channel = Some(title.clone());
                 }
-                continue;
+                Ok(Body::Headline { headline: text }) if Some(item.id) == headline => {
+                    s.headline = Some(text.clone());
+                }
+                _ => {}
             }
-            match it.msg {
-                Ok(m) => match m.body {
-                    Body::Metadata { title } => s.channel = Some(title),
-                    Body::Headline { headline } => s.headline = Some(headline),
-                    // A warned message's content stays in the thread, next to its warning.
-                    Body::Text { .. } | Body::Attachment(_) if snippet_warning(&m).is_some() => {
-                        s.snippet = format!("{}: {WARNED_SNIPPET}", m.sender_name);
-                        s.snippet_warning = snippet_warning(&m);
+        }
+        if let Some(id) = snippet {
+            let verified: BTreeSet<_> = u.items
+                .iter()
+                .filter(|item| item.msg.is_ok())
+                .map(|item| item.id)
+                .collect();
+            if !verified.contains(&id) || !summary_superseders_valid(&u.items, &content) {
+                s.snippet = UNDECRYPTABLE_SNIPPET.into();
+            } else if let Some(shown) = chat::render(&u.items, Some(&u.team), &u.users)
+                .into_iter()
+                .find(|item| item.id == id)
+            {
+                if let Some(explode) = shown.explode {
+                    let what = if explode.exploded { "[exploded]" } else { "[exploding message]" };
+                    s.snippet = format!("{}: {what}", shown.sender);
+                } else if let Ok(text) = shown.text {
+                    let original = u.items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .and_then(|item| item.msg.as_ref().ok());
+                    match original.map(|message| &message.body) {
+                        Some(Body::Text { .. } | Body::Attachment(_)) => {
+                            let warning = original.and_then(snippet_warning).or_else(|| {
+                                (!shown.warnings.is_empty()).then(|| shown.warnings.join("; "))
+                            });
+                            if warning.is_some() {
+                                s.snippet = format!("{}: {WARNED_SNIPPET}", shown.sender);
+                                s.snippet_warning = warning;
+                            } else {
+                                s.snippet = format!("{}: {text}", shown.sender);
+                            }
+                        }
+                        Some(Body::Join) => s.snippet = format!("{} joined", shown.sender),
+                        Some(Body::Leave) => s.snippet = format!("{} left", shown.sender),
+                        _ => {}
                     }
-                    Body::Text { body, .. } => s.snippet = format!("{}: {body}", m.sender_name),
-                    Body::Attachment(a) => {
-                        let text = chat::attachment_text(&a.object.title, &a.object.filename);
-                        s.snippet = format!("{}: {text}", m.sender_name)
-                    }
-                    Body::Join => s.snippet = format!("{} joined", m.sender_name),
-                    Body::Leave => s.snippet = format!("{} left", m.sender_name),
-                    _ => {}
-                },
-                Err(_) if it.id == ids[0] => s.snippet = UNDECRYPTABLE_SNIPPET.into(),
-                Err(_) => {}
+                } else {
+                    s.snippet = UNDECRYPTABLE_SNIPPET.into();
+                }
             }
+            // A verified deletion makes render omit the selected message. Never
+            // fall back to its original body, or to an unrelated fetched message.
         }
         // Tried again when a sender's sigchain moves (see `reload`).
         let mut failed = self.reloads.snippet_failed.lock().unwrap();
@@ -3233,6 +3305,35 @@ const UNDECRYPTABLE_SNIPPET: &str = "[unable to decrypt]";
 
 /// What a snippet or notification shows instead of a warned message's content.
 pub const WARNED_SNIPPET: &str = "[message with a verification warning]";
+
+/// Server superseder pointers only select records to fetch. Before a snippet
+/// can use any result, the verified change must really supersede that record.
+/// A stripped, ephemeral, backwards, or unrelated change cannot vouch for the
+/// current text, and must never expose an earlier body as the fallback.
+fn summary_superseders_valid(items: &[Item], content: &BTreeMap<u64, u64>) -> bool {
+    let by_id: BTreeMap<_, _> = items.iter().map(|item| (item.id, item)).collect();
+    content.iter().all(|(source, target)| {
+        if target <= source { return false; }
+        let Some(original) = by_id.get(source).and_then(|item| item.msg.as_ref().ok()) else { return false };
+        let Some(change) = by_id.get(target).filter(|item| item.explode.is_none())
+            .and_then(|item| item.msg.as_ref().ok()) else { return false };
+        match &change.body {
+            Body::Edit { target, .. } => *target == *source
+                && change.sender_uid == original.sender_uid
+                && matches!(original.body, Body::Text { .. } | Body::Attachment(_)),
+            Body::AttachmentUploaded { target, .. } => *target == *source
+                && change.sender_uid == original.sender_uid
+                && matches!(original.body, Body::Attachment(_)),
+            Body::Delete { targets } => targets.contains(source) && match &original.body {
+                // Deleting only the applied edit does not establish a safe
+                // fallback: earlier edits are not part of this bounded fetch.
+                Body::Edit { target, .. } | Body::AttachmentUploaded { target, .. } => targets.contains(target),
+                _ => true,
+            },
+            _ => false,
+        }
+    })
+}
 
 /// The verification warning of a snippet's message, if any (as the thread words it).
 fn snippet_warning(m: &chat::Message) -> Option<String> {
@@ -4543,6 +4644,25 @@ mod activity_tests;
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn inbox_snippets_never_apply_ephemeral_changes_to_ordinary_text() {
+        let fixture = chat::tests::fixture();
+        let boxed = [
+            chat::tests::boxed(&fixture, 80, chat::tests::text("original"), chat::MT_TEXT),
+            chat::tests::boxed(&fixture, 81, chat::Draft::edit(80, "temporary edit").body, chat::MT_EDIT),
+        ];
+        let mut items: Vec<_> = boxed.iter().map(|message| {
+            chat::unbox(message, &fixture.conv, &chat::Keys::Public, &fixture.users)
+        }).collect();
+        assert!(items.iter().all(|item| item.msg.is_ok()));
+        let content = BTreeMap::from([(80, 81)]);
+        assert!(summary_superseders_valid(&items, &content));
+        // Model the verified expiry metadata: the ordinary root must never
+        // retain an ephemeral edit's text in its non-expiring inbox snippet.
+        items[1].explode = Some(chat::Explode { lifetime: 30, generation: 1, etime: chat::now_ms() + 30_000 });
+        assert!(!summary_superseders_valid(&items, &content));
+    }
 
     #[tokio::test]
     async fn a_published_password_change_pauses_the_store_until_reopened_with_the_new_password() {

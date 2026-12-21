@@ -848,3 +848,115 @@ async fn cached_delete_still_refreshes_the_remote_reaction_parent_without_restor
     assert!(matches!(again.items[0].msg.as_ref().unwrap().body, Body::Deleted));
     s.finish().await;
 }
+
+#[tokio::test]
+async fn inbox_snippets_apply_verified_edits_and_deletes_without_leaking_originals() {
+    for mode in ["edit", "attachment", "delete", "edit_then_delete", "missing", "invalid", "other_author", "wrong_target", "wrong_kind",
+        "stripped", "self_link", "backward_chain", "edit_only_delete", "duplicate"] {
+        let mut s = Session::new();
+        let online = s.online.clone();
+        let mut conv = s.chat.conv.clone();
+        let typ = if mode == "attachment" { chat::MT_ATTACHMENT } else { chat::MT_TEXT };
+        conv.summaries = vec![chat::Summary {
+            msg_id: 80, typ, tlf_name: String::new(), ctime: 1_800_000_000_000,
+        }];
+        let body = if mode == "attachment" {
+            crate::attachments::attachment_body(&crate::attachments::Asset {
+                filename: "file.txt".into(), title: "sensitive original".into(),
+                ..Default::default()
+            }, None)
+        } else {
+            text("sensitive original")
+        };
+        let mut original = boxed(&s.chat, 80, body, typ);
+        let Value::Map(fields) = &mut original else { unreachable!() };
+        let header = fields.iter_mut().find(|(key, _)| key.as_str() == Some("serverHeader")).unwrap();
+        let Value::Map(fields) = &mut header.1 else { unreachable!() };
+        fields.push(("supersededBy".into(), if mode == "self_link" { 80.into() } else { 81.into() }));
+        // Reactions cannot affect snippets; fetching them for every inbox item
+        // would turn one large reacted-to message into many extra requests.
+        fields.push(("r".into(), Value::Array(vec![200.into()])));
+
+        let mut author = fixture();
+        if mode == "other_author" {
+            author.signer = crate::crypto::SigningKey::from_seed(&[8; 32]);
+            let mut user = author.users.values().next().unwrap().clone();
+            user.uid = "cc".repeat(15) + "19";
+            user.username = "bob".into();
+            let mut key = user.keys.values().next().unwrap().clone();
+            key.kid = author.signer.kid();
+            user.keys = BTreeMap::from([(key.kid.clone(), key)]);
+            let device = user.devices.keys().next().unwrap().clone();
+            user.kid_to_device = HashMap::from([(author.signer.kid(), device)]);
+            online.users.put(&user.uid, user.clone());
+            author.users = HashMap::from([(user.uid.clone(), user)]);
+        }
+        let mut change = if mode == "wrong_kind" {
+            boxed(&author, 81, text("unrelated text"), chat::MT_TEXT)
+        } else if mode == "delete" {
+            boxed(&author, 81, chat::Draft::delete(vec![80]).body, chat::MT_DELETE)
+        } else {
+            boxed(&author, 81, chat::Draft::edit(if mode == "wrong_target" { 79 } else { 80 }, "corrected text").body, chat::MT_EDIT)
+        };
+        if mode == "invalid" {
+            let Value::Map(fields) = &mut change else { unreachable!() };
+            let cipher = fields.iter_mut().find(|(key, _)| key.as_str() == Some("headerCiphertext")).unwrap();
+            let Value::Map(fields) = &mut cipher.1 else { unreachable!() };
+            let sealed = fields.iter_mut().find(|(key, _)| key.as_str() == Some("e")).unwrap();
+            let Value::Binary(bytes) = &mut sealed.1 else { unreachable!() };
+            bytes[0] ^= 1;
+        }
+        if mode == "stripped" {
+            let Value::Map(fields) = &mut change else { unreachable!() };
+            fields.retain(|(key, _)| key.as_str() != Some("bodyCiphertext"));
+        }
+        if matches!(mode, "edit_then_delete" | "backward_chain" | "edit_only_delete") {
+            let Value::Map(fields) = &mut change else { unreachable!() };
+            let header = fields.iter_mut().find(|(key, _)| key.as_str() == Some("serverHeader")).unwrap();
+            let Value::Map(fields) = &mut header.1 else { unreachable!() };
+            fields.push(("supersededBy".into(), if mode == "backward_chain" { 80.into() } else { 82.into() }));
+        }
+        let delete = s.delete(82, if mode == "edit_only_delete" { vec![81] } else { vec![80, 81] });
+        let load = async { online.summary(&conv).await };
+        let (summary, ()) = tokio::join!(load, async {
+            if mode == "duplicate" {
+                let request = s.request("chat.1.remote.getMessagesRemote").await;
+                action_response(&mut s.server, &request,
+                    map([("msgs", Value::Array(vec![original.clone(), original]))])).await;
+                return;
+            }
+            s.targeted(80, original).await;
+            if mode == "self_link" { return; }
+            if mode == "missing" {
+                let request = s.request("chat.1.remote.getMessagesRemote").await;
+                action_response(&mut s.server, &request, map([("msgs", Value::Array(vec![]))])).await;
+            } else {
+                s.targeted(81, change).await;
+            }
+            if matches!(mode, "edit_then_delete" | "edit_only_delete") {
+                s.targeted(82, delete).await;
+            }
+        });
+        if mode == "duplicate" {
+            assert!(summary.error.unwrap().contains("duplicate inbox message IDs"));
+            assert!(summary.snippet.is_empty());
+            drop(online);
+            s.finish().await;
+            continue;
+        }
+        assert_eq!(summary.error, None, "{mode}");
+        assert!(!summary.snippet.contains("sensitive original"), "{mode}: {}", summary.snippet);
+        match mode {
+            "edit" => assert_eq!(summary.snippet, "alice: corrected text"),
+            "attachment" => assert_eq!(summary.snippet, "alice: [attachment: corrected text]"),
+            "delete" | "edit_then_delete" => assert!(summary.snippet.is_empty()),
+            "missing" | "invalid" | "other_author" | "wrong_target" | "wrong_kind"
+            | "stripped" | "self_link" | "backward_chain" | "edit_only_delete" => {
+                assert_eq!(summary.snippet, UNDECRYPTABLE_SNIPPET);
+            }
+            _ => unreachable!(),
+        }
+        drop(online);
+        s.finish().await;
+    }
+}

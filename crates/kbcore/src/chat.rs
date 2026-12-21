@@ -4012,7 +4012,7 @@ pub(crate) mod tests {
     pub(crate) struct Fixture {
         pub(crate) conv: Conversation,
         pub(crate) users: HashMap<String, User>,
-        signer: SigningKey,
+        pub(crate) signer: SigningKey,
     }
 
     #[test]
