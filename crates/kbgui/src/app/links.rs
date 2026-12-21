@@ -72,7 +72,7 @@ pub(super) struct Request {
 }
 
 enum Action {
-    Open(Option<MsgId>),
+    Open { message: Option<MsgId>, participants: Vec<String> },
     Copy { conv: ConvId, message: MsgId, clipboard: u64 },
 }
 
@@ -91,7 +91,14 @@ impl App {
         let Some((target, id)) = parse_chat_link(url) else { return self.show_toast("Unsupported link") };
         self.link_request = None;
         match target {
-            Target::People(people) => self.resolve_link(people, Action::Open(id)),
+            Target::People(people) => {
+                // Conversation shortcuts add us implicitly. Message IDs only have meaning
+                // within the original chat, so never expand its participant list.
+                if id.is_some() && !people.iter().any(|u| u.eq_ignore_ascii_case(&self.me)) {
+                    return self.show_toast("Not in your conversations");
+                }
+                self.resolve_link(people.clone(), Action::Open { message: id, participants: people })
+            }
             Target::Team { team, channel } => {
                 let mut found = self.inbox.data.iter().flatten().filter(|c| team_matches(c, &team, &channel));
                 let Some(conv) = found.next().map(|c| c.id.clone()) else { return self.show_toast("Not in your conversations") };
@@ -116,7 +123,12 @@ impl App {
             Err(_) => return self.show_toast("Cannot resolve conversation"),
         };
         match request.action {
-            Action::Open(message) => {
+            Action::Open { message, participants } => {
+                if message.is_some() {
+                    let mut actual: Vec<_> = summary.participants.iter().map(|u| u.to_ascii_lowercase()).collect();
+                    actual.sort_unstable();
+                    if actual != participants { return self.show_toast("Conversation participants do not match") }
+                }
                 let conv = summary.id.clone();
                 self.apply_summary(summary);
                 self.land_link(conv, message)
@@ -278,6 +290,31 @@ pub(crate) mod tests {
         assert_eq!(a.selected.as_ref(), Some(&id));
         assert!(a.pending_jump.is_none(), "the jump ran");
         assert!(a.threads[&id].jump.is_some(), "and was not undone by the selection");
+    }
+
+    #[tokio::test]
+    async fn copied_message_links_require_the_original_participants() {
+        use crate::app::{Account, Handle};
+        let dm = conv("dm", false, None, &["alice", "bob"]);
+        let link = message_link(&dm, 42).unwrap();
+        let group = conv("group", false, None, &["alice", "bob", "carol"]);
+        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        drop(a.enter_main(Account { username: "carol".into() }));
+        a.inbox.data = Some(vec![group.clone()]);
+        drop(a.open_chat_link(&link));
+        assert!(a.link_request.is_none(), "must not add Carol to a copied DM link");
+        assert!(a.selected.is_none());
+
+        drop(a.open_chat_link("keybase://chat/carol,bob/42"));
+        let request = a.link_request.as_ref().unwrap().id;
+        drop(a.link_resolved(request, Ok(Some(group.clone()))));
+        assert!(a.selected.is_none(), "an extra participant changes the message ID's meaning");
+
+        // A conversation-only link can still omit the current account.
+        drop(a.open_chat_link("keybase://chat/alice,bob"));
+        let request = a.link_request.as_ref().unwrap().id;
+        drop(a.link_resolved(request, Ok(Some(group.clone()))));
+        assert_eq!(a.selected.as_ref(), Some(&group.id));
     }
 
     #[tokio::test]

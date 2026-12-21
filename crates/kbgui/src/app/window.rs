@@ -967,7 +967,7 @@ mod app_tests {
             a.selected = None;
             a.new_chat = None;
             a.conv_mut(&conv).unwrap().participants = vec!["alice".into(), "me".into()];
-            let url = if action == "normal" { "keybase://chat/alice" } else { "keybase://chat/alice/100" };
+            let url = if action == "normal" { "keybase://chat/alice" } else { "keybase://chat/alice,me/100" };
             drop(a.open_chat_link(url));
             let link_request = a.link_request.as_ref().unwrap().id;
             let summary = a.conv(&conv).unwrap().clone();
