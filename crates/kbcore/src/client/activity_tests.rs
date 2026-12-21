@@ -81,6 +81,43 @@ impl Session {
 }
 
 #[tokio::test]
+async fn short_pages_anchor_expiry_before_the_inbox_refresh() {
+    let mut s = Session::new();
+    let online = s.online.clone();
+    let conv = s.chat.conv.clone();
+    online.convs.lock().unwrap().insert(conv.id.clone(), conv.clone());
+    // Each page contains a different signed message to avoid reusing an earlier expiry.
+    for id in [101, 102] {
+        let message = chat::tests::expired_text(&s.chat, id);
+        let load = async {
+            if id == 101 {
+                online.around(&conv.id, id).await.unwrap().0
+            } else {
+                online.newer(&conv.id, id - 1).await.unwrap().0
+            }
+        };
+        let (shown, (before, refresh)) = tokio::join!(load, async {
+            let before = chat::now_ms();
+            s.thread(vec![message]).await;
+            let request = s.request("chat.1.remote.getInboxRemote").await;
+            let refresh = chat::now_ms();
+            // The real expiry clock must tick while the inbox response is withheld.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(chat::now_ms() > refresh);
+            s.reply_inbox(&request, true).await;
+            (before, refresh)
+        });
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, id);
+        assert_eq!(shown[0].verification, Verification::Verified);
+        assert!(matches!(shown[0].body, MsgBody::Exploded { .. }));
+        assert!((before..=refresh).contains(&shown[0].explode.unwrap()));
+    }
+    drop(online);
+    s.finish().await;
+}
+
+#[tokio::test]
 async fn authenticated_expiry_survives_reunboxing_and_rejected_items_cannot_poison_it() {
     let s = Session::new();
     let mut team = Team::default();

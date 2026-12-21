@@ -1612,20 +1612,14 @@ impl Online {
     async fn unbox_with_parents(
         &self, conv: &Conversation, boxed: &[Value], parents: Option<&mut ReactionParents>,
     ) -> Result<Unboxed> {
-        self.unbox_with_deadlines(conv, boxed, parents, BTreeMap::new()).await
+        let deadlines = receipt_deadlines(boxed, chat::now_ms());
+        self.unbox_with_deadlines(conv, boxed, parents, deadlines).await
     }
 
     async fn unbox_with_deadlines(
         &self, conv: &Conversation, boxed: &[Value], parents: Option<&mut ReactionParents>,
         mut deadlines: BTreeMap<u64, i64>,
     ) -> Result<Unboxed> {
-        // Capture receipt before team, sender or ephemeral-key lookups can wait.
-        let received = chat::now_ms();
-        for boxed in boxed {
-            if let (Some(id), Some(explode)) = (msg_id(boxed), chat::explode_of(boxed, received)) {
-                deadlines.entry(id).and_modify(|at| *at = (*at).min(explode.etime)).or_insert(explode.etime);
-            }
-        }
         if let Some(history) = self.index.lock().unwrap().get(&conv.id) {
             for (id, at) in &mut deadlines {
                 if let Some(&earlier) = history.expiries.get(id) { *at = (*at).min(earlier); }
@@ -1856,9 +1850,7 @@ impl Online {
         if let Some(n) = next {
             self.prefetch_before(&rpc, conv_id, n);
         }
-        let deadlines = boxed.iter().filter_map(|boxed| {
-            Some((msg_id(boxed)?, chat::explode_of(boxed, received)?.etime))
-        }).collect();
+        let deadlines = receipt_deadlines(&boxed, received);
         let mut page = self.unbox_with_deadlines(&conv, &boxed, None, deadlines).await?;
         let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
         let known = self.cache_known(&conv, &mut page.items).await;
@@ -1886,6 +1878,7 @@ impl Online {
         let rpc = self.rpc().await?;
         let end = after.saturating_add(u64::from(PAGE));
         let (boxed, _) = chat::get_thread_before(&rpc, conv_id, PAGE, end.saturating_add(1)).await?;
+        let deadlines = receipt_deadlines(&boxed, chat::now_ms());
         // Everything above `after` is in the page if it reaches down to it.
         let whole = boxed.len() < PAGE as usize
             || boxed.iter().filter_map(msg_id).min().is_some_and(|m| m <= after + 1);
@@ -1895,7 +1888,7 @@ impl Online {
             .collect();
         let top = boxed.iter().filter_map(msg_id).max().unwrap_or(after);
         let next = self.newer_cursor(&conv, top, end).await?;
-        let mut page = self.unbox(&conv, &boxed).await?;
+        let mut page = self.unbox_with_deadlines(&conv, &boxed, None, deadlines).await?;
         let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
         let known = self.cache_known(&conv, &mut page.items).await;
         if whole && top > after {
@@ -1942,6 +1935,7 @@ impl Online {
         let rpc = self.rpc().await?;
         let (boxed, more) =
             chat::get_thread_before(&rpc, conv_id, PAGE, end.saturating_add(1)).await?;
+        let deadlines = receipt_deadlines(&boxed, chat::now_ms());
         let top = boxed.iter().filter_map(msg_id).max().unwrap_or(id);
         let older = boxed.iter().filter_map(msg_id).min().filter(|_| more);
         let newer = self.newer_cursor(&conv, top, end).await?;
@@ -1950,7 +1944,7 @@ impl Online {
             .lock()
             .unwrap()
             .insert(conv_id.to_vec(), Loaded::default());
-        let mut page = self.unbox(&conv, &boxed).await?;
+        let mut page = self.unbox_with_deadlines(&conv, &boxed, None, deadlines).await?;
         let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
         let known = self.cache_known(&conv, &mut page.items).await;
         if let Some((lo, _, start)) = cached::covered_below(&boxed, top.saturating_add(1), more) {
@@ -2983,6 +2977,18 @@ fn msg_id(b: &Value) -> Option<u64> {
     crate::msgpack::get(b, "serverHeader")
         .and_then(|h| crate::msgpack::get(h, "messageID"))
         .and_then(Value::as_u64)
+}
+
+/// Anchor expiry to receipt, before a cursor refresh or key lookup can wait.
+fn receipt_deadlines(boxed: &[Value], received: i64) -> BTreeMap<u64, i64> {
+    let mut deadlines = BTreeMap::<u64, i64>::new();
+    for b in boxed {
+        if let (Some(id), Some(explode)) = (msg_id(b), chat::explode_of(b, received)) {
+            let at = deadlines.entry(id).or_insert(explode.etime);
+            *at = (*at).min(explode.etime);
+        }
+    }
+    deadlines
 }
 
 /// Forward connection events. Conversations take turns in a small worker pool,

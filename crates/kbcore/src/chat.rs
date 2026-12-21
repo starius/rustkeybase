@@ -4055,6 +4055,25 @@ pub(crate) mod tests {
         boxed_with(f, id, body, typ, &[0; 32], 1, None)
     }
 
+    /// A signed V3 text with exactly zero lifetime left at receipt.
+    pub(crate) fn expired_text(f: &Fixture, id: u64) -> Value {
+        let user = f.users.values().next().unwrap();
+        let root = msgpack::map([("seqno", 9.into()), ("hash", msgpack::bin(vec![3; 64]))]);
+        let out = Outgoing {
+            conv: &f.conv, tlf_name: "alice", sender_uid: &user.uid,
+            sender_device: user.devices.keys().next().unwrap(), signer: &f.signer,
+            key: &[0; 32], generation: 1, prev: &[], merkle_root: &root,
+            outbox_id: &[id as u8; 16], max_msgid: id - 1, supersedes: 0, deletes: &[], bot_uid: None,
+        };
+        let ek = BoxEk { lifetime: 30, generation: 1, seed: &[1; 32], macs: None };
+        let mut boxed = box_message_with(&out, MT_TEXT, text_body("gone"), Some(&ek)).unwrap();
+        let Value::Map(fields) = &mut boxed else { unreachable!() };
+        fields.push(("serverHeader".into(), msgpack::map([
+            ("messageID", id.into()), ("ctime", 1_000.into()), ("n", 31_000.into()),
+        ])));
+        boxed
+    }
+
     /// [`boxed`] with conversation key `base` at `generation` and the `kbfsCryptKeysUsed` flag.
     fn boxed_with(
         f: &Fixture,
