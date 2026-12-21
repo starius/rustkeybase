@@ -440,7 +440,7 @@ impl Host {
             && matches!(unwrapped(&msg), AppMsg::LoggedOut(_, _, Err(_)));
         let opened = match unwrapped(&msg) { AppMsg::Popup(PopupMsg::Opened(window)) => Some(*window), _ => None };
         let completing_logout = matches!(unwrapped(&msg), AppMsg::LoggedOut(_, _, Ok(())));
-        let unlocked_username = match unwrapped(&msg) { AppMsg::Unlocked(Ok(Some(account))) | AppMsg::ManagedVault(_, Ok(app::ManagedVaultResult::Ready(Some(account)))) => Some(account.username.clone()), _ => None };
+        let unlocked_username = match unwrapped(&msg) { AppMsg::Unlocked(Ok(Some(account))) | AppMsg::ManagedVault(_, Ok(app::ManagedVaultResult::Ready(Some(account)))) | AppMsg::LoginFailed(_, Ok(Some(account))) => Some(account.username.clone()), _ => None };
         let task = self.entries[index].app.update(msg);
         if let Some(username) = unlocked_username && previous_screen != std::mem::discriminant(&self.entries[index].app.screen)
             && matches!(self.entries[index].app.screen, Screen::Finishing { .. } | Screen::Main) {

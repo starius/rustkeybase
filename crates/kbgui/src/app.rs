@@ -767,6 +767,7 @@ pub enum Msg {
     SetupDone(Res<()>),
     Unlocked(Res<Option<Account>>),
     LoggedIn(Res<Account>),
+    LoginFailed(BackendError, Res<Option<Account>>),
     LockDone(Res<()>),
     Revoked(RevokedMsg),
     /// A session-scoped result, tagged with its session generation.
@@ -912,7 +913,7 @@ pub enum Msg {
 impl Msg {
     /// Scope every asynchronous credential-flow callback, including nested signup/link steps.
     fn auth_scoped(self, epoch: u64) -> Self {
-        if matches!(&self, Msg::ManagedVault(..) | Msg::Vault(_) | Msg::SetupDone(_) | Msg::Unlocked(_) | Msg::LoggedIn(_)
+        if matches!(&self, Msg::ManagedVault(..) | Msg::Vault(_) | Msg::SetupDone(_) | Msg::Unlocked(_) | Msg::LoggedIn(_) | Msg::LoginFailed(..)
             | Msg::LockDone(_) | Msg::Link(_) | Msg::Signup(_)) {
             Msg::Auth(epoch, Box::new(self))
         } else { self }
@@ -1877,7 +1878,16 @@ impl App {
             },
             Msg::LoggedIn(r) => match r {
                 Ok(acct) => return self.enter_main(acct),
-                Err(e) => self.fail_form(e),
+                Err(e) => return self.credential(self.backend.pending_login(), move |r| Msg::LoginFailed(e.clone(), r)),
+            },
+            Msg::LoginFailed(error, pending) => match pending {
+                Ok(Some(account)) => {
+                    self.account_label = Some(account.username);
+                    // Drop the editable form and its paper phrase. This vault belongs to
+                    // the staged account even when the network cannot settle it yet.
+                    self.screen = Screen::Finishing { busy: false, error: Some(error.0) };
+                }
+                _ => self.fail_form(error),
             },
             Msg::LockDone(r) => {
                 if let Screen::Unlock(f) = &mut self.screen {

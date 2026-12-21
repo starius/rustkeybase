@@ -289,6 +289,21 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_paper_login_leaves_the_editable_form_for_the_staged_account() {
+        let mut a = app();
+        let mut form = Form::login();
+        form.a = "bob".into();
+        form.b = "a different synthetic paper phrase".into();
+        form.busy = true;
+        a.screen = Screen::Login(form);
+        drop(a.update(Msg::LoginFailed(BackendError("connection interrupted".into()), Ok(Some(Account { username: "alice".into() })))));
+        assert!(matches!(&a.screen, Screen::Finishing { busy: false, error: Some(error) } if error == "connection interrupted"));
+        assert_eq!(a.account_label.as_deref(), Some("alice"));
+        drop(a.update(Msg::FieldA("charlie".into())));
+        assert!(matches!(a.screen, Screen::Finishing { .. }));
+    }
+
+    #[test]
     fn code_page_round_trip() {
         let mut a = app();
         a.screen = Screen::Login(Form::login());

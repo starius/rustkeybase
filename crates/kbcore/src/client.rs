@@ -3138,6 +3138,19 @@ async fn still_pending(store: &Arc<Store>, one: &Provisioning, id: &str) -> Resu
         .await
 }
 
+/// Resolve an interrupted login without touching the service, rejecting attempts
+/// to reuse its vault for another username before any remote work can begin.
+fn pending_provision_for(store: &Store, username: &str) -> Result<Option<StoredDevice>> {
+    store.read(|data| {
+        let Some(device) = data.device.as_ref() else { return Ok(None) };
+        if !device.pending { return Err(client_err("this vault already has its own device")); }
+        if !data.username.eq_ignore_ascii_case(username.trim()) {
+            return Err(client_err("another account's login is already pending in this vault; finish that login first"));
+        }
+        Ok(Some(device.clone()))
+    })
+}
+
 async fn start_provision(
     events: broadcast::Sender<Event>,
     store: Arc<Store>,
@@ -3146,12 +3159,9 @@ async fn start_provision(
     phrase: &str,
     name: &str,
 ) -> Result<Arc<Online>> {
-    // An interrupted provisioning is finished first, never replaced by another device.
-    if let Some(dev) = store.read(|d| d.device.clone()) {
-        if dev.pending {
-            return resume_pending(events, store, one, dev).await;
-        }
-        return Err(client_err("this vault already has its own device"));
+    // Resolve the staged account locally before any network login or resume.
+    if let Some(dev) = pending_provision_for(&store, username)? {
+        return resume_pending(events, store, one, dev).await;
     }
     let paper = login_paper_key_with(username, phrase, store.merkle()).await?;
     check_account(&store, &paper.user)?;
@@ -3722,6 +3732,15 @@ impl Client {
             .guard(timed_for("provisioning", PROVISION_TIMEOUT, f))
             .await?;
         self.install(&store, epoch, &one, o, |_, _| Ok(())).await
+    }
+
+    /// The account staged in an interrupted login, without contacting the service.
+    pub async fn pending_login(&self) -> Result<Option<Account>> {
+        let (store, _, _) = self.current().await?;
+        Ok(store.read(|d| {
+            (d.device.as_ref().is_some_and(|device| device.pending) && !d.username.is_empty())
+                .then(|| Account { username: d.username.clone() })
+        }))
     }
 
     /// The vault's account once usable: a device whose provisioning was interrupted (pending)
@@ -5037,6 +5056,32 @@ mod tests {
         let _g = store.provisioning().await.unwrap();
         assert_eq!(store.read(|d| d.username.clone()), "b");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pending_paper_provisioning_never_switches_a_different_login_into_its_account() {
+        let dir = std::env::temp_dir().join(format!("kbcore-pending-user-{}", hex::encode(crate::crypto::random_bytes::<8>())));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 };
+        let state = VaultState {
+            username: "alice".into(), uid: "alice-uid".into(),
+            device: Some(StoredDevice { id: "pending-alice".into(), pending: true, ..Default::default() }),
+            ..Default::default()
+        };
+        drop(Vault::create_with(&path, "password1", &state, fast).unwrap());
+        let client = Client::new(path.clone());
+        client.unlock("password1").await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let store = client.current().await.unwrap().0;
+        // Exercise the same pre-network admission used by start_provision. A regression
+        // must never attempt a real login, even when the mismatch check is broken.
+        let error = pending_provision_for(&store, "bob").unwrap_err();
+        assert!(error.to_string().contains("another account's login is already pending"));
+        assert_eq!(pending_provision_for(&store, " ALICE ").unwrap().unwrap().id, "pending-alice");
+        assert_eq!(client.pending_login().await.unwrap().unwrap().username, "alice");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        client.lock().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

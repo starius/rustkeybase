@@ -661,6 +661,8 @@ pub trait Backend: Send + Sync + 'static {
     /// After unlocking: the account once usable. An interrupted provisioning is settled first;
     /// `Ok(None)` if it never added this computer (log in again). An error keeps it pending.
     fn finish_login(&self) -> BoxFuture<Option<Account>>;
+    /// Local staged account after a failed paper-key provisioning attempt.
+    fn pending_login(&self) -> BoxFuture<Option<Account>> { Box::pin(async { Ok(None) }) }
     /// The device this app acts as.
     fn device(&self) -> BoxFuture<DeviceInfo>;
     /// Whether logging out leaves a way back into the account (another device or a paper key).

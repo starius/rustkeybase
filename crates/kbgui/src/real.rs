@@ -353,6 +353,10 @@ impl Backend for RealBackend {
         self.with(|c| async move { Ok(c.finish_pending().await?.map(|a| Account { username: a.username })) })
     }
 
+    fn pending_login(&self) -> BoxFuture<Option<Account>> {
+        self.with(|c| async move { Ok(c.pending_login().await?.map(|a| Account { username: a.username })) })
+    }
+
     fn device(&self) -> BoxFuture<DeviceInfo> {
         self.with(|c| async move {
             let d = c.device().await?;
