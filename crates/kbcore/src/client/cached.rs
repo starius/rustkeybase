@@ -462,6 +462,16 @@ fn apply_known_deletes(known: &msgcache::Known, items: &mut [Item]) {
     }
 }
 
+/// Tail sync verifies only IDs above the old high-water mark. Claim only
+/// that suffix, even if the old range is evicted before the commit.
+fn tail_coverage(lo: u64, top: u64, start: bool, hi: Option<u64>) -> Option<(u64, u64, bool)> {
+    match hi {
+        Some(h) if top <= h => None,
+        Some(h) => Some((lo.max(h + 1), top, false)),
+        None => Some((if start { 1 } else { lo }, top, start)),
+    }
+}
+
 /// The range a page fetched below `before` covers (`more`: there is older history).
 pub(super) fn covered_below(boxed: &[Value], before: u64, more: bool) -> Option<(u64, u64, bool)> {
     let top = before.checked_sub(1)?;
@@ -635,7 +645,7 @@ impl Online {
             start = n.is_none();
             let reached = match hi {
                 None => true,
-                Some(h) => min.is_none_or(|m| m <= h + 1),
+                Some(h) => min.is_none_or(|m| m <= h.saturating_add(1)),
             };
             if reached || start || pages >= SYNC_PAGES {
                 break;
@@ -646,24 +656,20 @@ impl Online {
         let (Some(&lo), Some(&top)) = (ids.iter().min(), ids.iter().max()) else {
             return Ok(false);
         };
-        let covered = Some((if start { 1 } else { lo }, top, start));
+        let covered = tail_coverage(lo, top, start, hi);
         let fresh: Vec<Value> = boxed
             .into_iter()
             .filter(|b| hi.is_none_or(|h| msg_id(b).is_some_and(|id| id > h)))
             .collect();
         let mut changes = Vec::new();
-        if fresh.is_empty() {
-            changes.push(Change::Ingest(Ingest {
-                conv: conv.id.clone(),
-                covered,
-                ..Default::default()
-            }));
-        } else {
+        if !fresh.is_empty() {
             let u = self.unbox(conv, &fresh).await?;
             changes.push(Change::Ingest(Self::ingest(conv, &u.team, &u.items, &fresh, covered)));
         }
         changes.extend(retention_change(conv));
-        self.cache_commit_with(changes, evict).await;
+        if !changes.is_empty() {
+            self.cache_commit_with(changes, evict).await;
+        }
         let now = cache.with(|e| Ok(e.range(&conv.id))).ok().flatten();
         Ok(now.is_some_and(|(_, h, _)| h >= top))
     }
@@ -1462,6 +1468,29 @@ mod tests {
         assert!(store.read(|d| d.cache.generation) > generation, "committed");
         c.lock().await;
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn overlapping_tail_sync_leaves_uncached_history_for_the_next_server_page() {
+        let (mut e, dir) = engine();
+        let conv = [1u8; 32];
+        store(&mut e, (251..=260).map(|id| text(id, "suffix")).collect(), Some((251, 260, false)));
+        // A tail refresh fetches the last hundred, then another overlaps and adds ten.
+        for top in [260, 270] {
+            let hi = e.range(&conv).unwrap().1;
+            let fresh = (hi + 1..=top).map(|id| text(id, "new")).collect();
+            if let Some(covered) = tail_coverage(top - 99, top, false, Some(hi)) {
+                store(&mut e, fresh, Some(covered));
+            }
+            assert_eq!(e.range(&conv), Some((251, top, false)));
+            let page = read_page(&mut e, &conv, Want::Newest, 100, 0).unwrap();
+            assert_eq!(page.older, Some(251));
+            assert!(read_page(&mut e, &conv, Want::Below(251), 100, 0).is_none());
+        }
+        // Losing the previous range before commit cannot create earlier coverage either.
+        assert_eq!(tail_coverage(1, 80, true, Some(70)), Some((71, 80, false)));
+        assert_eq!(tail_coverage(10, 80, true, None), Some((1, 80, true)));
+        msgcache::remove_dir(&dir).unwrap();
     }
 
     #[test]
