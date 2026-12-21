@@ -412,8 +412,8 @@ pub async fn get_inbox_topic(
     .await
 }
 
-/// The private implicit-team chat conversations of TLF (team) `tlfid` (Go's `findExisting` for a
-/// new 1:1 or group chat: any member status, no topic name).
+/// Private implicit chats for a native team ID or an upgraded KBFS TLF ID, any member status.
+/// The caller binds the returned membership type and TLF to the verified team's chain.
 pub async fn find_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<Conversation>> {
     let convs = query_inbox(
         rpc,
@@ -421,7 +421,7 @@ pub async fn find_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<Conversat
         vec![
             ("tlfID", msgpack::bin(tlfid.to_vec())),
             ("tlfVisibility", Value::from(VISIBILITY_PRIVATE)),
-            ("membersTypes", Value::Array(vec![MEMBERS_IMPTEAM.into()])),
+            ("membersTypes", Value::Array(vec![MEMBERS_IMPTEAM.into(), MEMBERS_IMPTEAMUPGRADE.into()])),
             (
                 "memberStatus",
                 Value::Array((0..=5).map(Value::from).collect()),
@@ -433,9 +433,9 @@ pub async fn find_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<Conversat
         .into_iter()
         .filter(|c| {
             c.tlfid == tlfid
-                && c.members_type == MEMBERS_IMPTEAM
+                && matches!(c.members_type, MEMBERS_IMPTEAM | MEMBERS_IMPTEAMUPGRADE)
                 && c.topic_type == TOPIC_CHAT
-                && !c.public()
+                && c.visibility == VISIBILITY_PRIVATE
         })
         .collect())
 }

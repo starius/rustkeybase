@@ -306,28 +306,28 @@ pub async fn open_or_create(
         signer: &s.keys.sig,
         merkle: s.merkle,
     };
-    let tlfid = hex::decode(&team.id).map_err(team_err)?;
-    let existing = |mut convs: Vec<Conversation>| {
-        convs.sort_by_key(|c| (c.member_status != 0, std::cmp::Reverse(c.mtime)));
-        convs.into_iter().next()
-    };
-    let (conv_id, created_conv) = match existing(chat::find_conversations(s.rpc, &tlfid).await?) {
-        Some(c) => (c.id, false),
+    let (conv, created_conv) = match existing_chat(s.rpc, &team).await? {
+        Some(c) => (c, false),
         None => match chat::new_conversation(s.rpc, s.api, &team, &sender).await {
-            Ok(id) => (id, true),
+            Ok(id) => {
+                let tlfid = hex::decode(&team.id).map_err(team_err)?;
+                let conv = chat::get_inbox(s.rpc, std::slice::from_ref(&id))
+                    .await?
+                    .into_iter()
+                    .find(|c| c.id == id && c.tlfid == tlfid && c.members_type == chat::MEMBERS_IMPTEAM
+                        && c.visibility == chat::VISIBILITY_PRIVATE && c.topic_type == chat::TOPIC_CHAT
+                        && current(c))
+                    .ok_or_else(|| team_err("the new conversation is not in the inbox"))?;
+                (conv, true)
+            }
             Err(e) if status_code(&e) == Some(chat::SC_CHAT_CONV_EXISTS) => {
-                let c = existing(chat::find_conversations(s.rpc, &tlfid).await?)
+                let c = existing_chat(s.rpc, &team).await?
                     .ok_or_else(|| team_err("the conversation exists but cannot be found"))?;
-                (c.id, false)
+                (c, false)
             }
             Err(e) => return Err(e),
         },
     };
-    let conv = chat::get_inbox(s.rpc, std::slice::from_ref(&conv_id))
-        .await?
-        .into_iter()
-        .find(|c| c.id == conv_id && c.tlfid == tlfid)
-        .ok_or_else(|| team_err("the new conversation is not in the inbox"))?;
     Ok(Opened {
         conv,
         team,
@@ -349,15 +349,40 @@ pub async fn lookup_existing(
         Err(e) => return Err(e),
     };
     check_current_members(&team, &fresh_members(s, dir, &names).await?)?;
-    let tlfid = hex::decode(&team.id).map_err(team_err)?;
-    let mut conversations = chat::find_conversations(s.rpc, &tlfid).await?.into_iter()
-        .filter(|c| matches!(c.member_status, 0 | 3 | 4)
-            && c.finalized_by.is_none() && c.superseded_by.is_empty());
-    let Some(conv) = conversations.next() else { return Ok(None) };
-    if conversations.next().is_some() {
-        return Err(team_err("multiple current conversations for this implicit team"));
-    }
+    let Some(conv) = existing_chat(s.rpc, &team).await? else { return Ok(None) };
     Ok(Some(Opened { conv, team, created_team: false, created_conv: false }))
+}
+
+fn current(c: &Conversation) -> bool {
+    matches!(c.member_status, 0 | 3 | 4) && c.finalized_by.is_none() && c.superseded_by.is_empty()
+}
+
+/// Upgrades keep the old TLF ID. Only use IDs signed into the verified canonical team.
+/// Creation is safe only after all of these lookups have succeeded and returned no chats.
+async fn existing_chat(rpc: &Rpc, team: &Team) -> Result<Option<Conversation>> {
+    let native = std::iter::once((&team.id, chat::MEMBERS_IMPTEAM));
+    let upgraded = team.kbfs_tlf_ids.iter().map(|id| (id, chat::MEMBERS_IMPTEAMUPGRADE));
+    let mut found = None;
+    let mut inactive = false;
+    for (id, kind) in native.chain(upgraded) {
+        let tlfid = hex::decode(id).map_err(team_err)?;
+        for conv in chat::find_conversations(rpc, &tlfid).await? {
+            if conv.members_type != kind {
+                return Err(team_err("conversation type does not match the team's TLF"));
+            }
+            if !current(&conv) {
+                inactive = true;
+                continue;
+            }
+            if found.replace(conv).is_some() {
+                return Err(team_err("multiple current conversations for this implicit team"));
+            }
+        }
+    }
+    if found.is_none() && inactive {
+        return Err(team_err("no current conversation for this implicit team"));
+    }
+    Ok(found)
 }
 
 /// Fresh (uncached) loads of `names` against a fresh Merkle root (Go force-polls them).
@@ -634,5 +659,77 @@ mod tests {
         let mut reset = b.user.clone();
         reset.eldest = None;
         assert!(members(&a.user, &[a.user.clone(), reset]).is_err());
+    }
+
+    fn inbox_row(tlf: &[u8], kind: i64, visibility: i64, status: i64) -> msgpack::Value {
+        use msgpack::{bin, map};
+        let topic = vec![status as u8; 16];
+        let id = sha256(&[tlf, &topic, b"1"].concat());
+        let triple = map([
+            ("tlfid", bin(tlf)), ("topicType", chat::TOPIC_CHAT.into()), ("topicID", bin(topic)),
+        ]);
+        let md = map([
+            ("conversationID", bin(id)), ("idTriple", triple),
+            ("membersType", kind.into()), ("visibility", visibility.into()),
+        ]);
+        map([("metadata", md), ("readerInfo", map([("status", status.into())]))])
+    }
+
+    async fn inbox_reply(
+        server: &mut tokio::io::DuplexStream, tlf: &[u8], kind: i64, rows: Vec<msgpack::Value>,
+    ) {
+        use crate::chat::tests::{action_request, action_response};
+        use msgpack::{Value, get, map};
+        let req = action_request(server).await;
+        assert_eq!(req[2].as_str(), Some("chat.1.remote.getInboxRemote"));
+        let query = get(&req[3].as_array().unwrap()[0], "query").unwrap();
+        assert_eq!(get(query, "tlfID"), Some(&msgpack::bin(tlf)));
+        assert_eq!(get(query, "tlfVisibility"), Some(&chat::VISIBILITY_PRIVATE.into()));
+        assert!(get(query, "membersTypes").unwrap().as_array().unwrap().contains(&kind.into()));
+        let full = map([("conversations", Value::Array(rows))]);
+        action_response(server, &req, map([("inbox", map([("full", full)]))])).await;
+    }
+
+    #[tokio::test]
+    async fn private_chat_queries_include_upgrades_and_check_the_returned_tlf() {
+        use chat::{MEMBERS_IMPTEAMUPGRADE as UPGRADE, VISIBILITY_PRIVATE as PRIVATE};
+        let (rpc, mut server) = Rpc::test_connection();
+        let tlf = [2; 16];
+        let task = tokio::spawn(async move { chat::find_conversations(&rpc, &tlf).await });
+        inbox_reply(&mut server, &tlf, UPGRADE, vec![
+            inbox_row(&tlf, UPGRADE, PRIVATE, 0),
+            inbox_row(&[3; 16], UPGRADE, PRIVATE, 0),
+            inbox_row(&tlf, UPGRADE, chat::VISIBILITY_PUBLIC, 0),
+            inbox_row(&tlf, chat::MEMBERS_TEAM, PRIVATE, 0),
+        ]).await;
+        let rows = task.await.unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tlfid, tlf);
+        assert_eq!(rows[0].members_type, UPGRADE);
+    }
+
+    #[tokio::test]
+    async fn canonical_chat_checks_the_signed_tlf_before_allowing_creation() {
+        use chat::{MEMBERS_IMPTEAM as NATIVE, MEMBERS_IMPTEAMUPGRADE as UPGRADE, VISIBILITY_PRIVATE as PRIVATE};
+        let native = [1u8; 16];
+        let old = [2u8; 16];
+        let lookup = |native_rows, old_rows| async move {
+            let team = Team::with_test_keys(&hex::encode(native), &[], &[], &[hex::encode(old)]);
+            let (rpc, mut server) = Rpc::test_connection();
+            let task = tokio::spawn(async move { existing_chat(&rpc, &team).await });
+            inbox_reply(&mut server, &native, NATIVE, native_rows).await;
+            inbox_reply(&mut server, &old, UPGRADE, old_rows).await;
+            task.await.unwrap()
+        };
+        let upgraded = inbox_row(&old, UPGRADE, PRIVATE, 0);
+        let found = lookup(vec![], vec![upgraded.clone()]).await.unwrap().unwrap();
+        assert_eq!(found.tlfid, old);
+        assert_eq!(found.members_type, UPGRADE);
+        assert!(lookup(vec![], vec![]).await.unwrap().is_none());
+        // A second current chat is ambiguous. A stale or wrongly typed row alone
+        // must not be used, or give permission to start another chat.
+        assert!(lookup(vec![inbox_row(&native, NATIVE, PRIVATE, 0)], vec![upgraded]).await.is_err());
+        assert!(lookup(vec![], vec![inbox_row(&old, UPGRADE, PRIVATE, 2)]).await.is_err());
+        assert!(lookup(vec![], vec![inbox_row(&old, NATIVE, PRIVATE, 0)]).await.is_err());
     }
 }
