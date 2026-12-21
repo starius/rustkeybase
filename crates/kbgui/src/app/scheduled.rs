@@ -38,6 +38,10 @@ pub struct ScheduleEditor {
     pub reply_to: Option<MsgId>,
     pub lifetime: Option<u64>,
     pub error: Option<String>,
+    pub conflict: bool,
+    base: Option<(ScheduledDraft, i64)>,
+    plaintext_until_ms: Option<i64>,
+    may_explode: bool,
     original: Option<(kbcore::vault::SecretString, Option<Compose>)>,
 }
 
@@ -50,6 +54,7 @@ pub enum ScheduledMsg {
     Body(u64, text_editor::Action),
     RemoveReply(u64),
     CopyText(ScheduledId, u64),
+    CopyEditor(u64),
     Date(u64, String),
     Time(u64, String),
     Save(u64),
@@ -272,6 +277,10 @@ impl App {
                     },
                     lifetime: self.composer_lifetime(&conv),
                     error: None,
+                    conflict: false,
+                    base: None,
+                    plaintext_until_ms: None,
+                    may_explode: false,
                     original: Some((kbcore::vault::SecretString::new(body), compose)),
                 });
                 return operation::focus(SCHEDULE_EDITOR);
@@ -294,7 +303,7 @@ impl App {
                 );
                 self.schedules.editor = Some(ScheduleEditor {
                     token,
-                    conv: ConvId(message.conv),
+                    conv: ConvId(message.conv.clone()),
                     target: Some((id, revision)),
                     body: text_editor::Content::with_text(message.draft.text.expose()),
                     date: at.strftime("%Y-%m-%d").to_string(),
@@ -302,6 +311,11 @@ impl App {
                     reply_to: message.draft.reply_to,
                     lifetime: message.draft.lifetime,
                     error: None,
+                    conflict: false,
+                    base: Some((message.draft.clone(), message.send_at_ms)),
+                    plaintext_until_ms: message.plaintext_until_ms,
+                    may_explode: message.draft.lifetime.is_some() || self.conv(&ConvId(message.conv.clone()))
+                        .is_some_and(|conv| conv.forced_lifetime().is_some()),
                     original: None,
                 });
                 return operation::focus(SCHEDULE_EDITOR);
@@ -318,6 +332,12 @@ impl App {
                     && message.status == ScheduledStatus::Uncertain) {
                     let text = message.draft.text.expose().to_string();
                     return self.update_inner(Msg::CopyValue(text));
+                }
+            }
+            ScheduledMsg::CopyEditor(token) => {
+                self.expire_scheduled_views();
+                if let Some(editor) = self.schedules.editor.as_ref().filter(|editor| editor.token == token) {
+                    return self.update_inner(Msg::CopyValue(editor.body.text()));
                 }
             }
             ScheduledMsg::Body(token, action) => {
@@ -371,6 +391,10 @@ impl App {
             }
             ScheduledMsg::Save(token) => {
                 if self.schedules.busy {
+                    return Task::none();
+                }
+                self.expire_scheduled_views();
+                if self.schedules.editor.as_ref().is_some_and(|editor| editor.token == token && editor.conflict) {
                     return Task::none();
                 }
                 if self.schedules.editor.as_ref().is_some_and(|editor| editor.token == token
@@ -594,20 +618,7 @@ impl App {
                             }
                             return self.show_toast("Message scheduled");
                         }
-                        let invalidated = self
-                            .schedules
-                            .editor
-                            .as_ref()
-                            .and_then(|e| e.target)
-                            .is_some_and(|(id, revision)| {
-                                !self.schedules.messages.iter().any(|m| {
-                                    m.id == id && m.revision == revision && m.status.editable()
-                                })
-                            });
-                        if invalidated {
-                            self.schedules.editor = None;
-                            return self.show_toast("Scheduled message changed; editor closed");
-                        }
+                        self.reconcile_schedule_editor();
                     }
                     Err(error) => {
                         self.schedules.error = Some(error.0);
@@ -622,14 +633,15 @@ impl App {
                 match *result {
                     Ok(result) => {
                         let task = if let Some((receipt, message)) = result.sent {
-                            if self
-                                .schedules
-                                .editor
-                                .as_ref()
-                                .and_then(|e| e.target)
-                                .is_some_and(|(id, _)| id == receipt.id)
+                            if let Some(editor) = self.schedules.editor.as_mut()
+                                .filter(|editor| editor.target.is_some_and(|(id, _)| id == receipt.id))
                             {
-                                self.schedules.editor = None;
+                                if let Some(deadline) = message.explode {
+                                    editor.may_explode = true;
+                                    editor.plaintext_until_ms = Some(editor.plaintext_until_ms.map_or(deadline, |at| at.min(deadline)));
+                                }
+                                editor.conflict = true;
+                                editor.error = Some("This scheduled message was sent. Copy any unsaved text before closing this editor.".into());
                             }
                             let conv = ConvId(receipt.conv.clone());
                             // A concurrent snapshot can expose this delivery for acknowledgment
@@ -691,27 +703,49 @@ impl App {
                 message.overdue = false;
             }
         }
-        let invalid = self
-            .schedules
-            .editor
-            .as_ref()
-            .and_then(|e| e.target)
-            .is_some_and(|(id, revision)| {
-                !self
-                    .schedules
-                    .messages
-                    .iter()
-                    .any(|m| m.id == id && m.revision == revision && m.status.editable())
-            });
-        if invalid {
-            self.schedules.editor = None;
-        }
+        self.reconcile_schedule_editor();
         if self.schedules.discard.is_some_and(|(id, revision)| {
             !self.schedules.messages.iter().any(|m| {
                 m.id == id && m.revision == revision && m.status == ScheduledStatus::Uncertain
             })
         }) {
             self.schedules.discard = None;
+        }
+    }
+
+    /// Status/error-only revisions can be rebased; payload conflicts remain copyable,
+    /// with obsolete saves blocked. Keep all copies under the earliest observed expiry.
+    fn reconcile_schedule_editor(&mut self) {
+        let forced = self.schedules.editor.as_ref().and_then(|editor| self.conv(&editor.conv))
+            .is_some_and(|conv| conv.forced_lifetime().is_some());
+        let Some(editor) = self.schedules.editor.as_mut() else { return };
+        let Some((id, _)) = editor.target else { return };
+        let current = self.schedules.messages.iter().find(|message| message.id == id);
+        // Unsaved timer edits and a relaxed retention policy cannot remove the
+        // privacy obligations of the saved message that may already be sending.
+        editor.may_explode |= forced || current.is_some_and(|message| message.draft.lifetime.is_some()
+            || message.plaintext_until_ms.is_some());
+        if let Some(deadline) = current.and_then(|message| message.plaintext_until_ms) {
+            editor.plaintext_until_ms = Some(editor.plaintext_until_ms.map_or(deadline, |at| at.min(deadline)));
+        }
+        let expired = editor.plaintext_until_ms.is_some_and(|at| at <= crate::view::now_ms())
+            || current.is_some_and(|message| message.status == ScheduledStatus::Expired);
+        // If a timer-bearing record disappeared without a deadline hint, do not
+        // extend its plaintext lifetime while waiting for a lost delivery result.
+        let unknown_expiry = current.is_none() && editor.plaintext_until_ms.is_none()
+            && editor.may_explode;
+        if expired || unknown_expiry {
+            self.schedules.editor = None;
+            return;
+        }
+        let unchanged = current.is_some_and(|message| message.status.editable()
+            && message.conv == editor.conv.0
+            && editor.base.as_ref().is_some_and(|(draft, at)| *draft == message.draft && *at == message.send_at_ms));
+        if unchanged && !editor.conflict {
+            editor.target = current.map(|message| (message.id, message.revision));
+        } else {
+            editor.conflict = true;
+            editor.error = Some("This scheduled message changed or is no longer editable. Copy any unsaved text before closing this editor.".into());
         }
     }
 
@@ -855,6 +889,123 @@ mod tests {
         }));
         a.new_chat = None;
         a
+    }
+
+    #[test]
+    fn background_schedule_status_changes_preserve_and_rebase_unsaved_edits() {
+        let mut a = app();
+        let queued = message(31, "chat", crate::view::now_ms() + 3_600_000, false);
+        a.schedules.messages = vec![queued.clone()];
+        drop(a.scheduled_update(ScheduledMsg::Edit(queued.id, queued.revision)));
+        let editor = a.schedules.editor.as_mut().unwrap();
+        editor.body = text_editor::Content::with_text("first unsaved paragraph\nsecond unsaved paragraph");
+        editor.reply_to = Some(42);
+        editor.time = "23:59".into();
+        let token = editor.token;
+        let mut changed = queued.clone();
+        changed.revision += 1;
+        changed.status = ScheduledStatus::Review;
+        changed.error = Some("reply unavailable".into());
+        let request = a.schedules.request;
+        drop(a.scheduled_data(ScheduledData::Snapshot(request, Ok(ScheduleSnapshot {
+            messages: vec![changed.clone()], ..Default::default()
+        }), None)));
+        a.expire_scheduled_views();
+        let editor = a.schedules.editor.as_ref().expect("a status-only revision must not discard unsaved text");
+        assert_eq!(editor.token, token);
+        assert_eq!(editor.target, Some((queued.id, changed.revision)));
+        assert_eq!(editor.body.text().trim_end(), "first unsaved paragraph\nsecond unsaved paragraph");
+        assert_eq!(editor.reply_to, Some(42));
+        assert_eq!(editor.time, "23:59");
+    }
+
+    #[tokio::test]
+    async fn conflicting_schedule_snapshots_keep_unsaved_text_copyable_but_block_obsolete_saves() {
+        use iced_runtime::{Action, clipboard};
+        for status in [ScheduledStatus::Pending, ScheduledStatus::Sending, ScheduledStatus::Uncertain] {
+            let mut a = app();
+            let queued = message(32, "chat", crate::view::now_ms() + 3_600_000, false);
+            a.schedules.messages = vec![queued.clone()];
+            drop(a.scheduled_update(ScheduledMsg::Edit(queued.id, queued.revision)));
+            let editor = a.schedules.editor.as_mut().unwrap();
+            let token = editor.token;
+            let unsaved = "first unsaved line\nsecond unsaved line\ncomplete last line";
+            editor.body = text_editor::Content::with_text(unsaved);
+            let mut changed = queued;
+            changed.revision += 1;
+            changed.status = status;
+            changed.draft.text = kbcore::vault::SecretString::new("another saved payload".into());
+            let request = a.schedules.request;
+            drop(a.scheduled_data(ScheduledData::Snapshot(request, Ok(ScheduleSnapshot {
+                messages: vec![changed], ..Default::default()
+            }), None)));
+            let editor = a.schedules.editor.as_ref().unwrap();
+            assert!(editor.conflict);
+            assert_eq!(editor.body.text().trim_end(), unsaved);
+            assert_eq!(a.scheduled_update(ScheduledMsg::Save(token)).units(), 0);
+            assert!(!a.schedules.saving);
+            let mut effects = iced_runtime::task::into_stream(a.scheduled_update(ScheduledMsg::CopyEditor(token))).unwrap();
+            let mut copied = false;
+            while let Some(action) = effects.next().await {
+                if let Action::Clipboard(clipboard::Action::Write { contents, .. }) = action {
+                    assert_eq!(contents.trim_end(), unsaved);
+                    copied = true;
+                    break;
+                }
+            }
+            assert!(copied);
+            // A missing/deleted queue record must not turn this unsaved text into a new send.
+            a.schedules.messages.clear();
+            a.expire_scheduled_views();
+            assert!(a.schedules.editor.as_ref().unwrap().conflict);
+            assert_eq!(a.scheduled_update(ScheduledMsg::Save(token)).units(), 0);
+        }
+    }
+
+    #[test]
+    fn conflicted_schedule_editors_keep_the_earliest_deadline_and_expire_with_the_attempt() {
+        let mut a = app();
+        let mut queued = message(33, "chat", crate::view::now_ms() + 3_600_000, false);
+        queued.draft.lifetime = Some(30);
+        a.schedules.messages = vec![queued.clone()];
+        drop(a.scheduled_update(ScheduledMsg::Edit(queued.id, queued.revision)));
+        let first = crate::view::now_ms() + 20_000;
+        let current = &mut a.schedules.messages[0];
+        current.status = ScheduledStatus::Uncertain;
+        current.revision += 1;
+        current.plaintext_until_ms = Some(first);
+        a.expire_scheduled_views();
+        assert_eq!(a.schedules.editor.as_ref().unwrap().plaintext_until_ms, Some(first));
+        assert!(a.schedules.editor.as_ref().unwrap().conflict);
+        a.schedules.messages[0].plaintext_until_ms = Some(first + 60_000);
+        a.expire_scheduled_views();
+        assert_eq!(a.schedules.editor.as_ref().unwrap().plaintext_until_ms, Some(first));
+        a.schedules.editor.as_mut().unwrap().plaintext_until_ms = Some(crate::view::now_ms() - 1);
+        a.expire_scheduled_views();
+        assert!(a.schedules.editor.is_none());
+    }
+
+    #[test]
+    fn removing_an_unsaved_timer_or_relaxing_policy_cannot_retain_an_expired_original_copy() {
+        for forced in [false, true] {
+            let mut a = app();
+            inbox_ready(&mut a, &["chat"]);
+            let mut queued = message(34, "chat", crate::view::now_ms() + 3_600_000, false);
+            if forced {
+                a.inbox.data.as_mut().unwrap()[0].retention.conv = Some(kbcore::chat::retention::Policy::Ephemeral(30));
+            } else { queued.draft.lifetime = Some(30); }
+            a.schedules.messages = vec![queued.clone()];
+            drop(a.scheduled_update(ScheduledMsg::Edit(queued.id, queued.revision)));
+            let editor = a.schedules.editor.as_mut().unwrap();
+            assert!(editor.may_explode);
+            editor.lifetime = None;
+            editor.body = text_editor::Content::with_text("unsaved text must obey the original attempt's expiry");
+            a.inbox.data.as_mut().unwrap()[0].retention = Default::default();
+            // Its send result was lost; a snapshot no longer holds a deadline hint.
+            a.schedules.messages.clear();
+            a.expire_scheduled_views();
+            assert!(a.schedules.editor.is_none(), "unknown expiry must use the original timer/policy, not unsaved controls");
+        }
     }
 
     #[test]

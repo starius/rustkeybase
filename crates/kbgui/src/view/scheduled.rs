@@ -264,7 +264,7 @@ impl App {
         let p = self.pal();
         let token = editor.token;
         let idle = !self.schedules.saving;
-        let can_save = !self.schedules.busy;
+        let can_save = !self.schedules.busy && !editor.conflict;
         let message = |m| self.schedule_message(m);
         let conv = self
             .conv(&editor.conv)
@@ -336,6 +336,10 @@ impl App {
         }
         if let Some(error) = editor.error.as_ref().or(self.schedules.error.as_ref()) {
             content = content.push(t(error, 13.0, style::REGULAR, p.red_dark));
+        }
+        if editor.conflict {
+            content = content.push(self.small_btn("Copy full text", Btn::Secondary,
+                Some(message(ScheduledMsg::CopyEditor(token)))));
         }
         content
             .push(
