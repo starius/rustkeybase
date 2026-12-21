@@ -4,6 +4,20 @@
 use super::*;
 use std::collections::HashSet;
 
+const MAX_STALE_CONVERSATIONS: usize = 128;
+const STALE_RETRIES: u8 = 3;
+const STALE_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// A lost push for an unknown chat still needs an inbox row. One shared request
+/// reconciles a burst; repeated failures have a finite budget and cooldown.
+#[derive(Default)]
+pub(super) struct Stale {
+    unknown: HashSet<ConvId>,
+    request: Option<u64>,
+    attempts: u8,
+    last_attempt: Option<Instant>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Removals {
     conversations: HashSet<ConvId>,
@@ -50,6 +64,58 @@ impl Badges {
 }
 
 impl App {
+    pub(super) fn note_stale_conversation(&mut self, id: &ConvId) {
+        if self.conv(id).is_some() || self.inbox.pending.iter().any(|summary| summary.id == *id) { return; }
+        if self.stale_inbox.attempts >= STALE_RETRIES {
+            if self.stale_inbox.last_attempt.is_none_or(|at| at.elapsed() < STALE_COOLDOWN) { return; }
+            self.stale_inbox.attempts = 0;
+        }
+        if self.stale_inbox.unknown.len() < MAX_STALE_CONVERSATIONS {
+            self.stale_inbox.unknown.insert(id.clone());
+        }
+    }
+
+    pub(super) fn reconcile_stale_inbox(&mut self) -> Task<Msg> {
+        if self.stale_inbox.unknown.is_empty() { return Task::none(); }
+        let known: HashSet<_> = self.inbox.data.iter().flatten().chain(&self.inbox.pending)
+            .map(|summary| &summary.id).collect();
+        self.stale_inbox.unknown.retain(|id| !known.contains(&id));
+        if self.stale_inbox.unknown.is_empty() {
+            self.stale_inbox.request = None;
+            self.stale_inbox.attempts = 0;
+            return Task::none();
+        }
+        if self.inbox.loading() { return Task::none(); }
+        if self.stale_inbox.attempts >= STALE_RETRIES {
+            self.stale_inbox.unknown.clear();
+            return Task::none();
+        }
+        if self.stale_inbox.request.is_some() || self.startup_retry.stopped
+            || !self.startup_retry.initialized && self.startup_retry.request.is_some()
+            || self.session.is_none() || !matches!(self.screen, Screen::Main)
+            || self.suspended || self.logout_busy || self.secret_clip.closing {
+            return Task::none();
+        }
+        let request = self.req();
+        self.stale_inbox.request = Some(request);
+        let delay = Duration::from_secs([5, 15, 45][self.stale_inbox.attempts as usize]);
+        self.spawn(async move { tokio::time::sleep(delay).await }, move |_| Data::StaleInboxRetry(request))
+    }
+
+    pub(super) fn stale_inbox_retry(&mut self, request: u64) -> Task<Msg> {
+        if self.stale_inbox.request != Some(request) { return Task::none(); }
+        self.stale_inbox.request = None;
+        if self.stale_inbox.unknown.is_empty() || self.inbox.loading() || self.startup_retry.stopped
+            || !self.startup_retry.initialized && self.startup_retry.request.is_some()
+            || self.session.is_none() || !matches!(self.screen, Screen::Main)
+            || self.suspended || self.logout_busy || self.secret_clip.closing {
+            return Task::none();
+        }
+        self.stale_inbox.attempts += 1;
+        self.stale_inbox.last_attempt = Some(Instant::now());
+        self.load_inbox()
+    }
+
     /// Metadata can update known membership, including a join waiting for the initial
     /// inbox load. A removed row is absent from both displayed and pending summaries.
     pub(crate) fn apply_metadata_summary(&mut self, summary: ConvSummary) {
@@ -134,6 +200,84 @@ mod tests {
     fn load(app: &mut App) -> u64 {
         drop(app.load_inbox());
         app.inbox.in_flight.unwrap()
+    }
+
+    #[test]
+    fn unknown_stale_pushes_coalesce_and_recover_without_a_further_push() {
+        let mut app = app();
+        let initial = app.inbox.in_flight.unwrap();
+        drop(app.on_data(Data::Inbox(initial, Ok(vec![summary("one", "team")]))));
+        let unknown = ConvId("new-dm".into());
+        drop(app.update(Msg::Data(app.generation, Box::new(Data::Event(Event::ThreadStale(unknown.clone()))))));
+        let retry = app.stale_inbox.request.unwrap();
+        for _ in 0..10 {
+            drop(app.update(Msg::Data(app.generation, Box::new(Data::Event(Event::ThreadStale(unknown.clone()))))));
+            assert_eq!(app.stale_inbox.request, Some(retry));
+        }
+        drop(app.stale_inbox_retry(retry));
+        let refresh = app.inbox.in_flight.unwrap();
+        let mut recovered = summary("new-dm", "alice,me");
+        recovered.is_team = false;
+        recovered.unread = true;
+        recovered.unread_count = 1;
+        recovered.unread_total = Some(1);
+        drop(app.on_data(Data::Inbox(refresh, Ok(vec![recovered]))));
+        drop(app.reconcile_stale_inbox());
+        assert_eq!(app.conv(&unknown).unwrap().unread_count, 1);
+        assert!(app.stale_inbox.unknown.is_empty());
+        assert!(app.stale_inbox.request.is_none());
+    }
+
+    #[test]
+    fn stale_reconciliation_waits_for_inflight_inbox_and_stops_after_three_attempts() {
+        let mut app = app();
+        let unknown = ConvId("new-dm".into());
+        app.note_stale_conversation(&unknown);
+        assert_eq!(app.reconcile_stale_inbox().units(), 0);
+        let initial = app.inbox.in_flight.unwrap();
+        drop(app.on_data(Data::Inbox(initial, Ok(vec![]))));
+        for _ in 0..STALE_RETRIES {
+            drop(app.reconcile_stale_inbox());
+            let retry = app.stale_inbox.request.unwrap();
+            drop(app.stale_inbox_retry(retry));
+            let refresh = app.inbox.in_flight.unwrap();
+            drop(app.on_data(Data::Inbox(refresh, Err(BackendError("synthetic offline".into())))));
+        }
+        drop(app.reconcile_stale_inbox());
+        app.note_stale_conversation(&unknown);
+        assert_eq!(app.reconcile_stale_inbox().units(), 0, "repeated pushes respect the cooldown");
+        app.stale_inbox.last_attempt = Some(Instant::now() - STALE_COOLDOWN);
+        app.note_stale_conversation(&unknown);
+        drop(app.reconcile_stale_inbox());
+        let retry = app.stale_inbox.request.unwrap();
+        app.startup_retry.stopped = true;
+        assert_eq!(app.stale_inbox_retry(retry).units(), 0, "terminal inbox errors stop retries");
+        app.startup_retry.stopped = false;
+        drop(app.reconcile_stale_inbox());
+        let retired = app.stale_inbox.request.unwrap();
+        app.end_session();
+        assert_eq!(app.stale_inbox_retry(retired).units(), 0, "retired sessions cannot refresh");
+    }
+
+    #[test]
+    fn a_third_attempt_success_retires_the_budget_and_allows_a_later_unknown_chat() {
+        let mut app = app();
+        let initial = app.inbox.in_flight.unwrap();
+        drop(app.on_data(Data::Inbox(initial, Ok(vec![]))));
+        app.note_stale_conversation(&ConvId("third-try".into()));
+        drop(app.reconcile_stale_inbox());
+        for attempt in 1..=STALE_RETRIES {
+            let retry = app.stale_inbox.request.unwrap();
+            drop(app.update(Msg::Data(app.generation, Box::new(Data::StaleInboxRetry(retry)))));
+            assert!(!app.stale_inbox.unknown.is_empty(), "the request retains its targets while in flight");
+            let request = app.inbox.in_flight.unwrap();
+            let result = if attempt == STALE_RETRIES { Ok(vec![summary("third-try", "team")]) }
+                else { Err(BackendError("synthetic offline".into())) };
+            drop(app.update(Msg::Data(app.generation, Box::new(Data::Inbox(request, result)))));
+        }
+        assert_eq!(app.stale_inbox.attempts, 0);
+        app.note_stale_conversation(&ConvId("later-chat".into()));
+        assert!(app.reconcile_stale_inbox().units() > 0);
     }
 
     #[test]

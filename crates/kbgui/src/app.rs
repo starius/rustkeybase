@@ -547,6 +547,7 @@ pub struct App {
     pub inbox: Loadable<ConvSummary>,
     inbox_removals: inbox::Removals,
     inbox_badges: inbox::Badges,
+    stale_inbox: inbox::Stale,
     startup_retry: startup::StartupRetry,
     pub filter: String,
     pub selected: Option<ConvId>,
@@ -714,6 +715,7 @@ pub enum Data {
     Inbox(u64, Res<Vec<ConvSummary>>),
     InboxStopped(u64, BackendError),
     StartupRetry(u64),
+    StaleInboxRetry(u64),
     Attention(u64, Res<Vec<kbcore::client::UnreadBadge>>),
     AttentionRetry(u64),
     NativeFallback(notify::NotificationOrigin, Option<notify::NativeFallback>),
@@ -1088,6 +1090,7 @@ impl App {
             inbox: Loadable::default(),
             inbox_removals: Default::default(),
             inbox_badges: Default::default(),
+            stale_inbox: Default::default(),
             startup_retry: Default::default(),
             filter: String::new(),
             selected: None,
@@ -1607,6 +1610,7 @@ impl App {
     fn enter_main(&mut self, acct: Account) -> Task<Msg> {
         self.retire_auth();
         self.notified_messages = Default::default();
+        self.stale_inbox = Default::default();
         self.generation += 1;
         let (tx, rx) = oneshot::channel();
         self.session = Some(Session { generation: self.generation, _cancel: tx, cancelled: rx.shared() });
@@ -1907,11 +1911,12 @@ impl App {
         let scheduled = Task::batch([self.scheduled_attention(), self.schedule_refresh_if_needed()]);
         let attention = self.refresh_attention();
         let deferred = self.flush_deferred_notifications();
+        let stale_inbox = self.reconcile_stale_inbox();
         // Navigation, a modal, or losing window focus ends typing in the old chat.
         let typing = self.typing_sent.as_ref().map(|(conv, _)| conv.clone())
             .filter(|conv| !self.viewing_chat(conv))
             .map_or_else(Task::none, |conv| self.typing_update(&conv, false));
-        Task::batch([task, attachment, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention, deferred, typing])
+        Task::batch([task, attachment, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention, deferred, stale_inbox, typing])
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
@@ -2717,6 +2722,7 @@ impl App {
             Data::AttentionRetry(request) => return self.attention_retry(request),
             Data::NativeFallback(origin, fallback) => return self.native_fallback(origin, fallback),
             Data::StartupRetry(request) => return self.startup_retry_ready(request),
+            Data::StaleInboxRetry(request) => return self.stale_inbox_retry(request),
             Data::InboxStopped(req, error) => {
                 if !self.inbox.is_current(req) { return Task::none(); }
                 self.startup_retry.stopped = true;
@@ -3018,6 +3024,7 @@ impl App {
         self.retire_auth();
         self.deferred_notifications = Default::default();
         self.notified_messages = Default::default();
+        self.stale_inbox = Default::default();
         self.session = None;
         self.startup_retry = Default::default();
         self.schedules = Schedules::default();
@@ -3170,6 +3177,7 @@ impl App {
             Event::Connection(c) => return Task::batch([self.set_connection(c), self.mark_read()]),
             Event::HistoryDeleted(id, upto) => self.purge_history(&id, upto),
             Event::ThreadStale(id) => {
+                self.note_stale_conversation(&id);
                 self.retire_deferred_notifications(|conv| conv == &id);
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
                 t.previewed = true;
