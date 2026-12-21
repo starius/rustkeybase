@@ -421,6 +421,70 @@ async fn current_cache_search_and_preview_apply_age_and_expunge_without_new_mess
 }
 
 #[tokio::test]
+async fn cached_tail_refetch_failure_or_omission_cannot_skip_a_required_message() {
+    use tokio::io::AsyncWriteExt;
+    for failure in ["rpc error", "omitted root", "expunged root"] {
+        let mut s = Session::new();
+        let client = s.client_with_cached_parent().await;
+        let conv = s.chat.conv.clone();
+        s.online.cache_commit(vec![crate::msgcache::Change::Drop(conv.id.clone())]).await;
+        let boxes = [s.message(79), s.message(80)];
+        let mut u = s.online.unbox(&conv, &boxes).await.unwrap();
+        // Model the content-free cache record left by an authenticated exploding
+        // item. Its bytes need a refetch even though tail coverage is current.
+        u.items.iter_mut().find(|i| i.id == 79).unwrap().explode = Some(chat::Explode {
+            lifetime: 60, generation: 1, etime: chat::now_ms() + 60_000,
+        });
+        if failure == "expunged root" {
+            // Its unexpired applied edit must not cause a network request once
+            // the only root that depended on it was removed by retention.
+            u.items.iter_mut().find(|i| i.id == 79).unwrap().cached_edit = Some(81);
+        }
+        s.online.cache_items(&conv, &u.team, &u.items, &boxes, Some((79, 80, false))).await;
+        let cache = s.online.store.cache().await.unwrap();
+        let online = s.online.clone();
+        if failure == "expunged root" {
+            let mut current = conv.clone();
+            current.expunge_upto = 80;
+            online.convs.lock().unwrap().insert(current.id.clone(), current.clone());
+            let (u, page) = tokio::time::timeout(Duration::from_secs(3),
+                online.cached_page(&current, &cache, cached::Want::Newest, 100))
+                .await.expect("an expunged stub must not require a network request").unwrap().unwrap();
+            let shown = online.shown(&current, &u, &u.items).await.unwrap();
+            assert_eq!(shown.iter().filter(|m| page.ids.contains(&m.id)).map(|m| m.id).collect::<Vec<_>>(), [80]);
+            client.lock().await;
+            s.finish().await;
+            continue;
+        }
+        let load = online.cached_page(&conv, &cache, cached::Want::Newest, 100);
+        let (result, ()) = tokio::join!(load, async {
+            let request = s.request("chat.1.remote.getMessagesRemote").await;
+            if failure == "rpc error" {
+                let response = crate::msgpack::encode(&Value::Array(vec![1.into(), request[1].clone(),
+                    "synthetic refetch failure".into(), Value::Nil]));
+                let mut frame = crate::msgpack::encode(&Value::from(response.len() as u64));
+                frame.extend(response);
+                s.server.write_all(&frame).await.unwrap();
+            } else {
+                action_response(&mut s.server, &request, map([("msgs", Value::Array(vec![]))])).await;
+            }
+        });
+        assert!(result.is_err(), "{failure}: a page with only message 80 must never look complete");
+        let retry = online.cached_page(&conv, &cache, cached::Want::Newest, 100);
+        let (result, ()) = tokio::join!(retry, async {
+            let request = s.request("chat.1.remote.getMessagesRemote").await;
+            let message = s.message(79);
+            action_response(&mut s.server, &request, map([("msgs", Value::Array(vec![message]))])).await;
+        });
+        let (u, page) = result.unwrap().unwrap();
+        let shown = online.shown(&conv, &u, &u.items).await.unwrap();
+        assert_eq!(shown.iter().filter(|m| page.ids.contains(&m.id)).map(|m| m.id).collect::<Vec<_>>(), [79, 80]);
+        client.lock().await;
+        s.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn full_inbox_metadata_purges_unopened_cached_chats_even_if_badges_cannot_load() {
     let mut s = Session::new();
     let client = s.client_with_cached_parent().await;

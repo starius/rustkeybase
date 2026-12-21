@@ -168,6 +168,7 @@ pub(super) fn refetch_ids<'a>(recs: impl Iterator<Item = &'a Record> + Clone, st
     Refetch {
         ids: ids.into_iter().collect(),
         needs,
+        required: stubs.into_iter().map(|(id, ctime)| (id, Some(ctime))).collect(),
     }
 }
 
@@ -192,6 +193,7 @@ pub(super) fn failed_refetch(e: &mut Engine, conv: &[u8], ids: &BTreeSet<u64>) -
     // The records (and their plaintext) are wiped when dropped.
     let mut fetch = refetch_ids(recs.iter().chain(&extra), |r| matches!(r.kind, Kind::Failed));
     fetch.ids.extend(ids.iter().copied().filter(|i| !held.contains(i)));
+    fetch.required.extend(ids.iter().copied().filter(|id| !held.contains(id)).map(|id| (id, None)));
     fetch.ids.sort_unstable();
     fetch.ids.dedup();
     fetch
@@ -201,9 +203,27 @@ pub(super) fn failed_refetch(e: &mut Engine, conv: &[u8], ids: &BTreeSet<u64>) -
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Refetch {
     pub ids: Vec<u64>,
+    /// Root stubs whose omission would leave a hole; None means no cached timestamp.
+    /// Superseder dependencies are guarded separately by `needs`.
+    pub required: BTreeMap<u64, Option<i64>>,
     /// Stub -> its stripped edits: it is shown only if every one of them comes back verified
     /// and is the edit the cache knew (else what they edited away would show).
     pub needs: BTreeMap<u64, Need>,
+}
+
+impl Refetch {
+    fn apply_retention(&mut self, conv: &Conversation, now: i64) {
+        self.required.retain(|id, ctime| retention_allows(conv, *id, ctime.unwrap_or(i64::MAX), now));
+        self.needs.retain(|id, _| self.required.contains_key(id));
+        // Rebuild from surviving roots. Removing only a root ID would leave
+        // its edits behind and require the network for an entirely purged page.
+        // A dependency shared with a surviving root must still be fetched.
+        self.ids = self.required.keys().copied()
+            .chain(self.needs.values().flat_map(|need| {
+                need.edits.iter().map(|edit| edit.id).chain(need.applied)
+            }))
+            .collect::<BTreeSet<_>>().into_iter().collect();
+    }
 }
 
 /// A stub's stripped edits (see [`Refetch::needs`]).
@@ -746,9 +766,12 @@ impl Online {
 
     /// Fetch `ids` (with the superseders the server names) to replace what `items` holds of
     /// them, and store them (a failure that verifies now replaces its stub; a stripped edit's
-    /// server copy is applied and stripped again). A failed fetch is logged; `items` then shows
-    /// what the cache holds.
+    /// server copy is applied and stripped again). Failure or omission of a live root
+    /// fails the page, so the GUI cannot acknowledge a tail with an unseen gap.
     async fn refetch(&self, conv: &Conversation, items: &mut Vec<Item>, fetch: &Refetch, evict: bool) -> Result<()> {
+        let current = self.convs.lock().unwrap().get(&conv.id).cloned().unwrap_or_else(|| conv.clone());
+        let mut fetch = fetch.clone();
+        fetch.apply_retention(&current, chat::now_ms());
         if fetch.ids.is_empty() {
             return Ok(());
         }
@@ -758,6 +781,14 @@ impl Online {
         };
         let mut got = match fetched {
             Ok((mut u, boxed)) => {
+                let present: BTreeSet<_> = u.items.iter().map(|item| item.id).collect();
+                let current = self.convs.lock().unwrap().get(&conv.id).cloned().unwrap_or_else(|| conv.clone());
+                let now = chat::now_ms();
+                if fetch.required.iter().any(|(id, ctime)| !present.contains(id)
+                    && retention_allows(&current, *id, ctime.unwrap_or(i64::MAX), now)) {
+                    u.items.iter_mut().for_each(Item::wipe);
+                    return Err(client_err("the server omitted a message needed for this cached page; retry the thread"));
+                }
                 let deleted = self.known_deleted_edits(conv, &fetch.needs).await;
                 check_edits(&mut u.items, &fetch.needs, &deleted);
                 // Apply the guard before caching, so an unavailable dependency cannot
@@ -768,7 +799,7 @@ impl Online {
             }
             Err(e) => {
                 crate::log::failed(module_path!(), "fetching messages the cache does not hold", &e);
-                Vec::new()
+                return Err(e);
             }
         };
         // Every stub with stripped edits ends up shown with them or as not available.
@@ -835,6 +866,7 @@ impl Online {
         let mut fetch = Refetch {
             ids: ids.iter().copied().collect(),
             needs: BTreeMap::new(),
+            required: ids.iter().map(|&id| (id, None)).collect(),
         };
         if let Some(cache) = self.cache_for(conv).await {
             let (c, id, want) = (cache.clone(), conv.id.clone(), ids.clone());
@@ -1180,6 +1212,30 @@ mod tests {
         assert_eq!(history_cutoff(&rows, &team), Some(80));
         rows[0].msg = Err("not verified".into());
         assert_eq!(history_cutoff(&rows, &team), None);
+    }
+
+    #[test]
+    fn retention_drops_orphan_refetch_dependencies_but_keeps_shared_ones() {
+        let mut conv = chat::tests::fixture().conv;
+        let need = || Need {
+            ctime: 1,
+            applied: Some(30),
+            edits: vec![Expected { id: 31, sender: ALICE.into(), header: [0; 32] }],
+        };
+        let mut fetch = Refetch {
+            ids: vec![2, 3, 30, 31],
+            required: BTreeMap::from([(2, Some(1)), (3, Some(1))]),
+            needs: BTreeMap::from([(2, need()), (3, need())]),
+        };
+        conv.expunge_upto = 3;
+        fetch.apply_retention(&conv, 10);
+        assert_eq!(fetch.ids, [3, 30, 31]);
+        assert_eq!(fetch.required.keys().copied().collect::<Vec<_>>(), [3]);
+        assert_eq!(fetch.needs.keys().copied().collect::<Vec<_>>(), [3]);
+        conv.expunge_upto = 4;
+        fetch.apply_retention(&conv, 10);
+        assert!(fetch.ids.is_empty());
+        assert!(fetch.needs.is_empty());
     }
 
     #[test]
