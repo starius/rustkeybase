@@ -46,6 +46,11 @@ fn backend_err(at: &std::panic::Location, e: kbcore::Error) -> BackendError {
     BackendError(e.to_string())
 }
 
+fn inbox_err(at: &std::panic::Location, error: kbcore::Error) -> InboxError {
+    let retryable = !matches!(error, kbcore::Error::AccountUnavailable | kbcore::Error::DeviceRevoked);
+    InboxError { error: backend_err(at, error), retryable }
+}
+
 fn checked_send_result(result: kbcore::Result<kc::ChatMessage>) -> kbcore::Result<SendOutcome> {
     match result {
         Ok(sent) => Ok(SendOutcome::Sent(Box::new(message(sent)))),
@@ -420,8 +425,14 @@ impl Backend for RealBackend {
         self.with(|client| async move { client.unread_badges().await })
     }
 
-    fn inbox(&self) -> BoxFuture<Vec<ConvSummary>> {
-        self.with(|c| async move { Ok(c.inbox().await?.into_iter().map(summary).collect()) })
+    fn inbox(&self) -> BoxFuture<Vec<ConvSummary>, InboxError> {
+        let client = self.client.clone();
+        let at = std::panic::Location::caller();
+        Box::pin(async move {
+            let client = client.map_err(|error| InboxError { error: BackendError(error), retryable: false })?;
+            client.inbox().await.map(|inbox| inbox.into_iter().map(summary).collect())
+                .map_err(|error| inbox_err(at, error))
+        })
     }
 
     fn thread(&self, conv: ConvId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {
@@ -1005,6 +1016,17 @@ fn gui_page(p: kbcore::search::all::Page<kc::ChatMessage>) -> kbcore::search::al
 #[cfg(test)]
 mod send_size_tests {
     use super::*;
+
+    #[test]
+    fn definitive_account_failures_keep_their_startup_retry_classification() {
+        let at = std::panic::Location::caller();
+        for error in [kbcore::Error::AccountUnavailable, kbcore::Error::DeviceRevoked] {
+            assert!(!inbox_err(at, error).retryable);
+        }
+        for error in [kbcore::Error::Login("account deleted".into()), kbcore::Error::Decode("device revoked".into())] {
+            assert!(inbox_err(at, error).retryable, "untyped failure text must not stop retries");
+        }
+    }
 
     #[test]
     fn an_unavailable_reply_is_returned_as_a_definitive_local_rejection() {

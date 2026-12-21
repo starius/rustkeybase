@@ -711,6 +711,7 @@ pub enum Data {
     FullName(FullNameData),
     LinkResolved(u64, Res<Option<ConvSummary>>),
     Inbox(u64, Res<Vec<ConvSummary>>),
+    InboxStopped(u64, BackendError),
     StartupRetry(u64),
     Attention(u64, Res<Vec<kbcore::client::UnreadBadge>>),
     AttentionRetry(u64),
@@ -1625,7 +1626,11 @@ impl App {
         self.inbox_removals.clear();
         self.inbox_badges.clear();
         self.inbox.start(req);
-        self.spawn(self.backend.inbox(), move |r| Data::Inbox(req, r))
+        self.spawn(self.backend.inbox(), move |r| match r {
+            Ok(inbox) => Data::Inbox(req, Ok(inbox)),
+            Err(InboxError { error, retryable: true }) => Data::Inbox(req, Err(error)),
+            Err(InboxError { error, retryable: false }) => Data::InboxStopped(req, error),
+        })
     }
 
     fn load_thread(&mut self, id: ConvId) -> Task<Msg> {
@@ -2685,6 +2690,12 @@ impl App {
             Data::AttentionRetry(request) => return self.attention_retry(request),
             Data::NativeFallback(origin, fallback) => return self.native_fallback(origin, fallback),
             Data::StartupRetry(request) => return self.startup_retry_ready(request),
+            Data::InboxStopped(req, error) => {
+                if !self.inbox.is_current(req) { return Task::none(); }
+                self.startup_retry.stopped = true;
+                self.startup_retry.request = None;
+                return self.on_data(Data::Inbox(req, Err(error)));
+            }
             Data::Inbox(req, mut r) => {
                 let mut previous = std::collections::HashSet::new();
                 if self.inbox.is_current(req) && let Ok(summaries) = &mut r {
@@ -2702,6 +2713,8 @@ impl App {
                 let accepted = self.inbox.finish(req, r);
                 if accepted { self.inbox_removals.clear(); self.inbox_badges.clear(); }
                 if accepted && self.inbox.error.is_none() {
+                    self.startup_retry = Default::default();
+                    self.startup_retry.initialized = true;
                     // A missed leave can appear as an omission. Check after pending rejoins merge.
                     for summary in self.inbox.data.iter().flatten() { previous.remove(&summary.id); }
                     if !previous.is_empty() { self.close_left_chats(|id| previous.contains(id)); }
@@ -3059,10 +3072,19 @@ impl App {
     fn set_connection(&mut self, c: Connection) -> Task<Msg> {
         let reconnected = c == Connection::Connected && self.connection != c && self.was_connected;
         self.was_connected |= c == Connection::Connected;
-        if c == Connection::Connected { self.startup_retry = Default::default(); }
         self.connection = c;
-        // Pushes may have been missed while disconnected.
-        if reconnected { self.resync() } else { Task::none() }
+        if c == Connection::Connected && self.startup_retry.stopped { return Task::none(); }
+        // Explicit chat navigation can load a window before the initial inbox.
+        if reconnected { return self.resync(); }
+        if c == Connection::Connected && !self.startup_retry.initialized {
+            if !self.inbox.loading() && self.session.is_some()
+                && matches!(self.screen, Screen::Main) && !self.suspended
+                && !self.logout_busy && !self.secret_clip.closing {
+                return self.load_inbox();
+            }
+            return Task::none();
+        }
+        Task::none()
     }
 
     fn fail_form(&mut self, e: BackendError) {

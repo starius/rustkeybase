@@ -171,12 +171,7 @@ pub async fn lookup(api: &Api, who: UserRef<'_>) -> Result<Lookup> {
             &[SC_OK, SC_NOT_FOUND, SC_DELETED],
         )
         .await?;
-    let code = r["status"]["code"].as_i64().unwrap_or(-1);
-    if code != SC_OK {
-        return Err(Error::Login(format!(
-            "user {v} not found or deleted (status {code})"
-        )));
-    }
+    lookup_status(&r)?;
     let them = &r["them"];
     let them = if them.is_array() { &them[0] } else { them };
     let uid = them["id"]
@@ -241,6 +236,14 @@ pub async fn lookup(api: &Api, who: UserRef<'_>) -> Result<Lookup> {
         bundles,
         pgp,
     })
+}
+
+fn lookup_status(reply: &Json) -> Result<()> {
+    match reply["status"]["code"].as_i64() {
+        Some(SC_OK) => Ok(()),
+        Some(SC_NOT_FOUND | SC_DELETED) => Err(Error::AccountUnavailable),
+        _ => Err(decode_err("user/lookup: unexpected status")),
+    }
 }
 
 /// A Keybase user search hit (`user/user_search`, as the official "new chat" screen's Keybase
@@ -1389,6 +1392,18 @@ pub(crate) fn verify_reverse_sig(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_authoritative_lookup_absence_is_a_definitive_account_failure() {
+        for code in [SC_NOT_FOUND, SC_DELETED] {
+            let reply = serde_json::json!({"status": {"code": code}});
+            assert!(matches!(lookup_status(&reply), Err(Error::AccountUnavailable)));
+        }
+        assert!(lookup_status(&serde_json::json!({"status": {"code": SC_OK}})).is_ok());
+        for reply in [serde_json::json!({}), serde_json::json!({"status": {"code": 500, "desc": "deleted"}})] {
+            assert!(matches!(lookup_status(&reply), Err(Error::Decode(_))));
+        }
+    }
 
     #[test]
     fn reset_members_are_left_out_of_boxes() {

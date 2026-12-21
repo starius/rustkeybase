@@ -75,7 +75,7 @@ pub enum SendOutcome {
     ReplyUnavailable,
 }
 
-pub type BoxFuture<T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send>>;
+pub type BoxFuture<T, E = BackendError> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
 pub type EventStream = Pin<Box<dyn Stream<Item = Event> + Send>>;
 /// Replayed terminal identities, independent of the currently displayed account session.
 pub type RevocationStream = Pin<Box<dyn Stream<Item = u64> + Send>>;
@@ -105,6 +105,13 @@ pub type Timestamp = i64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendError(pub String);
+
+/// Preserve definitive account failures until startup retry admission is decided.
+#[derive(Debug, Clone)]
+pub struct InboxError {
+    pub error: BackendError,
+    pub retryable: bool,
+}
 
 impl fmt::Display for BackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -707,7 +714,7 @@ pub trait Backend: Send + Sync + 'static {
     fn forget_revoked_device(&self, _token: u64) -> BoxFuture<()> {
         Box::pin(async { Err(BackendError("there is no revoked local vault to remove".into())) })
     }
-    fn inbox(&self) -> BoxFuture<Vec<ConvSummary>>;
+    fn inbox(&self) -> BoxFuture<Vec<ConvSummary>, InboxError>;
     /// Complete desktop and total unread metadata, without fetching conversation history.
     fn unread_badges(&self) -> BoxFuture<Vec<kbcore::client::UnreadBadge>>;
     /// The most recent messages, oldest first, and the cursor for `older` (`None`: nothing

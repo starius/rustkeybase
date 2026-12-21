@@ -42,6 +42,9 @@ pub enum Error {
     Ephemeral(String),
     #[error("login: {0}")]
     Login(String),
+    /// The service definitively reports that an account does not exist or was deleted.
+    #[error("the Keybase account was not found or was deleted")]
+    AccountUnavailable,
     #[error("identify: {0}")]
     Identify(String),
     #[error("device: {0}")]
@@ -83,6 +86,7 @@ impl Error {
             Error::Puk(_) => "per-user key".into(),
             Error::Ephemeral(_) => "ephemeral key".into(),
             Error::Login(_) => "login".into(),
+            Error::AccountUnavailable => "account unavailable".into(),
             Error::Identify(_) => "identify".into(),
             Error::Device(_) => "device".into(),
             Error::DeviceRevoked => "own device revoked".into(),

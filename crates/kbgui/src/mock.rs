@@ -820,8 +820,9 @@ impl Backend for MockBackend {
         }).collect()))
     }
 
-    fn inbox(&self) -> BoxFuture<Vec<ConvSummary>> {
-        self.call(|st| Ok(st.convs.values().filter(|c| !c.summary.left).map(Conv::summary).collect()))
+    fn inbox(&self) -> BoxFuture<Vec<ConvSummary>, InboxError> {
+        let request = self.call(|st| Ok(st.convs.values().filter(|c| !c.summary.left).map(Conv::summary).collect()));
+        Box::pin(async move { request.await.map_err(|error| InboxError { error, retryable: true }) })
     }
 
     fn thread(&self, conv: ConvId) -> BoxFuture<(Vec<ChatMessage>, Option<MsgId>)> {

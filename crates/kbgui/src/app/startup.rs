@@ -4,6 +4,8 @@ use super::*;
 #[derive(Default)]
 pub(super) struct StartupRetry {
     pub request: Option<u64>,
+    pub initialized: bool,
+    pub stopped: bool,
     failures: u8,
 }
 
@@ -17,7 +19,7 @@ impl StartupRetry {
 
 impl App {
     pub(super) fn schedule_startup_retry(&mut self) -> Task<Msg> {
-        if self.was_connected || self.session.is_none() || !matches!(self.screen, Screen::Main)
+        if self.startup_retry.initialized || self.startup_retry.stopped || self.session.is_none() || !matches!(self.screen, Screen::Main)
             || self.suspended || self.logout_busy || self.secret_clip.closing {
             return Task::none();
         }
@@ -32,7 +34,7 @@ impl App {
     pub(super) fn startup_retry_ready(&mut self, request: u64) -> Task<Msg> {
         if self.startup_retry.request != Some(request) { return Task::none(); }
         self.startup_retry.request = None;
-        if self.was_connected || self.inbox.loading() || self.session.is_none()
+        if self.startup_retry.initialized || self.startup_retry.stopped || self.inbox.loading() || self.session.is_none()
             || !matches!(self.screen, Screen::Main) || self.suspended
             || self.logout_busy || self.secret_clip.closing {
             return Task::none();
@@ -90,5 +92,63 @@ mod tests {
             drop(app.on_data(Data::StartupRetry(retry)));
             assert_eq!(app.inbox.in_flight, before);
         }
+    }
+
+    #[test]
+    fn the_first_connection_reloads_an_inbox_that_failed_before_connecting() {
+        let mut app = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0;
+        drop(app.enter_main(Account { username: "synthetic".into() }));
+        let failed = app.inbox.in_flight.unwrap();
+        drop(app.on_data(Data::Inbox(failed, Err(BackendError("offline".into())))));
+        let retry = app.startup_retry.request.unwrap();
+        let connected = app.set_connection(Connection::Connected);
+        assert!(connected.units() > 0);
+        let resumed = app.inbox.in_flight.expect("connection must resume the initial inbox");
+        assert_ne!(resumed, failed);
+        drop(app.on_data(Data::StartupRetry(retry)));
+        assert_eq!(app.inbox.in_flight, Some(resumed));
+    }
+
+    #[test]
+    fn a_connected_first_inbox_failure_retries_until_an_inbox_succeeds() {
+        let mut app = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0;
+        drop(app.enter_main(Account { username: "synthetic".into() }));
+        let first = app.inbox.in_flight.unwrap();
+        drop(app.set_connection(Connection::Connected));
+        assert_eq!(app.inbox.in_flight, Some(first), "do not duplicate an in-flight inbox");
+        drop(app.on_data(Data::Inbox(first, Err(BackendError("RPC failed".into())))));
+        let retry = app.startup_retry.request.expect("transport connectivity is not inbox success");
+        drop(app.on_data(Data::StartupRetry(retry)));
+        let second = app.inbox.in_flight.unwrap();
+        drop(app.on_data(Data::Inbox(second, Ok(vec![]))));
+        assert!(app.startup_retry.initialized);
+        assert!(app.startup_retry.request.is_none());
+        drop(app.load_inbox());
+        let refresh = app.inbox.in_flight.unwrap();
+        drop(app.on_data(Data::Inbox(refresh, Err(BackendError("refresh failed".into())))));
+        assert!(app.startup_retry.request.is_none(), "startup retries end after initial success");
+    }
+
+    #[test]
+    fn definitive_account_failures_stop_automatic_startup_requests() {
+        let mut app = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0;
+        drop(app.enter_main(Account { username: "synthetic".into() }));
+        let stale = app.inbox.in_flight.unwrap();
+        drop(app.load_inbox());
+        let current = app.inbox.in_flight.unwrap();
+        drop(app.on_data(Data::InboxStopped(stale, BackendError("deleted".into()))));
+        assert!(!app.startup_retry.stopped, "an obsolete account failure cannot stop a newer request");
+        drop(app.on_data(Data::InboxStopped(current, BackendError("deleted".into()))));
+        assert!(app.startup_retry.stopped);
+        assert!(app.startup_retry.request.is_none());
+        assert!(app.inbox.error.is_some());
+        drop(app.set_connection(Connection::Connected));
+        assert!(!app.inbox.loading());
+        drop(app.set_connection(Connection::Offline));
+        drop(app.set_connection(Connection::Connected));
+        assert!(!app.inbox.loading());
+        drop(app.enter_main(Account { username: "replacement".into() }));
+        assert!(!app.startup_retry.stopped);
+        assert!(app.inbox.loading());
     }
 }
