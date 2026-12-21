@@ -1451,6 +1451,10 @@ impl App {
         let before = self.deleted.before.entry(conv.clone()).or_default();
         if upto <= *before { return; }
         *before = upto;
+        // Reuse the account-wide policy fence: already queued native bodies
+        // must not outlive an authorized history deletion.
+        drop(self.notifier.fence());
+        self.retire_deferred_notifications(|chat| chat == conv);
         if let Some(t) = self.threads.get_mut(conv) {
             if let Some(rows) = &mut t.msgs.data { rows.retain_mut(|m| keep_history(m, upto)); }
             t.msgs.pending.retain_mut(|m| keep_history(m, upto));

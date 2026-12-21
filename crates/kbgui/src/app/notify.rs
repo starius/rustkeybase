@@ -499,6 +499,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_deletion_cancels_queued_native_plaintext_and_pending_metadata_alerts() {
+        let (mut app, conv) = native_app();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let deliveries = Arc::new(AtomicU64::new(0));
+        let count = deliveries.clone();
+        app.notifier = test_notifier(move |_, _| {
+            if count.fetch_add(1, SeqCst) == 0 {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            }
+            Ok(())
+        });
+        let first = app.notifier.show("earlier notice".into(), "blocks delivery".into());
+        waiting.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let queued = app.notifier.show("sender".into(), "deleted private message".into());
+        let mut pending = message(Body::Text("awaiting metadata".into()));
+        pending.id = 10;
+        app.defer_notification(&conv, &pending);
+        assert!(app.has_deferred_notifications());
+        drop(app.on_event(crate::backend::Event::HistoryDeleted(conv, 20)));
+        release.send(()).unwrap();
+        assert!(first.await.is_none());
+        assert!(queued.await.is_none());
+        assert_eq!(deliveries.load(SeqCst), 1, "deleted text never reaches the native service");
+        assert!(!app.has_deferred_notifications());
+    }
+
+    #[tokio::test]
     async fn a_policy_fence_discards_failed_and_queued_native_payloads() {
         let (entered, waiting) = std::sync::mpsc::channel();
         let (release, blocked) = std::sync::mpsc::channel();
