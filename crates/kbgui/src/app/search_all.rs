@@ -901,6 +901,36 @@ mod tests {
         assert_eq!(opened(&messages), [5], "a fresh click still opens the displayed hit");
     }
 
+    #[test]
+    fn a_held_more_button_cannot_switch_to_a_reordered_conversation() {
+        use super::super::press_test_util::PointerUi;
+        use iced::mouse;
+        fn more(message: &AllMsg) -> Option<&str> {
+            match message {
+                AllMsg::More(id) => Some(&id.0),
+                AllMsg::ForSearch(_, inner) => more(inner),
+                _ => None,
+            }
+        }
+        let destinations = |messages: &[Msg]| messages.iter().filter_map(|message| match message {
+            Msg::All(message) => more(message).map(str::to_owned), _ => None,
+        }).collect::<Vec<_>>();
+        let mut app = with_threads(app());
+        let run = start(&mut app, "hello");
+        app.all_event(run, Some(plan(&["x", "y"])));
+        app.all_event(run, Some(conv_ev("x", AllCursor::Done, vec![msg(2, "hello newest")])));
+        app.all_event(run, Some(conv_ev("y", AllCursor::Done, vec![msg(1, "hello older")])));
+        app.all_event(run, Some(AllEvent::End { paused: false }));
+        for conv in &mut app.all.as_mut().unwrap().plan.convs { conv.capped = true; }
+        let mut ui = PointerUi::new();
+        let point = ui.label_nth(&app, "More in this conversation…", 0);
+        drop(ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point));
+        app.all.as_mut().unwrap().groups.reverse();
+        assert!(destinations(&ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point)).is_empty());
+        drop(ui.event(&app, mouse::Event::ButtonPressed(mouse::Button::Left), point));
+        assert_eq!(destinations(&ui.event(&app, mouse::Event::ButtonReleased(mouse::Button::Left), point)), ["y"]);
+    }
+
     #[tokio::test]
     async fn more_cannot_reopen_a_conversation_removed_since_the_global_results() {
         let mut a = with_threads(app());

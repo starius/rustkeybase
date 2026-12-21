@@ -39,6 +39,8 @@ mod channel_settings_tests;
 mod formatting_tests;
 #[cfg(test)]
 mod nav_attention_tests;
+#[cfg(test)]
+mod inbox_identity_tests;
 use people::to_profile;
 
 pub(crate) type El<'a> = Element<'a, Msg>;
@@ -526,12 +528,14 @@ impl App {
                     if picked {
                         line = line.push(t("Added", 12.0, style::SEMIBOLD, p.black_50));
                     }
-                    button(line.padding([6, 8]))
+                    let choice = button(line.padding([6, 8]))
                         .width(Fill)
                         .padding(0)
                         .on_press_maybe((!picked && !n.starting).then(|| Msg::Pick(h.username.clone())))
                         .style(style::plain(Some(p.blue_grey)))
-                        .into()
+                        .into();
+                    search::sender_menu::identified(choice,
+                        format!("new-chat:{}:{}:{}", self.me, n.query, h.username))
                 });
                 thin_scroll(scrollable(Column::with_children(rows)).height(Fill), p).into()
             }
@@ -961,19 +965,20 @@ impl App {
             for (team, chans) in &teams {
                 let team = *team;
                 // The team heading opens the team's channels (the official channel browser).
-                col = col.push(
-                    button(
-                        row![self.avatar(team, 24.0, true), t(team, 14.0, style::SEMIBOLD, p.black)]
-                            .spacing(10)
-                            .align_y(Alignment::Center)
-                            .height(32)
-                            .padding([0, 12]),
-                    )
-                    .padding(0)
-                    .width(Fill)
-                    .on_press(Msg::Team(TeamMsg::OpenTeam(team.to_string())))
-                    .style(style::plain(Some(p.blue_grey_dark))),
-                );
+                let heading = button(
+                    row![self.avatar(team, 24.0, true), t(team, 14.0, style::SEMIBOLD, p.black)]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .height(32)
+                        .padding([0, 12]),
+                )
+                .padding(0)
+                .width(Fill)
+                .on_press(Msg::Team(TeamMsg::OpenTeam(team.to_string())))
+                .style(style::plain(Some(p.blue_grey_dark)))
+                .into();
+                col = col.push(search::sender_menu::identified(heading,
+                    format!("inbox-team:{}:{team}", self.me)));
                 for c in chans {
                     col = col.push(self.channel_row(c));
                 }
@@ -1049,7 +1054,7 @@ impl App {
             .height(56)
             .padding([0, 12]);
         let hover = if selected { None } else { Some(p.blue_grey_dark) };
-        button(content)
+        let choice = button(content)
             .padding(0)
             .width(Fill)
             .on_press(Msg::Select(c.id.clone()))
@@ -1060,7 +1065,9 @@ impl App {
                 }
                 s
             })
-            .into()
+            .into();
+        search::sender_menu::identified(choice,
+            format!("inbox-conversation:{}:{:?}", self.me, self.conversation_context(&c.id)))
     }
 
     fn channel_row<'a>(&'a self, c: &'a ConvSummary) -> El<'a> {
@@ -1076,7 +1083,7 @@ impl App {
             r = r.push(container(space()).width(8).height(8).style(style::rounded(p.orange, 4.0, None)));
         }
         let hover = if selected { None } else { Some(p.blue_grey_dark) };
-        button(r)
+        let choice = button(r)
             .padding(0)
             .width(Fill)
             .on_press(Msg::Select(c.id.clone()))
@@ -1087,7 +1094,9 @@ impl App {
                 }
                 s
             })
-            .into()
+            .into();
+        search::sender_menu::identified(choice,
+            format!("inbox-conversation:{}:{:?}", self.me, self.conversation_context(&c.id)))
     }
 
     // ---------- conversation ----------
@@ -2381,7 +2390,10 @@ impl App {
             } else {
                 t("Joined", 12.0, style::SEMIBOLD, p.black_50).into()
             };
-            col = col.push(row![name, action].spacing(8).align_y(Alignment::Center));
+            col = col.push(search::sender_menu::identified(
+                row![name, action].spacing(8).align_y(Alignment::Center).into(),
+                format!("channel-browser:{}:{:?}:{}:{joined}", self.me, self.panel_context(info), ch.conv.0),
+            ));
             if joined && info.confirm.as_ref() == Some(&Confirm::LeaveChannel(ch.conv.clone())) {
                 col = col.push(self.confirm_box(format!("Leave #{}?", ch.name), "Leave"));
             }

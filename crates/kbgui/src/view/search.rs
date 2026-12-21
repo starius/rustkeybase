@@ -333,7 +333,7 @@ impl App {
                     p.black_05,
                 ))
                 .into();
-            Some(sender_menu::identified(result, format!("local:{}:{}:{}", s.context(), s.conv.0, m.id)))
+            Some(sender_menu::identified(result, format!("local:{}:{}:{}:{}", self.me, s.context(), s.conv.0, m.id)))
         });
         let list: El<'a> = Column::with_children(rows).into();
         container(thin_scroll(scrollable(list).id(RESULTS_ID).width(Fill), p))
@@ -454,12 +454,12 @@ impl App {
                     SelKey { kind: 3, id: a.context(), block: h.selection_key }));
             }
             if a.capped(&g.conv) {
-                col = col.push(
-                    button(t("More in this conversation…", 12.0, style::SEMIBOLD, p.blue_dark))
-                        .padding(Padding { top: 2.0, bottom: 4.0, left: 44.0, right: 12.0 })
-                        .on_press(Msg::All(AllMsg::More(g.conv.clone())))
-                        .style(style::plain(None)),
-                );
+                let more = button(t("More in this conversation…", 12.0, style::SEMIBOLD, p.blue_dark))
+                    .padding(Padding { top: 2.0, bottom: 4.0, left: 44.0, right: 12.0 })
+                    .on_press(Msg::All(AllMsg::More(g.conv.clone())))
+                    .style(style::plain(None)).into();
+                col = col.push(sender_menu::identified(more,
+                    format!("global-more:{}:{}:{}", self.me, a.context(), g.conv.0)));
             }
         }
         col.push(space_v(12.0)).into()
@@ -489,7 +489,7 @@ impl App {
             .on_press(open)
             .style(style::choice(selected.then_some(p.search_selected), p.blue_grey_dark))
             .into();
-        sender_menu::identified(result, format!("global:{}:{}:{}", key.id, conv.0, h.id))
+        sender_menu::identified(result, format!("global:{}:{}:{}:{}", self.me, key.id, conv.0, h.id))
     }
 
     /// The list above the composer while typing an @mention, `/…`, or `!…`.
