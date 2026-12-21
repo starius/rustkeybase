@@ -3840,11 +3840,12 @@ impl Client {
         self.install(&store, epoch, &one, o, |_, _| Ok(())).await
     }
 
-    /// The account staged in an interrupted login, without contacting the service.
+    /// The account retained after an interrupted login, without contacting the service.
+    /// Provisioning may already have completed on disk before its caller saw an error.
     pub async fn pending_login(&self) -> Result<Option<Account>> {
         let (store, _, _) = self.current().await?;
         Ok(store.read(|d| {
-            (d.device.as_ref().is_some_and(|device| device.pending) && !d.username.is_empty())
+            (!d.username.is_empty())
                 .then(|| Account { username: d.username.clone() })
         }))
     }
@@ -5212,6 +5213,40 @@ mod tests {
         assert_eq!(pending_provision_for(&store, " ALICE ").unwrap().unwrap().id, "pending-alice");
         assert_eq!(client.pending_login().await.unwrap().unwrap().username, "alice");
         assert_eq!(std::fs::read(&path).unwrap(), before);
+        client.lock().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_recovery_keeps_a_device_that_completed_provisioning_on_disk() {
+        let dir = std::env::temp_dir().join(format!("kbcore-completed-login-{}", hex::encode(crate::crypto::random_bytes::<8>())));
+        let path = dir.join("v.bin");
+        let fast = crate::vault::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 };
+        let state = VaultState {
+            username: "alice".into(), uid: "alice-uid".into(),
+            paper_phrase: crate::vault::SecretString::new("public synthetic paper phrase".into()),
+            device: Some(StoredDevice { id: "alice-device".into(), pending: true, ..Default::default() }),
+            ..Default::default()
+        };
+        drop(Vault::create_with(&path, "password1", &state, fast).unwrap());
+        let client = Client::new(path.clone());
+        client.unlock("password1").await.unwrap();
+        assert_eq!(client.pending_login().await.unwrap().unwrap().username, "alice");
+        let store = client.current().await.unwrap().0;
+        // The provisioning commit can finish before the outer login reports a timeout
+        // or a final installation failure. Recovery must still leave the login form.
+        store.update(|d| {
+            d.device.as_mut().unwrap().pending = false;
+            d.paper_phrase = Default::default();
+            Ok(true)
+        }).await.unwrap();
+        let completed = std::fs::read(&path).unwrap();
+        assert_eq!(client.pending_login().await.unwrap().unwrap().username, "alice");
+        assert_eq!(client.finish_pending().await.unwrap().unwrap().username, "alice");
+        assert_eq!(std::fs::read(&path).unwrap(), completed, "local recovery does not rewrite the account");
+        client.lock().await;
+        client.unlock("password1").await.unwrap();
+        assert_eq!(client.pending_login().await.unwrap().unwrap().username, "alice");
         client.lock().await;
         std::fs::remove_dir_all(dir).unwrap();
     }

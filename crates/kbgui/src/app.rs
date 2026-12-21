@@ -1983,7 +1983,7 @@ impl App {
                 Ok(Some(account)) => {
                     self.account_label = Some(account.username);
                     // Drop the editable form and its paper phrase. This vault belongs to
-                    // the staged account even when the network cannot settle it yet.
+                    // the stored account even when the network cannot settle it yet.
                     self.screen = Screen::Finishing { busy: false, error: Some(error.0) };
                 }
                 _ => self.fail_form(error),
