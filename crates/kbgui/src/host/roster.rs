@@ -26,6 +26,7 @@ impl Host {
             && !self.dismissed(entry.id)
             && !entry.app.is_signed_in()
             && !matches!(entry.app.screen, Screen::Revoked(_) | Screen::Finishing { .. })
+            && !matches!(&entry.app.screen, Screen::Signup(page) if page.account.is_some())
             && (entry.app.account_label.is_none()
                 || matches!(entry.app.screen, Screen::Setup(_) | Screen::Login(_)))
     }

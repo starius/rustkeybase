@@ -402,7 +402,8 @@ impl Host {
             Screen::Login(form) if form.busy => Some(form.a.trim()),
             Screen::DeviceLink(page) => Some(page.form.a.trim()),
             Screen::Finishing { .. } => entry.pending_username.as_deref(),
-            Screen::Signup(page) if page.account.is_some() || page.busy => Some(page.username.trim()),
+            Screen::Signup(page) if page.account.is_some() => page.account.as_ref().map(|account| account.username.as_str()),
+            Screen::Signup(page) if page.busy => Some(page.username.trim()),
             _ if entry.app.is_signed_in() => Some(&entry.app.me),
             _ => self.store.as_ref().and_then(|store| store.entries().iter()
                 .find(|record| record.id == entry.id)).and_then(|record| record.username.as_deref()),
@@ -1044,12 +1045,14 @@ impl Host {
             choices = choices.push(button(recovery).padding(10).width(Fill)
                 .on_press(Msg::Switch(self.epoch, entry.id)).style(style::plain(Some(p.blue_grey))));
         }
-        // Pending registration is durable recovery data, separate from completed
-        // accounts and ordinary editable setup. Keep it reachable after adding another.
+        // Pending registration and its paper-key step are durable recovery data,
+        // separate from completed accounts and ordinary editable setup.
         for entry in self.entries.iter().filter(|entry| !entry.retired && !self.dismissed(entry.id)
-            && entry.collision.is_none() && matches!(entry.app.screen, Screen::Finishing { .. })) {
-            let label = entry.pending_username.as_deref().or(entry.app.account_label.as_deref()).unwrap_or("Account");
-            choices = choices.push(button(text(format!("Finish login: {label}")).size(14).color(p.blue_dark))
+            && entry.collision.is_none() && (matches!(entry.app.screen, Screen::Finishing { .. })
+                || matches!(&entry.app.screen, Screen::Signup(page) if page.account.is_some()))) {
+            let label = self.entry_username(entry).or(entry.app.account_label.as_deref()).unwrap_or("Account");
+            let action = if matches!(entry.app.screen, Screen::Signup(_)) { "Finish signup" } else { "Finish login" };
+            choices = choices.push(button(text(format!("{action}: {label}")).size(14).color(p.blue_dark))
                 .padding(10).width(Fill).on_press(Msg::Switch(self.epoch, entry.id))
                 .style(style::plain(Some(p.blue_grey))));
         }

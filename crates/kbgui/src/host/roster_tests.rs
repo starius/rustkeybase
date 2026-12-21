@@ -325,3 +325,79 @@ fn signup_recovery_replaces_the_name_from_an_earlier_failed_login() {
     assert_eq!(host.entries[index].app.account_label.as_deref(), Some("bob"));
     assert_eq!(host.entry_username(&host.entries[index]), Some("bob"));
 }
+
+#[tokio::test]
+async fn resumed_signup_paper_key_step_keeps_its_named_recovery_and_duplicate_identity() {
+    let (mut host, _) = profiles(&["rosteralice"]).await;
+    open_profiles(&mut host).await;
+    let original = host.active.unwrap();
+    let add = host.add_account();
+    drive(&mut host, add).await;
+    let pending = host.active.unwrap();
+    let index = host.index(pending).unwrap();
+    let account = host.entries[index].app.backend.signup("pendingbob".into(), "Test computer".into()).await.unwrap();
+    host.entries[index].app.screen = Screen::Signup(Box::new(app::SignupPage {
+        username: "pendingbob".into(), busy: true, ..Default::default()
+    }));
+    // Registration reached the vault, but its original completion was interrupted.
+    drop(host.update(Msg::Background(pending, AppMsg::Signup(app::SignupMsg::AfterFailure(
+        "offline".into(), Ok(Some(account)))))));
+    assert_eq!(host.entries[index].app.account_label.as_deref(), Some("pendingbob"));
+    let retry = host.update(Msg::Ui(pending, host.epoch, AppMsg::Link(app::LinkMsg::Finish)));
+    drive(&mut host, retry).await;
+    let Screen::Signup(page) = &host.entries[index].app.screen else { panic!("paper-key step was not resumed") };
+    assert!(page.username.is_empty(), "recovery has no editable username form");
+    assert_eq!(page.account.as_ref().unwrap().username, "pendingbob");
+    let key = host.auth.session.as_ref().unwrap().get_account_key(pending).unwrap().unwrap();
+    let switch = host.switch(original);
+    drive(&mut host, switch).await;
+    assert!(!host.unfinished(&host.entries[index]));
+    host.menu = true;
+    let recover = menu_click(&host, "Finish signup: pendingbob").pop().unwrap();
+    let task = host.update(recover);
+    drive(&mut host, task).await;
+    assert_eq!(host.active, Some(pending));
+    assert!(matches!(&host.entries[index].app.screen, Screen::Signup(page)
+        if page.step == app::SignupStep::PaperIntro && page.account.is_some()));
+
+    // Adding an unrelated account preserves the retained signup and its vault key.
+    let switch = host.switch(original);
+    drive(&mut host, switch).await;
+    let add = host.add_account();
+    drive(&mut host, add).await;
+    let new_account = host.active.unwrap();
+    assert_ne!(new_account, pending);
+    assert_eq!(host.entries.len(), 3);
+    assert!(*host.auth.session.as_ref().unwrap().get_account_key(pending).unwrap().unwrap() == *key);
+    let mut form = app::Form::login();
+    form.a = "  PENDINGBOB  ".into();
+    let new_index = host.index(new_account).unwrap();
+    host.entries[new_index].app.screen = Screen::Login(form);
+    let submit = host.update(Msg::Ui(new_account, host.epoch, AppMsg::Submit));
+    drive(&mut host, submit).await;
+    assert_eq!(host.active, Some(pending), "use the retained account before submitting another login");
+    assert!(matches!(host.entries[index].app.screen, Screen::Signup(_)));
+    assert_eq!(host.entry_username(&host.entries[index]), Some("pendingbob"));
+}
+
+#[test]
+fn a_new_signup_with_a_retained_account_has_its_own_named_recovery() {
+    use crate::backend::Account;
+    let mut host = super::tests::host();
+    let id = host.entries[0].id;
+    host.entries[0].app.account_label = None;
+    host.entries[0].app.screen = Screen::Signup(Box::new(app::SignupPage {
+        username: "edited_form".into(),
+        account: Some(Account { username: "retainedbob".into() }),
+        step: app::SignupStep::PaperShown,
+        ..Default::default()
+    }));
+    assert!(!host.unfinished(&host.entries[0]));
+    assert_eq!(host.entry_username(&host.entries[0]), Some("retainedbob"));
+    drop(host.switch(host.entries[1].id));
+    host.menu = true;
+    let recover = menu_click(&host, "Finish signup: retainedbob").pop().unwrap();
+    assert!(matches!(recover, Msg::Switch(_, selected) if selected == id));
+    drop(host.update(recover));
+    assert_eq!(host.active, Some(id));
+}
