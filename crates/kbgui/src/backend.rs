@@ -784,6 +784,8 @@ pub trait Backend: Send + Sync + 'static {
     fn user_display_names(&self, usernames: Vec<String>) -> BoxFuture<Vec<UserHit>>;
     /// Open the 1:1 or group chat with `usernames` (and us), creating it if needed.
     fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary>;
+    /// Existing canonical private conversation, with no remote creation.
+    fn find_conversation(&self, usernames: Vec<String>) -> BoxFuture<Option<ConvSummary>>;
     /// The decrypted and verified preview of an attachment, decoded. Memory only.
     fn attachment_preview(&self, conv: ConvId, id: MsgId) -> BoxFuture<Image>;
     /// Download, verify and decrypt an attachment to `dest`: replacing it (`Replace`, only with

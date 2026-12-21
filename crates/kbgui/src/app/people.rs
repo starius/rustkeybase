@@ -263,6 +263,7 @@ impl App {
                 return self.spawn(fut, Data::Started);
             }
             PeopleMsg::SetTab(t) => {
+                self.link_request = None;
                 if t != Tab::Settings { self.cancel_full_name_edit(); }
                 self.people.tab = t;
                 self.confirm_logout = false;

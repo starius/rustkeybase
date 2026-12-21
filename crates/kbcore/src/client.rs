@@ -4253,6 +4253,24 @@ impl Client {
             .await
     }
 
+    /// Look up the canonical existing private chat; never create a team or chat.
+    pub async fn find_conversation(&self, usernames: &[String]) -> Result<Option<ConvSummary>> {
+        let o = self.online().await?;
+        o.guard(timed("find conversation", async {
+            let me = o.me();
+            let rpc = o.rpc().await?;
+            let s = crate::impteam::Session {
+                api: &o.api, merkle: &o.merkle, rpc: &rpc, me: &me.user,
+                puks: &me.puks, device_id: &o.device_id, keys: &o.keys,
+            };
+            let Some(found) = crate::impteam::lookup_existing(&s, o.as_ref(), usernames).await?
+                else { return Ok(None) };
+            o.store.update(|d| pin_team(d, &found.team)).await?;
+            o.convs.lock().unwrap().insert(found.conv.id.clone(), found.conv.clone());
+            Ok(Some(o.summary(&found.conv).await))
+        })).await
+    }
+
     /// The bot commands advertised into a conversation (for `!` autocomplete), and the bots'
     /// aliases.
     pub async fn bot_commands(&self, conv: &str) -> Result<crate::bots::BotCommands> {

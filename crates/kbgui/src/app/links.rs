@@ -5,7 +5,7 @@
 
 use iced::Task;
 
-use super::{App, Msg};
+use super::{App, Data, Msg, Res};
 use crate::backend::{ConvId, ConvSummary, MsgId};
 
 const PREFIX: &str = "keybase://chat/";
@@ -17,13 +17,14 @@ pub(super) enum Landing {
 }
 
 /// The link to message `id` of `c`.
-pub fn message_link(c: &ConvSummary, id: MsgId) -> String {
+pub fn message_link(c: &ConvSummary, id: MsgId) -> Option<String> {
+    if c.left || c.public || c.error.is_some() || c.finalized_by.is_some() || c.superseded_by.is_some() { return None; }
     let conv = if c.is_team {
-        format!("{}#{}", c.name, c.channel.as_deref().unwrap_or("general"))
+        format!("{}#{}", c.name, c.channel.as_deref().filter(|channel| !channel.is_empty())?)
     } else {
         c.participants.join(",")
     };
-    format!("{PREFIX}{conv}/{id}")
+    Some(format!("{PREFIX}{conv}/{id}"))
 }
 
 /// The conversation a chat link names.
@@ -64,46 +65,74 @@ pub fn parse_chat_link(url: &str) -> Option<(Target, Option<MsgId>)> {
     Some((target, id))
 }
 
-/// Whether `c` is the conversation `t` names (`me`: our username, which a link may leave out).
-fn matches(c: &ConvSummary, t: &Target, me: &str) -> bool {
-    match t {
-        Target::Team { team, channel } => {
-            c.is_team
-                && c.name.eq_ignore_ascii_case(team)
-                && c.channel.as_deref().unwrap_or("general").eq_ignore_ascii_case(channel)
-        }
-        Target::People(people) => {
-            if c.is_team || c.public {
-                return false;
-            }
-            let mut ours: Vec<String> = c.participants.iter().map(|p| p.to_ascii_lowercase()).collect();
-            ours.sort();
-            ours.dedup();
-            let mut theirs = people.clone();
-            if !theirs.iter().any(|p| p == me) {
-                theirs.push(me.to_string());
-                theirs.sort();
-            }
-            ours == theirs
-        }
-    }
+/// A pending canonical lookup, scoped by the app session and explicit navigation.
+pub(super) struct Request {
+    pub(super) id: u64,
+    action: Action,
+}
+
+enum Action {
+    Open(Option<MsgId>),
+    Copy { conv: ConvId, message: MsgId, clipboard: u64 },
+}
+
+fn usable(c: &ConvSummary) -> bool {
+    !c.left && !c.public && c.error.is_none() && c.finalized_by.is_none() && c.superseded_by.is_none()
+}
+
+fn team_matches(c: &ConvSummary, team: &str, channel: &str) -> bool {
+    usable(c) && c.is_team && c.name.eq_ignore_ascii_case(team)
+        && c.channel.as_deref().is_some_and(|actual| actual.eq_ignore_ascii_case(channel))
 }
 
 impl App {
     /// Open a `keybase://chat/…` link: the conversation, and the message if it names one.
     pub(super) fn open_chat_link(&mut self, url: &str) -> Task<Msg> {
         let Some((target, id)) = parse_chat_link(url) else { return self.show_toast("Unsupported link") };
-        let me = self.me.to_ascii_lowercase();
-        let found = self
-            .inbox
-            .data
-            .iter()
-            .flatten()
-            .filter(|c| !c.left)
-            .find(|c| matches(c, &target, &me))
-            .map(|c| c.id.clone());
-        let Some(conv) = found else { return self.show_toast("Not in your conversations") };
-        self.pending_jump = id.map(|id| (conv.clone(), Landing::Message(id)));
+        self.link_request = None;
+        match target {
+            Target::People(people) => self.resolve_link(people, Action::Open(id)),
+            Target::Team { team, channel } => {
+                let mut found = self.inbox.data.iter().flatten().filter(|c| team_matches(c, &team, &channel));
+                let Some(conv) = found.next().map(|c| c.id.clone()) else { return self.show_toast("Not in your conversations") };
+                if found.next().is_some() { return self.show_toast("Ambiguous conversation link") }
+                self.land_link(conv, id)
+            }
+        }
+    }
+
+    fn resolve_link(&mut self, people: Vec<String>, action: Action) -> Task<Msg> {
+        let request = self.req();
+        self.link_request = Some(Request { id: request, action });
+        self.spawn(self.backend.find_conversation(people), move |result| Data::LinkResolved(request, result))
+    }
+
+    pub(super) fn link_resolved(&mut self, id: u64, result: Res<Option<ConvSummary>>) -> Task<Msg> {
+        if !self.foreground || !self.link_request.as_ref().is_some_and(|r| r.id == id) { return Task::none() }
+        let request = self.link_request.take().unwrap();
+        let summary = match result {
+            Ok(Some(summary)) if usable(&summary) && !summary.is_team => summary,
+            Ok(_) => return self.show_toast("Canonical conversation not found"),
+            Err(_) => return self.show_toast("Cannot resolve conversation"),
+        };
+        match request.action {
+            Action::Open(message) => {
+                let conv = summary.id.clone();
+                self.apply_summary(summary);
+                self.land_link(conv, message)
+            }
+            Action::Copy { conv, message, clipboard } => {
+                if self.selected.as_ref() != Some(&conv) || clipboard != super::clipboard_generation() { return Task::none() }
+                if summary.id != conv { return self.show_toast("This conversation cannot be represented by a message link") }
+                let Some(link) = message_link(&summary, message) else { return self.show_toast("Conversation metadata unavailable") };
+                super::note_clipboard_write();
+                Task::batch([iced::clipboard::write(link), self.show_toast("Link copied")])
+            }
+        }
+    }
+
+    fn land_link(&mut self, conv: ConvId, message: Option<MsgId>) -> Task<Msg> {
+        self.pending_jump = message.map(|id| (conv.clone(), Landing::Message(id)));
         let select = self.update(Msg::Select(conv));
         Task::batch([select, self.try_pending_jump()])
     }
@@ -133,9 +162,18 @@ impl App {
 
     /// "Copy link" of message `id` of the open conversation.
     pub(super) fn copy_link(&mut self, id: MsgId) -> Task<Msg> {
+        self.link_request = None;
         let Some(c) = self.selected.as_ref().and_then(|s| self.conv(s)) else { return Task::none() };
-        let link = message_link(c, id);
-        super::secret_clip::note_clipboard_write();
+        let Some(link) = message_link(c, id) else { return self.show_toast("Conversation metadata unavailable") };
+        if !c.is_team {
+            return self.resolve_link(c.participants.clone(), Action::Copy {
+                conv: c.id.clone(), message: id, clipboard: super::clipboard_generation(),
+            });
+        }
+        if self.inbox.data.iter().flatten().filter(|candidate| team_matches(candidate, &c.name, c.channel.as_deref().unwrap())).count() != 1 {
+            return self.show_toast("Ambiguous conversation link");
+        }
+        super::note_clipboard_write();
         Task::batch([iced::clipboard::write(link), self.show_toast("Link copied")])
     }
 
@@ -185,21 +223,23 @@ pub(crate) mod tests {
     #[test]
     fn links_round_trip() {
         let team = conv("rkbt249306", true, Some("random"), &[]);
-        assert_eq!(message_link(&team, 42), "keybase://chat/rkbt249306#random/42");
+        assert_eq!(message_link(&team, 42).as_deref(), Some("keybase://chat/rkbt249306#random/42"));
         let small = conv("smallteam", true, None, &[]);
-        assert_eq!(message_link(&small, 7), "keybase://chat/smallteam#general/7");
+        assert!(message_link(&small, 7).is_none());
+        assert!(!team_matches(&small, "smallteam", "general"));
         let dm = conv("rkbb249306", false, None, &["rkba249306", "rkbb249306"]);
-        let l = message_link(&dm, 5);
+        let l = message_link(&dm, 5).unwrap();
         assert_eq!(l, "keybase://chat/rkba249306,rkbb249306/5");
         let (t, id) = parse_chat_link(&l).unwrap();
         assert_eq!(id, Some(5));
-        assert!(matches(&dm, &t, "rkba249306"));
+        assert_eq!(t, Target::People(vec!["rkba249306".into(), "rkbb249306".into()]));
         let (t, id) = parse_chat_link("keybase://chat/rkbt249306#random/42").unwrap();
         assert_eq!(id, Some(42));
-        assert!(matches(&team, &t, "me") && !matches(&small, &t, "me"));
+        assert_eq!(t, Target::Team { team: "rkbt249306".into(), channel: "random".into() });
         // Without ourselves, without a message.
         let (t, id) = parse_chat_link("keybase://chat/RKBB249306").unwrap();
-        assert!(id.is_none() && matches(&dm, &t, "rkba249306"));
+        assert!(id.is_none());
+        assert_eq!(t, Target::People(vec!["rkbb249306".into()]));
     }
 
     /// A link into a loaded conversation selects it without snapping to the bottom, and jumps.
@@ -210,7 +250,7 @@ pub(crate) mod tests {
         let _ = a.enter_main(Account { username: "me".into() });
         let dm = conv("bob", false, None, &["me", "bob"]);
         let id = dm.id.clone();
-        a.inbox.data = Some(vec![dm]);
+        a.inbox.data = Some(vec![dm.clone()]);
         let mut t = Thread::default();
         let msg = |id| crate::backend::ChatMessage {
             id,
@@ -233,9 +273,70 @@ pub(crate) mod tests {
         assert!(a.link_jump_to(&id) && !a.link_jump_to(&ConvId("other".into())));
         a.pending_jump = None;
         let _ = a.open_chat_link("keybase://chat/bob,me/5");
+        let request = a.link_request.as_ref().unwrap().id;
+        drop(a.link_resolved(request, Ok(Some(dm))));
         assert_eq!(a.selected.as_ref(), Some(&id));
         assert!(a.pending_jump.is_none(), "the jump ran");
         assert!(a.threads[&id].jump.is_some(), "and was not undone by the selection");
+    }
+
+    #[tokio::test]
+    async fn participant_links_resolve_canonically_and_cannot_copy_a_conflicted_chat() {
+        use crate::app::{Account, Handle};
+        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        drop(a.enter_main(Account { username: "me".into() }));
+        let mut conflict = conv("conflict", false, None, &["me", "bob"]);
+        conflict.name = "bob (conflicted copy 2026-01-01 #1)".into();
+        let canonical = conv("canonical", false, None, &["me", "bob"]);
+        a.inbox.data = Some(vec![conflict.clone(), canonical.clone()]);
+        drop(a.open_chat_link("keybase://chat/bob,me/5"));
+        assert!(a.selected.is_none(), "participant equality must not select the first copy");
+        let request = a.link_request.as_ref().unwrap().id;
+        drop(a.link_resolved(request, Ok(Some(canonical.clone()))));
+        assert_eq!(a.selected.as_ref(), Some(&canonical.id));
+        drop(a.update(Msg::Select(conflict.id.clone())));
+        drop(a.copy_link(5));
+        let request = a.link_request.as_ref().unwrap().id;
+        drop(a.link_resolved(request, Ok(Some(canonical))));
+        assert!(a.toast.as_ref().is_some_and(|(text, _)| text.contains("cannot be represented")));
+        assert_eq!(a.selected.as_ref(), Some(&conflict.id));
+    }
+
+    #[tokio::test]
+    async fn channel_links_require_real_unambiguous_metadata_and_late_lookups_are_ignored() {
+        use crate::app::{Account, Handle};
+        let (mut a, _) = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new())));
+        drop(a.enter_main(Account { username: "me".into() }));
+        let missing = conv("team", true, None, &[]);
+        a.inbox.data = Some(vec![missing]);
+        drop(a.open_chat_link("keybase://chat/team#general/5"));
+        assert!(a.selected.is_none());
+        let mut general = conv("team", true, Some("general"), &[]);
+        general.id = ConvId("general".into());
+        a.inbox.data = Some(vec![general.clone(), general.clone()]);
+        drop(a.open_chat_link("keybase://chat/team#general/5"));
+        assert!(a.selected.is_none(), "ambiguous channels are not guessed");
+        a.inbox.data = Some(vec![general.clone()]);
+        drop(a.open_chat_link("keybase://chat/team#general/5"));
+        assert_eq!(a.selected.as_ref(), Some(&general.id));
+        let canonical = conv("canonical", false, None, &["me", "bob"]);
+        drop(a.open_chat_link("keybase://chat/me,bob/5"));
+        let request = a.link_request.as_ref().unwrap().id;
+        drop(a.update(Msg::Select(general.id.clone())));
+        drop(a.link_resolved(request, Ok(Some(canonical.clone()))));
+        assert_eq!(a.selected.as_ref(), Some(&general.id), "navigation supersedes an old link");
+        drop(a.open_chat_link("keybase://chat/me,bob/5"));
+        let request = a.link_request.as_ref().unwrap().id;
+        drop(a.set_foreground(false, false));
+        drop(a.set_foreground(true, true));
+        drop(a.link_resolved(request, Ok(Some(canonical))));
+        assert_eq!(a.selected.as_ref(), Some(&general.id), "switching accounts retires the lookup");
+        drop(a.open_chat_link("keybase://chat/me,bob/5"));
+        let request = a.link_request.as_ref().unwrap().id;
+        drop(a.on_people(super::super::PeopleMsg::SetTab(super::super::Tab::Settings)));
+        drop(a.link_resolved(request, Ok(Some(conv("canonical", false, None, &["me", "bob"])))));
+        assert_eq!(a.people.tab, super::super::Tab::Settings);
+        assert_eq!(a.selected.as_ref(), Some(&general.id), "tab navigation retires the lookup");
     }
 
     #[test]

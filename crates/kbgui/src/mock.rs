@@ -1163,6 +1163,19 @@ impl Backend for MockBackend {
         })
     }
 
+    fn find_conversation(&self, usernames: Vec<String>) -> BoxFuture<Option<ConvSummary>> {
+        self.call(move |st| {
+            let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
+            let mut parts: Vec<_> = usernames.into_iter().chain([me]).collect();
+            parts.sort(); parts.dedup();
+            Ok(st.convs.values().find(|c| !c.summary.is_team && !c.summary.public
+                && !c.summary.left && c.summary.participants == parts
+                && !c.summary.name.contains("(conflicted copy")
+                && c.summary.finalized_by.is_none() && c.summary.superseded_by.is_none())
+                .map(Conv::summary))
+        })
+    }
+
     fn new_conversation(&self, usernames: Vec<String>) -> BoxFuture<ConvSummary> {
         self.call(move |st| {
             let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
@@ -2205,4 +2218,13 @@ async fn losing_the_result_of_a_published_paper_key_cannot_enable_signout() {
     drop(backend.create_paper_key().await.unwrap());
     assert_eq!(backend.logout_safety().await.unwrap(), LogoutSafety::Blocked);
     assert!(backend.logout_checked(Some("paper".into())).await.is_err());
+}
+
+#[tokio::test]
+async fn looking_up_an_unknown_direct_chat_never_creates_it() {
+    let backend = MockBackend::new_account();
+    assert!(backend.find_conversation(vec!["newperson".into()]).await.unwrap().is_none());
+    assert!(backend.find_conversation(vec!["newperson".into()]).await.unwrap().is_none());
+    let created = backend.new_conversation(vec!["newperson".into()]).await.unwrap();
+    assert_eq!(backend.find_conversation(vec!["newperson".into()]).await.unwrap().unwrap().id, created.id);
 }

@@ -336,6 +336,30 @@ pub async fn open_or_create(
     })
 }
 
+/// Resolve an existing canonical private chat without creating any remote state.
+/// Participant lists alone cannot distinguish an implicit team's conflicted copies.
+pub async fn lookup_existing(
+    s: &Session<'_>, dir: &impl Directory, names: &[String],
+) -> Result<Option<Opened>> {
+    let names = chat_members(&s.me.username, names)?;
+    let display = normalize_display_name(&names.join(","))?;
+    let team = match load_implicit(s.api, s.merkle, &display, Some((s.me, s.puks)), dir).await {
+        Ok(team) => team,
+        Err(e) if status_code(&e) == Some(SC_TEAM_READ_ERROR) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    check_current_members(&team, &fresh_members(s, dir, &names).await?)?;
+    let tlfid = hex::decode(&team.id).map_err(team_err)?;
+    let mut conversations = chat::find_conversations(s.rpc, &tlfid).await?.into_iter()
+        .filter(|c| matches!(c.member_status, 0 | 3 | 4)
+            && c.finalized_by.is_none() && c.superseded_by.is_empty());
+    let Some(conv) = conversations.next() else { return Ok(None) };
+    if conversations.next().is_some() {
+        return Err(team_err("multiple current conversations for this implicit team"));
+    }
+    Ok(Some(Opened { conv, team, created_team: false, created_conv: false }))
+}
+
 /// Fresh (uncached) loads of `names` against a fresh Merkle root (Go force-polls them).
 async fn fresh_members(
     s: &Session<'_>,

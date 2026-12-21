@@ -659,6 +659,10 @@ impl Backend for RealBackend {
         self.with(move |c| async move { Ok(summary(c.new_conversation(&usernames).await?)) })
     }
 
+    fn find_conversation(&self, usernames: Vec<String>) -> BoxFuture<Option<ConvSummary>> {
+        self.with(move |c| async move { Ok(c.find_conversation(&usernames).await?.map(summary)) })
+    }
+
     fn user_display_names(&self, usernames: Vec<String>) -> BoxFuture<Vec<UserHit>> {
         self.with(move |c| async move {
             Ok(c.user_display_names(&usernames).await?.into_iter().map(|(username, name)| UserHit {

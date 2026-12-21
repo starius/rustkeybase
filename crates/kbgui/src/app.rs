@@ -619,6 +619,7 @@ pub struct App {
     pub inbox_view: (f32, f32),
     /// The latest explicit destination to show once the thread has synced.
     pending_jump: Option<(ConvId, links::Landing)>,
+    link_request: Option<links::Request>,
     /// One fully blocked PageUp, belonging to this in-flight older-page request.
     pending_page_up: Option<u64>,
     /// Profile pictures (in memory only) and whether they are shown.
@@ -707,6 +708,7 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub enum Data {
     FullName(FullNameData),
+    LinkResolved(u64, Res<Option<ConvSummary>>),
     Inbox(u64, Res<Vec<ConvSummary>>),
     StartupRetry(u64),
     Attention(u64, Res<Vec<kbcore::client::UnreadBadge>>),
@@ -1121,6 +1123,7 @@ impl App {
             text_selection: None,
             inbox_view: (0.0, 0.0),
             pending_jump: None,
+            link_request: None,
             pending_page_up: None,
             avatars: Default::default(),
             compose: HashMap::new(),
@@ -1271,7 +1274,7 @@ impl App {
     }
 
     pub fn set_foreground(&mut self, active: bool, window_focused: bool) -> Task<Msg> {
-        if !active { self.pending_page_up = None; }
+        if !active { self.pending_page_up = None; self.link_request = None; }
         if self.foreground != active { self.text_selection = None; }
         self.foreground = active;
         self.focused = active && window_focused;
@@ -1979,6 +1982,7 @@ impl App {
                 return self.want_avatars();
             }
             Msg::Select(id) | Msg::SelectForSearch(id) => {
+                self.link_request = None;
                 self.pending_jump.take_if(|(conv, _)| *conv != id);
                 if self.selected.as_ref() == Some(&id) {
                     if self.people.tab != Tab::Chat { return self.on_people(PeopleMsg::SetTab(Tab::Chat)); }
@@ -2596,6 +2600,7 @@ impl App {
         self.expire_outgoing(Instant::now());
         self.normalize_outbox_data(&mut d);
         match d {
+            Data::LinkResolved(request, result) => return self.link_resolved(request, result),
             Data::OutgoingDeadlines(query, result) => self.outgoing_deadlines(query, result),
             Data::Search(conv, scan, page) => return self.search_page(conv, scan, page),
             Data::All(id, ev) => self.all_event(id, ev),
@@ -2938,6 +2943,7 @@ impl App {
             banner.zeroize();
         }
         self.pending_jump = None;
+        self.link_request = None;
         self.pending_page_up = None;
         self.team_join = None;
         self.avatars.clear();

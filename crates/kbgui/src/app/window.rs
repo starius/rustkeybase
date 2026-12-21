@@ -969,6 +969,9 @@ mod app_tests {
             a.conv_mut(&conv).unwrap().participants = vec!["alice".into(), "me".into()];
             let url = if action == "normal" { "keybase://chat/alice" } else { "keybase://chat/alice/100" };
             drop(a.open_chat_link(url));
+            let link_request = a.link_request.as_ref().unwrap().id;
+            let summary = a.conv(&conv).unwrap().clone();
+            drop(a.link_resolved(link_request, Ok(Some(summary))));
             let request = a.threads[&conv].msgs.in_flight.unwrap();
             let page = || ((900..=1000).map(|id| msg(id, "message")).collect(), Some(900));
             let cached = Data::ThreadCached(conv.clone(), request, Ok(Some(page())));
