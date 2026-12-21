@@ -70,6 +70,28 @@ impl Ident {
     }
 }
 
+/// Keep self state stale throughout a possibly committed follow write, including
+/// transport errors and cancellation. Profile reconciliation waits for this guard.
+struct FollowWrite<'a> {
+    freshness: tokio::sync::MutexGuard<'a, Option<Instant>>,
+    ident: &'a Ident,
+}
+
+impl<'a> FollowWrite<'a> {
+    fn new(mut freshness: tokio::sync::MutexGuard<'a, Option<Instant>>, ident: &'a Ident) -> Self {
+        *freshness = None;
+        ident.results.lock().unwrap().clear();
+        Self { freshness, ident }
+    }
+}
+
+impl Drop for FollowWrite<'_> {
+    fn drop(&mut self) {
+        *self.freshness = None;
+        self.ident.results.lock().unwrap().clear();
+    }
+}
+
 impl Online {
     fn proof_cache(&self) -> &identify::ProofCache {
         self.ident
@@ -135,6 +157,9 @@ impl Online {
     }
 
     async fn identify(&self, username: &str, mode: IdentifyMode) -> Result<Arc<Identity>> {
+        // Reconciliation must wait for any possible follow write and refresh its
+        // stale self snapshot before consulting cached comparisons in either mode.
+        self.refresh_me().await?;
         let cell = self.ident.result_cell(username, mode);
         let active = mode == IdentifyMode::Profile;
         cell.get_or_try_init(|| self.run_identify(username, active))
@@ -167,22 +192,18 @@ impl Online {
             key: &self.keys.sig,
         };
         let pin = me.user.eldest.clone();
-        if follow {
-            identify::follow(&self.api, &self.merkle, &signer, pin.as_ref(), &id).await?;
+        let mine = if follow { None } else { Some(self.self_table().await?) };
+        let write = FollowWrite::new(self.me_refreshed.lock().await, &self.ident);
+        let result = if follow {
+            identify::follow(&self.api, &self.merkle, &signer, pin.as_ref(), &id).await
         } else {
-            let mine = self.self_table().await?;
             identify::unfollow(
-                &self.api,
-                &self.merkle,
-                &signer,
-                pin.as_ref(),
-                &mine,
-                &id.uid,
-            )
-            .await?;
-        }
-        self.reload_me().await?;
-        self.forget_identify(username);
+                &self.api, &self.merkle, &signer, pin.as_ref(),
+                mine.as_deref().expect("unfollow table"), &id.uid,
+            ).await
+        };
+        drop(write);
+        result?;
         self.identify(username, IdentifyMode::Profile).await
     }
 }
@@ -518,6 +539,34 @@ mod tests {
         send(c.unfollow("x"));
         send(c.devices());
         send(c.revoke_device("x"));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_or_cancelled_follow_writes_leave_self_and_identity_caches_stale() {
+        for cancel in [false, true] {
+            let ident = Ident::default();
+            let freshness = tokio::sync::Mutex::new(Some(Instant::now()));
+            let old = ident.result_cell("bob", IdentifyMode::Background);
+            let write = FollowWrite::new(freshness.lock().await, &ident);
+            assert!(freshness.try_lock().is_err(), "refresh cannot certify a pre-write snapshot");
+            let during = ident.result_cell("bob", IdentifyMode::Background);
+            assert!(!Arc::ptr_eq(&old, &during));
+            let request = async {
+                let _write = write;
+                if cancel { std::future::pending::<()>().await; }
+                Err::<(), _>("response lost after commit")
+            };
+            if cancel {
+                let mut request = Box::pin(request);
+                let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+                assert!(request.as_mut().poll(&mut cx).is_pending());
+                drop(request);
+            } else {
+                assert!(request.await.is_err());
+            }
+            assert!(freshness.lock().await.is_none(), "next reconciliation must reload self");
+            assert!(!Arc::ptr_eq(&during, &ident.result_cell("bob", IdentifyMode::Background)));
+        }
     }
 
     #[test]
