@@ -633,7 +633,8 @@ impl Host {
     fn add_account(&mut self) -> Task<Msg> {
         self.menu = false;
         let dismissed = self.active.map(|id|self.dismiss_seen_revocation(id, true)).unwrap_or_else(Task::none);
-        // Continue a pending login or signup without making a placeholder selector row.
+        // Reuse editable login/signup forms; unresolved registrations have their own
+        // recovery route and must not prevent adding an unrelated account.
         let unfinished = self.active.filter(|id| self.index(*id).is_some_and(|i|self.unfinished(&self.entries[i])))
             .or_else(||self.entries.iter().rev().find(|entry|self.unfinished(entry)).map(|entry|entry.id));
         if let Some(id) = unfinished {
@@ -1039,8 +1040,17 @@ impl Host {
             choices = choices.push(button(recovery).padding(10).width(Fill)
                 .on_press(Msg::Switch(self.epoch, entry.id)).style(style::plain(Some(p.blue_grey))));
         }
+        // Pending registration is durable recovery data, separate from completed
+        // accounts and ordinary editable setup. Keep it reachable after adding another.
+        for entry in self.entries.iter().filter(|entry| !entry.retired && !self.dismissed(entry.id)
+            && entry.collision.is_none() && matches!(entry.app.screen, Screen::Finishing { .. })) {
+            let label = entry.pending_username.as_deref().or(entry.app.account_label.as_deref()).unwrap_or("Account");
+            choices = choices.push(button(text(format!("Finish login: {label}")).size(14).color(p.blue_dark))
+                .padding(10).width(Fill).on_press(Msg::Switch(self.epoch, entry.id))
+                .style(style::plain(Some(p.blue_grey))));
+        }
         let add = button(text("+ Add account").size(15)).padding(12).width(Fill);
-        // An unfinished login already owns its slot and has no separate selector row.
+        // Editable setup reuses its slot; unresolved registration remains recoverable above.
         let can_add = self.live_count() < MAX_ACCOUNTS || self.entries.iter().any(|entry| self.unfinished(entry));
         choices = choices.push(if can_add { add.on_press(Msg::AddAccount(self.epoch)) } else { add });
         container(scrollable(choices).height(iced::Length::Shrink)).max_height(440).padding(6)

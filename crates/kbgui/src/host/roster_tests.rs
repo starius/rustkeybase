@@ -265,3 +265,34 @@ async fn leaving_before_the_revocation_is_rendered_does_not_remove_its_notice() 
     );
     assert!(host.entries[host.index(first).unwrap()].app.other_activity);
 }
+
+#[tokio::test]
+async fn an_unresolved_registration_keeps_its_recovery_route_without_blocking_another_account() {
+    let (mut host, _) = profiles(&["rosteralice"]).await;
+    open_profiles(&mut host).await;
+    let add = host.add_account();
+    drive(&mut host, add).await;
+    let pending = host.active.unwrap();
+    let key = host.auth.session.as_ref().unwrap().get_account_key(pending).unwrap().unwrap();
+    let index = host.index(pending).unwrap();
+    host.entries[index].app.screen = Screen::Finishing { busy: false, error: Some("registration remains unresolved".into()) };
+    host.entries[index].app.account_label = None;
+    host.entries[index].pending_username = Some("pendingbob".into());
+    assert!(!host.unfinished(&host.entries[index]));
+    host.menu = true;
+    let add = menu_click(&host, "+ Add account").pop().unwrap();
+    let task = host.update(add);
+    drive(&mut host, task).await;
+    let new_account = host.active.unwrap();
+    assert_ne!(new_account, pending);
+    assert!(matches!(host.entries[host.index(pending).unwrap()].app.screen, Screen::Finishing { .. }));
+    assert!(host.auth.session.as_ref().unwrap().get_account_key(pending).unwrap().unwrap() == key);
+    assert!(!host.store.as_ref().unwrap().is_retiring(pending).unwrap());
+    host.menu = true;
+    let recover = menu_click(&host, "Finish login: pendingbob").pop().unwrap();
+    let task = host.update(recover);
+    drive(&mut host, task).await;
+    assert_eq!(host.active, Some(pending));
+    assert!(matches!(host.entries[host.index(pending).unwrap()].app.screen, Screen::Finishing { .. }));
+    assert!(host.entries.iter().any(|entry| entry.id == new_account));
+}

@@ -87,6 +87,10 @@ impl App {
                         .style(style::btn(p, Btn::Primary)),
                 );
         }
+        if self.embedded {
+            col = col.push(button(t("Accounts", 13.0, style::SEMIBOLD, p.blue_dark))
+                .padding([8, 20]).on_press(Msg::AccountMenu).style(style::btn(p, Btn::Secondary)));
+        }
         scrollable(container(col).center(Fill).padding(24)).height(Fill).into()
     }
 
