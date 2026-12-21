@@ -592,3 +592,120 @@ async fn a_modal_prevents_a_retained_composer_focus_from_copying_or_sending() {
     assert!(app.outboxes.is_empty());
     assert_eq!(app.drafts[&conv].text(), "Private text behind the modal");
 }
+
+#[tokio::test]
+async fn queued_editor_enter_cannot_send_a_draft_restored_after_its_target_disappears() {
+    use iced::keyboard::{Location, Modifiers, key};
+    for deleted in [false, true] {
+        for suggestion in [false, true] {
+            let (mut app, conv, mut renderer) = fixture();
+            drop(app.update(Msg::Select(conv.clone())));
+            drop(deliver_first_page(&mut app, &conv));
+            let mut original = ChatMessage {
+                id: 3, sender: "me".into(), sender_device: String::new(), outbox_id: None, ts: 1,
+                body: Body::Text("original editable message".into()), edited: false,
+                verification: Verification::Verified, reactions: vec![], reply_to: None,
+                explode: None, sender_is_bot: false, bot: None,
+            };
+            app.threads.get_mut(&conv).unwrap().msgs.data = Some(vec![original.clone()]);
+            if suggestion {
+                app.set_draft(&conv, "!p");
+                app.bot_cmds.insert(conv.clone(), BotCommands { commands: vec![BotCommand {
+                    bot: "helperbot".into(), name: "ping".into(), description: String::new(),
+                    usage: String::new(), help: None, listening: true,
+                }], ..Default::default() });
+            } else {
+                app.set_draft(&conv, "unfinished ordinary draft");
+                drop(app.update(Msg::StartEdit(3)));
+                app.set_draft(&conv, "submitted edit");
+            }
+            // Capture the real message the focused editor emits before the background
+            // expiry/deletion is processed, just as iced can batch both events.
+            let mut ui = build(&app, Cache::new(), &mut renderer);
+            run(&mut ui, &renderer, operation::focus(COMPOSER_ID)).await;
+            let press = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                physical_key: key::Physical::Code(key::Code::Enter), location: Location::Standard,
+                modifiers: Modifiers::empty(), text: Some("\r".into()), repeat: false,
+            });
+            let mut messages = Vec::new();
+            let _ = ui.update(&[press], mouse::Cursor::Unavailable, &mut renderer,
+                &mut iced::advanced::clipboard::Null, &mut messages);
+            assert!(!messages.is_empty(), "a real queued submission is required");
+            let cache = ui.into_cache();
+            if suggestion {
+                app.set_draft(&conv, "unfinished ordinary draft");
+                drop(app.update(Msg::StartEdit(3)));
+                app.set_draft(&conv, "submitted edit");
+            }
+            original.body = if deleted { Body::Deleted } else { Body::Exploded { by: None } };
+            drop(app.update(Msg::Data(app.generation, Box::new(Data::Event(Event::Changed(conv.clone(), original))))));
+            assert_eq!(app.drafts[&conv].text().trim_end(), "unfinished ordinary draft");
+            for message in messages { drop(app.update(message)); }
+            assert!(app.outboxes.is_empty(), "a queued edit or suggestion Enter cannot send the restored draft");
+            assert_eq!(app.drafts[&conv].text().trim_end(), "unfinished ordinary draft");
+            assert!(!app.compose.contains_key(&conv));
+            // A fresh Enter from the replacement editor retains ordinary send behavior.
+            let mut ui = build(&app, cache, &mut renderer);
+            run(&mut ui, &renderer, operation::focus(COMPOSER_ID)).await;
+            let mut fresh = Vec::new();
+            let press = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                physical_key: key::Physical::Code(key::Code::Enter), location: Location::Standard,
+                modifiers: Modifiers::empty(), text: None, repeat: false,
+            });
+            let _ = ui.update(&[press], mouse::Cursor::Unavailable, &mut renderer,
+                &mut iced::advanced::clipboard::Null, &mut fresh);
+            drop(ui);
+            for message in fresh { drop(app.update(message)); }
+            assert_eq!(app.outboxes[&conv][0].text, "unfinished ordinary draft");
+        }
+    }
+}
+
+#[tokio::test]
+async fn typing_after_submit_or_completion_in_the_same_batch_starts_the_next_draft() {
+    use iced::keyboard::{Location, Modifiers, key};
+    for mode in ["send", "reply", "completion"] {
+        let completion = mode == "completion";
+        let (mut app, conv, mut renderer) = fixture();
+        drop(app.update(Msg::Select(conv.clone())));
+        drop(deliver_first_page(&mut app, &conv));
+        app.set_draft(&conv, if completion { "!p" } else { "first message" });
+        if mode == "reply" { drop(app.update(Msg::StartReply(2))); }
+        if completion {
+            app.bot_cmds.insert(conv.clone(), BotCommands { commands: vec![BotCommand {
+                bot: "helperbot".into(), name: "ping".into(), description: String::new(),
+                usage: String::new(), help: None, listening: true,
+            }], ..Default::default() });
+        }
+        let mut ui = build(&app, Cache::new(), &mut renderer);
+        run(&mut ui, &renderer, operation::focus(COMPOSER_ID)).await;
+        let named = if completion { Named::Tab } else { Named::Enter };
+        let events = [
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: Key::Named(named), modified_key: Key::Named(named),
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified), location: Location::Standard,
+                modifiers: Modifiers::empty(), text: None, repeat: false,
+            }),
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: Key::Character("b".into()), modified_key: Key::Character("b".into()),
+                physical_key: key::Physical::Code(key::Code::KeyB), location: Location::Standard,
+                modifiers: Modifiers::empty(), text: Some("b".into()), repeat: false,
+            }),
+        ];
+        let mut messages = Vec::new();
+        let _ = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer,
+            &mut iced::advanced::clipboard::Null, &mut messages);
+        drop(ui);
+        for message in messages { drop(app.update(message)); }
+        if completion {
+            assert_eq!(app.drafts[&conv].text().trim_end(), "!ping b");
+            assert!(app.outboxes.is_empty());
+        } else {
+            assert_eq!(app.drafts[&conv].text().trim_end(), "b");
+            assert_eq!(app.outboxes[&conv][0].text, "first message");
+            assert_eq!(app.outboxes[&conv][0].reply_to, (mode == "reply").then_some(2));
+        }
+    }
+}

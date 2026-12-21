@@ -1066,7 +1066,7 @@ fn scoped(id: AccountId, epoch: u64, task: Task<AppMsg>) -> Task<Msg> {
 fn unwrapped(mut msg: &AppMsg) -> &AppMsg {
     loop {
         msg = match msg {
-            AppMsg::OnWindow(_, msg) | AppMsg::Auth(_, msg) | AppMsg::InConversation(_, msg)
+            AppMsg::OnWindow(_, msg) | AppMsg::Auth(_, msg) | AppMsg::InConversation(_, msg) | AppMsg::InComposer(_, msg)
             | AppMsg::InTeamPanel(_, msg) | AppMsg::InTeamDialog(_, msg)
             | AppMsg::SearchOptions(_, msg) | AppMsg::InSearch(_, msg) => msg,
             _ => return msg,

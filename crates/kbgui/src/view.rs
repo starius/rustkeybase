@@ -1858,15 +1858,23 @@ impl App {
         let empty = content.text().trim().is_empty();
         let suggestions = self.suggestions(id);
         let mentioning = self.mention_token(id).is_some();
+        let key_origin = self.composer_context(id);
+        let keys = composer_keys(content.is_empty(), compose.is_some(), !suggestions.is_empty(), mentioning);
         let editor = text_editor(content)
             .id(COMPOSER_ID)
             .placeholder(hint)
-            .key_binding(composer_keys(content.is_empty(), compose.is_some(), !suggestions.is_empty(), mentioning))
+            .key_binding(move |press| keys(press).map(|binding| match binding {
+                text_editor::Binding::Custom(message @ (Msg::Send | Msg::Suggest(SuggestMsg::Enter(_)))) =>
+                    text_editor::Binding::Custom(key_origin.wrap(message)),
+                other => other,
+            }))
             .font(style::REGULAR)
             .size(14)
             .padding(Padding { top: 6.0, bottom: 4.0, left: 6.0, right: 6.0 })
             .max_height(160)
             .style(style::editor(p));
+        // Text input after Enter or completion may belong to the replacement draft
+        // in the same event batch. Only submissions retain the rendered intent.
         let editor = if !self.has_modal() { editor.on_action(Msg::Edit) } else { editor };
         let mut col = Column::new();
         let bar = |label: El<'a>| -> El<'a> {

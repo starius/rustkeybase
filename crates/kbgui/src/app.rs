@@ -177,6 +177,20 @@ impl ConversationContext {
     }
 }
 
+/// The exact editor intent that produced a queued key or text action.
+#[derive(Debug, Clone)]
+pub struct ComposerContext {
+    conversation: ConversationContext,
+    version: u64,
+    compose: Option<Compose>,
+}
+
+impl ComposerContext {
+    pub(crate) fn wrap(&self, message: Msg) -> Msg {
+        Msg::InComposer(self.clone(), Box::new(message))
+    }
+}
+
 /// One particular deletion confirmation, never reused by a replacement dialog.
 #[derive(Debug)]
 pub struct DeleteConfirm {
@@ -509,6 +523,7 @@ pub struct App {
     pub outboxes: HashMap<ConvId, Vec<Outgoing>>,
     outbox_state: outbox::OutboxState,
     pub drafts: HashMap<ConvId, text_editor::Content>,
+    composer_versions: HashMap<ConvId, u64>,
     pub connection: Connection,
     /// Whether this session has been connected before (reconnects resync).
     was_connected: bool,
@@ -884,6 +899,7 @@ pub enum Msg {
     OnWindow(iced::window::Id, Box<Msg>),
     /// Rendered chat and panel callbacks retain their origin until handled.
     InConversation(ConversationContext, Box<Msg>),
+    InComposer(ComposerContext, Box<Msg>),
     InTeamPanel(PanelContext, Box<Msg>),
     InTeamDialog(DialogContext, Box<Msg>),
     /// The window manager asks to close a window: the main one quits through
@@ -921,7 +937,7 @@ impl Msg {
                 Data::Attach(_) => "data attach",
                 _ => "data",
             },
-            Msg::OnWindow(_, m) | Msg::Auth(_, m) | Msg::InConversation(_, m) | Msg::InTeamPanel(_, m) | Msg::InTeamDialog(_, m) | Msg::SearchOptions(_, m) | Msg::InSearch(_, m) => m.kind(),
+            Msg::OnWindow(_, m) | Msg::Auth(_, m) | Msg::InConversation(_, m) | Msg::InComposer(_, m) | Msg::InTeamPanel(_, m) | Msg::InTeamDialog(_, m) | Msg::SearchOptions(_, m) | Msg::InSearch(_, m) => m.kind(),
             _ => "other",
         }
     }
@@ -937,6 +953,23 @@ impl App {
             && self.people.tab == Tab::Chat
             && self.session.as_ref().is_some_and(|s| s.generation == origin.generation)
             && self.selected.as_ref() == Some(&origin.conv)
+    }
+
+    pub(crate) fn composer_context(&self, conv: &ConvId) -> ComposerContext {
+        ComposerContext { conversation: self.conversation_context(conv),
+            version: self.composer_versions.get(conv).copied().unwrap_or_default(),
+            compose: self.compose.get(conv).copied() }
+    }
+
+    fn composer_current(&self, origin: &ComposerContext) -> bool {
+        self.conversation_current(&origin.conversation)
+            && self.composer_versions.get(&origin.conversation.conv).copied().unwrap_or_default() == origin.version
+            && self.compose.get(&origin.conversation.conv).copied() == origin.compose
+    }
+
+    fn replace_composer_intent(&mut self, conv: &ConvId) {
+        let version = self.req();
+        self.composer_versions.insert(conv.clone(), version);
     }
 
     pub(crate) fn panel_context(&self, info: &Info) -> PanelContext {
@@ -1018,6 +1051,7 @@ impl App {
             outboxes: HashMap::new(),
             outbox_state: outbox::OutboxState::default(),
             drafts: HashMap::new(),
+            composer_versions: HashMap::new(),
             connection: Connection::Connecting,
             was_connected: false,
             banner: None,
@@ -1386,7 +1420,10 @@ impl App {
         }
         match self.compose.get(conv) {
             Some(Compose::Edit(target)) if *target == id => self.end_edit(conv),
-            Some(Compose::Reply(target)) if *target == id => { self.compose.remove(conv); }
+            Some(Compose::Reply(target)) if *target == id => {
+                self.compose.remove(conv);
+                self.replace_composer_intent(conv);
+            }
             _ => {}
         }
     }
@@ -1684,6 +1721,7 @@ impl App {
     }
 
     fn set_draft(&mut self, id: &ConvId, text: &str) {
+        self.replace_composer_intent(id);
         self.drafts.insert(id.clone(), text_editor::Content::with_text(text));
         if let Some(d) = self.drafts.get_mut(id) {
             d.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
@@ -1882,6 +1920,7 @@ impl App {
                 self.confirm_delete = None;
                 self.kept_unread = None;
                 self.drafts.entry(id.clone()).or_default();
+                self.replace_composer_intent(&id);
                 self.search.take_if(|s| s.conv != id);
                 self.suggest_sel = 0;
                 self.mention_members.remove(&id);
@@ -2016,7 +2055,7 @@ impl App {
                         return Task::none();
                     }
                 }
-                self.drafts.insert(id.clone(), text_editor::Content::new());
+                self.set_draft(&id, "");
                 self.compose.remove(&id);
                 let stop = self.typing_update(&id, false);
                 let send = sending.map_or_else(Task::none, |text| self.send_text(id, text, compose));
@@ -2078,6 +2117,7 @@ impl App {
                     self.stash.entry(id.clone()).or_default().1 = Some(Compose::Reply(target));
                     self.end_edit(&id);
                 } else {
+                    self.replace_composer_intent(&id);
                     self.compose.insert(id, Compose::Reply(target));
                 }
                 return operation::focus(COMPOSER_ID);
@@ -2109,6 +2149,7 @@ impl App {
                     Some(Compose::Edit(_)) => self.end_edit(&id),
                     Some(Compose::Reply(_)) => {
                         self.compose.remove(&id);
+                        self.replace_composer_intent(&id);
                     }
                     None if self.search.is_some() => return self.search_update(SearchMsg::Close),
                     None => {}
@@ -2134,6 +2175,7 @@ impl App {
                     self.end_edit(&id);
                 } else if self.compose.get(&id) == Some(&Compose::Reply(target)) {
                     self.compose.remove(&id);
+                    self.replace_composer_intent(&id);
                 }
                 let fut = self.backend.delete(id.clone(), target);
                 return self.change(id, fut);
@@ -2459,12 +2501,13 @@ impl App {
             Msg::OnWindow(id, m) if id == self.main_window => return self.update_inner(*m),
             Msg::OnWindow(..) => {}
             Msg::InConversation(origin, m) if self.conversation_current(&origin) => return self.update_inner(*m),
+            Msg::InComposer(origin, m) if self.composer_current(&origin) => return self.update_inner(*m),
             Msg::InTeamPanel(origin, m) if self.panel_current(&origin) => return self.update_inner(*m),
             Msg::InTeamDialog(origin, m)
                 if !self.secret_clip.closing && matches!(self.screen, Screen::Main)
                     && self.session.as_ref().is_some_and(|s| origin.in_session(s.generation))
                     && self.dialog.as_ref().is_some_and(|d| origin.matches(d)) => return self.update_inner(*m),
-            Msg::InConversation(..) | Msg::InTeamPanel(..) | Msg::InTeamDialog(..) => {}
+            Msg::InConversation(..) | Msg::InComposer(..) | Msg::InTeamPanel(..) | Msg::InTeamDialog(..) => {}
             Msg::CloseRequestedOf(id) if id == self.main_window => return self.update_inner(Msg::CloseRequested),
             Msg::CloseRequestedOf(id) => return self.close_popup(id),
             Msg::WindowClosed(id) => return self.window_closed(id),
@@ -2851,6 +2894,7 @@ impl App {
         self.outbox_state = outbox::OutboxState::default();
         self.clear_files();
         self.drafts.clear();
+        self.composer_versions.clear();
         self.search = None;
         self.all = None;
         self.all_from.zeroize();
@@ -3555,6 +3599,24 @@ pub(crate) mod tests {
         drop(app.update(Msg::Send));
         assert_eq!(app.drafts[&conv].text().trim_end(), "/shrug /dm @alice secret");
         assert!(app.outboxes.is_empty());
+    }
+
+    #[test]
+    fn composer_versions_retire_old_modes_without_invalidating_another_chat() {
+        let (mut app, conv, other) = opened();
+        app.set_draft(&conv, "normal text");
+        let normal = app.composer_context(&conv);
+        app.set_draft(&other, "background replacement");
+        assert!(app.composer_current(&normal));
+        drop(app.update(Msg::StartReply(3)));
+        assert!(!app.composer_current(&normal));
+        let reply = app.composer_context(&conv);
+        drop(app.update(Msg::CancelCompose));
+        assert!(!app.composer_current(&reply));
+        assert!(!app.composer_current(&normal), "returning to the same mode does not revive its old callbacks");
+        let current = app.composer_context(&conv);
+        app.end_session();
+        assert!(!app.composer_current(&current));
     }
 
     #[test]
