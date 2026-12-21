@@ -69,6 +69,17 @@ pub struct ReadState {
 }
 
 impl ReadState {
+    /// Only server observations and completed writes confirm a read position.
+    /// The summary shown during an in-flight intent is optimistic.
+    pub(super) fn confirmed_position(&self) -> MsgId {
+        match self.intent {
+            Some(Intent { op: ReadMarker::Read(upto), done: Some(_) }) => self.server.read_upto.max(upto),
+            Some(Intent { op: op @ ReadMarker::Unread(_), done: Some(_) }) => op.target(),
+            Some(Intent { op: op @ ReadMarker::Unread(_), .. }) => self.server.read_upto.min(op.target()),
+            _ => self.server.read_upto,
+        }
+    }
+
     fn idle(&self) -> bool {
         !self.busy && self.next.is_none()
     }

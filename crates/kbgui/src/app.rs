@@ -1707,7 +1707,13 @@ impl App {
         if !self.viewing_chat(&id) || self.kept_unread.as_ref().is_some_and(|(k, _)| *k == id) {
             return Task::none();
         }
-        let Some(last) = self.threads.get(&id).filter(|t| t.has_live_tail()).and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
+        let Some(confirmed) = self.reads.get(&id).map(read::ReadState::confirmed_position)
+            .or_else(|| self.conv(&id).map(|c| c.read_upto)) else { return Task::none() };
+        let Some(last) = self.threads.get(&id).filter(|t| t.has_live_tail()
+            // A fresh tail can still be separated from our confirmed position by
+            // unseen history. Use the raw paging cursor: visible IDs omit controls.
+            && t.cursor.is_none_or(|oldest| oldest <= confirmed.saturating_add(1)))
+            .and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
             return Task::none();
         };
         match self.conv(&id) {
