@@ -654,10 +654,11 @@ mod tests {
         c.paper_key_prompt_done(Some("shown")).await.unwrap();
         c.lock().await;
         c.unlock("password1").await.unwrap();
-        let safe = LogoutSafety::Safe { other_devices: 0, paper_keys: 1 };
-        assert_eq!(safety(&["interrupted", "shown"]), safe);
+        assert!(safety(&["interrupted", "shown"]).allows(Some("shown")));
+        assert!(!safety(&["interrupted", "shown"]).allows(None));
         assert_eq!(safety(&["interrupted"]), LogoutSafety::Blocked);
-        assert_eq!(safety(&["interrupted", "existing"]), safe);
+        assert!(safety(&["interrupted", "existing"]).allows(Some("existing")));
+        assert!(!safety(&["interrupted", "existing"]).allows(None));
         assert!(store_of(&c).read(|d| d.paper_phrase.expose().is_empty()));
         c.lock().await;
         std::fs::remove_dir_all(dir).unwrap();

@@ -542,7 +542,7 @@ pub struct App {
     /// The check request in flight (older answers are dropped).
     pub logout_req: u64,
     /// "I have this paper key written down" (when the vault holds the only way back).
-    pub logout_paper_ok: bool,
+    pub logout_recovery: Option<String>,
     /// Signing out (the checked logout is running), and why it was refused.
     pub logout_busy: bool,
     pub logout_error: Option<String>,
@@ -851,7 +851,7 @@ pub enum Msg {
     /// Settings: ask to log out (true) or cancel (false).
     AskLogout(bool),
     /// "I have this paper key written down".
-    LogoutPaperOk(bool),
+    LogoutRecovery(String),
     Logout,
     LoggedOut(u64, u64, Res<()>),
     SetNotify(NotifyLevel),
@@ -1067,7 +1067,7 @@ impl App {
             confirm_logout: false,
             logout_check: None,
             logout_req: 0,
-            logout_paper_ok: false,
+            logout_recovery: None,
             logout_busy: false,
             logout_error: None,
             notify: None,
@@ -2290,22 +2290,26 @@ impl App {
             Msg::AskLogout(_) if self.logout_busy => {}
             Msg::AskLogout(ask) => {
                 self.confirm_logout = ask;
-                self.logout_paper_ok = false;
+                self.logout_recovery = None;
                 self.logout_error = None;
                 if ask {
                     return self.check_logout();
                 }
                 self.logout_check = None;
             }
-            Msg::LogoutPaperOk(on) => self.logout_paper_ok = on,
-            Msg::Logout if self.logout_busy || !logout_allowed(self.logout_check.as_ref(), self.logout_paper_ok) => {}
+            Msg::LogoutRecovery(id) => {
+                if !self.logout_busy && self.logout_check.as_ref().is_some_and(|check| matches!(check, Ok(safety) if safety.allows(Some(&id)))) {
+                    self.logout_recovery = Some(id);
+                }
+            },
+            Msg::Logout if self.logout_busy || !logout_allowed(self.logout_check.as_ref(), self.logout_recovery.as_deref()) => {}
             Msg::Logout => {
                 // The backend checks again right before deleting anything, and fails safe.
                 self.logout_busy = true;
                 self.logout_error = None;
                 let (generation, request) = (self.generation, self.logout_req);
                 let fenced = self.notifier.fence();
-                let logout = self.backend.logout_checked(self.logout_paper_ok);
+                let logout = self.backend.logout_checked(self.logout_recovery.clone());
                 let epoch = self.auth_epoch;
                 let changed = self.auth_changed.subscribe();
                 return Task::perform(
@@ -2850,6 +2854,7 @@ impl App {
     pub(super) fn check_logout(&mut self) -> Task<Msg> {
         self.logout_req += 1;
         self.logout_check = None;
+        self.logout_recovery = None;
         let n = self.logout_req;
         let fut = self.backend.logout_safety();
         self.spawn(fut, move |r| Data::LogoutCheck(n, r))
@@ -2935,7 +2940,7 @@ impl App {
         self.device = None;
         self.confirm_logout = false;
         self.logout_check = None;
-        self.logout_paper_ok = false;
+        self.logout_recovery = None;
         self.logout_busy = false;
         self.logout_error = None;
     }
@@ -3179,14 +3184,10 @@ pub fn composer_keys(empty: bool, composing: bool, suggesting: bool, mentioning:
     }
 }
 
-/// Whether "Yes, sign out" may run on this (latest) check: another device or paper key, or
-/// the vault's own paper key once confirmed written down.
-pub fn logout_allowed(check: Option<&Res<LogoutSafety>>, paper_ok: bool) -> bool {
-    match check {
-        Some(Ok(LogoutSafety::Safe { .. })) => true,
-        Some(Ok(LogoutSafety::VaultPaperKey { .. })) => paper_ok,
-        _ => false,
-    }
+/// A chain-active candidate alone is insufficient: the user must select the exact
+/// surviving recovery method they can still use.
+pub fn logout_allowed(check: Option<&Res<LogoutSafety>>, recovery: Option<&str>) -> bool {
+    matches!(check, Some(Ok(safety)) if safety.allows(recovery))
 }
 
 /// Only our outer error prefix identifies a failure after the session closed. A remote

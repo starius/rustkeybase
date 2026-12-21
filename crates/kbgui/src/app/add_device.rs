@@ -648,7 +648,7 @@ mod tests {
         assert!(!a.logout_busy);
         // A newer check started: the older answer is dropped.
         let _ = a.update(Msg::AskLogout(true));
-        let safe = LogoutSafety::Safe { other_devices: 1, paper_keys: 0 };
+        let safe = LogoutSafety::Confirm { methods: vec![LogoutRecovery { id: "phone".into(), name: "Phone".into(), paper_key: false }] };
         let _ = a.on_data(Data::LogoutCheck(first, Ok(safe.clone())));
         assert!(a.logout_check.is_none());
         let _ = a.on_data(Data::LogoutCheck(a.logout_req, Ok(LogoutSafety::Blocked)));
@@ -656,11 +656,11 @@ mod tests {
         assert!(!a.logout_busy, "blocked: no sign-out");
         // The vault's own paper key: only once confirmed written down.
         let n = { let _ = a.check_logout(); a.logout_req };
-        let vp = LogoutSafety::VaultPaperKey { name: "visit clever".into() };
+        let vp = LogoutSafety::Confirm { methods: vec![LogoutRecovery { id: "paper".into(), name: "visit clever".into(), paper_key: true }] };
         let _ = a.on_data(Data::LogoutCheck(n, Ok(vp)));
         let _ = a.update(Msg::Logout);
         assert!(!a.logout_busy);
-        let _ = a.update(Msg::LogoutPaperOk(true));
+        let _ = a.update(Msg::LogoutRecovery("paper".into()));
         let _ = a.update(Msg::Logout);
         assert!(a.logout_busy);
         // The backend's recheck refused: nothing deleted, stays signed in, checked again.
@@ -672,14 +672,13 @@ mod tests {
     }
 
     #[test]
-    fn logout_allowed_only_when_safe() {
-        let safe = Ok(LogoutSafety::Safe { other_devices: 0, paper_keys: 1 });
-        assert!(crate::app::logout_allowed(Some(&safe), false));
-        let vp = Ok(LogoutSafety::VaultPaperKey { name: "a b".into() });
-        assert!(!crate::app::logout_allowed(Some(&vp), false));
-        assert!(crate::app::logout_allowed(Some(&vp), true));
-        assert!(!crate::app::logout_allowed(Some(&Ok(LogoutSafety::Blocked)), true));
-        assert!(!crate::app::logout_allowed(Some(&Err(BackendError("offline".into()))), true));
-        assert!(!crate::app::logout_allowed(None, true));
+    fn logout_never_selects_an_active_candidate_automatically() {
+        let check = Ok(LogoutSafety::Confirm { methods: vec![LogoutRecovery { id: "paper".into(), name: "a b".into(), paper_key: true }] });
+        assert!(!crate::app::logout_allowed(Some(&check), None));
+        assert!(crate::app::logout_allowed(Some(&check), Some("paper")));
+        assert!(!crate::app::logout_allowed(Some(&check), Some("another-key")));
+        assert!(!crate::app::logout_allowed(Some(&Ok(LogoutSafety::Blocked)), Some("paper")));
+        assert!(!crate::app::logout_allowed(Some(&Err(BackendError("offline".into()))), Some("paper")));
+        assert!(!crate::app::logout_allowed(None, Some("paper")));
     }
 }

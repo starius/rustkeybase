@@ -364,10 +364,10 @@ impl Backend for RealBackend {
         })
     }
 
-    fn logout_checked(&self, paper_written_down: bool) -> BoxFuture<()> {
+    fn logout_checked(&self, recovery: Option<String>) -> BoxFuture<()> {
         // Construct now so the core request captures this unlocked session, even if
         // the GUI task is first polled after a lock/unlock cycle.
-        let request = self.client.as_ref().map(|c| c.logout_checked(paper_written_down)).map_err(Clone::clone);
+        let request = self.client.as_ref().map(|c| c.logout_checked(recovery)).map_err(Clone::clone);
         let at = std::panic::Location::caller();
         Box::pin(async move { request.map_err(BackendError)?.await.map_err(|e| backend_err(at, e)) })
     }

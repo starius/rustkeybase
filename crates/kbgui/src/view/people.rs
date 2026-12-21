@@ -692,8 +692,8 @@ impl App {
     }
 
     /// Sign out, after checking that it leaves a way back into the account (see
-    /// [`LogoutSafety`]): another device or paper key; the vault's own paper key only once the
-    /// user confirms it is written down; else blocked. The backend checks again before deleting.
+    /// [`LogoutSafety`]): the user selects an active device they still have access to or
+    /// a paper key saved outside this app. The backend rechecks that exact ID before deleting.
     fn settings_sign_out<'a>(&'a self, p: Pal) -> Column<'a, Msg> {
         let small = |s: &'a str| t(s, 13.0, style::REGULAR, p.black_50);
         // Paper-key-only mode keeps the paper key in this vault: the usual advice is wrong then.
@@ -715,7 +715,7 @@ impl App {
         if let Some(e) = &self.logout_error {
             c = c.push(t(e.clone(), 13.0, style::SEMIBOLD, p.red_dark));
         }
-        let allowed = crate::app::logout_allowed(self.logout_check.as_ref(), self.logout_paper_ok);
+        let allowed = crate::app::logout_allowed(self.logout_check.as_ref(), self.logout_recovery.as_deref());
         let yes = btn(
             if busy { "Signing out\u{2026}" } else { "Yes, sign out" },
             Btn::Danger,
@@ -740,44 +740,21 @@ impl App {
                     .spacing(10),
                 )
             }
-            Some(Ok(LogoutSafety::Safe { other_devices, paper_keys })) => {
-                let way = match (*other_devices, *paper_keys) {
-                    (0, _) => "your paper key".to_string(),
-                    (1, 0) => "your other device".to_string(),
-                    (_, 0) => "your other devices".to_string(),
-                    _ => "your other devices or your paper key".to_string(),
-                };
-                c = c.push(
-                    column![
-                        t(
-                            format!("You can sign in again with {way}. This computer stays on your account as a device until you revoke it from another device."),
-                            13.0,
-                            style::REGULAR,
-                            p.black
-                        ),
-                        row![yes, cancel].spacing(8),
-                    ]
-                    .spacing(10),
-                );
-            }
-            Some(Ok(LogoutSafety::VaultPaperKey { name })) => {
-                c = c.push(
-                    column![
-                        t(
-                            format!("Your paper key starting with \u{201c}{name}\u{201d} is your only way back in, and this app's copy of it is deleted when you sign out. Make sure you have it written down."),
-                            13.0,
-                            style::SEMIBOLD,
-                            p.black
-                        ),
-                        checkbox(self.logout_paper_ok)
-                            .label("I have this paper key written down.")
-                            .on_toggle_maybe((!busy).then_some(Msg::LogoutPaperOk))
-                            .size(16)
-                            .text_size(14),
-                        row![yes, cancel].spacing(8),
-                    ]
-                    .spacing(10),
-                );
+            Some(Ok(LogoutSafety::Confirm { methods })) => {
+                let selected = methods.iter().position(|method| self.logout_recovery.as_deref() == Some(method.id.as_str()));
+                let mut options = column![small("Choose one recovery method you have checked and can still use. An active device may already have signed out; an active paper key may never have been saved.")].spacing(10);
+                for (index, method) in methods.iter().enumerate() {
+                    let label = if method.paper_key {
+                        format!("I have the paper key “{}” saved outside this app.", method.name)
+                    } else {
+                        format!("I can still sign in using “{}”.", method.name)
+                    };
+                    let id = method.id.clone();
+                    options = options.push(radio(label, index, selected, move |_| {
+                        if busy { Msg::Ignore } else { Msg::LogoutRecovery(id.clone()) }
+                    }).size(16).text_size(14));
+                }
+                c = c.push(options).push(row![yes, cancel].spacing(8));
             }
             Some(Ok(LogoutSafety::Blocked)) => {
                 let col = column![

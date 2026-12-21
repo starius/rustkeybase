@@ -123,7 +123,7 @@ async fn missing_named_vault_never_replaces_its_key_or_creates_blank_credentials
     let original = host.auth.session.as_ref().unwrap().get_account_key(id).unwrap().unwrap();
     // Simulate an absent vault while the registered account and wrapped key survive.
     backends[0].unlock(secret(&original)).await.unwrap();
-    backends[0].logout_checked(false).await.unwrap();
+    backends[0].logout_checked(Some("phone".into())).await.unwrap();
     let prepare = host.enqueue_account(id);
     drive(&mut host, prepare).await;
     assert!(matches!(host.entries[0].app.screen, Screen::VaultError(_)));
@@ -431,10 +431,10 @@ async fn duplicate_cleanup_reopens_only_the_duplicate_and_retires_its_key_after_
     assert!(host.entries[index].app.is_signed_in());
     assert!(host.entries[index].app.suspended);
     assert!(host.entries[index].app.people.section == app::Section::SignOut);
-    assert!(app::logout_allowed(
-        host.entries[index].app.logout_check.as_ref(),
-        false
-    ));
+    assert!(!app::logout_allowed(host.entries[index].app.logout_check.as_ref(), None));
+    let selected = host.update(Msg::Ui(duplicate, host.epoch, AppMsg::LogoutRecovery("phone".into())));
+    drive(&mut host, selected).await;
+    assert!(app::logout_allowed(host.entries[index].app.logout_check.as_ref(), Some("phone")));
     let logout = host.update(Msg::Ui(duplicate, host.epoch, AppMsg::Logout));
     drive(&mut host, logout).await;
     assert!(
@@ -480,13 +480,10 @@ async fn normal_signout_removes_its_slot_and_key_without_disturbing_other_accoun
     let other = host.entries[1].id;
     let check = host.update(Msg::Ui(id, host.epoch, AppMsg::AskLogout(true)));
     drive(&mut host, check).await;
-    assert!(app::logout_allowed(
-        host.entries[host.index(id).unwrap()]
-            .app
-            .logout_check
-            .as_ref(),
-        false
-    ));
+    assert!(!app::logout_allowed(host.entries[host.index(id).unwrap()].app.logout_check.as_ref(), None));
+    let selected = host.update(Msg::Ui(id, host.epoch, AppMsg::LogoutRecovery("phone".into())));
+    drive(&mut host, selected).await;
+    assert!(app::logout_allowed(host.entries[host.index(id).unwrap()].app.logout_check.as_ref(), Some("phone")));
     let logout = host.update(Msg::Ui(id, host.epoch, AppMsg::Logout));
     drive(&mut host, logout).await;
     assert!(
@@ -531,7 +528,7 @@ async fn missing_retiring_vault_is_never_recreated_and_accepted_retirement_conti
         .begin_retirement(removed)
         .unwrap();
     // The core completed an admitted sign-out, but its GUI completion was interrupted.
-    backends[0].logout_checked(false).await.unwrap();
+    backends[0].logout_checked(Some("phone".into())).await.unwrap();
     for entry in &mut host.entries {
         drop(entry.app.begin_global_lock());
     }
@@ -733,7 +730,8 @@ async fn an_unpolled_logout_cannot_delete_a_reopened_account() {
     open_profiles(&mut host).await;
     let id = host.entries[0].id;
     let key = host.auth.session.as_ref().unwrap().get_account_key(id).unwrap().unwrap();
-    host.entries[0].app.logout_check = Some(Ok(crate::backend::LogoutSafety::Safe { other_devices: 1, paper_keys: 0 }));
+    host.entries[0].app.logout_check = Some(Ok(crate::backend::LogoutSafety::Confirm { methods: vec![crate::backend::LogoutRecovery { id: "phone".into(), name: "Phone".into(), paper_key: false }] }));
+    host.entries[0].app.logout_recovery = Some("phone".into());
     let old_logout = host.update(Msg::Ui(id, host.epoch, AppMsg::Logout));
     assert!(old_logout.units() > 0);
     open_profiles(&mut host).await;

@@ -428,7 +428,7 @@ impl Host {
             AppMsg::Revoked(app::RevokedMsg::Forget(token, nonce)) if matches!(&app.screen, Screen::Revoked(page)
                 if page.token == *token && page.nonce == *nonce && page.confirm && !page.busy
                 && app.backend.device_revocation() == Some(*token)) => Some(false),
-            AppMsg::Logout if !app.logout_busy && app::logout_allowed(app.logout_check.as_ref(), app.logout_paper_ok) => Some(true),
+            AppMsg::Logout if !app.logout_busy && app::logout_allowed(app.logout_check.as_ref(), app.logout_recovery.as_deref()) => Some(true),
             _ => None,
         };
         let recovery = if let Screen::Revoked(page) = &self.entries[index].app.screen {
@@ -1077,7 +1077,7 @@ fn unwrapped(mut msg: &AppMsg) -> &AppMsg {
 fn collision_control(msg: &AppMsg) -> bool {
     matches!(unwrapped(msg), AppMsg::AccountMenu | AppMsg::CancelCompose | AppMsg::ToggleTheme
         | AppMsg::FieldA(_) | AppMsg::FieldB(_) | AppMsg::FieldC(_) | AppMsg::ToggleReveal
-        | AppMsg::Submit | AppMsg::RetryVault | AppMsg::Tab(_) | AppMsg::AskLogout(_) | AppMsg::LogoutPaperOk(_)
+        | AppMsg::Submit | AppMsg::RetryVault | AppMsg::Tab(_) | AppMsg::AskLogout(_) | AppMsg::LogoutRecovery(_)
         | AppMsg::Logout | AppMsg::DismissBanner | AppMsg::SelectText(_)
         | AppMsg::SecretClip(app::SecretClipMsg::Copy | app::SecretClipMsg::SelectionCopied(_))
         | AppMsg::Add(app::AddMsg::OpenPaper | app::AddMsg::Paper | app::AddMsg::Wrote(_)
@@ -1971,7 +1971,8 @@ mod tests {
                 host.entries[0].collision = Some(Collision { existing: host.entries[1].id, cleanup: true, checking: true });
                 host.entries[0].app.suspended = true;
             }
-            host.entries[0].app.logout_check = Some(Ok(crate::backend::LogoutSafety::Safe { other_devices: 1, paper_keys: 0 }));
+            host.entries[0].app.logout_check = Some(Ok(crate::backend::LogoutSafety::Confirm { methods: vec![crate::backend::LogoutRecovery { id: "phone".into(), name: "Phone".into(), paper_key: false }] }));
+            host.entries[0].app.logout_recovery = Some("phone".into());
             drop(host.update(Msg::Ui(id, host.epoch, AppMsg::Logout)));
             let generation = 1; // The fixture enters each session once.
             let request = host.entries[0].app.logout_req;
@@ -2000,7 +2001,8 @@ mod tests {
         drop(host.switch(b));
         drop(host.update(Msg::ResolveDuplicate(host.epoch, b)));
         drop(host.update(Msg::Background(b, AppMsg::LoggedIn(Ok(Account { username: "account0".into() })))));
-        host.entries[1].app.logout_check = Some(Ok(crate::backend::LogoutSafety::Safe { other_devices: 1, paper_keys: 0 }));
+        host.entries[1].app.logout_check = Some(Ok(crate::backend::LogoutSafety::Confirm { methods: vec![crate::backend::LogoutRecovery { id: "phone".into(), name: "Phone".into(), paper_key: false }] }));
+        host.entries[1].app.logout_recovery = Some("phone".into());
         drop(host.update(Msg::Ui(b, host.epoch, AppMsg::Logout)));
         assert!(host.store.as_ref().unwrap().is_retiring(b).unwrap());
         let request = host.entries[1].app.logout_req;
@@ -2020,7 +2022,8 @@ mod tests {
         drop(host.update(Msg::Ui(b, host.epoch, AppMsg::Add(app::AddMsg::OpenPaper))));
         assert!(host.entries[1].app.people.devices.add.as_ref().is_some_and(|flow| flow.paper));
         drop(host.update(Msg::Ui(b, host.epoch, AppMsg::Add(app::AddMsg::Close))));
-        host.entries[1].app.logout_check = Some(Ok(crate::backend::LogoutSafety::Safe { other_devices: 1, paper_keys: 0 }));
+        host.entries[1].app.logout_check = Some(Ok(crate::backend::LogoutSafety::Confirm { methods: vec![crate::backend::LogoutRecovery { id: "phone".into(), name: "Phone".into(), paper_key: false }] }));
+        host.entries[1].app.logout_recovery = Some("phone".into());
         drop(host.update(Msg::Ui(b, host.epoch, AppMsg::Logout)));
         let request = host.entries[1].app.logout_req;
         let uncertain = crate::backend::BackendError(format!("login: {}: synthetic I/O failure", kbcore::client::LOGOUT_FAILED));

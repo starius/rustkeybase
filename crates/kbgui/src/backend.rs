@@ -587,6 +587,8 @@ impl fmt::Debug for DeviceLogin {
 }
 
 pub use kbcore::devices::LogoutSafety;
+#[cfg(test)]
+pub use kbcore::devices::LogoutRecovery;
 
 /// Whether this device can approve a new device ("Add a device").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -665,12 +667,12 @@ pub trait Backend: Send + Sync + 'static {
     fn pending_login(&self) -> BoxFuture<Option<Account>> { Box::pin(async { Ok(None) }) }
     /// The device this app acts as.
     fn device(&self) -> BoxFuture<DeviceInfo>;
-    /// Whether logging out leaves a way back into the account (another device or a paper key).
+    /// Active recovery candidates; the user must select one they can still use.
     fn logout_safety(&self) -> BoxFuture<LogoutSafety>;
     /// Delete the vault (the device stays on the account, as with the official client), after
-    /// checking that again, and only if it is safe (`paper_written_down`: the user
-    /// confirmed the vault's own paper key is written down). Nothing is deleted otherwise.
-    fn logout_checked(&self, paper_written_down: bool) -> BoxFuture<()>;
+    /// rechecking the exact recovery method the user selected. Nothing is deleted
+    /// without a still-active device or saved paper key selected explicitly.
+    fn logout_checked(&self, recovery: Option<String>) -> BoxFuture<()>;
     /// Drop all secrets from memory and stop pushing events; `unlock` is needed
     /// again. The GUI waits for this before allowing a new unlock.
     fn lock(&self) -> BoxFuture<()>;

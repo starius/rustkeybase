@@ -253,20 +253,20 @@ impl Client {
         o.guard(timed("logout check", o.logout_safety())).await
     }
 
-    /// Log out (delete the vault) only if that leaves a way back into the account, checked
-    /// again here, under the revocation lock so no revocation of ours runs in between: another
-    /// device or a paper key; or the vault's own paper key if `paper_written_down` (the user
-    /// confirmed its other copy). If the check fails (offline, a revocation not settled) or
-    /// says no, nothing is deleted.
-    pub fn logout_checked(&self, paper_written_down: bool) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+    /// Delete local credentials only after the user selects an active recovery method
+    /// they can still use. The exact ID is checked again on the refreshed sigchain.
+    pub fn logout_checked(&self, recovery: Option<String>) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
         let client = self.clone();
         let epoch = self.epoch();
-        async move { client.logout_checked_at(epoch, paper_written_down).await }
+        async move { client.logout_checked_at(epoch, recovery).await }
     }
 
-    async fn logout_checked_at(&self, epoch: u64, paper_written_down: bool) -> Result<()> {
+    async fn logout_checked_at(&self, epoch: u64, recovery: Option<String>) -> Result<()> {
         if self.epoch() != epoch {
             return Err(client_err(format!("{LOGOUT_UNCHECKED}: the unlocked session changed")));
+        }
+        if recovery.is_none() {
+            return Err(client_err("Select a surviving device you can still use, or a paper key you have saved outside this app, before signing out."));
         }
         let o = self
             .online()
@@ -284,19 +284,16 @@ impl Client {
             .guard(timed("logout check", o.logout_safety()))
             .await
             .map_err(|e| client_err(format!("{LOGOUT_UNCHECKED} ({e})")))?;
-        match safety {
-            devices::LogoutSafety::Safe { .. } => {}
-            devices::LogoutSafety::VaultPaperKey { .. } if paper_written_down => {}
-            devices::LogoutSafety::VaultPaperKey { .. } => {
-                return Err(client_err(
-                    "Confirm that you have your paper key written down: it is your only way back in.",
-                ));
-            }
-            devices::LogoutSafety::Blocked => return Err(client_err(LOGOUT_BLOCKED)),
+        // Still under the revocation lock. A different surviving candidate does not
+        // replace the one the user explicitly confirmed.
+        self.finish_recovery_logout(&o.store, &safety, recovery.as_deref()).await
+    }
+
+    pub(super) async fn finish_recovery_logout(&self, store: &Arc<Store>, safety: &devices::LogoutSafety, recovery: Option<&str>) -> Result<()> {
+        if !safety.allows(recovery) {
+            return Err(client_err("Select an active surviving device you can still use, or a paper key you have saved outside this app. The selected recovery method may no longer be active."));
         }
-        // Still under the revocation lock. The session is closed from here on: a failure now
-        // is about deleting the vault.
-        self.finish_checked_logout(&o.store).await
+        self.finish_checked_logout(store).await
     }
 
     /// The checked session may have been locked and reopened while its network check ran.

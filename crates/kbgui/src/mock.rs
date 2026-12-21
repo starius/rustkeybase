@@ -568,17 +568,14 @@ impl Backend for MockBackend {
         })
     }
 
-    fn logout_checked(&self, paper_written_down: bool) -> BoxFuture<()> {
+    fn logout_checked(&self, recovery: Option<String>) -> BoxFuture<()> {
         let st = self.st.clone();
         let devices = self.devices();
         Box::pin(async move {
             let list = devices.await?;
             let mut s = st.lock().unwrap();
-            match mock_logout_safety(&s, list) {
-                LogoutSafety::Safe { .. } => {}
-                LogoutSafety::VaultPaperKey { .. } if paper_written_down => {}
-                LogoutSafety::VaultPaperKey { .. } => return fail("Confirm that you have your paper key written down: it is your only way back in."),
-                LogoutSafety::Blocked => return fail(kbcore::client::LOGOUT_BLOCKED),
+            if !mock_logout_safety(&s, list).allows(recovery.as_deref()) {
+                return fail("Select a surviving device or paper key you can still use.");
             }
             *s = State { next_id: 1000, cache_on: true, cache_cap: kbcore::msgcache::DEFAULT_CAP, ..Default::default() };
             Ok(())
@@ -2207,5 +2204,5 @@ async fn losing_the_result_of_a_published_paper_key_cannot_enable_signout() {
     // Simulate cancellation after the backup became active and before its display.
     drop(backend.create_paper_key().await.unwrap());
     assert_eq!(backend.logout_safety().await.unwrap(), LogoutSafety::Blocked);
-    assert!(backend.logout_checked(true).await.is_err());
+    assert!(backend.logout_checked(Some("paper".into())).await.is_err());
 }

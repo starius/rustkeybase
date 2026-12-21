@@ -5085,6 +5085,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_independent_vaults_require_access_confirmation_before_either_is_deleted() {
+        use crate::devices::{DeviceEntry, logout_safety};
+        let dir = std::env::temp_dir().join(format!("kbcore-two-signouts-{}", hex::encode(crate::crypto::random_bytes::<8>())));
+        let fast = crate::vault::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 };
+        let mut clients = Vec::new();
+        for id in ["computer-a", "computer-b"] {
+            let path = dir.join(format!("{id}.bin"));
+            let data = VaultState { username: "same-account".into(), uid: "synthetic-uid".into(), device_id: id.into(),
+                device: Some(StoredDevice { id: id.into(), pending: false, ..Default::default() }), ..Default::default() };
+            drop(Vault::create_with(&path, "password1", &data, fast).unwrap());
+            let client = Client::new(path);
+            client.unlock("password1").await.unwrap();
+            clients.push(client);
+        }
+        let candidates = |current: &str, a_active: bool| {
+            let list = ["computer-a", "computer-b"].into_iter().map(|id| DeviceEntry {
+                id: id.into(), name: id.into(), typ: "desktop".into(), active: id != "computer-a" || a_active,
+                current: id == current, unconfirmed: false, added: 0, revoked: None, last_used: None,
+            }).collect::<Vec<_>>();
+            logout_safety(&list, None)
+        };
+        let a = clients[0].current().await.unwrap().0;
+        let b = clients[1].current().await.unwrap().0;
+        let first = candidates("computer-a", true);
+        assert!(!first.allows(None));
+        assert!(clients[0].finish_recovery_logout(&a, &first, None).await.is_err());
+        assert!(dir.join("computer-a.bin").exists());
+        clients[0].finish_recovery_logout(&a, &first, Some("computer-b")).await.unwrap();
+        assert!(!dir.join("computer-a.bin").exists());
+        assert!(dir.join("computer-b.bin").exists());
+        // A remains active on the service after deleting its local vault. Its mere
+        // presence must not authorize B's sign-out, and no choice is made for the user.
+        let stale_active = candidates("computer-b", true);
+        assert!(!stale_active.allows(None));
+        assert!(clients[1].logout_checked(None).await.is_err());
+        assert!(clients[1].finish_recovery_logout(&b, &stale_active, None).await.is_err());
+        assert!(dir.join("computer-b.bin").exists());
+        // Final revalidation refuses the exact selected device if it was revoked.
+        assert!(clients[1].finish_recovery_logout(&b, &candidates("computer-b", false), Some("computer-a")).await.is_err());
+        assert!(dir.join("computer-b.bin").exists());
+        clients[1].lock().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn an_unpolled_checked_logout_cannot_target_a_reopened_session() {
         let dir = std::env::temp_dir().join(format!("kbcore-stale-logout-{}", hex::encode(crate::crypto::random_bytes::<8>())));
         let path = dir.join("v.bin");
@@ -5093,7 +5138,7 @@ mod tests {
         drop(Vault::create_with(&path, "password1", &state, fast).unwrap());
         let client = Client::new(path.clone());
         client.unlock("password1").await.unwrap();
-        let pending = client.logout_checked(false);
+        let pending = client.logout_checked(Some("surviving-device".into()));
         client.lock().await;
         client.unlock("password1").await.unwrap();
         let before = std::fs::read(&path).unwrap();

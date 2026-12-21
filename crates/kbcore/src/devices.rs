@@ -102,44 +102,43 @@ pub fn device_kids(me: &User, device_id: &str) -> Vec<Kid> {
 }
 
 /// What rustkeybase says about revoking the device it runs as.
-/// Whether logging out (deleting the vault) leaves a way back into the account. Go refuses to
-/// log out of a random-password account at all (`libkb/logout.go` `CanLogout`: "You signed up
-/// without a password and need to set a password first"). A password is no way back here
-/// either: on an account that has keys it cannot sign in a new device (that takes another
-/// device or a paper key; otherwise only an account reset, which loses the history). So only
-/// another device or a paper key counts.
+/// A sigchain-active recovery candidate. Activity does not prove that the user
+/// still has its credentials: sign-out requires selecting one they can use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogoutRecovery {
+    pub id: String,
+    pub name: String,
+    pub paper_key: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogoutSafety {
-    /// Another active computer or phone, or a usable paper key outside this vault, can
-    /// still sign in. Unconfirmed paper keys made here do not count.
-    Safe { other_devices: usize, paper_keys: usize },
-    /// The only way back is the paper key whose phrase is in this vault (paper-key-only mode,
-    /// or an unfinished login): its other copy must be written down. `name`: its public name
-    /// (the phrase's first two words).
-    VaultPaperKey { name: String },
-    /// No way back: logging out would lose the account.
+    /// No candidate is selected by default, even if only one is available.
+    Confirm { methods: Vec<LogoutRecovery> },
     Blocked,
 }
 
-/// Decide [`LogoutSafety`] from our sigchain's devices (`list`) and the id of the paper key
-/// whose phrase the vault holds, if any (it does not count: deleting the vault deletes it).
+impl LogoutSafety {
+    pub fn allows(&self, selected: Option<&str>) -> bool {
+        matches!((self, selected), (Self::Confirm { methods }, Some(id))
+            if methods.iter().any(|method| method.id == id))
+    }
+}
+
+/// Offer active surviving devices and paper keys for explicit access confirmation.
+/// A current paper key is offered only when this vault actually holds its phrase.
+/// Keys made here whose phrases were never confirmed are excluded entirely.
 pub fn logout_safety(list: &[DeviceEntry], vault_paper: Option<&str>) -> LogoutSafety {
-    let other_devices = list
-        .iter()
-        .filter(|d| d.active && !d.current && matches!(d.typ.as_str(), "desktop" | "mobile"))
-        .count();
-    let in_vault = |d: &DeviceEntry| vault_paper == Some(d.id.as_str());
-    let paper_keys = list
-        .iter()
-        .filter(|d| d.active && d.typ == "backup" && !d.unconfirmed && !in_vault(d))
-        .count();
-    if other_devices + paper_keys > 0 {
-        return LogoutSafety::Safe { other_devices, paper_keys };
-    }
-    match list.iter().find(|d| d.active && d.typ == "backup" && in_vault(d)) {
-        Some(d) => LogoutSafety::VaultPaperKey { name: d.name.clone() },
-        None => LogoutSafety::Blocked,
-    }
+    let methods: Vec<_> = list.iter().filter(|device| {
+        device.active && match device.typ.as_str() {
+            "desktop" | "mobile" => !device.current,
+            "backup" => !device.unconfirmed && (!device.current || vault_paper == Some(device.id.as_str())),
+            _ => false,
+        }
+    }).map(|device| LogoutRecovery {
+        id: device.id.clone(), name: device.name.clone(), paper_key: device.typ == "backup",
+    }).collect();
+    if methods.is_empty() { LogoutSafety::Blocked } else { LogoutSafety::Confirm { methods } }
 }
 
 pub const NOT_THIS_DEVICE: &str = "this is the device you are using: rustkeybase does not revoke it (that would lock you out). To retire this computer, log out here and revoke it from another device.";
@@ -708,42 +707,29 @@ mod tests {
     }
 
     #[test]
-    fn logout_is_blocked_only_without_a_way_back() {
+    fn active_recovery_candidates_always_require_explicit_exact_selection() {
         let e = |id: &str, typ: &str, active: bool, current: bool| DeviceEntry {
-            id: id.into(),
-            name: format!("{id} name"),
-            typ: typ.into(),
-            active,
-            unconfirmed: false,
-            added: 0,
-            revoked: None,
-            last_used: None,
-            current,
+            id: id.into(), name: format!("{id} name"), typ: typ.into(), active,
+            unconfirmed: false, added: 0, revoked: None, last_used: None, current,
         };
         let me = e("me", "desktop", true, true);
-        // A password is no way back: only devices and paper keys count.
         assert_eq!(logout_safety(std::slice::from_ref(&me), None), LogoutSafety::Blocked);
-        // Revoked devices and paper keys do not count.
         let gone = [me.clone(), e("old", "desktop", false, false), e("p", "backup", false, false)];
         assert_eq!(logout_safety(&gone, None), LogoutSafety::Blocked);
-        let phone = [me.clone(), e("ph", "mobile", true, false)];
-        assert_eq!(logout_safety(&phone, None), LogoutSafety::Safe { other_devices: 1, paper_keys: 0 });
-        let paper = [me.clone(), e("p", "backup", true, false)];
-        assert_eq!(logout_safety(&paper, None), LogoutSafety::Safe { other_devices: 0, paper_keys: 1 });
-        // A paper key whose phrase is in the vault being deleted does not count...
-        assert_eq!(
-            logout_safety(&paper, Some("p")),
-            LogoutSafety::VaultPaperKey { name: "p name".into() }
-        );
-        // ... (paper-key-only mode: it is the current "device")...
-        assert_eq!(
-            logout_safety(&[e("p", "backup", true, true)], Some("p")),
-            LogoutSafety::VaultPaperKey { name: "p name".into() }
-        );
-        // ... but another paper key or device does.
-        let two = [e("p", "backup", true, true), e("q", "backup", true, false)];
-        assert_eq!(logout_safety(&two, Some("p")), LogoutSafety::Safe { other_devices: 0, paper_keys: 1 });
-        let revoked_vault_paper = [me.clone(), e("p", "backup", false, false)];
-        assert_eq!(logout_safety(&revoked_vault_paper, Some("p")), LogoutSafety::Blocked);
+        let devices = [me.clone(), e("phone", "mobile", true, false), e("paper", "backup", true, false)];
+        let safety = logout_safety(&devices, None);
+        assert!(!safety.allows(None), "activity alone never proves usable credentials");
+        assert!(safety.allows(Some("phone")));
+        assert!(safety.allows(Some("paper")));
+        assert!(!safety.allows(Some("me")));
+        assert!(!safety.allows(Some("unknown")));
+        let revoked_selection = [me.clone(), e("phone", "mobile", false, false), e("paper", "backup", true, false)];
+        assert!(!logout_safety(&revoked_selection, None).allows(Some("phone")), "another candidate is not an implicit fallback");
+        let own_paper = logout_safety(&[e("paper", "backup", true, true)], Some("paper"));
+        assert!(!own_paper.allows(None));
+        assert!(own_paper.allows(Some("paper")), "selecting this key confirms a copy outside the vault");
+        let mut unconfirmed = e("unconfirmed", "backup", true, false);
+        unconfirmed.unconfirmed = true;
+        assert_eq!(logout_safety(&[me, unconfirmed], None), LogoutSafety::Blocked);
     }
 }

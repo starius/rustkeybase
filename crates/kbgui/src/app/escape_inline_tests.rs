@@ -135,12 +135,12 @@ fn visible_settings_confirmations_cancel_without_starting_their_mutations() {
         app.people.section = Section::SignOut;
         app.confirm_logout = true;
         app.logout_busy = busy;
-        app.logout_paper_ok = true;
+        app.logout_recovery = Some("paper".into());
         escape(&mut app);
         assert_eq!(app.confirm_logout, busy);
         assert_eq!(app.logout_busy, busy);
         if !busy {
-            assert!(!app.logout_paper_ok);
+            assert!(app.logout_recovery.is_none());
         }
     }
     let mut app = main_app();
