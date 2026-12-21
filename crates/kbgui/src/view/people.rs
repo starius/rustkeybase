@@ -719,7 +719,7 @@ impl App {
         let lost = if self.device.as_ref().is_some_and(|d| d.paper_only || d.pending) { PAPER_ON_THIS_COMPUTER } else { LOST_COMPUTER };
         let mut c = column![
             t("Sign out", 17.0, style::BOLD, p.black),
-            small("Signing out deletes this app's vault, including its device keys. The device is not revoked: it stays on your account until you revoke it from another device (Devices)."),
+            small("Signing out deletes this app's vault, including device keys, saved drafts, unconfirmed sends and scheduled messages. The device is not revoked: it stays on your account until you revoke it from another device (Devices)."),
             small(lost),
         ]
         .spacing(12);
@@ -922,7 +922,7 @@ impl App {
         }
         let mut col = column![
             t("This computer", 17.0, style::BOLD, p.black),
-            small("This account's keys, private settings and scheduled messages are kept in its encrypted vault. Its message cache is encrypted too. Your app password unlocks all accounts; App security changes that shared password.".into()),
+            small("This account's keys, private settings, unsent work and scheduled messages are kept in its encrypted vault. Disabling the received-message cache does not delete your drafts or unconfirmed sends. Its message cache is encrypted too. Your app password unlocks all accounts; App security changes that shared password.".into()),
             hline(p.black_10),
             heading("Vault"),
             tight(

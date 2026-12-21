@@ -84,6 +84,10 @@ struct MockTeam {
 
 #[derive(Default)]
 struct State {
+    recovery: RecoverySnapshot,
+    recovery_failed: bool,
+    #[cfg(test)]
+    recovery_gate: Option<tokio::sync::watch::Receiver<bool>>,
     scheduled: scheduled::MockSchedule,
     #[cfg(test)]
     notification_requests: Vec<(ConvId, ChatNotifications)>,
@@ -270,6 +274,10 @@ impl MockBackend {
 
     #[cfg(test)]
     pub(crate) fn lock_polls(&self) -> u64 { self.st.lock().unwrap().lock_polls }
+    #[cfg(test)]
+    pub(crate) fn fail_recovery_for_test(&self) { self.st.lock().unwrap().recovery_failed = true; }
+    #[cfg(test)]
+    pub(crate) fn gate_recovery_for_test(&self, gate: tokio::sync::watch::Receiver<bool>) { self.st.lock().unwrap().recovery_gate = Some(gate); }
 
     #[cfg(test)]
     pub(crate) fn typing_requests(&self) -> Vec<(ConvId, bool)> {
@@ -388,6 +396,19 @@ impl MockBackend {
 }
 
 impl Backend for MockBackend {
+    fn recovery_write_failed(&self) -> bool { self.st.lock().unwrap().recovery_failed }
+    fn acknowledge_recovery_failure(&self) { self.st.lock().unwrap().recovery_failed = false; }
+    fn recovered_work(&self) -> Result<RecoverySnapshot, BackendError> { Ok(self.st.lock().unwrap().recovery.clone()) }
+    fn checkpoint_recovery(&self, snapshot: RecoverySnapshot) -> BoxFuture<()> {
+        self.st.lock().unwrap().recovery = snapshot;
+        #[cfg(test)]
+        let gate = self.st.lock().unwrap().recovery_gate.clone();
+        Box::pin(async move {
+            #[cfg(test)]
+            if let Some(mut gate) = gate { gate.wait_for(|ready| *ready).await.map_err(|_| BackendError("synthetic checkpoint cancelled".into()))?; }
+            Ok(())
+        })
+    }
     fn schedule_snapshot(&self) -> BoxFuture<ScheduleSnapshot> { self.call(scheduled::snapshot) }
     fn schedule_action(&self, action: ScheduleAction) -> BoxFuture<ScheduleCommit> {
         self.call(move |st| scheduled::action(st, action).map(|snapshot| ScheduleCommit { snapshot: Some(snapshot) }))

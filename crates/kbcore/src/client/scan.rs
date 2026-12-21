@@ -205,6 +205,7 @@ impl Client {
                 Ok(convs) => {
                     let mut known = o.convs.lock().unwrap();
                     for c in &convs {
+                        o.recovery_retention_policy(c);
                         known.insert(c.id.clone(), c.clone());
                     }
                     convs

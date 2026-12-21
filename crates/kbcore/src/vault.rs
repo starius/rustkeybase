@@ -151,6 +151,8 @@ pub struct VaultState {
     pub cache: CacheState,
     /// Unsent scheduled texts, their per-account overdue policy, and body-free receipts.
     pub scheduled: crate::scheduled::ScheduledStore,
+    /// Essential unsent user work; separate from the optional received-message cache.
+    pub recovery: crate::recovery::Stored,
 }
 
 /// The message cache's secrets, kept in the vault: a password change needs no cache rewrite,

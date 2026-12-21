@@ -960,3 +960,83 @@ async fn inbox_snippets_apply_verified_edits_and_deletes_without_leaking_origina
         s.finish().await;
     }
 }
+
+#[tokio::test]
+async fn fresh_metadata_scrubs_recovery_before_stale_gui_snapshots_can_restore_plaintext() {
+    use crate::recovery as saved;
+    for source in ["single conversation", "full inbox", "global search"] {
+        let mut s = Session::new();
+        let client = s.client_with_cached_parent().await;
+        // This older dispatcher fixture installs its session directly. Bind the
+        // same exact Store to the recovery lifecycle as a normal unlock does.
+        {
+            let state = client.shared.state.lock().await;
+            revoked::replacing(&client.shared, &state);
+        }
+        let online = s.online.clone();
+        let conv = s.chat.conv.clone();
+        let outbox = [9; 16];
+        let work = saved::Conversation {
+            draft: saved::Draft { text: SecretString::new("ordinary unsent draft".into()), compose: None },
+            outgoing: vec![saved::Outgoing {
+                id: outbox, text: SecretString::new("ordinary unconfirmed send".into()),
+                reply_to: Some(79), rejected: false, reply_unavailable: false, cleared: false,
+            }],
+            ..Default::default()
+        };
+        let other = hex::encode([99; 32]);
+        let stale = saved::Snapshot { conversations: BTreeMap::from([
+            (conv.id_hex(), work.clone()), (other.clone(), work.clone()),
+        ]) };
+        client.checkpoint_recovery(stale.clone()).await.unwrap();
+        let refresh = async {
+            match source {
+                "single conversation" => online.refresh_conversation(&conv.id).await.map(|_| ()),
+                "full inbox" => client.inbox().await.map(|_| ()),
+                _ => client.search_targets().await.map(|_| ()),
+            }
+        };
+        let (result, ()) = tokio::join!(refresh, async {
+            let request = s.request("chat.1.remote.getInboxRemote").await;
+            let row = map([
+                ("metadata", map([
+                    ("conversationID", bin(conv.id.clone())),
+                    ("idTriple", map([("tlfid", bin(conv.tlfid.clone())),
+                        ("topicType", conv.topic_type.into()), ("topicID", bin(conv.topic_id.clone()))])),
+                    ("membersType", chat::MEMBERS_TEAM.into()), ("visibility", conv.visibility.into()),
+                ])),
+                ("readerInfo", map([("maxMsgid", 80.into())])),
+                ("convRetention", map([("typ", 4.into()), ("ephemeral", map([("age", 30.into())]))])),
+            ]);
+            let full = map([("conversations", Value::Array(vec![row]))]);
+            action_response(&mut s.server, &request, map([("inbox", map([("full", full)]))])).await;
+        });
+        if source == "full inbox" {
+            // Its metadata was installed before this fixture's deliberate lack
+            // of an API session prevents the optional badge load.
+            assert!(matches!(result, Err(Error::Login(ref message)) if message.contains("no session")));
+        } else {
+            result.unwrap();
+        }
+        drop(tokio::time::timeout(Duration::from_secs(3), online.store.recovery.fence.write())
+            .await.expect("metadata scrub must finish without a GUI checkpoint"));
+        let snapshot = client.recovered_work().unwrap();
+        let cleared = &snapshot.conversations[&conv.id_hex()];
+        assert!(cleared.draft.text.expose().is_empty() && cleared.cleared_exploding_work, "{source}");
+        assert_eq!(cleared.outgoing[0].id, outbox);
+        assert!(cleared.outgoing[0].cleared && cleared.outgoing[0].text.expose().is_empty());
+        assert!(cleared.outgoing[0].reply_to.is_none());
+        assert_eq!(snapshot.conversations[&other], work, "unrelated work must survive {source}");
+        // A delayed old GUI task must not be able to restore the saved body.
+        client.checkpoint_recovery(stale).await.unwrap();
+        client.lock().await;
+        client.unlock("synthetic dispatcher password").await.unwrap();
+        let snapshot = client.recovered_work().unwrap();
+        assert!(snapshot.conversations[&conv.id_hex()].outgoing[0].text.expose().is_empty());
+        assert!(snapshot.conversations[&conv.id_hex()].draft.text.expose().is_empty());
+        assert_eq!(snapshot.conversations[&other], work);
+        client.lock().await;
+        drop(online);
+        s.finish().await;
+    }
+}

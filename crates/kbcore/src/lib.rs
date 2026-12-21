@@ -28,6 +28,7 @@ pub mod puk;
 pub mod pvl;
 pub mod qr;
 pub mod rpc;
+pub mod recovery;
 pub mod scheduled;
 pub mod search;
 pub mod signup;

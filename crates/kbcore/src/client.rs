@@ -20,6 +20,7 @@ mod notifications;
 mod unread;
 pub use unread::UnreadBadge;
 mod outbox;
+mod recovery;
 mod profile;
 mod full_name;
 mod display_names;
@@ -575,6 +576,7 @@ struct Store {
     /// Changes of that setting being saved: no picture work starts meanwhile.
     avatars_changing: std::sync::atomic::AtomicUsize,
     scheduled: scheduled::Runtime,
+    recovery: recovery::Runtime,
     /// Tests: a cap below the smallest one a user may set, used when the cache is opened.
     #[cfg(test)]
     test_cap: Mutex<Option<u64>>,
@@ -616,6 +618,7 @@ impl Store {
             avatars_epoch: watch::channel(0).0,
             avatars_changing: Default::default(),
             scheduled: scheduled::Runtime::new(),
+            recovery: Default::default(),
             #[cfg(test)]
             test_cap: Default::default(),
         })
@@ -759,6 +762,7 @@ impl Store {
         // A terminal cleanup and a user lock may race. Run the destructive cleanup once,
         // before releasing this vault's process lock, never against a later vault's cache.
         self.closed_once.get_or_init(|| async {
+            let _recovery = self.recovery.fence.write().await;
             let _op = self.cache_op.lock().await;
             if self.revoked.load(SeqCst) && let Err(e) = self.wipe_cache().await {
                 crate::log::failed(module_path!(), "deleting a revoked device's cache", &e);
@@ -768,6 +772,9 @@ impl Store {
             }
             let _fence = self.cache_fence.write().await;
             let _w = self.writer.lock().await;
+            // Its durable encrypted copy remains on disk; retained closed Store
+            // handles must not keep unsent plaintext after lock completion.
+            self.data.lock().unwrap().recovery = Default::default();
             self.vault.lock().unwrap().release();
             self.process_lock.lock().unwrap().take();
         }).await;
@@ -1546,7 +1553,14 @@ impl Online {
             .into_iter()
             .find(|c| c.id == id)
             .ok_or_else(|| client_err("no such conversation"))?;
-        self.convs.lock().unwrap().insert(id.to_vec(), c.clone());
+        {
+            // Policy admission is synchronous and never re-enters this map.
+            // Order it with installation so a delayed relaxed snapshot cannot
+            // reopen plaintext admission after a newer forced policy is stored.
+            let mut known = self.convs.lock().unwrap();
+            self.recovery_retention_policy(&c);
+            known.insert(id.to_vec(), c.clone());
+        }
         Ok(c)
     }
 
@@ -2453,10 +2467,11 @@ impl Online {
         let team = Arc::new(o.team);
         self.invalidate_team(&id);
         self.teams.get(&id, || async { Ok(team) }).await?;
-        self.convs
-            .lock()
-            .unwrap()
-            .insert(o.conv.id.clone(), o.conv.clone());
+        {
+            let mut known = self.convs.lock().unwrap();
+            self.recovery_retention_policy(&o.conv);
+            known.insert(o.conv.id.clone(), o.conv.clone());
+        }
         let s = self.summary(&o.conv).await;
         self.emit(Event::ConvUpdated(s.clone()));
         Ok(s)
@@ -2651,6 +2666,10 @@ impl Online {
         let check = || self.check_scheduled_deadline(&conv.id, outbox_id);
         let prepare = || -> futures_util::future::BoxFuture<'_, Result<()>> { Box::pin(async {
             if let Some(l) = lifetime {
+                // The verified final send policy can differ from the GUI's
+                // snapshot. Purge old ordinary copies durably before arming a
+                // first scheduled deadline or handing anything to transport.
+                self.clear_recovery_outgoing(&conv.id, outbox_id).await?;
                 self.scheduled_prepared(&conv.id, outbox_id, l).await?;
                 self.pending_sends.lock().unwrap().prepared(&conv.id, outbox_id, l, Instant::now());
                 let mut m = self.send_lifetimes.lock().unwrap();
@@ -3816,11 +3835,12 @@ struct Shared {
     /// are discarded.
     epoch: AtomicU64,
     lifecycle: Mutex<revoked::Lifecycle>,
+    recovery_failed: std::sync::atomic::AtomicBool,
 }
 
 /// The GUI-facing client: a password vault holding one device (ours, or a paper key), a self-reconnecting
-/// chat connection and an event stream. Cheap to clone. Messages reach the disk only sealed in the
-/// encrypted message cache ([`crate::msgcache`]), which the user can turn off.
+/// chat connection and an event stream. Cheap to clone. Received messages reach disk only in the optional encrypted message cache.
+/// Essential unsent work and scheduled messages use the encrypted account vault.
 #[derive(Clone)]
 pub struct Client {
     path: PathBuf,
@@ -3836,6 +3856,7 @@ impl Client {
                 state: Arc::new(tokio::sync::Mutex::new(Lock::Locked)),
                 epoch: AtomicU64::new(0),
                 lifecycle: Default::default(),
+                recovery_failed: Default::default(),
             }),
             events: broadcast::channel(1024).0,
         }
@@ -4286,7 +4307,11 @@ impl Client {
                 .into_iter()
                 .filter(|c| matches!(c.member_status, 0 | 3 | 4))
                 .collect();
-            *o.convs.lock().unwrap() = convs.iter().map(|c| (c.id.clone(), c.clone())).collect();
+            {
+                let mut known = o.convs.lock().unwrap();
+                for conv in &convs { o.recovery_retention_policy(conv); }
+                *known = convs.iter().map(|c| (c.id.clone(), c.clone())).collect();
+            }
             // Conversations we left or may no longer cache leave the message cache.
             let keep: BTreeSet<Vec<u8>> = convs
                 .iter()
@@ -4587,7 +4612,11 @@ impl Client {
             let Some(found) = crate::impteam::lookup_existing(&s, o.as_ref(), usernames).await?
                 else { return Ok(None) };
             o.store.update(|d| pin_team(d, &found.team)).await?;
-            o.convs.lock().unwrap().insert(found.conv.id.clone(), found.conv.clone());
+            {
+                let mut known = o.convs.lock().unwrap();
+                o.recovery_retention_policy(&found.conv);
+                known.insert(found.conv.id.clone(), found.conv.clone());
+            }
             Ok(Some(o.summary(&found.conv).await))
         })).await
     }

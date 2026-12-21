@@ -63,11 +63,19 @@ pub struct Upload {
     pub done: u64,
     pub total: u64,
     pub error: Option<String>,
-    version: Option<FileVersion>,
+    pub(super) version: Option<FileVersion>,
     handle: Option<iced::task::Handle>,
 }
 
 impl Upload {
+    pub(super) fn delivery_pending(&self) -> bool { self.handle.is_some() && self.error.is_none() }
+
+    pub(super) fn recovered(saved: &kbcore::recovery::Upload) -> Self {
+        Self { id: OutboxId(saved.id), path: saved.path.clone(), title: saved.title.expose().to_string(),
+            done: 0, total: saved.version.map_or(0, FileVersion::size),
+            error: Some("Delivery was not confirmed before lock or exit. Check chat history, then Retry or Cancel.".into()),
+            version: saved.version, handle: None }
+    }
     pub fn filename(&self) -> String {
         self.path
             .file_name()
@@ -91,7 +99,7 @@ pub struct Dialog {
     /// Previews of the chosen images (decoded on the bounded pool); `None` while loading,
     /// absent when there is none.
     pub previews: HashMap<PathBuf, Option<image::Handle>>,
-    versions: HashMap<PathBuf, FileVersion>,
+    pub(super) versions: HashMap<PathBuf, FileVersion>,
     preview_handle: Option<iced::task::Handle>,
 }
 
@@ -264,7 +272,7 @@ impl Dialog {
         Msg::Attach(AttachMsg::Dialog(DialogContext { epoch: self.epoch, index: self.index, source_revision: self.source_revision }, Box::new(m)))
     }
 
-    fn new(conv: ConvId, epoch: u64) -> Dialog {
+    pub(super) fn new(conv: ConvId, epoch: u64) -> Dialog {
         Dialog {
             epoch,
             source_revision: 0,
@@ -558,6 +566,13 @@ impl App {
         let s = self
             .backend
             .upload(conv.clone(), id, u.path.clone(), u.title.clone(), version);
+        let recovery = self.checkpoint_unsent();
+        let s: TransferStream<ChatMessage> = Box::pin(iced::futures::stream::once(async move {
+            match recovery.await {
+                Ok(()) => s,
+                Err(error) => Box::pin(iced::futures::stream::once(async move { Transfer::Done(Err(error)) })) as TransferStream<ChatMessage>,
+            }
+        }).flatten());
         let c = conv.clone();
         let (task, handle) =
             self.spawn_stream(s, move |t| AttachData::Upload(c.clone(), id, Box::new(t)));
@@ -657,13 +672,11 @@ impl App {
         task
     }
 
-    /// Start uploading the dialog's file `i`.
-    fn send_file(&mut self, d: &Dialog, i: usize) -> Task<Msg> {
-        let Some((path, title)) = d.files.get(i) else {
-            return Task::none();
-        };
+    /// Stage an upload row without starting a stream or checkpointing a partial batch.
+    fn queue_file(&mut self, d: &Dialog, i: usize) -> Option<OutboxId> {
+        let (path, title) = d.files.get(i)?;
         let id = OutboxId::random();
-        let Some(version) = d.versions.get(path).copied() else { return Task::none(); };
+        let version = d.versions.get(path).copied()?;
         let total = version.size();
         self.files
             .uploads
@@ -679,7 +692,7 @@ impl App {
                 version: Some(version),
                 handle: None,
             });
-        self.start_upload(d.conv.clone(), id)
+        Some(id)
     }
 
     /// Check every source in the exact set being confirmed before queuing any upload.
@@ -711,12 +724,13 @@ impl App {
         if self.files.dialog.as_ref().is_none_or(|d| d.files.is_empty()) { return Task::none(); }
         if !self.upload_sources_current() { return self.refresh_local_preview(); }
         let Some(dialog) = self.files.dialog.take() else { return Task::none(); };
-        let task = (0..dialog.files.len()).fold(Task::none(), |task, index| {
-            // A transfer finishes posting before the next one starts. Task::batch
-            // could reorder attachments when their upload times differ.
-            task.chain(self.send_file(&dialog, index))
-        });
+        let conv = dialog.conv.clone();
+        // Stage every row before admitting the first durable checkpoint, so a
+        // lock cannot preserve only part of the confirmed batch.
+        let uploads: Vec<_> = (0..dialog.files.len()).filter_map(|index| self.queue_file(&dialog, index)).collect();
         self.close_attachment_dialogs();
+        // A transfer finishes posting before the next one starts.
+        let task = uploads.into_iter().fold(Task::none(), |task, id| task.chain(self.start_upload(conv.clone(), id)));
         Task::batch([task, operation::focus(COMPOSER_ID)])
     }
 
@@ -1460,7 +1474,9 @@ mod tests {
         drop(a.update(Msg::Lock));
         drop(a.enter_main(Account { username: "me".into() }));
         drop(a.update(Msg::Select(ConvId("chat".into()))));
-        assert!(a.files.dialog.is_none(), "locking discards every account-local dialog");
+        let restored = a.files.dialog.as_ref().expect("unlock restores the saved selection without posting it");
+        assert_eq!(restored.files, vec![(file.0.clone(), "first account caption".into()), (second.0.clone(), String::new())]);
+        assert!(a.files.uploads.is_empty());
     }
 
     #[test]

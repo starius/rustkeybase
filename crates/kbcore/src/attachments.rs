@@ -1364,7 +1364,7 @@ pub enum SaveMode {
 }
 
 /// A file version observed by a chooser or an opened attachment source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileVersion {
     len: u64,
     #[cfg(unix)]

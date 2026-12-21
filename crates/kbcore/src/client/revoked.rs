@@ -15,6 +15,13 @@ pub(super) struct Lifecycle {
     current: Option<u64>,
     revoked: Option<RevokedVault>,
     storage_failed: Option<u64>,
+    recovery_store: Option<std::sync::Weak<Store>>,
+}
+
+impl Lifecycle {
+    pub(super) fn recovery_store(&self) -> Option<Arc<Store>> {
+        self.recovery_store.as_ref()?.upgrade().filter(|store| Some(store.id) == self.current)
+    }
 }
 
 #[derive(Clone)]
@@ -29,6 +36,10 @@ struct RevokedVault {
 pub(super) fn replacing(shared: &Arc<Shared>, new: &Lock) {
     let mut lifecycle = shared.lifecycle.lock().unwrap();
     lifecycle.storage_failed = None;
+    lifecycle.recovery_store = match new {
+        Lock::Unlocked { store, .. } => Some(Arc::downgrade(store)),
+        Lock::Locked => None,
+    };
     lifecycle.current = match new {
         Lock::Unlocked { store, .. } => {
             let _ = store.owner.set(Arc::downgrade(shared));

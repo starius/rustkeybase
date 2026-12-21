@@ -268,7 +268,7 @@ impl App {
                     column![
                         t(name, 13.0, style::SEMIBOLD, p.black_50),
                         t(
-                            format!("Failed to upload: {e}"),
+                            format!("Upload unconfirmed: {e}"),
                             12.0,
                             style::SEMIBOLD,
                             p.red_dark

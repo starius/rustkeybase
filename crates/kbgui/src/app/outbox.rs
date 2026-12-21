@@ -14,6 +14,7 @@ pub struct Outgoing {
     pub reply_unavailable: bool,
     /// The local plaintext deadline elapsed; only an acknowledgement/dismissal remains.
     pub expired: bool,
+    pub(super) resumed: bool,
     serial: u64,
     deadline: Option<Instant>,
     handle: Option<iced::task::Handle>,
@@ -23,11 +24,17 @@ impl Outgoing {
     pub(super) fn new(id: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>, serial: u64) -> Self {
         let now = Instant::now();
         let deadline = explode.map(|l| now.checked_add(Duration::from_secs(l)).unwrap_or(now));
-        Self { id, text, reply_to, explode, error: None, rejected: false, reply_unavailable: false, expired: false, serial, deadline, handle: None }
+        Self { id, text, reply_to, explode, error: None, rejected: false, reply_unavailable: false, expired: false, resumed: false, serial, deadline, handle: None }
     }
 
     pub fn remaining(&self) -> Option<i64> {
         self.deadline.map(|d| d.saturating_duration_since(Instant::now()).as_millis().min(i64::MAX as u128) as i64)
+    }
+
+    pub(super) fn delivery_pending(&self) -> bool { self.handle.is_some() && self.error.is_none() }
+
+    pub(super) fn plaintext_expires(&self) -> bool {
+        self.expired || self.deadline.is_some() || self.explode.is_some()
     }
 }
 
@@ -103,7 +110,7 @@ impl App {
             return Task::none();
         }
         // A refusal of a later retry says nothing about an earlier unconfirmed post.
-        let retry = o.handle.is_some();
+        let retry = o.handle.is_some() || o.resumed;
         if let Some(handle) = o.handle.take() { handle.abort(); }
         if kbcore::chat::disabled_composer_command(&text) {
             o.rejected = true;
@@ -120,8 +127,10 @@ impl App {
             return Task::none();
         }
         let deadline = o.deadline;
+        let recovery = self.checkpoint_unsent();
         let future = self.backend.checked_send(conv.clone(), out, text, reply_to, explode);
         let future = async move {
+            recovery.await?;
             match deadline {
                 Some(d) => tokio::time::timeout_at(d.into(), future).await.unwrap_or_else(|_| Err(BackendError("Outgoing local copy expired before delivery was confirmed.".into()))),
                 None => future.await,

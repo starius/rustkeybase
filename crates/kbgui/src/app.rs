@@ -31,6 +31,7 @@ mod links;
 mod notify;
 mod attention;
 mod outbox;
+mod recovery;
 mod secret_clip;
 mod people;
 mod profile_follows;
@@ -554,6 +555,7 @@ pub struct App {
     pub threads: HashMap<ConvId, Thread>,
     /// Unacknowledged sends, independent of thread reloads.
     pub outboxes: HashMap<ConvId, Vec<Outgoing>>,
+    unsent: recovery::State,
     outbox_state: outbox::OutboxState,
     pub drafts: HashMap<ConvId, text_editor::Content>,
     composer_versions: HashMap<ConvId, u64>,
@@ -732,6 +734,7 @@ pub enum Data {
     SendReplyUnavailable(ConvId, OutboxId),
     SendExplodingBotUnsupported(ConvId, OutboxId),
     OutgoingDeadlines(DeadlineQuery, Res<Vec<OutgoingDeadline>>),
+    RecoverySaved(Res<()>),
     Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     Newer(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     /// The page around a message jumped to, with the older and newer cursors.
@@ -906,6 +909,10 @@ pub enum Msg {
     Resend(ConvId, OutboxId),
     RestoreOutgoing(ConvId, OutboxId),
     CopyOutgoing(ConvId, OutboxId),
+    DismissClearedWork(ConvId),
+    RecoveryDialog(bool),
+    CopyUnavailable(ConvId),
+    DiscardUnavailable(ConvId),
     DiscardOutgoing(ConvId, OutboxId),
     ToggleTheme,
     ToggleAbout,
@@ -1102,6 +1109,7 @@ impl App {
             selected: None,
             threads: HashMap::new(),
             outboxes: HashMap::new(),
+            unsent: Default::default(),
             outbox_state: outbox::OutboxState::default(),
             drafts: HashMap::new(),
             composer_versions: HashMap::new(),
@@ -1503,6 +1511,9 @@ impl App {
 
     /// Stop referencing a gone message without losing the unrelated draft put aside for it.
     fn purge_message_actions(&mut self, conv: &ConvId, gone: impl Fn(MsgId) -> bool) {
+        self.unsent.edit_sources.retain(|(chat, target), _| chat != conv || !gone(*target));
+        self.unsent.edits.retain(|(chat, target), _| chat != conv || !gone(*target));
+        self.unsent.exploding_edits.retain(|(chat, target)| chat != conv || !gone(*target));
         self.picker.take_if(|picker| &picker.conv == conv && gone(picker.target));
         self.confirm_delete.take_if(|confirm| &confirm.origin.conv == conv && gone(confirm.target));
         if let Some(q) = self.failed_edit.get_mut(conv) {
@@ -1646,6 +1657,7 @@ impl App {
         self.was_connected = false;
         self.startup_retry = Default::default();
         self.screen = Screen::Main;
+        self.restore_unsent();
         let g = self.notify_gen;
         let notify = self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false));
         let notify = Task::batch([
@@ -1849,6 +1861,7 @@ impl App {
 
     /// Leave edit mode: the composer gets back what was put aside (then a failed edit, if any).
     fn end_edit(&mut self, id: &ConvId) {
+        if let Some(Compose::Edit(target)) = self.compose.get(id) { self.unsent.edit_sources.remove(&(id.clone(), *target)); }
         self.compose.remove(id);
         let (text, compose) = self.stash.remove(id).unwrap_or_default();
         self.set_draft(id, text.trim_end_matches('\n'));
@@ -1951,7 +1964,8 @@ impl App {
         let typing = self.typing_sent.as_ref().map(|(conv, _)| conv.clone())
             .filter(|conv| !self.viewing_chat(conv))
             .map_or_else(Task::none, |conv| self.typing_update(&conv, false));
-        Task::batch([task, attachment, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention, deferred, stale_inbox, typing])
+        let recovery = self.checkpoint_unsent_if_changed();
+        Task::batch([task, attachment, previews, clip, Task::batch(closing), seen, rescan, outbox, scheduled, attention, deferred, stale_inbox, typing, recovery])
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
@@ -2197,13 +2211,21 @@ impl App {
                     return Task::none();
                 }
                 if let Some(Compose::Edit(target)) = compose {
+                    if self.unsent.edits.contains_key(&(id.clone(), target)) || self.unsent.exploding_edits.contains(&(id.clone(), target)) {
+                        self.banner = Some("An edit of this message is still awaiting confirmation. Wait before submitting another edit.".into());
+                        return Task::none();
+                    }
                     self.end_edit(&id);
                     let unchanged = self.msg(&id, target).is_some_and(|m| m.body == Body::Text(text.clone()));
                     if unchanged {
                         return Task::none();
                     }
                     let deadline = self.edit_deadline(&id, target);
+                    if deadline.is_some() { self.unsent.exploding_edits.insert((id.clone(), target)); }
+                    else { self.unsent.edits.insert((id.clone(), target), kbcore::vault::SecretString::new(text.clone())); }
+                    let recovery = self.checkpoint_unsent();
                     let fut = self.backend.edit(id.clone(), target, text.clone());
+                    let fut = Box::pin(async move { recovery.await?; fut.await });
                     return self.spawn(fut, move |r| Data::Edited(id, target, text, deadline, r));
                 }
                 // Resolve only local text transforms before checking what will be sent.
@@ -2247,8 +2269,22 @@ impl App {
                     return self.update_inner(Msg::CopyValue(text));
                 }
             }
-            Msg::DiscardOutgoing(conv, out) => {
+            Msg::DismissClearedWork(conv) => {
                 if self.selected.as_ref() == Some(&conv) && self.is_signed_in() && !self.has_modal() {
+                    self.unsent.notices.remove(&conv);
+                }
+            }
+            Msg::RecoveryDialog(open) => self.set_recovery_dialog(open),
+            Msg::CopyUnavailable(conv) => {
+                if self.recovery_dialog_open() && self.is_signed_in() && self.recovery_unlisted(&conv)
+                    && let Some(text) = self.unavailable_work_text(&conv) {
+                    return self.update_inner(Msg::CopyValue(text));
+                }
+            }
+            Msg::DiscardUnavailable(conv) => self.discard_unavailable_work(&conv),
+            Msg::DiscardOutgoing(conv, out) => {
+                if self.selected.as_ref() == Some(&conv) && self.is_signed_in() && !self.has_modal()
+                    && self.outboxes.get(&conv).is_some_and(|rows| rows.iter().any(|row| row.id == out && !row.delivery_pending())) {
                     self.acknowledge_outgoing(&conv, out);
                 }
             }
@@ -2267,6 +2303,7 @@ impl App {
                 }
                 // Typing into the composer stops: what follows is an edit, not a message.
                 let stop = self.typing_update(&id, false);
+                self.unsent.edit_sources.insert((id.clone(), target), kbcore::vault::SecretString::new(text.clone()));
                 self.enter_edit(&id, target, &text);
                 return Task::batch([stop, operation::focus(COMPOSER_ID)]);
             }
@@ -2719,6 +2756,9 @@ impl App {
         match d {
             Data::LinkResolved(request, result) => return self.link_resolved(request, result),
             Data::OutgoingDeadlines(query, result) => self.outgoing_deadlines(query, result),
+            Data::RecoverySaved(result) => {
+                if result.is_err() { self.banner = Some("Couldn't save encrypted unsent work. Check local storage before closing the app.".into()); }
+            }
             Data::Search(conv, scan, page) => return self.search_page(conv, scan, page),
             Data::All(id, ev) => self.all_event(id, ev),
             Data::SearchDue(req) => {
@@ -2795,7 +2835,7 @@ impl App {
                     self.startup_retry.initialized = !refresh;
                     // A missed leave can appear as an omission. Check after pending rejoins merge.
                     for summary in self.inbox.data.iter().flatten() { previous.remove(&summary.id); }
-                    if !previous.is_empty() { self.close_left_chats(|id| previous.contains(id)); }
+                    if !previous.is_empty() { self.close_omitted_chats(|id| previous.contains(id)); }
                     for id in self.reads.keys().cloned().collect::<Vec<_>>() {
                         self.read_summary(&id, Some(req));
                     }
@@ -2979,7 +3019,12 @@ impl App {
             Data::SendExplodingBotUnsupported(conv, out) => {
                 self.reject_outgoing(&conv, out, "Exploding messages to restricted bots are not supported. Restore the full draft and change its timer, mentions, or chat retention policy before sending.");
             }
-            Data::Edited(id, target, mut text, deadline, r) => match r {
+            Data::Edited(id, target, mut text, deadline, r) => {
+                if self.unsent.edits.get(&(id.clone(), target)).is_some_and(|saved| saved.expose() == text) {
+                    self.unsent.edits.remove(&(id.clone(), target));
+                }
+                self.unsent.exploding_edits.remove(&(id.clone(), target));
+                match r {
                 Ok(msgs) => return self.on_data(Data::Changed(id, Ok(msgs))),
                 // A gone message (also if its thread is gone) cannot reopen an edit.
                 Err(_)
@@ -2987,6 +3032,7 @@ impl App {
                         || deadline.is_some_and(|d| d <= crate::view::now_ms()) =>
                 {
                     text.zeroize();
+                    if deadline.is_some() { self.unsent.notices.insert(id.clone()); }
                     self.edit_deadlines.remove(&(id, target));
                 }
                 Err(e) => {
@@ -2999,6 +3045,7 @@ impl App {
                     } else {
                         self.enter_edit(&id, target, &text);
                     }
+                }
                 }
             },
             // A result for an older setting generation is stale (the user changed it since).
@@ -3073,6 +3120,10 @@ impl App {
     /// End the session (cancels in-flight work, stale results are dropped by
     /// generation) and forget everything in memory.
     fn end_session(&mut self) {
+        // Admission is synchronous; core lock drains it even though the session
+        // below is cancelled and all GUI plaintext is immediately forgotten.
+        if self.unsent.ready { drop(self.checkpoint_unsent()); }
+        self.unsent = recovery::State::default();
         self.retire_auth();
         self.deferred_notifications = Default::default();
         self.notified_messages = Default::default();
@@ -3905,6 +3956,7 @@ pub(crate) mod tests {
         assert_eq!(app.outboxes[&conv][0].reply_to, Some(2), "the retained attempt is not silently rewritten");
         let mut ui = PointerUi::new();
         let point = ui.label(&app, "Restore without reply");
+        assert!(point.x < 1100.0 && point.y < 720.0, "recovery actions must fit the viewport: {point:?}");
         for event in [mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
             for message in ui.event(&app, event, point) { drop(app.update(message)); }
         }
@@ -4599,6 +4651,9 @@ pub(crate) mod tests {
         a.apply_summary(summary(&second));
         drop(a.update(Msg::Select(second.clone())));
         a.set_draft(&second, "a different conversation's draft");
+        // Persist the test's direct model edit before measuring effects caused
+        // by stale controls: routine recovery admission is legitimate work.
+        drop(a.checkpoint_unsent());
         for event in [
             Msg::AskDelete(3), Msg::StartEdit(3), Msg::StartReply(3), Msg::MarkUnread(3),
             Msg::CopyText(3), Msg::CopyLink(3), Msg::JumpTo(3), Msg::Send,

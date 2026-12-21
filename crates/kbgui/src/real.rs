@@ -234,6 +234,19 @@ fn profile(id: &kbcore::identify::Identity) -> Profile {
 }
 
 impl Backend for RealBackend {
+    fn recovery_write_failed(&self) -> bool { self.client.as_ref().is_ok_and(kc::Client::recovery_write_failed) }
+    fn acknowledge_recovery_failure(&self) { if let Ok(client) = &self.client { client.acknowledge_recovery_failure(); } }
+    fn recovered_work(&self) -> Result<RecoverySnapshot, BackendError> {
+        self.client.as_ref().map_err(|e| BackendError(e.clone()))?
+            .recovered_work().map_err(|e| backend_err(std::panic::Location::caller(), e))
+    }
+
+    fn checkpoint_recovery(&self, snapshot: RecoverySnapshot) -> BoxFuture<()> {
+        // Capture and admit into this account's current Store now, not after a
+        // deferred task might run beneath another lock/unlock lifecycle.
+        let request = self.client.as_ref().map(|c| c.checkpoint_recovery(snapshot)).map_err(Clone::clone);
+        Box::pin(async move { request.map_err(BackendError)?.await.map_err(|e| backend_err(std::panic::Location::caller(), e)) })
+    }
     fn schedule_snapshot(&self) -> BoxFuture<ScheduleSnapshot> {
         self.with(|c| async move { schedule_snapshot(&c).await })
     }

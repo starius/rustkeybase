@@ -8,6 +8,7 @@
 pub use kbcore::attachments::{FileVersion, SaveMode};
 pub use kbcore::chat::notifications::{ChatNotifications, NotificationMode};
 pub use kbcore::signup::Availability;
+pub use kbcore::recovery::Snapshot as RecoverySnapshot;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -676,6 +677,13 @@ impl fmt::Debug for AddDevice {
 pub type OutgoingDeadline = (ConvId, OutboxId, std::time::Instant);
 
 pub trait Backend: Send + Sync + 'static {
+    /// Local encrypted unsent work. This never initializes a network session.
+    fn recovered_work(&self) -> Result<RecoverySnapshot, BackendError> { Ok(RecoverySnapshot::default()) }
+    /// Admission happens when called, before its future is polled. Account lock
+    /// drains admitted work; completion confirms encryption and durable storage.
+    fn checkpoint_recovery(&self, _snapshot: RecoverySnapshot) -> BoxFuture<()> { Box::pin(async { Ok(()) }) }
+    fn recovery_write_failed(&self) -> bool { false }
+    fn acknowledge_recovery_failure(&self) {}
     fn vault_state(&self) -> BoxFuture<VaultState>;
     /// First run: create the vault encrypted under `password`.
     fn create_vault(&self, password: Secret) -> BoxFuture<()>;

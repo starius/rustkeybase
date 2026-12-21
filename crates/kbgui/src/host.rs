@@ -88,6 +88,8 @@ pub enum Msg {
     Opened,
     Quit,
     ForceQuit,
+    DismissRecoveryWarning,
+    ConfirmFailedQuit,
     ClipboardDone,
     ResolveExisting(u64, AccountId),
     ResolveDuplicate(u64, AccountId),
@@ -125,6 +127,8 @@ pub struct Host {
     error: Option<String>,
     mock: bool,
     closing: bool,
+    /// Bounds clipboard cleanup only; account lock/checkpoint fences always finish.
+    quit_grace_elapsed: bool,
     clipboard_writes: usize,
     clipboard_reads: Vec<(AccountId, u64, Effect)>,
     retire_pending: HashMap<AccountId, (u64, u64)>,
@@ -165,6 +169,7 @@ impl Host {
             error: None,
             mock,
             closing: false,
+            quit_grace_elapsed: false,
             clipboard_writes: 0,
             clipboard_reads: Vec::new(),
             retire_pending: HashMap::new(),
@@ -262,6 +267,20 @@ impl Host {
 
     fn vault_write_failed(&self) -> bool {
         self.entries.iter().any(|entry| !entry.retired && entry.app.backend.vault_write_failed())
+    }
+
+    fn recovery_write_failed(&self) -> bool {
+        self.entries.iter().any(|entry| !entry.retired && entry.app.backend.recovery_write_failed())
+    }
+
+    fn acknowledge_recovery_failure(&self) {
+        for entry in &self.entries {
+            if !entry.retired { entry.app.backend.acknowledge_recovery_failure(); }
+        }
+    }
+
+    fn clipboard_close_ready(&self) -> bool {
+        self.quit_grace_elapsed || self.clipboard_writes == 0 && self.entries.iter().all(|entry| entry.app.close_ready)
     }
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -378,11 +397,21 @@ impl Host {
             }
             Msg::Window(id, event) => self.window_event(id, event),
             Msg::Quit => self.quit(),
-            Msg::ForceQuit if self.closing => iced::exit(),
+            Msg::ForceQuit if self.closing => { self.quit_grace_elapsed = true; Task::none() }
+            Msg::DismissRecoveryWarning if !self.closing => {
+                self.acknowledge_recovery_failure();
+                Task::none()
+            }
+            Msg::ConfirmFailedQuit if self.closing && !self.auth.has_pending_work()
+                && self.clipboard_close_ready() && (self.recovery_write_failed() || self.auth.lock_failed) => {
+                self.acknowledge_recovery_failure();
+                iced::exit()
+            }
             _ => Task::none(),
         };
         if self.clipboard_writes == 0 { self.entries.retain(|entry| !entry.retired || !entry.app.close_ready); }
-        if self.closing && !self.auth.has_pending_work() && self.clipboard_writes == 0 && self.entries.iter().all(|entry| entry.app.close_ready) {
+        if self.closing && !self.auth.has_pending_work() && !self.recovery_write_failed() && !self.auth.lock_failed
+            && self.clipboard_close_ready() {
             return iced::exit();
         }
         task
@@ -805,6 +834,7 @@ impl Host {
         if self.auth.changing_password() { self.auth.deferred_quit = true; return Task::none(); }
         let lock = self.lock_every_account();
         self.closing = true;
+        self.quit_grace_elapsed = false;
         self.menu = false;
         self.epoch = self.epoch.wrapping_add(1);
         let mut tasks = vec![lock];
@@ -963,7 +993,17 @@ impl Host {
             }
             return space().into();
         }
-        if !self.auth.ready() || self.store.is_none() { return self.global_gate(); }
+        if self.closing && !self.auth.has_pending_work() && (self.recovery_write_failed() || self.auth.lock_failed) {
+            return container(column![
+                text("Could not confirm all local changes were saved").size(22),
+                text("Some recent changes may be missing after restart. Check your storage before opening accounts again."),
+                button("Close anyway").on_press_maybe(self.clipboard_close_ready().then_some(Msg::ConfirmFailedQuit)),
+            ].spacing(16).max_width(500)).center(Fill).into();
+        }
+        if !self.auth.ready() || self.store.is_none() {
+            let gate = self.global_gate();
+            return if self.recovery_write_failed() { column![self.recovery_warning(), gate].into() } else { gate };
+        }
         let p = Pal::new(self.dark);
         let body = if let Some(id) = self.active && let Some(index) = self.index(id) {
             let epoch = self.epoch;
@@ -977,6 +1017,7 @@ impl Host {
                 .center(Fill).into()
         };
         let mut page = column![];
+        if self.recovery_write_failed() { page = page.push(self.recovery_warning()); }
         if let Some(id) = self.active && let Some(index) = self.index(id)
             && let Some(collision) = &self.entries[index].collision {
             let mut controls = row![button("Use existing account").on_press(Msg::ResolveExisting(self.epoch, collision.existing))].spacing(10);
@@ -1001,6 +1042,14 @@ impl Host {
         let dismiss = mouse_area(container(space()).width(Fill).height(Fill)).on_press(Msg::DismissMenu(self.epoch));
         let menu = container(self.account_menu()).padding(iced::Padding { top: 60.0, right: 0.0, bottom: 0.0, left: 12.0 });
         stack![page, dismiss, menu].into()
+    }
+
+    fn recovery_warning(&self) -> Element<'_, Msg> {
+        container(row![
+            text("Could not confirm recent unsent changes were saved. Check your storage, then review recovered work in your accounts.").width(Fill),
+            button("Dismiss warning").on_press(Msg::DismissRecoveryWarning),
+        ].spacing(12).align_y(Alignment::Center))
+            .padding(12).width(Fill).style(style::bg(Pal::new(self.dark).blue_grey)).into()
     }
 
     fn account_menu(&self) -> Element<'_, Msg> {
@@ -1445,6 +1494,51 @@ mod tests {
         assert!(actions(host.update(Msg::Background(a, AppMsg::Ignore))).await.is_empty());
         host.entries[1].app.close_ready = true;
         assert!(matches!(actions(host.update(Msg::Background(a, AppMsg::Ignore))).await.as_slice(), [Action::Exit]));
+    }
+
+    #[tokio::test]
+    async fn quit_timeout_never_bypasses_pending_account_checkpoint_fences() {
+        let mut host = host();
+        let conv = ConvId("checkpoint-before-lock".into());
+        host.entries[0].app.drafts.insert(conv.clone(), iced::widget::text_editor::Content::with_text("synthetic unsent draft"));
+        assert!(!host.entries[0].app.drafts[&conv].is_empty());
+        let quitting = host.update(Msg::Quit);
+        assert!(host.closing && host.auth.has_pending_work());
+        assert!(host.entries.iter().all(|entry| entry.app.drafts.is_empty() && entry.app.outboxes.is_empty()));
+        assert!(actions(host.update(Msg::ForceQuit)).await.is_empty(), "the clipboard deadline cannot kill pending vault writes");
+        let completions: Vec<_> = iced_runtime::task::into_stream(quitting).unwrap()
+            .filter_map(|action| async move { match action { Action::Output(Msg::Global(msg)) => Some(msg), _ => None } })
+            .take(3).collect().await;
+        let mut exits = 0;
+        for message in completions {
+            let effects = actions(host.update(Msg::Global(message))).await;
+            exits += effects.iter().filter(|effect| matches!(effect, Action::Exit)).count();
+            if host.auth.has_pending_work() { assert_eq!(exits, 0); }
+        }
+        assert!(!host.auth.has_pending_work());
+        assert_eq!(exits, 1, "only the completed account fences release timed-out clipboard cleanup");
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_write_is_visible_and_cannot_be_silently_quit() {
+        let mut host = host();
+        let backend = Arc::new(crate::mock::MockBackend::new());
+        backend.fail_recovery_for_test();
+        host.entries[0].app.backend = Handle(backend);
+        let quitting = host.update(Msg::Quit);
+        let completions: Vec<_> = iced_runtime::task::into_stream(quitting).unwrap()
+            .filter_map(|action| async move { match action { Action::Output(Msg::Global(msg)) => Some(msg), _ => None } })
+            .take(3).collect().await;
+        for message in completions {
+            assert!(!actions(host.update(Msg::Global(message))).await.iter().any(|effect| matches!(effect, Action::Exit)));
+        }
+        assert!(!host.auth.has_pending_work() && host.recovery_write_failed());
+        assert!(!host.clipboard_close_ready());
+        assert!(actions(host.update(Msg::ConfirmFailedQuit)).await.is_empty(), "failure acknowledgement must still wait for clipboard cleanup");
+        assert!(host.recovery_write_failed());
+        assert!(actions(host.update(Msg::ForceQuit)).await.is_empty());
+        assert!(matches!(actions(host.update(Msg::ConfirmFailedQuit)).await.as_slice(), [Action::Exit]));
+        assert!(!host.recovery_write_failed(), "only explicit acknowledgement clears the warning");
     }
 
     #[tokio::test]

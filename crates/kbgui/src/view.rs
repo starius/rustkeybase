@@ -146,7 +146,7 @@ const ABOUT: [&str; 14] = [
     "Users and teams are anchored in Keybase's signed Merkle tree: the root is checked against Keybase's pinned key, and every newer root must link back to the last one stored in your vault. Pins from first use are kept as defence in depth. Identity proofs are checked in the background as the official client does (PVL), and followed users whose proofs broke are flagged. Profiles also show follower/following counts and clickable lists. These are server display data; opening a person runs the usual identity checks. Teams are audited in the background against the tree's history and for keys boxed to members' current keys, as the official client does; a failed audit is shown on the team, and keys are rotated when a box audit or the server asks for it. The hidden team chain's length is stated by the server, as in the official client.",
     "One app password unlocks all your accounts on this computer. It protects an encrypted key vault holding a separate random key for each account's encrypted vault. Each account keeps its own message cache and vault containing its device keys (or the paper key in paper-key-only mode), ephemeral keys for exploding messages, pins, the last Merkle root, private settings and cache key. The account selector keeps usernames and random storage identifiers outside the vault; appearance and search preferences are also plaintext. Saved attachments are written to the files you choose.",
     "Click your name at the top left to switch accounts or add one. Accounts stay connected together and deliver notifications while the app is unlocked; an orange dot and unread badges show activity in other accounts. Locking locks every account; signing out affects only the selected account. The theme and app password are shared; Settings → App security changes that password. Notification privacy, cache and avatar fetching are per account. Group-chat notification settings synchronize desktop/mobile choices with Keybase.",
-    "Messages of the conversations you open are kept in an encrypted message cache next to the vault (on by default, at most 1 GiB), so they reopen at once and can be searched without downloading them again. Exploding messages are never stored in the message cache. Deleted and edited-away text is removed from it, and text past the conversation's retention is removed at the next sync. Someone who reads the disk learns no message content, only roughly how much is cached per conversation and when it changed. Settings → This computer shows where the vault and the cache are, and turns the cache off (deleting it at once); then messages are kept in memory only.",
+    "Messages of the conversations you open are kept in an encrypted message cache next to the vault (on by default, at most 1 GiB), so they reopen at once and can be searched without downloading them again. Exploding messages are never stored in the message cache. Deleted and edited-away text is removed from it, and text past the conversation's retention is removed at the next sync. Someone who reads the disk learns no message content, only roughly how much is cached per conversation and when it changed. Settings → This computer shows where the vault and the cache are, and turns the cache off (deleting it at once); then received messages are kept in memory only. User-created ordinary drafts, unconfirmed sends, attachment captions and scheduled messages remain in the encrypted account vault until sent or discarded. Exploding unsent work is restored only as a content-free status after lock or restart.",
     "Scheduled texts, including unsent exploding drafts, are encrypted in the current account's vault. The app must be running with that account unlocked to send. Missed times are held for review by default; Settings can enable automatic delivery. Confirmed sends retain unread attention until you read them. An uncertain delivery is checked or retried only when you choose, using the same outgoing identifier; removing its local copy cannot undo a message already delivered. An attempted exploding draft's local copy expires at its earliest preparation deadline.",
     "Every message is authenticated when it is downloaded (signed by the sender's device key, or for exploding messages a MAC between the sender's device and this one); cached messages keep that result. Messages from later-revoked keys are flagged.",
     "Attachments are verified and decrypted like the official client (signed, hash-checked chunks); previews are kept in memory only, and plaintext is written only to the file you choose.",
@@ -672,6 +672,7 @@ impl App {
             || self.team_join.is_some()
             || self.schedules.editor.is_some()
             || self.schedules.discard.is_some()
+            || self.recovery_dialog_open()
     }
 
     /// Shared by the backdrop and Escape. Dismissal handlers retain their busy,
@@ -701,11 +702,37 @@ impl App {
             Some(f.message(PickerMsg::Cancel))
         } else if let Some(d) = &self.files.dialog {
             Some(d.message(AttachMsg::Cancel))
+        } else if self.recovery_dialog_open() {
+            Some(Msg::RecoveryDialog(false))
         } else if self.about {
             Some(Msg::ToggleAbout)
         } else {
             None
         }
+    }
+
+    fn unavailable_recovery_dialog(&self) -> El<'_> {
+        let p = self.pal();
+        let mut rows = Column::new().spacing(12);
+        for (conv, label) in self.unavailable_work() {
+            let can_copy = self.unavailable_work_text(&conv).is_some();
+            let item = row![
+                column![t(label, 14.0, style::BOLD, p.black), t(conv.0.clone(), 10.0, style::REGULAR, p.black_50)].width(Fill),
+                button(t("Copy unsent text", 12.0, style::BOLD, p.blue_dark)).padding([4, 8])
+                    .on_press_maybe(can_copy.then(|| Msg::CopyUnavailable(conv.clone()))).style(style::btn(p, Btn::Secondary)),
+                button(t("Discard", 12.0, style::BOLD, p.red_dark)).padding([4, 8])
+                    .on_press_maybe(self.can_discard_unavailable_work(&conv).then(|| Msg::DiscardUnavailable(conv.clone()))).style(style::btn(p, Btn::Secondary)),
+            ].spacing(8).align_y(Alignment::Center);
+            rows = rows.push(search::sender_menu::identified(item.into(), format!("recovery:{}:{:?}", self.me, self.conversation_context(&conv))));
+        }
+        if self.unavailable_work().is_empty() { rows = rows.push(t("No unlisted unsent work remains.", 13.0, style::REGULAR, p.black_50)); }
+        container(column![
+            t("Unsent work for unlisted or unavailable chats", 18.0, style::BOLD, p.black),
+            t("These original destinations are not in your current chat list. This page lets you copy or discard local work without sending, joining, or redirecting it. Discard waits for running sends to finish. Cleared exploding work has no text to copy.", 13.0, style::REGULAR, p.black_50),
+            container(thin_scroll(scrollable(rows).height(Length::Shrink), p)).max_height(360),
+            self.small_btn("Close", Btn::Secondary, Some(Msg::RecoveryDialog(false))),
+        ].spacing(16)).padding(24).width(660)
+            .style(style::rounded(p.white, 8.0, Some(p.black_10))).into()
     }
 
     /// The open dialog over the page, if any (keep [`App::has_modal`] in step).
@@ -747,6 +774,9 @@ impl App {
         }
         if let Some(d) = &self.files.dialog {
             return self.modal(self.attach_dialog(d), close);
+        }
+        if self.recovery_dialog_open() {
+            return self.modal(self.unavailable_recovery_dialog(), close);
         }
         let p = self.pal();
         let mut bullets = column![].spacing(10).padding(iced::Padding { right: 12.0, ..Default::default() });
@@ -885,7 +915,10 @@ impl App {
             None if error.is_some() => space().into(),
             None => container(t("Loading conversations…", 13.0, style::REGULAR, p.black_50)).center_x(Fill).padding(24).into(),
         };
-        container(column![filter].push(error).push(list))
+        let recovery = (!self.unavailable_work().is_empty()).then(|| button(
+            t("Unsent work for unlisted chats…", 12.0, style::SEMIBOLD, p.blue_dark))
+            .padding([6, 12]).on_press(Msg::RecoveryDialog(true)).style(style::plain(Some(p.black_05))));
+        container(column![filter].push(recovery).push(error).push(list))
             .width(INBOX_WIDTH)
             .height(Fill)
             .style(style::bg(p.blue_grey))
@@ -1357,6 +1390,13 @@ impl App {
                 tail = tail.push(container(n).center_x(Fill).padding([4, 0]));
             }
         }
+        if self.has_cleared_recovery(id) {
+            tail = tail.push(container(row![
+                t("Some exploding work was cleared without confirmed delivery. Check chat history.", 12.0, style::SEMIBOLD, p.red_dark).width(Fill),
+                button(t("Discard", 12.0, style::BOLD, p.blue_dark)).padding(0)
+                    .on_press(Msg::DismissClearedWork(id.clone())).style(style::plain(None)),
+            ].spacing(8)).padding([6, 16]));
+        }
         for o in outbox {
             let mut c = Column::new();
             if let Some(r) = o.reply_to {
@@ -1376,7 +1416,7 @@ impl App {
             if let Some(e) = &o.error {
                 c = c.push(
                     row![
-                        t(format!("Failed to send: {e}"), 12.0, style::SEMIBOLD, p.red_dark),
+                        t(format!("{}: {e}", if o.rejected { "Not sent" } else { "Delivery unconfirmed" }), 12.0, style::SEMIBOLD, p.red_dark).width(Fill),
                         if o.expired {
                             row![button(t("Discard", 12.0, style::BOLD, p.blue_dark)).padding(0)
                                 .on_press(Msg::DiscardOutgoing(id.clone(), o.id)).style(style::plain(None))]
@@ -1387,10 +1427,14 @@ impl App {
                                     .style(style::plain(None)),
                                 button(t("Copy full text", 12.0, style::BOLD, p.blue_dark)).padding(0)
                                     .on_press(Msg::CopyOutgoing(id.clone(), o.id)).style(style::plain(None)),
+                                button(t("Discard", 12.0, style::BOLD, p.blue_dark)).padding(0)
+                                    .on_press(Msg::DiscardOutgoing(id.clone(), o.id)).style(style::plain(None)),
                             ].spacing(8)
                         } else {
                             row![button(t("Retry", 12.0, style::BOLD, p.blue_dark)).padding(0)
-                                .on_press(Msg::Resend(id.clone(), o.id)).style(style::plain(None))]
+                                .on_press(Msg::Resend(id.clone(), o.id)).style(style::plain(None)),
+                                button(t("Discard", 12.0, style::BOLD, p.blue_dark)).padding(0)
+                                    .on_press(Msg::DiscardOutgoing(id.clone(), o.id)).style(style::plain(None))]
                         },
                     ]
                     .spacing(8),
