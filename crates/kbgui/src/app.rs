@@ -727,6 +727,7 @@ pub enum Data {
     Sent(ConvId, OutboxId, Res<ChatMessage>),
     SendTooLong(ConvId, OutboxId),
     SendReplyUnavailable(ConvId, OutboxId),
+    SendExplodingBotUnsupported(ConvId, OutboxId),
     OutgoingDeadlines(DeadlineQuery, Res<Vec<OutgoingDeadline>>),
     Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     Newer(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
@@ -2890,6 +2891,9 @@ impl App {
                 if let Some(message) = self.outboxes.get_mut(&conv).and_then(|messages| messages.iter_mut().find(|m| m.id == out)) {
                     message.reply_unavailable = true;
                 }
+            }
+            Data::SendExplodingBotUnsupported(conv, out) => {
+                self.reject_outgoing(&conv, out, "Exploding messages to restricted bots are not supported. Restore the full draft and change its timer, mentions, or chat retention policy before sending.");
             }
             Data::Edited(id, target, mut text, deadline, r) => match r {
                 Ok(msgs) => return self.on_data(Data::Changed(id, Ok(msgs))),

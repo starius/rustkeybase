@@ -56,6 +56,7 @@ fn checked_send_result(result: kbcore::Result<kc::ChatMessage>) -> kbcore::Resul
         Ok(sent) => Ok(SendOutcome::Sent(Box::new(message(sent)))),
         Err(kbcore::Error::MessageTooLong) => Ok(SendOutcome::TooLong),
         Err(kbcore::Error::ReplyUnavailable) => Ok(SendOutcome::ReplyUnavailable),
+        Err(kbcore::Error::ExplodingBotUnsupported) => Ok(SendOutcome::ExplodingBotUnsupported),
         Err(error) => Err(error),
     }
 }
@@ -1035,6 +1036,13 @@ mod send_size_tests {
         for error in [kbcore::Error::Login("account deleted".into()), kbcore::Error::Decode("device revoked".into())] {
             assert!(inbox_err(at, error).retryable, "untyped failure text must not stop retries");
         }
+    }
+
+    #[test]
+    fn an_unsupported_exploding_bot_is_a_definitive_local_rejection() {
+        assert!(matches!(checked_send_result(Err(kbcore::Error::ExplodingBotUnsupported)), Ok(SendOutcome::ExplodingBotUnsupported)));
+        let remote = kbcore::Error::Decode("exploding messages for bots are not supported".into());
+        assert!(matches!(checked_send_result(Err(remote)), Err(kbcore::Error::Decode(_))));
     }
 
     #[test]

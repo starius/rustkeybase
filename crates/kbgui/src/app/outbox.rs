@@ -289,8 +289,10 @@ fn completed_send(conv: ConvId, out: OutboxId, retry: bool, result: Res<SendOutc
         Ok(SendOutcome::Sent(message)) => Data::Sent(conv, out, Ok(*message)),
         Ok(SendOutcome::TooLong) if !retry => Data::SendTooLong(conv, out),
         Ok(SendOutcome::ReplyUnavailable) if !retry => Data::SendReplyUnavailable(conv, out),
+        Ok(SendOutcome::ExplodingBotUnsupported) if !retry => Data::SendExplodingBotUnsupported(conv, out),
         Ok(SendOutcome::TooLong) => Data::Sent(conv, out, Err(BackendError("This retry exceeds Keybase's byte limit; an earlier attempt may already have been delivered. Check the chat before retrying the original message.".into()))),
         Ok(SendOutcome::ReplyUnavailable) => Data::Sent(conv, out, Err(BackendError("The reply target is unavailable on this retry; an earlier attempt may already have been delivered. Check the chat before retrying the original message.".into()))),
+        Ok(SendOutcome::ExplodingBotUnsupported) => Data::Sent(conv, out, Err(BackendError("Exploding messages to restricted bots are unsupported on this retry; an earlier attempt may already have been delivered. Check the chat before retrying the original message.".into()))),
         Err(error) => Data::Sent(conv, out, Err(error)),
     }
 }
@@ -466,6 +468,53 @@ mod tests {
         assert!(a.outboxes[&conv].is_empty());
         assert!(handle.is_aborted());
         assert!(a.outbox_state.forget.contains(&(conv, out)));
+    }
+
+    #[tokio::test]
+    async fn unsupported_exploding_bot_first_attempt_keeps_recovery_controls() {
+        use iced_runtime::{Action, clipboard};
+        let (mut a, conv) = app();
+        let out = queue(&mut a, &conv, Some(30));
+        let original = a.outboxes[&conv][0].text.clone();
+        drop(a.on_data(completed_send(conv.clone(), out, false, Ok(SendOutcome::ExplodingBotUnsupported))));
+        assert!(a.outboxes[&conv][0].rejected);
+        assert!(a.outboxes[&conv][0].handle.is_none());
+        assert_eq!(a.update(Msg::Resend(conv.clone(), out)).units(), 0);
+        a.set_draft(&conv, "newer unfinished draft");
+        drop(a.update(Msg::RestoreOutgoing(conv.clone(), out)));
+        assert_eq!(a.drafts[&conv].text().trim_end(), "newer unfinished draft");
+        let mut effects = iced_runtime::task::into_stream(a.update(Msg::CopyOutgoing(conv.clone(), out))).unwrap();
+        let mut copied = false;
+        while let Some(action) = effects.next().await {
+            if let Action::Clipboard(clipboard::Action::Write { contents, .. }) = action {
+                assert_eq!(contents, original);
+                copied = true;
+                break;
+            }
+        }
+        assert!(copied);
+        a.set_draft(&conv, "");
+        drop(a.update(Msg::RestoreOutgoing(conv.clone(), out)));
+        assert_eq!(a.drafts[&conv].text().trim_end(), original);
+        assert_eq!(a.compose.get(&conv), Some(&Compose::Reply(7)));
+        assert_eq!(a.explode.get(&conv), Some(&30));
+        assert!(a.outboxes[&conv].is_empty());
+    }
+
+    #[test]
+    fn unsupported_exploding_bot_retry_remains_immutable() {
+        let (mut a, conv) = app();
+        let out = queue(&mut a, &conv, Some(30));
+        let original = a.outboxes[&conv][0].text.clone();
+        let deadline = a.outboxes[&conv][0].deadline;
+        drop(a.on_data(completed_send(conv.clone(), out, true, Ok(SendOutcome::ExplodingBotUnsupported))));
+        assert!(!a.outboxes[&conv][0].rejected);
+        drop(a.update(Msg::RestoreOutgoing(conv.clone(), out)));
+        assert!(a.drafts.get(&conv).is_none_or(|draft| draft.is_empty()));
+        let pending = &a.outboxes[&conv][0];
+        assert_eq!((pending.id, &pending.text, pending.reply_to, pending.explode, pending.deadline),
+            (out, &original, Some(7), Some(30), deadline));
+        assert!(pending.error.as_ref().is_some_and(|error| error.contains("earlier attempt")));
     }
 
 }

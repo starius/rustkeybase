@@ -73,6 +73,7 @@ pub enum SendOutcome {
     Sent(Box<ChatMessage>),
     TooLong,
     ReplyUnavailable,
+    ExplodingBotUnsupported,
 }
 
 pub type BoxFuture<T, E = BackendError> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
