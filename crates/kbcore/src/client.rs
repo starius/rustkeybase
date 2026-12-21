@@ -2428,13 +2428,6 @@ impl Online {
                 EXPLODING_PAPER_ONLY.into()
             }));
         }
-        if let Some(l) = lifetime {
-            self.scheduled_prepared(conv.id.as_slice(), outbox_id, l).await?;
-            self.pending_sends.lock().unwrap().prepared(conv.id.as_slice(), outbox_id, l, Instant::now());
-            let mut m = self.send_lifetimes.lock().unwrap();
-            let e = m.entry(outbox_id.to_vec()).or_insert(l);
-            *e = (*e).min(l);
-        }
         let me = self.me();
         let cx = chat::SendCtx {
             conv,
@@ -2452,12 +2445,16 @@ impl Online {
         // A restricted bot must get it, but exploding messages for bots need teambot EKs,
         // which we do not derive: refuse rather than send it past the bot.
         if draft.bot_uid.is_some() && lifetime.is_some() {
-            return Err(client_err(if forced.is_some() {
-                "exploding messages a restricted bot should receive are not supported yet, and \
-                 this conversation's retention policy makes every message explode"
-            } else {
-                "exploding messages a restricted bot should receive are not supported yet; send it without a timer"
-            }));
+            return Err(Error::ExplodingBotUnsupported);
+        }
+        // A purely local unsupported route must not start a timer for text that
+        // cannot be posted. Existing earlier-attempt deadlines remain unchanged.
+        if let Some(l) = lifetime {
+            self.scheduled_prepared(conv.id.as_slice(), outbox_id, l).await?;
+            self.pending_sends.lock().unwrap().prepared(conv.id.as_slice(), outbox_id, l, Instant::now());
+            let mut m = self.send_lifetimes.lock().unwrap();
+            let e = m.entry(outbox_id.to_vec()).or_insert(l);
+            *e = (*e).min(l);
         }
         if let Some(b) = &draft.bot_uid {
             self.ensure_teambot_key(&u.team, &hex::encode(b)).await?;

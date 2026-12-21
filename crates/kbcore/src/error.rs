@@ -14,6 +14,9 @@ pub enum Error {
     /// A locally checked reply target cannot be used; no post was attempted.
     #[error("the reply target is missing, deleted, exploded, or could not be verified")]
     ReplyUnavailable,
+    /// A restricted-bot route cannot use exploding messages; refused before posting.
+    #[error("exploding messages a restricted bot should receive are not supported; edit the message, its timer, or the conversation's retention policy before sending")]
+    ExplodingBotUnsupported,
     #[error("vault: {0}")]
     Vault(String),
     #[error("wrong password or corrupted vault")]
@@ -69,6 +72,7 @@ impl Error {
             Error::Decode(_) => "decode".into(),
             Error::MessageTooLong => "message size".into(),
             Error::ReplyUnavailable => "reply target unavailable".into(),
+            Error::ExplodingBotUnsupported => "unsupported exploding bot message".into(),
             Error::Vault(_) => "vault".into(),
             Error::VaultAuth => "vault: wrong password or corrupted".into(),
             Error::VaultInUse => "vault in use".into(),

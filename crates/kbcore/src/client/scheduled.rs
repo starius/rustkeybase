@@ -779,10 +779,11 @@ fn validate_scheduled_reply(items: &[chat::Item], parent: u64) -> Result<()> {
 async fn record_scheduled_send_failure(store: &Arc<Store>, claimed: &StoredMessage,
     previous: ScheduledStatus, error: &Error) -> Result<()> {
     let definitive = previous == ScheduledStatus::Pending
-        && matches!(error, Error::MessageTooLong | Error::ReplyUnavailable);
+        && matches!(error, Error::MessageTooLong | Error::ReplyUnavailable | Error::ExplodingBotUnsupported);
     let reason = if definitive {
         match error {
             Error::ReplyUnavailable => "The reply target is unavailable. Edit this scheduled message and remove its reply before sending.".into(),
+            Error::ExplodingBotUnsupported => "Exploding messages to restricted bots are not supported. Edit this message, its timer, or the chat retention policy before sending.".into(),
             _ => "This message exceeds Keybase's byte limit after mentions are encoded. Edit its text before sending.".into(),
         }
     } else { format!("Delivery is uncertain: {}. Retry checks the same outgoing identifier.", error.kind()) };
@@ -1068,6 +1069,76 @@ mod tests {
             let error = validate_scheduled_reply(&items, 42).unwrap_err();
             assert!(matches!(error, Error::ReplyUnavailable));
             assert!(!transient_preparation(&error));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_exploding_bot_refusals_do_not_arm_or_erase_an_unsent_schedule() {
+        for retry in [false, true] {
+            let fixture = Fixture::new().await;
+            let store = fixture.store().await;
+            let original = ScheduledDraft { text: SecretString::new("Weather?".into()), lifetime: Some(30), ..Default::default() };
+            let message = fixture.client.schedule_message(CONV, &original, chat::now_ms() + 60_000).await.unwrap();
+            if retry {
+                store.update(|data| {
+                    let stored = data.scheduled.messages.get_mut(&message.id).unwrap();
+                    stored.message.status = ScheduledStatus::Uncertain;
+                    bump(&mut stored.message)?;
+                    Ok(true)
+                }).await.unwrap();
+                let current = fixture.client.scheduled_messages().await.unwrap().pop().unwrap();
+                fixture.client.retry_scheduled_message(message.id, current.revision).await.unwrap();
+            }
+            let candidate = store.read(|data| data.scheduled.messages[&message.id].clone());
+            let active = Active::acquire(&store).unwrap();
+            let claimed = claim_message(&store, &candidate).await.unwrap().unwrap();
+            let online = Online {
+                api: Api::for_test("http://127.0.0.1:9/".into()), device_id: "bb".repeat(16), keys: DeviceKeys::generate(),
+                merkle: Arc::new(Merkle::new(None)),
+                me: Mutex::new(Arc::new(Me { user: User { uid: "aa".repeat(16), username: "synthetic_account".into(), ..Default::default() }, puks: PukRing::default() })),
+                me_refreshed: Default::default(), store: store.clone(), conn: ChatConn::disconnected_for_test(),
+                users: Cache::new(), teams: Cache::new(), convs: Default::default(), send_lifetimes: Default::default(),
+                pending_sends: Default::default(), subteam_ids: Default::default(), auditor: Default::default(),
+                rotations: Default::default(), tlf_teams: Default::default(), index: Default::default(), loaded: Default::default(),
+                prefetch: Default::default(), unread: Default::default(), unread_total: Default::default(),
+                team_locks: Default::default(), bot_commands: Default::default(), teambot_keys: Default::default(),
+                events: broadcast::channel(16).0, closed: watch::channel(false).0, paper_only: false, ephemeral: Default::default(),
+                ident: Default::default(), reloads: Default::default(),
+            };
+            let conv = Conversation {
+                id: hex::decode(CONV).unwrap(), tlfid: vec![], topic_type: chat::TOPIC_CHAT, topic_id: vec![],
+                members_type: 0, visibility: 0, status: 0, notifications: Default::default(), member_status: 0,
+                read_msgid: 0, max_msgid: 0, mtime: 0, summaries: vec![], reset_uids: vec![], finalized_by: None,
+                supersedes: vec![], superseded_by: vec![], retention: Default::default(), expunge_upto: 0,
+            };
+            let unboxed = Unboxed { items: vec![], team: Arc::new(Team::default()), users: HashMap::new() };
+            let mut draft = chat::Draft::text("Weather?", None).unwrap();
+            // Routing already resolved this message to a restricted bot; no network or
+            // actual bot receives the synthetic text in this disconnected fixture.
+            draft.bot_uid = Some(vec![0xcc; 16]);
+            let previous_deadline = if retry {
+                store.record_scheduled_lifetime(&conv.id, message.id, 20, &"aa".repeat(16), &online.device_id).await.unwrap();
+                store.read(|data| data.scheduled.messages[&message.id].plaintext_until_ms)
+            } else { None };
+            let error = online.post_once(&conv, &unboxed, &message.id, draft, Some(30)).await.unwrap_err();
+            assert_eq!(store.read(|data| data.scheduled.messages[&message.id].plaintext_until_ms), previous_deadline,
+                "a local refusal must not arm a first attempt or extend an earlier deadline");
+            assert!(online.send_lifetimes.lock().unwrap().is_empty());
+            record_scheduled_send_failure(&store, &claimed, candidate.message.status, &error).await.unwrap();
+            let current = fixture.client.scheduled_messages().await.unwrap().pop().unwrap();
+            assert_eq!(current.status, if retry { ScheduledStatus::Uncertain } else { ScheduledStatus::Review });
+            assert_eq!(current.draft, original);
+            assert_eq!(current.id, message.id);
+            store.update(|data| {
+                let stored = data.scheduled.messages.get_mut(&message.id).unwrap();
+                assert_eq!(expire(stored, chat::now_ms() + 60_000)?, retry);
+                if retry { assert!(stored.message.draft.text.expose().is_empty()); }
+                else { assert_eq!(stored.message.draft, original); }
+                Ok(true)
+            }).await.unwrap();
+            drop(active);
+            drop(online);
+            fixture.finish().await;
         }
     }
 
