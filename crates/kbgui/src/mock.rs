@@ -1237,22 +1237,12 @@ impl Backend for MockBackend {
         });
         let done = stream::once(async move {
             let data = b"mock attachment\n";
-            let mut dest = dest;
-            let mut n = 0;
-            while mode == SaveMode::Unique && dest.exists() {
-                n += 1;
-                dest.set_file_name(format!("mock ({n}).bin"));
-            }
-            let r = if mode == SaveMode::New {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&dest)
-                    .and_then(|mut f| std::io::Write::write_all(&mut f, data))
-            } else {
-                std::fs::write(&dest, data)
-            };
-            Transfer::Done(r.map(|_| dest).map_err(BackendError::from))
+            let result = async {
+                let mut output = kbcore::attachments::OutputFile::create(&dest, mode).await?;
+                tokio::io::AsyncWriteExt::write_all(output.file(), data).await?;
+                output.commit().await
+            }.await;
+            Transfer::Done(result.map_err(BackendError::from))
         });
         Box::pin(steps.chain(done))
     }

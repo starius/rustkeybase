@@ -1344,11 +1344,55 @@ pub enum SaveMode {
     /// Replace the file at the path (the user chose it, e.g. in a save dialog). An existing
     /// file is kept until the download has fully succeeded.
     Replace,
+    /// Replacement consent applies only to this observed destination entry.
+    ReplaceConfirmed(FileVersion),
     /// Never overwrite: use the path, or `name (n).ext` next to it, reserved atomically.
     Unique,
     /// Exactly this path, which must not exist yet (reserved atomically; fails with
     /// `AlreadyExists` otherwise).
     New,
+}
+
+/// A file version observed by a chooser or an opened attachment source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64, i64, i64),
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileVersion {
+    pub fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino(), metadata.mtime(), metadata.mtime_nsec(), metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(not(unix))]
+            modified: metadata.modified().ok(),
+        }
+    }
+
+    fn at(path: &Path) -> std::io::Result<Self> {
+        std::fs::symlink_metadata(path).map(|metadata| Self::from_metadata(&metadata))
+    }
+}
+
+impl SaveMode {
+    /// Capture the destination when the user chooses or confirms it.
+    pub fn for_destination(path: &Path) -> std::io::Result<Self> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
+                Ok(Self::ReplaceConfirmed(FileVersion::from_metadata(&metadata)))
+            }
+            Ok(_) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::New),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// A file this download created. Removed on drop unless kept, and only if it is still the
@@ -1449,12 +1493,15 @@ fn numbered(name: &str, n: u32) -> String {
 pub struct OutputFile {
     out: Owned,
     /// `Replace`: where `out` (a temporary) is moved by `commit`.
-    rename_to: Option<PathBuf>,
+    rename_to: Option<(PathBuf, FileVersion)>,
     file: Option<tokio::fs::File>,
 }
 
 impl OutputFile {
     pub async fn create(dest: &Path, mode: SaveMode) -> Result<OutputFile> {
+        // Callers without an earlier chooser snapshot still bind replacement to
+        // the entry present now; absent destinations are reserved exclusively.
+        let mode = if mode == SaveMode::Replace { SaveMode::for_destination(dest)? } else { mode };
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1464,12 +1511,16 @@ impl OutputFile {
             _ => PathBuf::from("."),
         };
         let (out, file, rename_to) = match mode {
-            SaveMode::Replace => {
+            SaveMode::Replace | SaveMode::ReplaceConfirmed(_) => {
+                let current = FileVersion::at(dest)?;
+                if matches!(mode, SaveMode::ReplaceConfirmed(expected) if expected != current) {
+                    return Err(att_err("the destination changed; choose Save As again"));
+                }
                 let tag = hex::encode(crate::crypto::random_bytes::<6>());
                 // A valid destination can already use the filesystem's full name limit.
                 // Keep the temporary sibling independent of its basename.
                 let (o, f) = Owned::create(dir.join(format!(".rustkeybase-{tag}.part"))).await?;
-                (o, f, Some(dest.to_path_buf()))
+                (o, f, Some((dest.to_path_buf(), current)))
             }
             SaveMode::New => {
                 let (o, f) = Owned::create(dest.to_path_buf()).await?;
@@ -1509,16 +1560,38 @@ impl OutputFile {
             return Err(att_err("the file was replaced during the download"));
         }
         match self.rename_to.take() {
-            Some(target) => {
-                tokio::fs::rename(&self.out.path, &target).await?;
-                self.out.keep = true;
-                Ok(target)
-            }
+            Some((target, expected)) => self.replace(target, expected).await,
             None => {
                 self.out.keep = true;
                 Ok(self.out.path.clone())
             }
         }
+    }
+
+    async fn replace(mut self, target: PathBuf, expected: FileVersion) -> Result<PathBuf> {
+        let path = self.out.path.clone();
+        #[cfg(unix)]
+        let identity = self.out.id;
+        // Keep Owned in the async future: cancellation while this worker is queued
+        // removes the temporary before the worker can publish it.
+        let result = tokio::task::spawn_blocking(move || {
+            let ours = std::fs::symlink_metadata(&path).is_ok_and(|metadata| {
+                #[cfg(unix)] {
+                    use std::os::unix::fs::MetadataExt;
+                    (metadata.dev(), metadata.ino()) == identity
+                }
+                #[cfg(not(unix))] { let _ = metadata; true }
+            });
+            // No portable atomic compare-and-rename exists. Keep the entry check
+            // and rename in one worker without an asynchronous handoff between.
+            if !ours || FileVersion::at(&target).ok() != Some(expected) {
+                return Err(att_err("the destination changed; choose Save As again"));
+            }
+            std::fs::rename(&path, &target)?;
+            Ok(target)
+        }).await.map_err(att_err)?;
+        if result.is_ok() { self.out.keep = true; }
+        result
     }
 }
 
@@ -2556,6 +2629,88 @@ mod tests {
         drop(OutputFile::create(&q, SaveMode::New).await.unwrap());
         assert!(!q.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn canceling_a_queued_final_save_does_not_replace_the_existing_file() {
+        use std::future::Future;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+        runtime.block_on(async {
+            let directory = std::env::temp_dir().join(format!("kb-canceled-publish-{}", hex::encode(random_bytes::<8>())));
+            std::fs::create_dir(&directory).unwrap();
+            let destination = directory.join("report.txt");
+            std::fs::write(&destination, b"existing file").unwrap();
+            let mut download = OutputFile::create(&destination, SaveMode::Replace).await.unwrap();
+            download.file().write_all(b"verified attachment").await.unwrap();
+            download.file().sync_all().await.unwrap();
+            let (target, version) = download.rename_to.take().unwrap();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let (entered, waiting) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || { let _ = entered.send(()); let _ = blocked.recv(); });
+            waiting.await.unwrap();
+            let (admitted, queued) = tokio::sync::oneshot::channel();
+            let publication = tokio::spawn(async move {
+                let publishing = download.replace(target, version);
+                tokio::pin!(publishing);
+                let mut admitted = Some(admitted);
+                std::future::poll_fn(|context| {
+                    let result = publishing.as_mut().poll(context);
+                    if let Some(admitted) = admitted.take() { let _ = admitted.send(()); }
+                    result
+                }).await
+            });
+            queued.await.unwrap();
+            publication.abort();
+            assert!(publication.await.unwrap_err().is_cancelled());
+            let finished = tokio::task::spawn_blocking(|| ());
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), finished).await.unwrap().unwrap();
+            assert_eq!(std::fs::read(destination).unwrap(), b"existing file");
+            assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+            std::fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_as_does_not_replace_a_destination_created_during_download() {
+        use tokio::io::AsyncWriteExt;
+        let directory = std::env::temp_dir().join(format!("kb-save-consent-{}", hex::encode(random_bytes::<8>())));
+        std::fs::create_dir(&directory).unwrap();
+        let destination = directory.join("report.txt");
+        let mut download = OutputFile::create(&destination, SaveMode::Replace).await.unwrap();
+        download.file().write_all(b"downloaded attachment").await.unwrap();
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&destination) {
+            Ok(mut other) => {
+                std::io::Write::write_all(&mut other, b"a document saved meanwhile").unwrap();
+                assert!(download.commit().await.is_err(), "late files were not included in replacement consent");
+                assert_eq!(std::fs::read(&destination).unwrap(), b"a document saved meanwhile");
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "reserving a new destination is also safe");
+                assert_eq!(download.commit().await.unwrap(), destination);
+                assert_eq!(std::fs::read(&destination).unwrap(), b"downloaded attachment");
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_as_rechecks_the_existing_destination_before_publishing() {
+        use tokio::io::AsyncWriteExt;
+        let directory = std::env::temp_dir().join(format!("kb-save-replaced-{}", hex::encode(random_bytes::<8>())));
+        std::fs::create_dir(&directory).unwrap();
+        let destination = directory.join("report.txt");
+        std::fs::write(&destination, b"old consented document").unwrap();
+        let mut download = OutputFile::create(&destination, SaveMode::Replace).await.unwrap();
+        download.file().write_all(b"downloaded attachment").await.unwrap();
+        std::fs::write(&destination, b"another save changed this document").unwrap();
+        assert!(download.commit().await.is_err(), "replacement consent does not cover changed contents");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"another save changed this document");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1, "the rejected temporary is cleaned up");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(unix)]

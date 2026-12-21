@@ -69,6 +69,7 @@ pub struct FilePicker {
     pub error: Option<String>,
     /// The existing file the user is asked to replace.
     pub confirm: Option<PathBuf>,
+    confirm_mode: Option<SaveMode>,
     /// Number of this exact overwrite question, never reused after cancellation.
     confirmation: u64,
     /// The current listing request, unique across all pickers: late listings of a directory we
@@ -185,8 +186,19 @@ pub(super) async fn choose_save(context: FileContext, dir: PathBuf, name: String
     if f.is_none() {
         kbcore::log_info!("the portal save dialog returned nothing (cancelled or failed)");
     }
-    // The portal's dialog asked before replacing an existing file.
-    AttachMsg::SaveTo(context, f.map(|f| f.path().to_path_buf()), SaveMode::Replace)
+    chosen_save(context, f.map(|f| f.path().to_path_buf()))
+}
+
+/// Bind portal consent to the selected destination, before queuing the callback.
+pub(super) fn chosen_save(context: FileContext, destination: Option<PathBuf>) -> AttachMsg {
+    let Some(destination) = destination else { return AttachMsg::SaveTo(context, None, SaveMode::New); };
+    match SaveMode::for_destination(&destination) {
+        Ok(mode) => AttachMsg::SaveTo(context, Some(destination), mode),
+        Err(_) => {
+            // Keep the original callback identity so the fallback can be admitted.
+            AttachMsg::ShowPicker(context)
+        }
+    }
 }
 
 /// Read `dir` (on the blocking pool): at most [`MAX_ENTRIES`] entries, hidden ones only with
@@ -286,6 +298,7 @@ impl FilePicker {
             selected: vec![],
             error: None,
             confirm: None,
+            confirm_mode: None,
             confirmation: 0,
             request: 0,
         }
@@ -302,8 +315,18 @@ impl FilePicker {
     }
 
     fn ask_replace(&mut self, destination: PathBuf) {
+        self.confirm = None;
+        self.confirm_mode = None;
+        let mode = match SaveMode::for_destination(&destination) {
+            Ok(mode @ SaveMode::ReplaceConfirmed(_)) => mode,
+            _ => {
+                self.error = Some("The destination changed. Choose Save again.".into());
+                return;
+            }
+        };
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.confirmation = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.confirm_mode = Some(mode);
         self.confirm = Some(destination);
     }
 
@@ -505,7 +528,13 @@ impl App {
                 }
                 p.confirm = None;
                 if replace && matches!(p.mode, PickMode::Save(..)) {
-                    return self.picker_save(context, destination, SaveMode::Replace);
+                    let Some(mode) = p.confirm_mode.take() else { return Task::none(); };
+                    if SaveMode::for_destination(&destination).ok() != Some(mode) {
+                        p.ask_replace(destination);
+                        p.error = Some("The destination changed. Confirm its replacement again.".into());
+                        return Task::none();
+                    }
+                    return self.picker_save(context, destination, mode);
                 }
             }
             PickerMsg::Cancel => { self.close_file_picker(); }
@@ -689,6 +718,57 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("first.txt")).unwrap(), b"first");
         assert_eq!(std::fs::read(dir.join("second.txt")).unwrap(), b"second");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn changed_destinations_require_a_new_overwrite_question() {
+        let directory = std::env::temp_dir().join(format!("kbgui-picker-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        let destination = directory.join("report.txt");
+        std::fs::write(&destination, b"old version").unwrap();
+        let mut a = app();
+        install(&mut a, PickMode::Save(ConvId("c".into()), 7), directory.clone(), "report.txt".into());
+        send(&mut a, PickerMsg::Accept);
+        let old = a.files.picker.as_ref().unwrap().overwrite_message(true).unwrap();
+        std::fs::write(&destination, b"changed version while the question is open").unwrap();
+        drop(a.update(old.clone()));
+        assert!(a.files.picker.as_ref().unwrap().error.is_some());
+        assert!(a.files.downloads.is_empty());
+        drop(a.update(old));
+        assert!(a.files.picker.is_some(), "old consent cannot answer the replacement question");
+        confirm(&mut a, true);
+        assert!(a.files.picker.is_none());
+        assert_eq!(std::fs::read(destination).unwrap(), b"changed version while the question is open");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_save_choices_reserve_new_names_and_bind_existing_versions() {
+        let directory = std::env::temp_dir().join(format!("kbgui-native-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        let destination = directory.join("report.txt");
+        let mut a = app();
+        let context = a.file_context(PickMode::Save(ConvId("c".into()), 7)).unwrap();
+        assert!(matches!(chosen_save(context.clone(), Some(destination.clone())), AttachMsg::SaveTo(_, Some(_), SaveMode::New)));
+        std::fs::write(&destination, b"version selected by the portal").unwrap();
+        let AttachMsg::SaveTo(_, Some(_), mode @ SaveMode::ReplaceConfirmed(_)) = chosen_save(context, Some(destination.clone())) else {
+            panic!("the portal's existing destination must carry its version");
+        };
+        std::fs::write(&destination, b"another save before the result is handled").unwrap();
+        assert!(kbcore::attachments::OutputFile::create(&destination, mode).await.is_err());
+        assert_eq!(std::fs::read(destination).unwrap(), b"another save before the result is handled");
+        let mut context = a.file_context(PickMode::Save(ConvId("c".into()), 7)).unwrap();
+        context.save_path = Some(directory.join("suggested.txt"));
+        a.files.picking = Some(context.clone());
+        let AttachMsg::ShowPicker(fallback) = chosen_save(context.clone(), Some(directory.clone())) else {
+            panic!("a directory is not a save destination");
+        };
+        assert_eq!(fallback, context, "fallback keeps the exact outstanding chooser identity");
+        drop(a.on_attach(AttachMsg::ShowPicker(fallback)));
+        assert!(a.files.picker.is_some());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

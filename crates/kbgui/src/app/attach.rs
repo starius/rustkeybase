@@ -281,11 +281,7 @@ fn pick_files(context: FileContext, start: PathBuf) -> Task<Msg> {
 /// "Save as" dialog (or the test override).
 fn pick_save(context: FileContext, dir: PathBuf, name: String) -> Task<Msg> {
     if let Some(p) = std::env::var_os("RUSTKEYBASE_TEST_SAVE_PATH") {
-        return Task::done(wrap(AttachMsg::SaveTo(
-            context,
-            Some(PathBuf::from(p)),
-            SaveMode::Replace,
-        )));
+        return Task::done(wrap(picker::chosen_save(context, Some(PathBuf::from(p)))));
     }
     Task::perform(picker::choose_save(context, dir, name), wrap)
 }
@@ -730,7 +726,7 @@ impl App {
                 let target = target.clone();
                 // A failed attempt can outlive the overwrite decision. Ask again for
                 // the same path instead of overwriting something that appeared since.
-                if target.mode == SaveMode::Replace {
+                if matches!(target.mode, SaveMode::Replace | SaveMode::ReplaceConfirmed(_)) {
                     return self.choose_download_path(conv, id, target.dest);
                 }
                 return self.download_to(conv, id, target);
