@@ -252,17 +252,8 @@ impl App {
                 if u == self.me {
                     return Task::none();
                 }
-                let existing = self.inbox.data.iter().flatten().find(|c| {
-                    !c.is_team
-                        && c.participants.len() == 2
-                        && c.participants.contains(&u)
-                        && c.participants.contains(&self.me)
-                });
-                if let Some(c) = existing {
-                    let id = c.id.clone();
-                    return self.update(Msg::Select(id));
-                }
-                // As "New chat" with this one user picked.
+                // Resolve the canonical private implicit team as New chat does.
+                // Participant equality cannot distinguish conflicted/public copies.
                 self.new_chat = Some(NewChat {
                     picked: vec![u.clone()],
                     starting: true,
@@ -460,6 +451,26 @@ mod tests {
             following,
             problems: problems.iter().map(|p| p.to_string()).collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn profile_chat_resolves_the_canonical_conversation_instead_of_matching_participants() {
+        for public in [false, true] {
+            let mut a = app();
+            drop(a.enter_main(Account { username: "me".into() }));
+            let mut copy = super::super::links::tests::conv("bob (conflicted copy)", false, None, &["me", "bob"]);
+            copy.id = ConvId("conflicted-or-public".into());
+            copy.public = public;
+            a.inbox.data = Some(vec![copy]);
+            drop(a.on_people(PeopleMsg::ChatWith("bob".into())));
+            assert!(a.selected.is_none(), "participant equality cannot authorize choosing a private direct conversation");
+            assert!(a.new_chat.as_ref().is_some_and(|n| n.starting && n.picked == ["bob"]));
+            let mut canonical = super::super::links::tests::conv("bob", false, None, &["me", "bob"]);
+            canonical.id = ConvId("canonical".into());
+            drop(a.on_data(Data::Started(Ok(canonical))));
+            assert_eq!(a.selected, Some(ConvId("canonical".into())));
+            assert!(a.new_chat.is_none());
         }
     }
 
