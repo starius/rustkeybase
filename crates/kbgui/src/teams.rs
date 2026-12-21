@@ -558,7 +558,12 @@ impl App {
                 match r {
                     Ok(()) if current => return self.load_team(),
                     Ok(()) => {},
-                    Err(e) => self.panel_failed(&operation, current, e),
+                    Err(e) => {
+                        self.panel_failed(&operation, current, e);
+                        // The operation may have lost a race to another administrator.
+                        // Keep its error, but replace the stale roster and action epoch.
+                        if current { return self.load_team(); }
+                    }
                 }
             }
             TeamData::SavedDesc(operation, r) => {
@@ -995,6 +1000,22 @@ mod tests {
         let i = a.info.as_ref().unwrap();
         assert!(!i.busy);
         assert_eq!(i.error.as_deref(), Some("not an admin"));
+    }
+
+    #[test]
+    fn a_rejected_membership_race_refreshes_the_roster_without_hiding_its_error() {
+        let mut a = app();
+        drop(a.update(Msg::LoggedIn(Ok(Account { username: "me".into() }))));
+        drop(a.open_info(ConvId("g".into()), InfoTab::Members));
+        drop(a.team_update(TeamMsg::SetRole("bob".into(), "reader".into())));
+        let operation = a.info.as_ref().unwrap().operation();
+        let before = a.info.as_ref().unwrap().req;
+        let task = a.team_data(TeamData::Changed(operation, Err(BackendError("membership changed; refresh".into()))));
+        assert!(task.units() > 0);
+        let info = a.info.as_ref().unwrap();
+        assert!(!info.busy);
+        assert_ne!(info.req, before);
+        assert_eq!(info.error.as_deref(), Some("membership changed; refresh"));
     }
 
     #[test]

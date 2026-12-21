@@ -79,6 +79,39 @@ fn channel_member_roles(team: &Team) -> BTreeMap<String, (Role, bool)> {
     roles
 }
 
+/// Keep the user's operation distinct from a generic role assignment while the
+/// team write lock, fresh snapshot and any pending change are being settled.
+#[derive(Clone, Copy, Debug)]
+enum MemberOperation { Add, SetRole, Remove }
+
+struct MemberChange {
+    team: String,
+    user_version: String,
+    expected: Role,
+    role: Role,
+    operation: MemberOperation,
+}
+
+impl MemberChange {
+    fn new(team: &Team, user_version: String, role: Role, operation: MemberOperation) -> Self {
+        Self { team: team.id.clone(), expected: team.role(&user_version), user_version, role, operation }
+    }
+
+    /// This is the final admission to the generic membership writer, using the
+    /// snapshot obtained after the lock and pending-link reconciliation.
+    fn prepare(self, team: &Team) -> Result<Change> {
+        let allowed = match self.operation {
+            MemberOperation::Add => self.expected == Role::None && self.role != Role::None,
+            MemberOperation::SetRole => self.expected != Role::None && self.role != Role::None,
+            MemberOperation::Remove => self.expected != Role::None && self.role == Role::None,
+        };
+        if !allowed || team.id != self.team || team.role(&self.user_version) != self.expected {
+            return Err(Error::Team("membership changed while this action was prepared; refresh the members and try again".into()));
+        }
+        Ok(Change { set: [(self.user_version, self.role)].into() })
+    }
+}
+
 impl channels::ChannelNames for Online {
     /// The verified names of `convs`, failing closed (for duplicate-name checks).
     async fn channel_names(&self, convs: &[Conversation]) -> Result<Vec<String>> {
@@ -508,7 +541,7 @@ impl Online {
         Ok(uv)
     }
 
-    async fn change_members(&self, name: &str, change: Change) -> Result<()> {
+    async fn change_members(&self, name: &str, change: MemberChange) -> Result<()> {
         // No send to this team boxes or posts (and no other change starts) while we load,
         // check, record and post our link.
         let lock = self.named_team_lock(name).await?;
@@ -520,9 +553,10 @@ impl Online {
     }
 
     /// [`Self::change_members`] with the team's write lock held.
-    async fn change_members_locked(&self, name: &str, change: Change) -> Result<()> {
+    async fn change_members_locked(&self, name: &str, change: MemberChange) -> Result<()> {
         let t = self.team_for_write(name).await?;
         let t = self.settle_pending(t).await?;
+        let change = change.prepare(&t)?;
         let me = self.me();
         teamops::change(
             &self.api,
@@ -729,9 +763,7 @@ impl Online {
         }
         self.change_members(
             name,
-            Change {
-                set: [(uv, role)].into(),
-            },
+            MemberChange::new(&t, uv, role, MemberOperation::Add),
         )
         .await
     }
@@ -744,9 +776,7 @@ impl Online {
         }
         self.change_members(
             name,
-            Change {
-                set: [(uv, role)].into(),
-            },
+            MemberChange::new(&t, uv, role, MemberOperation::SetRole),
         )
         .await
     }
@@ -756,9 +786,7 @@ impl Online {
         let uv = self.member_uv(&t, username).await?;
         self.change_members(
             name,
-            Change {
-                set: [(uv, Role::None)].into(),
-            },
+            MemberChange::new(&t, uv, Role::None, MemberOperation::Remove),
         )
         .await
     }
@@ -783,9 +811,7 @@ impl Online {
         let t = if t.role(&my_uv) >= Role::Admin {
             self.change_members_locked(
                 name,
-                Change {
-                    set: [(my_uv, Role::Writer)].into(),
-                },
+                MemberChange::new(&t, my_uv, Role::Writer, MemberOperation::SetRole),
             )
             .await?;
             self.team_for_write(name).await?
@@ -1343,6 +1369,35 @@ mod tests {
         assert!(reconcile_pending(&mut d, &other));
         assert!(d.pending_links["t"].failed);
         assert!(send_barrier(&d, &other).is_err());
+    }
+
+    #[test]
+    fn membership_intent_survives_reload_and_pending_settlement() {
+        fn snapshot(role: Role) -> Team {
+            let mut team = Team::default();
+            team.id = "same-team".into();
+            if role != Role::None { team.members.insert("bob%1".into(), role); }
+            team
+        }
+        let writer = snapshot(Role::Writer);
+        let absent = snapshot(Role::None);
+        let reader = snapshot(Role::Reader);
+        // A SetRole selected on the old snapshot must never turn into Add after
+        // another administrator's removal is seen by the final locked reload.
+        let selected = MemberChange::new(&writer, "bob%1".into(), Role::Reader, MemberOperation::SetRole);
+        assert!(selected.prepare(&absent).is_err());
+        let selected = MemberChange::new(&absent, "bob%1".into(), Role::Reader, MemberOperation::Add);
+        assert!(selected.prepare(&writer).is_err(), "Add must not change a concurrently joined member's role");
+        let selected = MemberChange::new(&writer, "bob%1".into(), Role::None, MemberOperation::Remove);
+        assert!(selected.prepare(&reader).is_err(), "a newly changed membership must be reviewed again");
+        let selected = MemberChange::new(&writer, "bob%1".into(), Role::Reader, MemberOperation::SetRole);
+        assert_eq!(selected.prepare(&writer).unwrap().set["bob%1"], Role::Reader);
+        let selected = MemberChange::new(&absent, "bob%1".into(), Role::Writer, MemberOperation::Add);
+        assert_eq!(selected.prepare(&absent).unwrap().set["bob%1"], Role::Writer);
+        let mut other = snapshot(Role::Writer);
+        other.id = "different-team".into();
+        let selected = MemberChange::new(&writer, "bob%1".into(), Role::Reader, MemberOperation::SetRole);
+        assert!(selected.prepare(&other).is_err());
     }
 
     #[test]
