@@ -1850,8 +1850,6 @@ impl App {
         let empty = content.text().trim().is_empty();
         let suggestions = self.suggestions(id);
         let mentioning = self.mention_token(id).is_some();
-        let route_cancel = self.resolving_message(id);
-        let routing = route_cancel.is_some();
         let editor = text_editor(content)
             .id(COMPOSER_ID)
             .placeholder(hint)
@@ -1861,14 +1859,8 @@ impl App {
             .padding(Padding { top: 6.0, bottom: 4.0, left: 6.0, right: 6.0 })
             .max_height(160)
             .style(style::editor(p));
-        let editor = if route_cancel.is_none() && !self.has_modal() { editor.on_action(Msg::Edit) } else { editor };
+        let editor = if !self.has_modal() { editor.on_action(Msg::Edit) } else { editor };
         let mut col = Column::new();
-        if let Some(cancel) = route_cancel {
-            col = col.push(row![
-                t("Finding conversation…", 12.0, style::REGULAR, p.black_50).width(Fill),
-                self.small_btn("Cancel", Btn::Secondary, Some(cancel)),
-            ].spacing(8).align_y(Alignment::Center));
-        }
         let bar = |label: El<'a>| -> El<'a> {
             container(
                 row![
@@ -1920,7 +1912,7 @@ impl App {
         };
         let timer = button(timer).padding(0).on_press(Msg::ExplodeMenu(!self.explode_menu)).style(style::plain(None));
         let schedule = button(icon(Icon::Clock, 16.0, p.black_50)).padding([6, 8])
-            .on_press_maybe((!empty && !editing && !routing).then(|| self.schedule_message(ScheduledMsg::Compose)))
+            .on_press_maybe((!empty && !editing).then(|| self.schedule_message(ScheduledMsg::Compose)))
             .style(style::plain(Some(p.black_05)));
         let schedule = tip(p, schedule.into(), "Schedule message".into());
         let boxed = container(row![self.attach_button(), timer, editor, schedule].spacing(2).align_y(Alignment::Center))

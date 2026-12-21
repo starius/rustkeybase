@@ -244,12 +244,15 @@ impl App {
                 };
                 let compose = self.compose.get(&conv).copied();
                 if !self.can_schedule_new(&conv) || matches!(compose, Some(Compose::Edit(_)))
-                    || self.resolving_message(&conv).is_some()
                 {
                     return Task::none();
                 }
                 let body = self.drafts.get(&conv).map(|d| d.text()).unwrap_or_default();
                 if body.trim().is_empty() {
+                    return Task::none();
+                }
+                if kbcore::chat::scheduled_composer_command(&body) {
+                    self.banner = Some("This slash command cannot be scheduled. Choose its destination or action explicitly in the app.".into());
                     return Task::none();
                 }
                 let token = self.req();
@@ -366,6 +369,10 @@ impl App {
                 let body = editor.body.text();
                 if body.trim().is_empty() {
                     editor.error = Some("Enter a message.".into());
+                    return Task::none();
+                }
+                if kbcore::chat::scheduled_composer_command(&body) {
+                    editor.error = Some("This slash command cannot be scheduled. Choose its destination or action explicitly in the app.".into());
                     return Task::none();
                 }
                 let at = match parse_time(&editor.date, &editor.time, crate::view::now_ms()) {
@@ -832,6 +839,41 @@ mod tests {
         }));
         a.new_chat = None;
         a
+    }
+
+    #[test]
+    fn removed_commands_cannot_be_scheduled_or_saved_through_an_existing_editor() {
+        for command in ["/dm @alice private text", "/msg acme#general private text", "/leave", "/topic secret", "/mute", "/unmute", "/me action", "/shrug"] {
+            let mut app = app();
+            inbox_ready(&mut app, &["chat"]);
+            let request = app.schedules.request;
+            drop(app.scheduled_data(ScheduledData::Snapshot(request, Ok(ScheduleSnapshot::default()), None)));
+            let conv = ConvId("chat".into());
+            app.selected = Some(conv.clone());
+            app.set_draft(&conv, command);
+            drop(app.scheduled_update(ScheduledMsg::Compose));
+            assert!(app.schedules.editor.is_none(), "{command}");
+            assert_eq!(app.drafts[&conv].text().trim_end(), command);
+            assert!(app.banner.as_deref().is_some_and(|error| error.contains("cannot be scheduled")));
+            app.set_draft(&conv, "ordinary scheduled text");
+            drop(app.scheduled_update(ScheduledMsg::Compose));
+            let editor = app.schedules.editor.as_mut().unwrap();
+            editor.body = text_editor::Content::with_text(command);
+            let token = editor.token;
+            drop(app.scheduled_update(ScheduledMsg::Save(token)));
+            assert!(!app.schedules.saving);
+            assert!(app.schedules.editor.as_ref().unwrap().error.is_some());
+            app.schedules.editor = None;
+            app.schedules.messages = vec![message(9, &conv.0, crate::view::now_ms() + 3_600_000, false)];
+            drop(app.scheduled_update(ScheduledMsg::Edit([9; 16], 1)));
+            let editor = app.schedules.editor.as_mut().unwrap();
+            editor.body = text_editor::Content::with_text(command);
+            let token = editor.token;
+            drop(app.scheduled_update(ScheduledMsg::Save(token)));
+            assert!(!app.schedules.saving);
+            assert_eq!(app.schedules.editor.as_ref().unwrap().body.text().trim_end(), command);
+            assert!(app.schedules.editor.as_ref().unwrap().error.is_some());
+        }
     }
 
     #[test]

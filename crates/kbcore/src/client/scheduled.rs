@@ -68,6 +68,9 @@ fn owner(data: &VaultState) -> Result<Owner> {
 }
 
 fn valid_draft(draft: &ScheduledDraft) -> Result<()> {
+    if chat::scheduled_composer_command(draft.text.expose()) {
+        return Err(failure("This slash command is disabled for scheduled messages. Edit the scheduled text and choose its destination or action explicitly."));
+    }
     if draft.text.expose().trim().is_empty() {
         return Err(failure("A scheduled message cannot be empty."));
     }
@@ -1005,6 +1008,18 @@ mod tests {
 
     const PASSWORD: &str = "synthetic scheduled password";
     const CONV: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    #[test]
+    fn removed_commands_are_rejected_before_claiming_old_scheduled_payloads() {
+        for text in ["/msg @alice private", "/dm @alice private", " /JOIN #private", "/leave", "/headline secret", "/topic secret", "/hide @alice", "/unhide @alice", "/mute", "/unmute", "/shh", "/me action", "/shrug"] {
+            let error = valid_draft(&draft(text)).unwrap_err();
+            assert!(error.to_string().contains("disabled"), "{text}");
+            assert!(!transient_preparation(&error), "a pending schedule is held for editing, not retried blindly");
+        }
+        for text in ["ordinary text", "/unknown literal"] {
+            valid_draft(&draft(text)).unwrap();
+        }
+    }
 
     #[test]
     fn polling_future_keeps_network_work_off_the_callers_stack() {

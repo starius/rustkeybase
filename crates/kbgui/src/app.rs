@@ -62,7 +62,7 @@ pub use popup::{Popup, PopupMsg};
 pub use outbox::{DeadlineQuery, Outgoing};
 pub use attach::{AttachMsg, CAPTION_ID, Dialog, Download, FileContext, Files, Preview};
 pub use picker::{FILENAME_ID, FilePicker, Kind, LOCATION_ID, PickMode, PickerMsg};
-pub use commands::{CommandDone, PendingMessageRoute, ResolvedMessage, SuggestMsg, Suggestion};
+pub use commands::{SuggestMsg, Suggestion};
 pub use add_device::{ADD_PASSWORD_ID, ADD_PHRASE_ID, AddFlow, AddMsg, AddStage, kind as add_kind};
 pub use device_login::{LinkMsg, LinkPage, PHRASE_ID};
 pub use signup::{NameCheck, SIGNUP_DEVICE_ID, SIGNUP_USERNAME_ID, SignupMsg, SignupPage, SignupStep};
@@ -507,8 +507,6 @@ pub struct App {
     pub threads: HashMap<ConvId, Thread>,
     /// Unacknowledged sends, independent of thread reloads.
     pub outboxes: HashMap<ConvId, Vec<Outgoing>>,
-    /// A /msg recipient lookup keeps its source draft until a normal outbox can own it.
-    message_routes: HashMap<ConvId, PendingMessageRoute>,
     outbox_state: outbox::OutboxState,
     pub drafts: HashMap<ConvId, text_editor::Content>,
     pub connection: Connection,
@@ -703,9 +701,8 @@ pub enum Data {
     MentionMembers(ConvId, u64, Res<Vec<TeamMember>>),
     MentionNames(u64, Res<Vec<UserHit>>),
     /// A built-in `/command` finished.
-    Command(Res<CommandDone>),
+    Command(Res<ConvSummary>),
     Join(JoinData),
-    MessageRoute(ConvId, u64, Res<ResolvedMessage>),
     Scheduled(ScheduledData),
     People(PeopleData),
     /// "Add a device" results.
@@ -846,7 +843,6 @@ pub enum Msg {
     /// The cache's size, and the full bar.
     Cache(CacheMsg),
     Resend(ConvId, OutboxId),
-    CancelMessageRoute(ConvId, u64),
     ToggleTheme,
     ToggleAbout,
     /// Handled by the multi-account host.
@@ -1017,7 +1013,6 @@ impl App {
             selected: None,
             threads: HashMap::new(),
             outboxes: HashMap::new(),
-            message_routes: HashMap::new(),
             outbox_state: outbox::OutboxState::default(),
             drafts: HashMap::new(),
             connection: Connection::Connecting,
@@ -1230,7 +1225,7 @@ impl App {
         let Some(id) = self.selected.as_ref() else { return Task::none() };
         if !self.foreground || !self.is_signed_in() || self.suspended || self.secret_clip.closing
             || self.people.tab != Tab::Chat || self.has_modal()
-            || !self.drafts.contains_key(id) || self.resolving_message(id).is_some()
+            || !self.drafts.contains_key(id)
             || !self.threads.get(id).is_some_and(|thread| thread.msgs.data.is_some())
             || self.conv(id).is_some_and(|conv| conv.error.is_some() || !conv.reset.is_empty() || conv.finalized_by.is_some()) {
             return Task::none();
@@ -1596,10 +1591,10 @@ impl App {
 
     /// Queue `text` in the outbox of `conv` and send it (a reply if composing one).
     fn send_text(&mut self, id: ConvId, text: String, compose: Option<Compose>) -> Task<Msg> {
-        self.send_text_with_id(id, OutboxId::random(), text, compose, None)
+        self.send_text_with_id(id, OutboxId::random(), text, compose)
     }
 
-    fn send_text_with_id(&mut self, id: ConvId, out: OutboxId, mut text: String, compose: Option<Compose>, requested: Option<u64>) -> Task<Msg> {
+    fn send_text_with_id(&mut self, id: ConvId, out: OutboxId, mut text: String, compose: Option<Compose>) -> Task<Msg> {
         // A nested GUI update can retire the session before its caller resumes.
         if self.session.is_none() || !matches!(self.screen, Screen::Main) || self.secret_clip.closing {
             text.zeroize();
@@ -1609,10 +1604,7 @@ impl App {
             Some(Compose::Reply(p)) => Some(p),
             _ => None,
         };
-        let explode = match (self.composer_lifetime(&id), requested) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let explode = self.composer_lifetime(&id);
         let serial = self.req();
         self.outboxes.entry(id.clone()).or_default().push(Outgoing::new(out, text.clone(), reply_to, explode, serial));
         let recent = self.go_recent(id.clone());
@@ -1954,7 +1946,6 @@ impl App {
             Msg::Edit(action) => {
                 self.filter_active = false;
                 let Some(id) = self.selected.clone() else { return Task::none() };
-                if self.message_routes.contains_key(&id) { return Task::none(); }
                 let is_edit = action.is_edit();
                 let before = self.draft_mention_token(&id);
                 let Some(c) = self.drafts.get_mut(&id) else { return Task::none() };
@@ -1982,11 +1973,14 @@ impl App {
             }
             Msg::Send => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
-                if self.message_routes.contains_key(&id) { return Task::none(); }
                 let Some(draft) = self.drafts.get(&id) else { return Task::none() };
                 let text = draft.text().trim().to_string();
                 let compose = self.compose.get(&id).copied();
                 if text.is_empty() {
+                    return Task::none();
+                }
+                if kbcore::chat::disabled_composer_command(&text) {
+                    self.banner = Some("This slash command is disabled. Choose the destination or action explicitly in the app.".into());
                     return Task::none();
                 }
                 if let Some(Compose::Edit(target)) = compose {
@@ -1999,10 +1993,6 @@ impl App {
                     let fut = self.backend.edit(id.clone(), target, text.clone());
                     return self.spawn(fut, move |r| Data::Edited(id, target, text, deadline, r));
                 }
-                if let Some(task) = self.message_command(&id, &text, compose) {
-                    let stop = self.typing_update(&id, false);
-                    return Task::batch([stop, task]);
-                }
                 self.drafts.insert(id.clone(), text_editor::Content::new());
                 self.compose.remove(&id);
                 let stop = self.typing_update(&id, false);
@@ -2014,7 +2004,6 @@ impl App {
                 };
                 return Task::batch([stop, self.send_text(id, text, compose)]);
             }
-            Msg::CancelMessageRoute(id, request) => self.cancel_message_route(&id, request),
             Msg::Resend(id, out) => {
                 self.expire_outgoing(Instant::now());
                 let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) else {
@@ -2033,7 +2022,6 @@ impl App {
             Msg::StartEdit(target) => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 let Some(Body::Text(text)) = self.msg(&id, target).map(|m| m.body.clone()) else { return Task::none() };
-                self.cancel_composer_route(&id);
                 // Typing into the composer stops: what follows is an edit, not a message.
                 let stop = self.typing_update(&id, false);
                 self.enter_edit(&id, target, &text);
@@ -2056,7 +2044,6 @@ impl App {
             Msg::StartReply(target) => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 if self.target_gone(&id, target) { return Task::none(); }
-                self.cancel_composer_route(&id);
                 if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
                     // Set the restored draft's reply target before end_edit can promote
                     // a failed edit. That recovery must remain labeled as an edit.
@@ -2087,7 +2074,6 @@ impl App {
                     return self.all_update(AllMsg::Close);
                 }
                 let Some(id) = self.selected.clone() else { return Task::none() };
-                if let Some(cancel) = self.resolving_message(&id) { return self.update_inner(cancel); }
                 if self.mention_token(&id).is_some() || !self.suggestions(&id).is_empty() {
                     return self.on_suggest(SuggestMsg::Close);
                 }
@@ -2117,10 +2103,8 @@ impl App {
                 let c = self.confirm_delete.take().expect("checked above");
                 let (id, target) = (c.origin.conv, c.target);
                 if self.compose.get(&id) == Some(&Compose::Edit(target)) {
-                    self.cancel_composer_route(&id);
                     self.end_edit(&id);
                 } else if self.compose.get(&id) == Some(&Compose::Reply(target)) {
-                    self.cancel_composer_route(&id);
                     self.compose.remove(&id);
                 }
                 let fut = self.backend.delete(id.clone(), target);
@@ -2753,7 +2737,6 @@ impl App {
             },
             Data::Command(r) => return self.on_command_done(r),
             Data::Join(d) => return self.join_data(d),
-            Data::MessageRoute(source, request, r) => return self.message_route_ready(source, request, r),
             Data::Scheduled(d) => return self.scheduled_data(d),
             Data::FullName(data) => return self.full_name_data(data),
             Data::People(d) => return self.on_people_data(d),
@@ -2834,7 +2817,6 @@ impl App {
         self.inbox_badges.clear();
         self.threads.clear();
         self.outboxes.clear();
-        self.message_routes.clear();
         self.outbox_state = outbox::OutboxState::default();
         self.clear_files();
         self.drafts.clear();
@@ -3999,7 +3981,8 @@ pub(crate) mod tests {
     fn rendered_chat_actions_reject_another_conversation_and_session() {
         let (mut a, backend, first, second) = action_app();
         let old = a.conversation_context(&first);
-        drop(a.on_command_done(Ok(CommandDone::Open(summary(&second)))));
+        a.apply_summary(summary(&second));
+        drop(a.update(Msg::Select(second.clone())));
         a.set_draft(&second, "a different conversation's draft");
         for event in [
             Msg::AskDelete(3), Msg::StartEdit(3), Msg::StartReply(3), Msg::MarkUnread(3),
@@ -4109,7 +4092,8 @@ pub(crate) mod tests {
         drop(a.open_info(first, crate::teams::InfoTab::Members));
         let old = a.panel_context(a.info.as_ref().unwrap());
         let beta = a.conv(&second).unwrap().clone();
-        drop(a.on_command_done(Ok(CommandDone::Open(beta))));
+        a.apply_summary(beta);
+        drop(a.update(Msg::Select(second.clone())));
         assert_eq!(a.update(old.wrap(Msg::Team(TeamMsg::SetRole("alice".into(), "admin".into())))).units(), 0);
         assert!(backend.team_role_requests().is_empty());
         let current = a.panel_context(a.info.as_ref().unwrap());

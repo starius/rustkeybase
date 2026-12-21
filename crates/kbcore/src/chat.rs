@@ -2302,6 +2302,23 @@ fn find_bytes(h: &[u8], n: &[u8]) -> Option<usize> {
     h.windows(n.len()).position(|w| w == n)
 }
 
+/// Commands removed from the GUI must never become literal outgoing messages in
+/// an existing scheduled queue. Unknown slash-prefixed prose remains ordinary text.
+pub fn disabled_composer_command(text: &str) -> bool {
+    let Some(rest) = text.trim_start().strip_prefix('/') else { return false };
+    let name = rest.split_whitespace().next().unwrap_or_default();
+    matches!(name.to_ascii_lowercase().as_str(),
+        "msg" | "dm" | "join" | "leave" | "headline" | "topic" | "hide" | "unhide")
+}
+
+/// No built-in command can be deferred as a literal scheduled message.
+pub fn scheduled_composer_command(text: &str) -> bool {
+    if disabled_composer_command(text) { return true; }
+    let Some(rest) = text.trim_start().strip_prefix('/') else { return false };
+    matches!(rest.split_whitespace().next().unwrap_or_default().to_ascii_lowercase().as_str(),
+        "me" | "shrug" | "mute" | "unmute" | "shh")
+}
+
 impl Draft {
     /// Match Go's chat/msgchecker UTF-8 text and encrypted body byte limits. The wrapper
     /// is the same MessageBodyVersioned used by box_message_with; secretbox adds 16 bytes.

@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn local_leaves_retire_chat_controls_and_notification_actions_but_keep_the_channel_browser() {
         use crate::teams::Confirm;
-        for action in ["command", "channel", "team"] {
+        for action in ["channel", "team"] {
             let mut app = app();
             let conv = ConvId("one".into());
             app.selected = Some(conv.clone());
@@ -152,19 +152,15 @@ mod tests {
             drop(app.on_popup(PopupMsg::Hover(windows[0], true)));
             let before = app.notifier.generation();
 
-            if action == "command" {
-                drop(app.on_command_done(Ok(CommandDone::Left(conv.clone()))));
+            let confirm = if action == "team" { Confirm::LeaveTeam } else { Confirm::LeaveChannel(conv.clone()) };
+            drop(app.team_update(TeamMsg::Ask(Some(confirm))));
+            drop(app.team_update(TeamMsg::Confirmed));
+            let operation = app.info.as_ref().unwrap().operation();
+            drop(app.team_data(if action == "team" {
+                TeamData::LeftTeam(operation, "team".into(), Ok(()))
             } else {
-                let confirm = if action == "team" { Confirm::LeaveTeam } else { Confirm::LeaveChannel(conv.clone()) };
-                drop(app.team_update(TeamMsg::Ask(Some(confirm))));
-                drop(app.team_update(TeamMsg::Confirmed));
-                let operation = app.info.as_ref().unwrap().operation();
-                drop(app.team_data(if action == "team" {
-                    TeamData::LeftTeam(operation, "team".into(), Ok(()))
-                } else {
-                    TeamData::LeftChannel(operation, conv.clone(), Ok(()))
-                }));
-            }
+                TeamData::LeftChannel(operation, conv.clone(), Ok(()))
+            }));
 
             assert!(app.conv(&conv).is_none());
             assert!(app.selected.is_none() && app.search.is_none() && app.confirm_delete.is_none());
@@ -203,7 +199,7 @@ mod tests {
                 drop(match result {
                     0 => app.team_data(TeamData::Conv(operation, Ok(earlier))),
                     1 => app.team_data(TeamData::Notifications(operation, Ok(earlier))),
-                    2 => app.on_command_done(Ok(CommandDone::Conv(earlier))),
+                    2 => app.on_command_done(Ok(earlier)),
                     _ => app.on_event(Event::ConvMetadataUpdated(earlier)),
                 });
                 assert!(app.conv(&conv).is_none(), "metadata is not evidence that we rejoined");
@@ -238,24 +234,18 @@ mod tests {
     #[test]
     fn explicit_joins_and_membership_pushes_can_restore_an_absent_conversation() {
         use crate::teams::{TeamData, TeamMsg};
-        for command in [false, true] {
-            let mut app = app();
-            let conv = ConvId("one".into());
-            let joined = app.conv(&conv).unwrap().clone();
-            app.remove_inbox_chat(&conv);
-            drop(app.open_info(ConvId("other".into()), InfoTab::Channels));
-            if command {
-                drop(app.on_command_done(Ok(CommandDone::Open(joined.clone()))));
-            } else {
-                drop(app.team_update(TeamMsg::Join(conv.clone())));
-                let operation = app.info.as_ref().unwrap().operation();
-                drop(app.team_data(TeamData::Joined(operation, conv.clone(), Ok(joined.clone()))));
-            }
-            assert!(app.conv(&conv).is_some());
-            app.remove_inbox_chat(&conv);
-            drop(app.on_event(Event::ConvUpdated(joined)));
-            assert!(app.conv(&conv).is_some());
-        }
+        let mut app = app();
+        let conv = ConvId("one".into());
+        let joined = app.conv(&conv).unwrap().clone();
+        app.remove_inbox_chat(&conv);
+        drop(app.open_info(ConvId("other".into()), InfoTab::Channels));
+        drop(app.team_update(TeamMsg::Join(conv.clone())));
+        let operation = app.info.as_ref().unwrap().operation();
+        drop(app.team_data(TeamData::Joined(operation, conv.clone(), Ok(joined.clone()))));
+        assert!(app.conv(&conv).is_some());
+        app.remove_inbox_chat(&conv);
+        drop(app.on_event(Event::ConvUpdated(joined)));
+        assert!(app.conv(&conv).is_some());
     }
 
     #[test]

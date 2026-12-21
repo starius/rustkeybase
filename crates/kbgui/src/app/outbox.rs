@@ -88,6 +88,12 @@ impl App {
             return Task::none();
         };
         if let Some(handle) = o.handle.take() { handle.abort(); }
+        if kbcore::chat::disabled_composer_command(&text) {
+            o.error = Some("This slash command is disabled. Restore the text and choose its destination or action explicitly.".into());
+            let mut text = text;
+            text.zeroize();
+            return Task::none();
+        }
         let deadline = o.deadline;
         let future = match explode {
             Some(l) => self.backend.send_exploding(conv.clone(), out, text, reply_to, l),

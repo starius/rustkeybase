@@ -241,9 +241,6 @@ impl App {
         let Some(id) = self.selected.clone() else {
             return Task::none();
         };
-        if self.message_routes.contains_key(&id) {
-            return Task::none();
-        }
         let Some(content) = self.drafts.get_mut(&id) else {
             return Task::none();
         };

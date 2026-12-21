@@ -980,10 +980,10 @@ mod app_tests {
                 "older quote" => drop(a.update(Msg::JumpTo(200))),
                 "end" => drop(a.update(Msg::ChatScroll(ChatScrollMsg::Apply(ScrollKey::End)))),
                 "background send" => {
-                    // A resolved /msg can send elsewhere after the user has left its source.
+                    // A background send must not replace the viewed chat's landing choice.
                     let other = ConvId("other".into());
                     drop(a.load_thread(other.clone()));
-                    drop(a.send_text_with_id(other, OutboxId([1; 16]), "test".into(), None, None));
+                    drop(a.send_text_with_id(other, OutboxId([1; 16]), "test".into(), None));
                     assert_eq!(a.selected.as_ref(), Some(&conv));
                 }
                 _ => {}

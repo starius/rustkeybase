@@ -63,3 +63,6 @@
   Keybase message formatting and preserve normal keyboard behavior.
 - Preserve deterministic fallback avatar colors and independent local
   and global search preferences. Reuse shared behavior where possible.
+- Keep slash commands limited to innocuous current-chat actions such as
+  mute and unmute. Use explicit UI controls for message routing,
+  membership changes, and shared metadata changes.

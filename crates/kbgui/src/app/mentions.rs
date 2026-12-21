@@ -81,7 +81,7 @@ impl App {
     pub(crate) fn mention_token(&self, conv: &ConvId) -> Option<MentionToken> {
         if !matches!(self.screen, Screen::Main) || self.people.tab != Tab::Chat
             || self.has_modal() || self.secret_clip.closing || self.suspended || self.session.is_none()
-            || self.selected.as_ref() != Some(conv) || self.message_routes.contains_key(conv)
+            || self.selected.as_ref() != Some(conv)
             || self.suggest_closed.as_ref() == Some(conv)
         { return None; }
         let summary = self.conv(conv)?;
