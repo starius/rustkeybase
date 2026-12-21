@@ -54,6 +54,7 @@ pub struct Info {
     pub confirm: Option<Confirm>,
     /// Loads of an older request are dropped.
     req: u64,
+    channels_req: u64,
     /// A rendered panel's callback generation (separate from its load request).
     actions: u64,
     /// This opening of the panel, and its one mutation currently in flight.
@@ -249,6 +250,7 @@ impl App {
             error: None,
             confirm: None,
             req,
+            channels_req: req,
             actions: req,
             instance: req,
             operation: None,
@@ -258,6 +260,17 @@ impl App {
 
     /// Load the panel's team members and channels.
     fn load_team(&mut self) -> Task<Msg> {
+        let roster = self.load_team_roster();
+        let Some(info) = &mut self.info else { return roster };
+        let Some(team) = info.team.clone() else { return roster };
+        let req = info.req;
+        info.channels_req = req;
+        let channels = self.spawn(self.backend.channels(team), move |r| team_data(TeamData::Channels(req, r)));
+        Task::batch([roster, channels])
+    }
+
+    /// Membership and team-description changes do not need a scan of every channel.
+    fn load_team_roster(&mut self) -> Task<Msg> {
         let req = self.req();
         let Some(info) = &mut self.info else { return Task::none() };
         let Some(team) = info.team.clone() else { return Task::none() };
@@ -267,10 +280,9 @@ impl App {
         info.members_loading = false;
         info.members_req = 0;
         let members = info.tab == InfoTab::Members;
-        let a = self.spawn(self.backend.team_info(team.clone()), move |r| team_data(TeamData::Info(req, r)));
-        let b = self.spawn(self.backend.channels(team), move |r| team_data(TeamData::Channels(req, r)));
+        let a = self.spawn(self.backend.team_info(team), move |r| team_data(TeamData::Info(req, r)));
         let c = if members { self.load_channel_members() } else { Task::none() };
-        Task::batch([a, b, c])
+        Task::batch([a, c])
     }
 
     /// A single bounded read for the explicitly opened channel-members list.
@@ -357,8 +369,9 @@ impl App {
                 let mut chans: Vec<&ConvSummary> = convs.filter(|c| c.is_team && c.name == team && c.channel.is_some()).collect();
                 chans.sort_by_key(|c| c.channel.as_deref() != Some("general"));
                 let Some(id) = chans.first().map(|c| c.id.clone()) else { return Task::none() };
-                let select = self.update(Msg::Select(id.clone()));
-                return Task::batch([select, self.open_info(id, InfoTab::Channels)]);
+                let info = self.open_info(id.clone(), InfoTab::Channels);
+                let select = self.update(Msg::Select(id));
+                return Task::batch([select, info]);
             }
             TeamMsg::AddUser(s) => {
                 if let Some(i) = &mut self.info {
@@ -457,8 +470,9 @@ impl App {
                     return Task::none();
                 }
                 let tab = self.info.as_ref().map_or(InfoTab::Channels, |i| i.tab);
-                let select = self.update(Msg::Select(conv.clone()));
-                return Task::batch([select, self.open_info(conv, tab)]);
+                let info = self.open_info(conv.clone(), tab);
+                let select = self.update(Msg::Select(conv));
+                return Task::batch([select, info]);
             }
             TeamMsg::Mute(on) | TeamMsg::Hide(on) => {
                 let Some((i, operation)) = self.begin_panel() else { return Task::none() };
@@ -552,20 +566,20 @@ impl App {
                 }
             }
             TeamData::Channels(req, r) => {
-                if let Some(i) = self.info.as_mut().filter(|i| i.req == req) {
+                if let Some(i) = self.info.as_mut().filter(|i| i.channels_req == req) {
                     i.channels = Some(r);
                 }
             }
             TeamData::Changed(operation, r) => {
                 let current = self.finish_panel(&operation);
                 match r {
-                    Ok(()) if current => return self.load_team(),
+                    Ok(()) if current => return self.load_team_roster(),
                     Ok(()) => {},
                     Err(e) => {
                         self.panel_failed(&operation, current, e);
                         // The operation may have lost a race to another administrator.
                         // Keep its error, but replace the stale roster and action epoch.
-                        if current { return self.load_team(); }
+                        if current { return self.load_team_roster(); }
                     }
                 }
             }
@@ -655,9 +669,9 @@ impl App {
                         // Acknowledged creation is never left as a resubmittable
                         // failed dialog. Refresh instead if metadata is unavailable.
                         if !loaded { return self.load_inbox(); }
-                        let select = self.update(Msg::Select(id.clone()));
                         let tab = if self.info.is_some() { InfoTab::Channels } else { InfoTab::Members };
-                        let open = if self.info.is_some() { self.open_info(id, tab) } else { Task::none() };
+                        let open = if self.info.is_some() { self.open_info(id.clone(), tab) } else { Task::none() };
+                        let select = self.update(Msg::Select(id));
                         return Task::batch([select, open]);
                     }
                     Err(e) if current => {
@@ -1241,6 +1255,50 @@ mod tests {
         assert_ne!(second, third);
         drop(app.team_data(TeamData::Members(second, ConvId("r".into()), Ok(Vec::new()))));
         assert!(app.info.as_ref().unwrap().members_loading, "an old refresh cannot finish a newer one");
+    }
+
+    #[test]
+    fn failed_team_actions_refresh_the_roster_without_scanning_channels() {
+        for description in [false, true] {
+            let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+            let (mut app, _) = App::new(Handle(backend.clone()));
+            app.inbox.data = Some(vec![summary("g", "t", "general")]);
+            let tab = if description { InfoTab::Team } else { InfoTab::Members };
+            drop(app.open_info(ConvId("g".into()), tab));
+            let channels_request = app.info.as_ref().unwrap().req;
+            let before = backend.team_read_requests();
+            let (_, operation) = app.begin_panel().unwrap();
+            let result = Err(BackendError("membership changed; refresh".into()));
+            drop(app.team_data(if description { TeamData::SavedDesc(operation, result) } else { TeamData::Changed(operation, result) }));
+            let after = backend.team_read_requests();
+            assert_eq!(after.0, before.0 + 1, "refresh the team's verified roster");
+            assert_eq!(after.1, before.1, "neither failure needs per-channel metadata");
+            assert_eq!(after.2, before.2 + u64::from(!description));
+            // The original channel scan is still useful; a roster-only request
+            // must not fence its result out and leave Channels loading forever.
+            drop(app.team_data(TeamData::Channels(channels_request, Ok(Vec::new()))));
+            assert_eq!(app.info.as_ref().unwrap().channels, Some(Ok(Vec::new())));
+        }
+    }
+
+    #[test]
+    fn creating_a_channel_with_an_open_panel_starts_one_panel_load() {
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        let (mut app, _) = App::new(Handle(backend.clone()));
+        drop(app.update(Msg::LoggedIn(Ok(Account { username: "me".into() }))));
+        app.inbox.data = Some(vec![summary("g", "t", "general")]);
+        app.selected = Some(ConvId("g".into()));
+        drop(app.open_info(ConvId("g".into()), InfoTab::Members));
+        drop(app.team_update(TeamMsg::Dialog(Some(DialogKind::Channel("t".into())))));
+        drop(app.team_update(TeamMsg::DialogName("created".into())));
+        drop(app.team_update(TeamMsg::DialogSubmit));
+        let request = app.dialog.as_ref().unwrap().request;
+        let before = backend.team_read_requests();
+        drop(app.team_data(TeamData::Created(request, Ok(summary("created", "t", "created").into()))));
+        let after = backend.team_read_requests();
+        assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2), (1, 1, 0));
+        assert_eq!(app.info.as_ref().unwrap().tab, InfoTab::Channels);
+        assert_eq!(app.info.as_ref().unwrap().conv, ConvId("created".into()));
     }
 
 }

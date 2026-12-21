@@ -102,6 +102,8 @@ struct State {
     #[cfg(test)]
     team_role_requests: Vec<(String, String, String)>,
     #[cfg(test)]
+    team_read_requests: (u64, u64, u64),
+    #[cfg(test)]
     delete_requests: Vec<(ConvId, MsgId)>,
     #[cfg(test)]
     send_requests: Vec<SendRequest>,
@@ -294,6 +296,11 @@ impl MockBackend {
     #[cfg(test)]
     pub(crate) fn team_role_requests(&self) -> Vec<(String, String, String)> {
         self.st.lock().unwrap().team_role_requests.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn team_read_requests(&self) -> (u64, u64, u64) {
+        self.st.lock().unwrap().team_read_requests
     }
 
     #[cfg(test)]
@@ -597,6 +604,8 @@ impl Backend for MockBackend {
     }
 
     fn team_info(&self, team: String) -> BoxFuture<TeamInfo> {
+        #[cfg(test)]
+        { self.st.lock().unwrap().team_read_requests.0 += 1; }
         self.call(move |st| {
             let me = st.me();
             let t = st.team(&team)?;
@@ -610,6 +619,8 @@ impl Backend for MockBackend {
     }
 
     fn channel_members(&self, conv: ConvId) -> BoxFuture<Vec<TeamMember>> {
+        #[cfg(test)]
+        { self.st.lock().unwrap().team_read_requests.2 += 1; }
         self.call(move |st| {
             let summary = st.convs.get(&conv.0).ok_or_else(|| BackendError("no such conversation".into()))?.summary.clone();
             if !summary.is_team || summary.channel.is_none() {
@@ -704,6 +715,8 @@ impl Backend for MockBackend {
     }
 
     fn channels(&self, team: String) -> BoxFuture<Vec<ChannelInfo>> {
+        #[cfg(test)]
+        { self.st.lock().unwrap().team_read_requests.1 += 1; }
         self.call(move |st| {
             st.team(&team)?;
             let mut v: Vec<ChannelInfo> = st
