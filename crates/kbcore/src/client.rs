@@ -937,9 +937,16 @@ impl Store {
             let s = self;
             let c2 = c.clone();
             let r: Result<()> = async {
-                let Some(p) = s.fenced(move || c2.with(|e| e.prepare_with(changes, evict))).await? else {
-                    return Ok(());
-                };
+                // cache_op already admitted this transaction and close waits for it.
+                // Keep one fence through both workers and the vault write. Rechecking
+                // admission after close signaled cancellation would turn a normal lock
+                // into a failed commit and wipe the cache.
+                let fence = s.cache_fence.clone().read_owned().await;
+                let (prepared, fence) = blocking(move || {
+                    let prepared = c2.with(|e| e.prepare_with(changes, evict))?;
+                    Ok((prepared, fence))
+                }).await?;
+                let Some(p) = prepared else { return Ok(()) };
                 let generation = p.generation();
                 let saved = s
                     .update_closing(move |d| {
@@ -947,7 +954,8 @@ impl Store {
                         Ok(true)
                     })
                     .await;
-                s.fenced(move || {
+                blocking(move || {
+                    let _fence = fence;
                     c.with(|e| match saved {
                         Ok(()) => e.finish(p),
                         Err(err) => {
@@ -4652,6 +4660,47 @@ mod tests {
         assert!(c.with(|e| Ok(e.range(&[1; 32]))).unwrap().is_none());
         store.close().await;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn locking_during_a_cache_commit_preserves_the_saved_history() {
+        let (store, dir) = cache_store("lock-commit");
+        store.cache_commit(vec![one_page(&[1; 32])]).await.unwrap();
+        let cache_dir = store.cache_dir();
+        let files = || std::fs::read_dir(&cache_dir).unwrap().count();
+        let before = files();
+
+        // Hold the generation write until the new chunk exists and the lock has begun.
+        let writer = store.writer.lock().await;
+        let saving = tokio::spawn({
+            let s = store.clone();
+            async move { s.cache_commit(vec![one_page(&[2; 32])]).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while files() <= before {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the second commit should have written a chunk");
+        let mut cancel = store.cancel.subscribe();
+        let closing = tokio::spawn({
+            let s = store.clone();
+            async move { s.close().await }
+        });
+        cancel.wait_for(|closed| *closed).await.unwrap();
+        assert!(!closing.is_finished());
+        drop(writer);
+        closing.await.unwrap();
+        saving.await.unwrap().unwrap();
+
+        // Reopening with the generation from disk also catches a skipped manifest write.
+        let (vault, state) = Vault::open(&dir.join("v.bin"), "password1").unwrap();
+        let reopened = Store::new(vault, state);
+        let cache = reopened.cache().await.unwrap();
+        for id in [1, 2] {
+            assert_eq!(cache.with(|e| Ok(e.read(&[id; 32], 1, 3).len())).unwrap(), 3);
+        }
+        reopened.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
