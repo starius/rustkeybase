@@ -104,6 +104,8 @@ struct State {
     #[cfg(test)]
     team_read_requests: (u64, u64, u64),
     #[cfg(test)]
+    unread_badge_requests: u64,
+    #[cfg(test)]
     delete_requests: Vec<(ConvId, MsgId)>,
     #[cfg(test)]
     send_requests: Vec<SendRequest>,
@@ -301,6 +303,11 @@ impl MockBackend {
     #[cfg(test)]
     pub(crate) fn team_read_requests(&self) -> (u64, u64, u64) {
         self.st.lock().unwrap().team_read_requests
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unread_badge_requests(&self) -> u64 {
+        self.st.lock().unwrap().unread_badge_requests
     }
 
     #[cfg(test)]
@@ -831,6 +838,8 @@ impl Backend for MockBackend {
     }
 
     fn unread_badges(&self) -> BoxFuture<Vec<kbcore::client::UnreadBadge>> {
+        #[cfg(test)]
+        { self.st.lock().unwrap().unread_badge_requests += 1; }
         self.call(|state| Ok(state.convs.values().filter(|chat| !chat.summary.left).map(|chat| {
             let summary = chat.summary();
             kbcore::client::UnreadBadge { conv: summary.id.0, desktop: summary.unread_count, total: summary.unread_total }

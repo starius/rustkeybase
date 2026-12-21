@@ -535,3 +535,92 @@ fn a_live_message_fencing_old_attention_counts_defers_only_unresolved_badges() {
     assert!(app.account_has_attention());
     assert!(app.attention.invalid_badges.is_empty());
 }
+
+#[test]
+fn irrelevant_unloaded_mention_expiries_do_not_query_or_accumulate_tombstones() {
+    for policy in ["muted", "never", "zero"] {
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        let (mut app, _) = App::new(Handle(backend.clone()));
+        drop(app.enter_main(Account { username: "me".into() }));
+        let id = ConvId("unopened".into());
+        let mut chat = super::super::tests::summary(&id);
+        chat.notifications.desktop = if policy == "never" { NotificationMode::Never } else { NotificationMode::Mentions };
+        chat.muted = policy == "muted";
+        chat.unread_count = u32::from(policy != "zero");
+        chat.unread_total = Some(500);
+        app.inbox.data = Some(vec![chat]);
+        let before = backend.unread_badge_requests();
+        for n in 11..500 {
+            let mention = ChatMessage { explode: Some(i64::MAX), ..message(n, "@me") };
+            incoming(&mut app, &id, mention);
+            app.attention.live.get_mut(&id).unwrap().mentions.get_mut(&n).unwrap().2 = Some(1);
+            drop(app.update(Msg::Tick));
+        }
+        assert_eq!(backend.unread_badge_requests(), before, "{policy}");
+        assert!(app.exploded.is_empty(), "attention-only expiries need no permanent IDs: {policy}");
+        assert!(app.attention.live[&id].mentions.is_empty());
+        assert!(app.attention.request.is_none());
+    }
+}
+
+#[test]
+fn successful_badge_refreshes_coalesce_staggered_expiries() {
+    let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+    let (mut app, _) = App::new(Handle(backend.clone()));
+    drop(app.enter_main(Account { username: "me".into() }));
+    let id = ConvId("unopened".into());
+    let mut chat = super::super::tests::summary(&id);
+    chat.notifications.desktop = NotificationMode::Mentions;
+    chat.unread_total = Some(10);
+    app.inbox.data = Some(vec![chat]);
+    let expire = |app: &mut App, n| {
+        incoming(app, &id, ChatMessage { explode: Some(i64::MAX), ..message(n, "@me") });
+        app.conv_mut(&id).unwrap().unread_count = 1;
+        app.attention.live.get_mut(&id).unwrap().mentions.get_mut(&n).unwrap().2 = Some(1);
+        drop(app.update(Msg::Tick));
+    };
+    expire(&mut app, 11);
+    assert_eq!(backend.unread_badge_requests(), 1);
+    let first = app.attention.request.unwrap();
+    drop(app.attention_done(first, Ok(vec![kbcore::client::UnreadBadge {
+        conv: id.0.clone(), desktop: 0, total: Some(9),
+    }])));
+    expire(&mut app, 12);
+    let timer = app.attention.request.unwrap();
+    for n in 13..20 { expire(&mut app, n); }
+    assert_eq!(app.attention.request, Some(timer), "one callback owns the cooldown");
+    assert_eq!(backend.unread_badge_requests(), 1, "successful queries also have a bounded rate");
+    assert!(app.exploded.is_empty());
+    app.attention.cooldown = Some(Instant::now() - Duration::from_secs(1));
+    drop(app.attention_retry(timer));
+    assert_eq!(backend.unread_badge_requests(), 2);
+    assert_ne!(app.attention.request, Some(timer));
+    assert_eq!(app.attention_retry(timer).units(), 0);
+}
+
+#[test]
+fn attention_expiry_preserves_inflight_page_guards_and_retires_preview_decodes() {
+    use super::super::attach::{AttachData, Preview};
+    for loading_thread in [false, true] {
+        let (mut app, id) = app(NotificationMode::Mentions);
+        let original = ChatMessage { explode: Some(i64::MAX), ..message(11, "@me") };
+        incoming(&mut app, &id, original.clone());
+        let request = if loading_thread {
+            drop(app.load_thread(id.clone()));
+            app.threads[&id].msgs.in_flight
+        } else { None };
+        app.files.previews.insert((id.clone(), 11), Preview::Loading);
+        app.attention.live.get_mut(&id).unwrap().mentions.get_mut(&11).unwrap().2 = Some(1);
+        drop(app.update(Msg::Tick));
+        assert_eq!(app.exploded.contains(&(id.clone(), 11)), loading_thread);
+        assert!(!app.files.previews.contains_key(&(id.clone(), 11)));
+        drop(app.on_attach_data(AttachData::Preview(id.clone(), 11, Ok(Image {
+            width: 1, height: 1, rgba: vec![0; 4],
+        }))));
+        assert!(!app.files.previews.contains_key(&(id.clone(), 11)), "an old decode is ignored");
+        if let Some(request) = request {
+            drop(app.on_data(Data::Thread(id.clone(), request, Ok((vec![original], None)))));
+            assert!(matches!(app.msg(&id, 11).unwrap().body, Body::Exploded { .. }), "an older page cannot restore text");
+        }
+    }
+}

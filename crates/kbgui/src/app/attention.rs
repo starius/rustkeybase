@@ -4,6 +4,7 @@ use super::*;
 use std::collections::{BTreeMap, HashSet};
 
 const MAX_LIVE_MENTIONS: usize = 128;
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct State {
@@ -13,6 +14,7 @@ pub(super) struct State {
     request: Option<u64>,
     badge_at: HashMap<ConvId, u64>,
     failures: u8,
+    cooldown: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -129,11 +131,20 @@ impl App {
     /// Expiry or a page tombstone can retire a mention without a Changed push. Keep the
     /// unread high-water mark: an earlier ordinary message may still be awaiting a badge.
     pub(super) fn attention_gone(&mut self, conv: &ConvId, id: MsgId) {
+        // Expiry only changes the orange indicator when a mentions-policy chat
+        // still has a nonzero server desktop count. Muted/Never chats and a
+        // settled zero badge can retire their local evidence without syncAll.
+        let refresh = self.conv(conv).is_some_and(|chat| {
+            !chat.muted && !chat.left && chat.error.is_none()
+                && chat.notifications.desktop == NotificationMode::Mentions
+                && chat.unread_count > 0
+        });
         if let Some(live) = self.attention.live.get_mut(conv)
             && live.mentions.remove(&id).is_some()
         {
             // A badge request already in flight can still include the retired mention.
             live.at = self.next_req;
+            if !refresh { return; }
             self.attention.invalid_badges.insert(conv.clone(), self.next_req);
             // An outstanding request owns its retry/cooldown. Its stale result
             // will schedule reconciliation without the update tail bypassing it.
@@ -254,9 +265,14 @@ impl App {
 
     pub(super) fn refresh_attention(&mut self) -> Task<Msg> {
         if self.attention.refresh && self.attention.request.is_none() {
-            self.attention.refresh = false;
             let request = self.req();
             self.attention.request = Some(request);
+            if let Some(delay) = self.attention.cooldown.and_then(|until| until.checked_duration_since(Instant::now())) {
+                // One timer owns this interval, coalescing staggered expiries
+                // even when each preceding account-wide request succeeded.
+                return self.spawn(async move { tokio::time::sleep(delay).await }, move |_| Data::AttentionRetry(request));
+            }
+            self.attention.refresh = false;
             return self.spawn(self.backend.unread_badges(), move |result| {
                 Data::Attention(request, result)
             });
@@ -277,6 +293,7 @@ impl App {
             kbcore::log_warn!("refreshing unread attention counts failed");
             return self.defer_attention_refresh(request);
         };
+        self.attention.cooldown = Some(Instant::now() + REFRESH_COOLDOWN);
         let counts: HashMap<_, _> = counts
             .into_iter()
             .map(|count| (ConvId(count.conv.clone()), count))

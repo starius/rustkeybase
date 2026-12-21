@@ -1353,8 +1353,18 @@ impl App {
         let due: Vec<(ConvId, MsgId)> =
             self.edit_deadlines.iter().filter(|(_, d)| **d <= now).map(|(k, _)| k.clone()).collect();
         let attention = self.expired_attention(now);
-        for (conv, id) in gone.into_iter().chain(due).chain(attention) {
+        for (conv, id) in gone.into_iter().chain(due) {
             self.purge_exploded(&conv, id);
+        }
+        for (conv, id) in attention {
+            // Attention alone holds no plaintext. Keep a tombstone whenever a
+            // thread or search can still install an older copy; otherwise the
+            // bounded live-mention collection needs no session-long ID record.
+            let key = (conv.clone(), id);
+            let remember = self.exploded.contains(&key) || self.threads.contains_key(&conv)
+                || self.search.as_ref().is_some_and(|search| search.conv == conv) || self.all.is_some();
+            self.purge_exploded(&conv, id);
+            if !remember { self.exploded.remove(&key); }
         }
     }
 
