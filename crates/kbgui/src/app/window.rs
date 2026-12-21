@@ -1207,7 +1207,7 @@ mod app_tests {
         assert_eq!(ids(&a, &conv), [1001, 1002]);
         assert_eq!((t.cursor, t.newer_cursor), (Some(995), None));
         assert!(!t.newer);
-        assert_eq!(a.conv(&conv).unwrap().read_upto, 150, "the fresh page did not bridge the unread gap");
+        assert_eq!(a.conv(&conv).unwrap().read_upto, 1002, "the fresh live tail can be marked read");
     }
 
     #[test]
@@ -1241,7 +1241,7 @@ mod app_tests {
             let rows = (1000..=1002).map(|id| msg(id, "fresh")).collect();
             drop(a.on_data(Data::Thread(conv.clone(), repair, Ok((rows, Some(1000))))));
             assert!(a.threads[&conv].has_live_tail());
-            assert_eq!(a.conv(&conv).unwrap().read_upto, 900, "replacement did not bridge the unread gap");
+            assert_eq!(a.conv(&conv).unwrap().read_upto, 1002, "successful replacement permits reading the live tail");
         }
     }
 
@@ -1306,7 +1306,7 @@ mod app_tests {
         let rows = (1000..=1003).map(|id| msg(id, "fresh")).collect();
         drop(a.on_data(Data::Thread(conv.clone(), retry, Ok((rows, Some(1000))))));
         assert_eq!(ids(&a, &conv), [1000, 1001, 1002, 1003, 1004]);
-        assert_eq!(a.conv(&conv).unwrap().read_upto, 900, "a later push cannot bridge missing history");
+        assert_eq!(a.conv(&conv).unwrap().read_upto, 1004, "successful replacement includes the later push");
         drop(a.on_event(Event::ThreadStale(other.clone())));
         assert!(!a.threads.contains_key(&other));
         assert!(a.threads[&conv].has_live_tail());
@@ -1488,59 +1488,47 @@ mod app_tests {
         assert!(a.threads[&conv].older_loading);
     }
 
-    #[test]
-    fn a_recovered_tail_leaves_its_unseen_gap_unread_until_older_history_bridges_it() {
-        let (mut a, conv) = unread_window();
-        drop(a.on_event(Event::Resync));
-        let request = a.threads[&conv].msgs.in_flight.unwrap();
-        let rows = (1051..=1100).map(|id| msg(id, "recovered tail")).collect();
-        drop(a.on_data(Data::Thread(conv.clone(), request, Ok((rows, Some(1051))))));
-        assert!(a.threads[&conv].has_live_tail());
-        drop(a.on_event(Event::NewMessage(conv.clone(), msg(1101, "later push"))));
-        drop(a.update(Msg::WindowFocus(true)));
-        assert_eq!(a.conv(&conv).unwrap().read_upto, 900, "901..1050 was never displayed");
-        assert!(a.reads.is_empty());
-
-        // The raw page includes intervening edit/control records, so visible
-        // messages need not have consecutive IDs to prove contiguous coverage.
-        drop(a.load_older_for_test(&conv));
-        let older = a.threads[&conv].older_req;
-        let rows = (901..1051).filter(|id| id % 2 == 1).map(|id| msg(id, "older history")).collect();
-        drop(a.on_data(Data::Older(conv.clone(), older, Ok((rows, Some(901))))));
-        drop(a.update(Msg::WindowFocus(true)));
-        assert_eq!(a.conv(&conv).unwrap().read_upto, 1101);
-        assert_eq!(a.reads[&conv].intent.unwrap().op, ReadMarker::Read(1101));
-    }
-
-    #[test]
-    fn only_a_confirmed_read_position_can_bridge_a_replacement_tail() {
-        for completed in [false, true] {
+    #[tokio::test]
+    async fn viewing_the_live_tail_clears_an_unread_backlog_larger_than_one_raw_page() {
+        for sparse in [false, true] {
             let (mut a, conv) = unread_window();
-            // All rows through 1000 really were displayed when this write began.
-            drop(a.mark_read());
-            if completed { drop(a.read_marker_done(conv.clone(), ReadMarker::Read(1000), Ok(()))); }
-            let mut summary = super::super::tests::summary(&conv);
-            (summary.read_upto, summary.max_id, summary.unread, summary.unread_total) = (900, 1002, true, Some(2));
-            a.apply_summary(summary);
-            drop(a.load_thread(conv.clone()));
+            a.new_chat = None;
+            a.focused = false;
+            a.selected = None;
+            a.threads.remove(&conv);
+            let summary = a.conv_mut(&conv).unwrap();
+            (summary.read_upto, summary.max_id, summary.unread, summary.unread_count, summary.unread_total) =
+                (100, 5000, true, 4900, Some(4900));
+            drop(a.update(Msg::Select(conv.clone())));
             let request = a.threads[&conv].msgs.in_flight.unwrap();
-            let rows = (1001..=1002).map(|id| msg(id, "new tail")).collect();
-            drop(a.on_data(Data::Thread(conv.clone(), request, Ok((rows, Some(1001))))));
-            let intent = a.reads[&conv].intent.unwrap().op;
-            assert_eq!(intent, ReadMarker::Read(if completed { 1002 } else { 1000 }),
-                "a pending optimistic marker cannot stand in for the server's acknowledgement");
+            // Raw pages contain edits, reactions and deletes too. A busy chat
+            // can have just a few visible messages in its newest 100 records.
+            let rows = (4901..=5000).filter(|id| !sparse || id % 20 == 0)
+                .map(|id| msg(id, "newest messages")).collect();
+            drop(a.on_data(Data::Thread(conv.clone(), request, Ok((rows, Some(4901))))));
+            assert_eq!(a.conv(&conv).unwrap().read_upto, 100, "unfocused loading is not reading");
+            assert!(a.reads.is_empty());
+            assert!(a.threads[&conv].has_live_tail());
+
+            a.focused = true;
+            drop(a.update(Msg::JumpRecent(conv.clone())));
+            let summary = a.conv(&conv).unwrap();
+            assert_eq!(summary.read_upto, 5000);
+            assert!(!summary.unread && summary.unread_count == 0 && summary.unread_total == Some(0));
+            assert!(!a.chat_has_attention(summary) && !a.account_has_attention());
+            assert_eq!(a.reads[&conv].intent.unwrap().op, ReadMarker::Read(5000));
+
+            // Marking the viewed tail read does not discard older history.
+            assert_eq!(a.threads[&conv].cursor, Some(4901));
+            drop(a.load_older_for_test(&conv));
+            let older = a.threads[&conv].older_req;
+            assert!(a.threads[&conv].older_loading);
+            drop(a.on_data(Data::Older(conv.clone(), older,
+                Ok((vec![msg(4801, "older history"), msg(4900, "older history")], Some(4801))))));
+            assert_eq!(ids(&a, &conv).first(), Some(&4801));
+            assert_eq!(ids(&a, &conv).last(), Some(&5000));
+            assert_eq!(a.conv(&conv).unwrap().read_upto, 5000);
         }
-        let (mut a, conv) = unread_window();
-        drop(a.mark_read());
-        drop(a.read_marker_done(conv.clone(), ReadMarker::Read(1000), Ok(())));
-        drop(a.set_read_marker(conv.clone(), ReadMarker::Unread(950)));
-        a.kept_unread = None;
-        let t = a.threads.get_mut(&conv).unwrap();
-        t.cursor = Some(1001);
-        t.msgs.data = Some(vec![msg(1001, "fresh")]);
-        drop(a.mark_read());
-        assert_eq!(a.reads[&conv].intent.unwrap().op, ReadMarker::Unread(950),
-            "an explicit unread boundary also needs a contiguous bridge");
     }
 
     #[test]
