@@ -50,6 +50,7 @@ fn checked_send_result(result: kbcore::Result<kc::ChatMessage>) -> kbcore::Resul
     match result {
         Ok(sent) => Ok(SendOutcome::Sent(Box::new(message(sent)))),
         Err(kbcore::Error::MessageTooLong) => Ok(SendOutcome::TooLong),
+        Err(kbcore::Error::ReplyUnavailable) => Ok(SendOutcome::ReplyUnavailable),
         Err(error) => Err(error),
     }
 }
@@ -993,6 +994,11 @@ fn gui_page(p: kbcore::search::all::Page<kc::ChatMessage>) -> kbcore::search::al
 #[cfg(test)]
 mod send_size_tests {
     use super::*;
+
+    #[test]
+    fn an_unavailable_reply_is_returned_as_a_definitive_local_rejection() {
+        assert!(matches!(checked_send_result(Err(kbcore::Error::ReplyUnavailable)), Ok(SendOutcome::ReplyUnavailable)));
+    }
 
     #[test]
     fn only_a_typed_local_length_error_is_a_definitive_send_rejection() {

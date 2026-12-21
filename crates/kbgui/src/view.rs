@@ -1363,7 +1363,7 @@ impl App {
                         t(format!("Failed to send: {e}"), 12.0, style::SEMIBOLD, p.red_dark),
                         if o.rejected {
                             row![
-                                button(t("Restore draft", 12.0, style::BOLD, p.blue_dark)).padding(0)
+                                button(t(if o.reply_unavailable { "Restore without reply" } else { "Restore draft" }, 12.0, style::BOLD, p.blue_dark)).padding(0)
                                     .on_press_maybe(self.can_restore_outgoing(id).then(|| Msg::RestoreOutgoing(id.clone(), o.id)))
                                     .style(style::plain(None)),
                                 button(t("Copy full text", 12.0, style::BOLD, p.blue_dark)).padding(0)

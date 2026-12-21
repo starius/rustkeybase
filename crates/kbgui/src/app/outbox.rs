@@ -11,6 +11,7 @@ pub struct Outgoing {
     pub explode: Option<u64>,
     pub error: Option<String>,
     pub rejected: bool,
+    pub reply_unavailable: bool,
     serial: u64,
     deadline: Option<Instant>,
     handle: Option<iced::task::Handle>,
@@ -20,7 +21,7 @@ impl Outgoing {
     pub(super) fn new(id: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>, serial: u64) -> Self {
         let now = Instant::now();
         let deadline = explode.map(|l| now.checked_add(Duration::from_secs(l)).unwrap_or(now));
-        Self { id, text, reply_to, explode, error: None, rejected: false, serial, deadline, handle: None }
+        Self { id, text, reply_to, explode, error: None, rejected: false, reply_unavailable: false, serial, deadline, handle: None }
     }
 
     pub fn remaining(&self) -> Option<i64> {
@@ -114,12 +115,7 @@ impl App {
             }
         };
         let c = conv.clone();
-        let (task, handle) = self.spawn(future, move |result| match result {
-            Ok(SendOutcome::Sent(message)) => Data::Sent(c, out, Ok(*message)),
-            Ok(SendOutcome::TooLong) if !retry => Data::SendTooLong(c, out),
-            Ok(SendOutcome::TooLong) => Data::Sent(c, out, Err(BackendError("This retry exceeds Keybase's byte limit; an earlier attempt may already have been delivered. Check the chat before retrying the original message.".into()))),
-            Err(error) => Data::Sent(c, out, Err(error)),
-        }).abortable();
+        let (task, handle) = self.spawn(future, move |result| completed_send(c, out, retry, result)).abortable();
         if let Some(o) = self.outboxes.get_mut(&conv).and_then(|v| v.iter_mut().find(|o| o.id == out)) {
             o.handle = Some(handle.abort_on_drop());
         }
@@ -144,7 +140,7 @@ impl App {
         self.expire_outgoing(Instant::now());
         if !self.can_restore_outgoing(&conv) { return Task::none(); }
         let Some(message) = self.outboxes.get(&conv).and_then(|messages| messages.iter().find(|m| m.id == out && m.rejected)) else { return Task::none() };
-        let (text, reply_to, lifetime) = (message.text.clone(), message.reply_to, message.explode);
+        let (text, reply_to, lifetime) = (message.text.clone(), message.reply_to.filter(|_| !message.reply_unavailable), message.explode);
         self.set_draft(&conv, &text);
         if let Some(reply) = reply_to.filter(|id| !self.target_gone(&conv, *id)) { self.compose.insert(conv.clone(), Compose::Reply(reply)); }
         if let Some(seconds) = lifetime {
@@ -267,6 +263,18 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+/// A local refusal cannot make a possibly delivered earlier attempt editable.
+fn completed_send(conv: ConvId, out: OutboxId, retry: bool, result: Res<SendOutcome>) -> Data {
+    match result {
+        Ok(SendOutcome::Sent(message)) => Data::Sent(conv, out, Ok(*message)),
+        Ok(SendOutcome::TooLong) if !retry => Data::SendTooLong(conv, out),
+        Ok(SendOutcome::ReplyUnavailable) if !retry => Data::SendReplyUnavailable(conv, out),
+        Ok(SendOutcome::TooLong) => Data::Sent(conv, out, Err(BackendError("This retry exceeds Keybase's byte limit; an earlier attempt may already have been delivered. Check the chat before retrying the original message.".into()))),
+        Ok(SendOutcome::ReplyUnavailable) => Data::Sent(conv, out, Err(BackendError("The reply target is unavailable on this retry; an earlier attempt may already have been delivered. Check the chat before retrying the original message.".into()))),
+        Err(error) => Data::Sent(conv, out, Err(error)),
     }
 }
 
@@ -443,4 +451,17 @@ mod tests {
         assert!(a.outbox_state.forget.contains(&(conv, out)));
     }
 
+}
+
+#[cfg(test)]
+mod reply_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_replies_are_editable_only_before_any_ambiguous_attempt() {
+        let conv = ConvId("chat".into());
+        let out = OutboxId([41; 16]);
+        assert!(matches!(completed_send(conv.clone(), out, false, Ok(SendOutcome::ReplyUnavailable)), Data::SendReplyUnavailable(_, _)));
+        assert!(matches!(completed_send(conv, out, true, Ok(SendOutcome::ReplyUnavailable)), Data::Sent(_, _, Err(_))));
+    }
 }

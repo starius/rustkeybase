@@ -692,6 +692,7 @@ pub enum Data {
     CacheChanged(u64, Res<()>, Res<CacheStatus>),
     Sent(ConvId, OutboxId, Res<ChatMessage>),
     SendTooLong(ConvId, OutboxId),
+    SendReplyUnavailable(ConvId, OutboxId),
     OutgoingDeadlines(DeadlineQuery, Res<Vec<OutgoingDeadline>>),
     Older(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
     Newer(ConvId, u64, Res<(Vec<ChatMessage>, Option<MsgId>)>),
@@ -2769,6 +2770,12 @@ impl App {
             Data::SendTooLong(conv, out) => {
                 self.reject_outgoing(&conv, out, "This message exceeds Keybase's byte limit after mentions are encoded. Restore the full draft and shorten it before sending.");
             }
+            Data::SendReplyUnavailable(conv, out) => {
+                self.reject_outgoing(&conv, out, "The reply target is unavailable. Restore the full text without its reply before sending again.");
+                if let Some(message) = self.outboxes.get_mut(&conv).and_then(|messages| messages.iter_mut().find(|m| m.id == out)) {
+                    message.reply_unavailable = true;
+                }
+            }
             Data::Edited(id, target, mut text, deadline, r) => match r {
                 Ok(msgs) => return self.on_data(Data::Changed(id, Ok(msgs))),
                 // A gone message (also if its thread is gone) cannot reopen an edit.
@@ -3602,6 +3609,27 @@ pub(crate) mod tests {
             assert!(app.outboxes[&conv].is_empty());
             assert_eq!(app.drafts[&other].text().trim_end(), "another chat's text");
         }
+    }
+
+    #[test]
+    fn unavailable_reply_recovery_explicitly_detaches_the_parent_and_keeps_all_text() {
+        use crate::app::press_test_util::PointerUi;
+        use iced::mouse;
+        let (mut app, conv, _) = opened();
+        let out = OutboxId([42; 16]);
+        let full = "first synthetic line\nsecond line\nlast line remains editable";
+        app.outboxes.insert(conv.clone(), vec![Outgoing::new(out, full.into(), Some(2), None, 1)]);
+        drop(app.on_data(Data::SendReplyUnavailable(conv.clone(), out)));
+        assert!(app.outboxes[&conv][0].rejected && app.outboxes[&conv][0].reply_unavailable);
+        assert_eq!(app.outboxes[&conv][0].reply_to, Some(2), "the retained attempt is not silently rewritten");
+        let mut ui = PointerUi::new();
+        let point = ui.label(&app, "Restore without reply");
+        for event in [mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+            for message in ui.event(&app, event, point) { drop(app.update(message)); }
+        }
+        assert_eq!(app.drafts[&conv].text().trim_end(), full);
+        assert!(!app.compose.contains_key(&conv), "even a stale visible parent must be detached explicitly");
+        assert!(app.outboxes[&conv].is_empty());
     }
 
     #[test]

@@ -52,11 +52,12 @@ pub struct JoinOutcome {
     pub verification_error: Option<String>,
 }
 
-/// A definitive local size rejection is distinct from an ambiguous transport failure.
+/// Definitive local refusals are distinct from ambiguous transport failures.
 #[derive(Clone, Debug)]
 pub enum SendOutcome {
     Sent(Box<ChatMessage>),
     TooLong,
+    ReplyUnavailable,
 }
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send>>;
