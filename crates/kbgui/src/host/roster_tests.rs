@@ -296,3 +296,32 @@ async fn an_unresolved_registration_keeps_its_recovery_route_without_blocking_an
     assert!(matches!(host.entries[host.index(pending).unwrap()].app.screen, Screen::Finishing { .. }));
     assert!(host.entries.iter().any(|entry| entry.id == new_account));
 }
+
+#[test]
+fn signup_recovery_replaces_the_name_from_an_earlier_failed_login() {
+    use crate::backend::{Account, BackendError};
+    let mut host = super::tests::host();
+    let index = 0;
+    let id = host.entries[index].id;
+    let mut form = app::Form::login();
+    form.a = "alice".into();
+    form.busy = true;
+    host.entries[index].app.screen = Screen::Login(form);
+    host.entries[index].pending_username = Some("alice".into());
+    drop(host.update(Msg::Background(id, AppMsg::LoginFailed(BackendError("wrong paper key".into()), Ok(None)))));
+    assert!(host.entries[index].pending_username.is_none());
+    let signup = app::SignupPage { username: "bob".into(), busy: true, ..Default::default() };
+    host.entries[index].app.screen = Screen::Signup(Box::new(signup));
+    // Neither an old callback nor a form-derived label identifies the retained vault.
+    let stale = AppMsg::Signup(app::SignupMsg::AfterFailure(
+        "offline".into(), Ok(Some(Account { username: "stale".into() }))));
+    drop(host.update(Msg::Background(id, AppMsg::Auth(u64::MAX, Box::new(stale)))));
+    assert!(host.entries[index].pending_username.is_none());
+    let recovered = AppMsg::Signup(app::SignupMsg::AfterFailure(
+        "offline".into(), Ok(Some(Account { username: "bob".into() }))));
+    drop(host.update(Msg::Background(id, recovered)));
+    assert!(matches!(host.entries[index].app.screen, Screen::Finishing { busy: false, .. }));
+    assert_eq!(host.entries[index].pending_username.as_deref(), Some("bob"));
+    assert_eq!(host.entries[index].app.account_label.as_deref(), Some("bob"));
+    assert_eq!(host.entry_username(&host.entries[index]), Some("bob"));
+}

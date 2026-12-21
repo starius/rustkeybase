@@ -116,8 +116,8 @@ pub enum SignupMsg {
     /// The final availability check before the device page.
     Confirmed(String, Res<Availability>),
     Created(Res<Account>),
-    /// After a failed sign-up: whether the vault now holds a pending account.
-    AfterFailure(String, Res<DeviceInfo>),
+    /// After a failed sign-up: the account retained in the vault, if any.
+    AfterFailure(String, Res<Option<Account>>),
     MakePaperKey,
     PaperKey(Res<CreatedPaperKey>),
     AskSkip(bool),
@@ -314,14 +314,15 @@ impl App {
                     Err(e) => {
                         // Was the account (possibly) made? Then it is finished from the vault.
                         let e = clean(e);
-                        let fut = b.device();
+                        let fut = b.pending_login();
                         return self.credential(fut, move |r| Msg::Signup(SignupMsg::AfterFailure(e.clone(), r)));
                     }
                 }
             }
             SignupMsg::AfterFailure(e, r) => {
                 let Some(p) = self.signup_page() else { return Task::none() };
-                if matches!(r, Ok(DeviceInfo { pending: true, .. })) {
+                if let Ok(Some(account)) = r {
+                    self.account_label = Some(account.username);
                     self.screen = Screen::Finishing { busy: false, error: Some(e) };
                 } else {
                     p.busy = false;

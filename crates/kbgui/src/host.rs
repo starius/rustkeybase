@@ -440,7 +440,11 @@ impl Host {
             && matches!(unwrapped(&msg), AppMsg::LoggedOut(_, _, Err(_)));
         let opened = match unwrapped(&msg) { AppMsg::Popup(PopupMsg::Opened(window)) => Some(*window), _ => None };
         let completing_logout = matches!(unwrapped(&msg), AppMsg::LoggedOut(_, _, Ok(())));
-        let unlocked_username = match unwrapped(&msg) { AppMsg::Unlocked(Ok(Some(account))) | AppMsg::ManagedVault(_, Ok(app::ManagedVaultResult::Ready(Some(account)))) | AppMsg::LoginFailed(_, Ok(Some(account))) => Some(account.username.clone()), _ => None };
+        let unlocked_username = match unwrapped(&msg) {
+            AppMsg::Unlocked(Ok(Some(account))) | AppMsg::ManagedVault(_, Ok(app::ManagedVaultResult::Ready(Some(account))))
+            | AppMsg::LoginFailed(_, Ok(Some(account))) | AppMsg::Signup(app::SignupMsg::AfterFailure(_, Ok(Some(account)))) => Some(account.username.clone()),
+            _ => None,
+        };
         let task = self.entries[index].app.update(msg);
         if let Some(username) = unlocked_username && previous_screen != std::mem::discriminant(&self.entries[index].app.screen)
             && matches!(self.entries[index].app.screen, Screen::Finishing { .. } | Screen::Main) {
@@ -505,8 +509,8 @@ impl Host {
                 _ => {}
             }
         }
-        if let Screen::Login(form) = &self.entries[index].app.screen && form.busy {
-            self.entries[index].pending_username = Some(form.a.trim().to_ascii_lowercase());
+        if let Screen::Login(form) = &self.entries[index].app.screen {
+            self.entries[index].pending_username = form.busy.then(|| form.a.trim().to_ascii_lowercase());
         }
         // The account's App is authoritative: a stale wrapped ToggleTheme may have been
         // rejected by its own session guard. Only synchronize a change it accepted.
