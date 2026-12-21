@@ -661,9 +661,15 @@ mod tests {
         assert!(members(&a.user, &[a.user.clone(), reset]).is_err());
     }
 
-    fn inbox_row(tlf: &[u8], kind: i64, visibility: i64, status: i64) -> msgpack::Value {
+    fn inbox_row(tlf: &[u8], kind: i64, visibility: i64, member_status: i64) -> msgpack::Value {
+        inbox_row_with_status(tlf, kind, visibility, member_status, 0)
+    }
+
+    fn inbox_row_with_status(
+        tlf: &[u8], kind: i64, visibility: i64, member_status: i64, status: i64,
+    ) -> msgpack::Value {
         use msgpack::{bin, map};
-        let topic = vec![status as u8; 16];
+        let topic = vec![member_status as u8; 16];
         let id = sha256(&[tlf, &topic, b"1"].concat());
         let triple = map([
             ("tlfid", bin(tlf)), ("topicType", chat::TOPIC_CHAT.into()), ("topicID", bin(topic)),
@@ -671,8 +677,9 @@ mod tests {
         let md = map([
             ("conversationID", bin(id)), ("idTriple", triple),
             ("membersType", kind.into()), ("visibility", visibility.into()),
+            ("status", status.into()),
         ]);
-        map([("metadata", md), ("readerInfo", map([("status", status.into())]))])
+        map([("metadata", md), ("readerInfo", map([("status", member_status.into())]))])
     }
 
     async fn inbox_reply(
@@ -686,8 +693,41 @@ mod tests {
         assert_eq!(get(query, "tlfID"), Some(&msgpack::bin(tlf)));
         assert_eq!(get(query, "tlfVisibility"), Some(&chat::VISIBILITY_PRIVATE.into()));
         assert!(get(query, "membersTypes").unwrap().as_array().unwrap().contains(&kind.into()));
+        assert_eq!(get(query, "memberStatus"), Some(&Value::Array((0..=5).map(Value::from).collect())));
+        // Model the remote default: without explicit conversation statuses, even an
+        // active member's muted or hidden conversation is absent from the reply.
+        let statuses = get(query, "status").and_then(Value::as_array).filter(|s| !s.is_empty())
+            .cloned().unwrap_or_else(|| vec![0.into(), 1.into()]);
+        let rows = rows.into_iter().filter(|row| {
+            let md = get(row, "metadata").unwrap();
+            statuses.contains(get(md, "status").unwrap())
+        }).collect();
         let full = map([("conversations", Value::Array(rows))]);
         action_response(server, &req, map([("inbox", map([("full", full)]))])).await;
+    }
+
+    #[tokio::test]
+    async fn canonical_chat_finds_muted_and_hidden_native_and_upgraded_chats() {
+        use chat::{MEMBERS_IMPTEAM as NATIVE, MEMBERS_IMPTEAMUPGRADE as UPGRADE, VISIBILITY_PRIVATE as PRIVATE};
+        let native = [1u8; 16];
+        let old = [2u8; 16];
+        for kind in [NATIVE, UPGRADE] {
+            for status in [crate::channels::STATUS_IGNORED, crate::channels::STATUS_MUTED] {
+                let team = Team::with_test_keys(&hex::encode(native), &[], &[], &[hex::encode(old)]);
+                let tlf = if kind == NATIVE { native } else { old };
+                let row = inbox_row_with_status(&tlf, kind, PRIVATE, 0, status);
+                let (rpc, mut server) = Rpc::test_connection();
+                let task = tokio::spawn(async move { existing_chat(&rpc, &team).await });
+                let (native_rows, old_rows) = if kind == NATIVE { (vec![row], vec![]) } else { (vec![], vec![row]) };
+                inbox_reply(&mut server, &native, NATIVE, native_rows).await;
+                inbox_reply(&mut server, &old, UPGRADE, old_rows).await;
+                let found = task.await.unwrap().unwrap().expect("reuse the existing canonical chat");
+                assert_eq!(found.tlfid, tlf);
+                assert_eq!(found.members_type, kind);
+                assert_eq!(found.status, status);
+                assert_eq!(found.member_status, 0);
+            }
+        }
     }
 
     #[tokio::test]

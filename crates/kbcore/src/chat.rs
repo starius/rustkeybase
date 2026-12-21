@@ -412,7 +412,7 @@ pub async fn get_inbox_topic(
     .await
 }
 
-/// Private implicit chats for a native team ID or an upgraded KBFS TLF ID, any member status.
+/// Private implicit chats for a native team ID or an upgraded KBFS TLF ID, any status.
 /// The caller binds the returned membership type and TLF to the verified team's chain.
 pub async fn find_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<Conversation>> {
     let convs = query_inbox(
@@ -422,6 +422,9 @@ pub async fn find_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<Conversat
             ("tlfID", msgpack::bin(tlfid.to_vec())),
             ("tlfVisibility", Value::from(VISIBILITY_PRIVATE)),
             ("membersTypes", Value::Array(vec![MEMBERS_IMPTEAM.into(), MEMBERS_IMPTEAMUPGRADE.into()])),
+            // An omitted/empty status only finds unfiled and favorite chats. Canonical
+            // lookup must also find hidden, muted, blocked and reported conversations.
+            ("status", Value::Array((0..=5).map(Value::from).collect())),
             (
                 "memberStatus",
                 Value::Array((0..=5).map(Value::from).collect()),
