@@ -366,13 +366,114 @@ impl Session {
 
     async fn check_reopened_history(self, client: Client) {
         client.unlock("synthetic dispatcher password").await.unwrap();
-        let (after, _) = client.thread_cached(&self.chat.conv.id_hex()).await.unwrap().unwrap();
+        assert!(client.thread_cached(&self.chat.conv.id_hex()).await.unwrap().is_none(),
+            "a restart must wait for current retention metadata before previewing");
+        let (store, _, _) = client.current().await.unwrap();
+        let cache = store.cache().await.unwrap();
+        let page = cache.with(|e| Ok(cached::read_page(e, &self.chat.conv.id,
+            cached::Want::Newest, 100, chat::now_ms()))).unwrap().unwrap();
+        let after: Vec<_> = chat::render(&page.items, None, &HashMap::new()).into_iter().map(to_chat_message).collect();
         assert_eq!(after.iter().map(|m| m.id).collect::<Vec<_>>(), [80]);
         assert_eq!(after[0].body, MsgBody::Text("message 80".into()));
         client.lock().await;
         self.finish().await;
     }
 }
+
+#[tokio::test]
+async fn current_cache_search_and_preview_apply_age_and_expunge_without_new_messages() {
+    let s = Session::new();
+    let client = s.client_with_cached_parent().await;
+    let mut conv = s.chat.conv.clone();
+    conv.max_msgid = 80;
+    s.online.cache_commit(vec![crate::msgcache::Change::Drop(conv.id.clone())]).await;
+    let boxes = [s.message(78), s.message(79), s.message(80)];
+    let mut u = s.online.unbox(&conv, &boxes).await.unwrap();
+    let now = chat::now_ms();
+    for item in &mut u.items {
+        item.ctime = now - if item.id == 79 { 25 * 60 * 60 * 1000 } else { 60 * 60 * 1000 };
+        item.msg.as_mut().unwrap().ctime = item.ctime;
+    }
+    s.online.cache_items(&conv, &u.team, &u.items, &boxes, Some((78, 80, false))).await;
+    // The high-water mark remains current, but an old message aged out and
+    // another now falls below the freshly learned expunge cutoff.
+    conv.retention.conv = Some(chat::retention::Policy::Expire(24 * 60 * 60));
+    conv.expunge_upto = 79;
+    s.online.convs.lock().unwrap().insert(conv.id.clone(), conv.clone());
+    let (preview, _) = client.thread_cached(&conv.id_hex()).await.unwrap().unwrap();
+    assert_eq!(preview.iter().map(|m| m.id).collect::<Vec<_>>(), [80]);
+    let mut scan = client.scan(&conv.id_hex(), None).unwrap();
+    let page = client.scan_cached_page(&mut scan).await.unwrap().unwrap();
+    assert_eq!(page.messages.iter().map(|m| m.id).collect::<Vec<_>>(), [80]);
+    assert_eq!(page.messages[0].body, MsgBody::Text("message 80".into()));
+    client.lock().await;
+    client.unlock("synthetic dispatcher password").await.unwrap();
+    assert!(client.thread_cached(&conv.id_hex()).await.unwrap().is_none());
+    let (store, _, _) = client.current().await.unwrap();
+    let cache = store.cache().await.unwrap();
+    let records = cache.with(|e| Ok(e.read_ids(&conv.id, &BTreeSet::from([78, 79, 80])))).unwrap();
+    assert!(records.iter().any(|r| r.id == 80 && matches!(&r.kind,
+        crate::msgcache::Kind::Msg(m) if matches!(m.body, Body::Text { .. }))));
+    assert!(records.iter().filter(|r| r.id != 80).all(|r|
+        matches!(&r.kind, crate::msgcache::Kind::Msg(m) if matches!(m.body, Body::Deleted))));
+    client.lock().await;
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn full_inbox_metadata_purges_unopened_cached_chats_even_if_badges_cannot_load() {
+    let mut s = Session::new();
+    let client = s.client_with_cached_parent().await;
+    let conv = s.chat.conv.clone();
+    s.online.cache_commit(vec![msgcache::Change::Drop(conv.id.clone())]).await;
+    let boxes = [s.message(78), s.message(79), s.message(80)];
+    let mut unboxed = s.online.unbox(&conv, &boxes).await.unwrap();
+    let now = chat::now_ms();
+    for item in &mut unboxed.items {
+        item.ctime = now - if item.id == 79 { 25 * 60 * 60 * 1000 } else { 60_000 };
+        item.msg.as_mut().unwrap().ctime = item.ctime;
+    }
+    s.online.cache_items(&conv, &unboxed.team, &unboxed.items, &boxes, Some((78, 80, false))).await;
+    let (result, ()) = tokio::join!(client.inbox(), async {
+        let request = s.request("chat.1.remote.getInboxRemote").await;
+        let row = map([
+            ("metadata", map([
+                ("conversationID", bin(conv.id.clone())),
+                ("idTriple", map([("tlfid", bin(conv.tlfid.clone())),
+                    ("topicType", conv.topic_type.into()), ("topicID", bin(conv.topic_id.clone()))])),
+                ("membersType", chat::MEMBERS_TEAM.into()), ("visibility", conv.visibility.into()),
+            ])),
+            ("readerInfo", map([("maxMsgid", 80.into())])),
+            ("expunge", map([("upto", 79.into())])),
+            ("convRetention", map([("typ", 2.into()), ("expire", map([("age", 86_400.into())]))])),
+        ]);
+        let full = map([("conversations", Value::Array(vec![row]))]);
+        let inbox = map([("full", full)]);
+        action_response(&mut s.server, &request, map([("inbox", inbox)])).await;
+    });
+    // This synthetic Online has no authenticated API session for syncAll. The
+    // metadata was still received: even a later badge failure must not retain
+    // stale plaintext in a chat that was never selected or searched.
+    assert!(matches!(result, Err(Error::Login(ref message)) if message.contains("no session")));
+    let cache = s.online.store.cache().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let purged = cache.with(|engine| {
+                let records = engine.read_ids(&conv.id, &BTreeSet::from([78, 79, 80]));
+                Ok(records.len() == 3 && records.iter().all(|record| match &record.kind {
+                    msgcache::Kind::Msg(message) if record.id < 80 => matches!(message.body, Body::Deleted),
+                    msgcache::Kind::Msg(message) => matches!(message.body, Body::Text { .. }),
+                    _ => false,
+                }))
+            }).unwrap();
+            if purged { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("full inbox metadata must durably purge every cached conversation");
+    client.lock().await;
+    s.finish().await;
+}
+
 
 #[tokio::test]
 async fn scheduled_reply_preflight_purges_cached_history_across_unlock() {

@@ -2107,6 +2107,7 @@ impl Online {
         let shown = chat::render(items, Some(&u.team), &u.users);
         let mut parents: HashMap<u64, Option<Parent>> =
             shown.iter().map(|m| (m.id, quote(m))).collect();
+        let mut parent_times: HashMap<u64, i64> = shown.iter().map(|m| (m.id, m.ctime)).collect();
         let missing: Vec<u64> = shown
             .iter()
             .filter_map(|m| m.reply_to)
@@ -2133,17 +2134,25 @@ impl Online {
                     .map(|b| chat::unbox_with(b, conv, &keys, &users, &chat::EkKeys::none()))
                     .collect();
                 self.check_history(conv, &u.team, &mut fetched).await;
+                self.apply_cached_retention(conv, &mut fetched);
                 // Rendered with their edits, deletes and explosions, so a quote never shows
                 // text its sender changed or took back.
                 for m in chat::render(&fetched, Some(&u.team), &users) {
                     if let Some(q) = quote(&m).filter(|_| !m.placeholder && missing.contains(&m.id)) {
+                        parent_times.insert(m.id, m.ctime);
                         parents.insert(m.id, Some(q));
                     }
                 }
             }
         }
+        // Parent fetches can be slow. Recheck both the selected messages and their
+        // quotations against the latest metadata and time after the last await.
+        let current = self.convs.lock().unwrap().get(&conv.id).cloned().unwrap_or_else(|| conv.clone());
+        let now = chat::now_ms();
+        parents.retain(|id, _| parent_times.get(id).is_some_and(|ctime| cached::retention_allows(&current, *id, *ctime, now)));
         Ok(shown
             .into_iter()
+            .filter(|m| cached::retention_allows(&current, m.id, m.ctime, now))
             .map(|s| {
                 let reply = s.reply_to.map(|id| {
                     let p = parents.get(&id).cloned().flatten();
@@ -4183,8 +4192,10 @@ impl Client {
                 .filter(|c| Online::cacheable(c))
                 .map(|c| c.id.clone())
                 .collect();
+            let mut changes = vec![msgcache::Change::Retain(keep)];
+            changes.extend(convs.iter().filter(|c| Online::cacheable(c)).filter_map(cached::retention_change));
             let bg = o.clone();
-            tokio::spawn(async move { bg.cache_commit(vec![msgcache::Change::Retain(keep)]).await });
+            tokio::spawn(async move { bg.cache_commit(changes).await });
             // Badge counts are best effort: without them only the unread flag shows.
             let session = o
                 .api

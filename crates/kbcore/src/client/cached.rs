@@ -447,13 +447,33 @@ fn server_supers(boxed: &[Value]) -> BTreeMap<u64, Vec<u64>> {
 
 /// The retention purge of a conversation: below its expunge mark, and (an expire-after
 /// policy) what is older than the policy allows.
-fn retention_change(conv: &Conversation) -> Option<Change> {
-    let before_ms = match conv.retention.effective() {
+fn retention_before(conv: &Conversation, now: i64) -> Option<i64> {
+    match conv.retention.effective() {
         Some(chat::retention::Policy::Expire(age)) => {
-            Some(chat::now_ms().saturating_sub((age as i64).saturating_mul(1000)))
+            Some(now.saturating_sub(i64::try_from(age).unwrap_or(i64::MAX).saturating_mul(1000)))
         }
         _ => None,
-    };
+    }
+}
+
+pub(super) fn retention_allows(conv: &Conversation, id: u64, ctime: i64, now: i64) -> bool {
+    id >= conv.expunge_upto && retention_before(conv, now).is_none_or(|before| ctime >= before)
+}
+
+/// A durable purge is best effort, but rendering its old plaintext is never a fallback.
+fn apply_retention(conv: &Conversation, items: &mut [Item], now: i64) {
+    for item in items.iter_mut().filter(|item| !retention_allows(conv, item.id, item.ctime, now)) {
+        msgcache::purge_item(item);
+        if let Err(error) = &mut item.msg {
+            use zeroize::Zeroize;
+            error.zeroize();
+            *error = "message expired by retention".into();
+        }
+    }
+}
+
+pub(super) fn retention_change(conv: &Conversation) -> Option<Change> {
+    let before_ms = retention_before(conv, chat::now_ms());
     (conv.expunge_upto > 0 || before_ms.is_some()).then(|| Change::Purge {
         conv: conv.id.clone(),
         upto: conv.expunge_upto,
@@ -495,6 +515,11 @@ pub(super) fn covered_below(boxed: &[Value], before: u64, more: bool) -> Option<
 }
 
 impl Online {
+    pub(super) fn apply_cached_retention(&self, conv: &Conversation, items: &mut [Item]) {
+        let current = self.convs.lock().unwrap().get(&conv.id).cloned().unwrap_or_else(|| conv.clone());
+        apply_retention(&current, items, chat::now_ms());
+    }
+
     /// Whether a conversation may be cached: an active (or previewed) membership, and no
     /// retention policy that makes its messages explode.
     pub(super) fn cacheable(conv: &Conversation) -> bool {
@@ -505,6 +530,9 @@ impl Online {
     pub(super) async fn cache_for(&self, conv: &Conversation) -> Option<Arc<msgcache::Cache>> {
         let c = self.store.cache().await?;
         if Self::cacheable(conv) {
+            if let Some(change) = retention_change(conv) {
+                self.cache_commit_with(vec![change], false).await;
+            }
             return Some(c);
         }
         if c.with(|e| Ok(e.range(&conv.id).is_some())).unwrap_or(false) {
@@ -571,6 +599,7 @@ impl Online {
     /// or deleted by a delete it saw) from messages just unboxed: every page from the server
     /// goes through this before it is stored or rendered.
     pub(super) async fn cache_purge_known(&self, conv: &Conversation, items: &mut [Item]) {
+        self.apply_cached_retention(conv, items);
         if items.is_empty() {
             return;
         }
@@ -710,6 +739,7 @@ impl Online {
         page.fetch = fetch;
         let (users, _) = self.recheck_cached(conv, &mut page.items).await;
         self.check_history(conv, &team, &mut page.items).await;
+        self.apply_cached_retention(conv, &mut page.items);
         let items = std::mem::take(&mut page.items);
         Ok(Some((Unboxed { items, team, users }, page)))
     }
@@ -928,6 +958,7 @@ impl Online {
         scan::add_supers(&mut items, supers);
         let team = self.conv_team(conv, 0).await?;
         let (users, _) = self.recheck_cached(conv, &mut items).await;
+        self.apply_cached_retention(conv, &mut items);
         let messages: Vec<ChatMessage> = chat::render(&items, Some(&team), &users)
             .into_iter()
             .filter(|m| ids.contains(&m.id))
@@ -980,14 +1011,16 @@ pub struct CacheStatus {
 
 impl Client {
     /// The newest cached messages of `conv`, without the network (shown while [`Self::thread`]
-    /// syncs): `None` if nothing is cached. Rendered without the team (no bot labels yet) and
-    /// with the warnings as stored.
+    /// syncs): `None` if nothing is cached or this session has no conversation metadata
+    /// yet. Rendered without the team (no bot labels yet), after enforcing retention.
     pub async fn thread_cached(&self, conv: &str) -> Result<Option<(Vec<ChatMessage>, Option<u64>)>> {
         let id = hex::decode(conv).map_err(client_err)?;
-        let (store, _, _) = self.current().await?;
-        let Some(cache) = store.cache().await else {
-            return Ok(None);
-        };
+        let (store, cell, _) = self.current().await?;
+        // A restart has no authoritative retention policy until its inbox metadata
+        // arrives. Skip the optional fast preview rather than expose unknown-age text.
+        let Some(online) = cell.get() else { return Ok(None) };
+        let Some(conv) = online.convs.lock().unwrap().get(&id).cloned() else { return Ok(None) };
+        let Some(cache) = online.cache_for(&conv).await else { return Ok(None) };
         // The rest runs inside the fence (taken after opening, which `close` may be waiting
         // to finish): a lock waits for it, and what it decrypted is not returned once the lock
         // has started.
@@ -998,7 +1031,8 @@ impl Client {
         .await
         .map_err(client_err)?
         .unwrap_or(None);
-        let Some(page) = page else { return Ok(None) };
+        let Some(mut page) = page else { return Ok(None) };
+        online.apply_cached_retention(&conv, &mut page.items);
         let shown = chat::render(&page.items, None, &HashMap::new());
         let parents: HashMap<u64, Option<Parent>> = shown.iter().map(|m| (m.id, quote(m))).collect();
         let msgs = shown
@@ -1146,6 +1180,35 @@ mod tests {
         assert_eq!(history_cutoff(&rows, &team), Some(80));
         rows[0].msg = Err("not verified".into());
         assert_eq!(history_cutoff(&rows, &team), None);
+    }
+
+    #[test]
+    fn retention_filters_cache_hits_and_reply_dependencies_without_a_successful_purge() {
+        let (mut e, dir) = engine();
+        let mut conv = chat::tests::fixture().conv;
+        conv.id = vec![1; 32];
+        conv.retention.conv = Some(chat::retention::Policy::Expire(10));
+        conv.expunge_upto = 2;
+        let mut rows = vec![text(1, "fresh but expunged"), text(2, "expired original"),
+            item(3, Body::Text { body: "visible reply".into(), reply_to: Some(2) }),
+            item(4, Body::Edit { target: 2, body: "must not resurrect expired text".into() })];
+        for row in &mut rows {
+            row.ctime = if row.id == 2 { 80_000 } else { 95_000 };
+            row.msg.as_mut().unwrap().ctime = row.ctime;
+        }
+        store(&mut e, rows, Some((1, 4, true)));
+        // Deliberately do not commit a purge: the render guard must independently
+        // prevent a failed disk write from showing cached or derived plaintext.
+        let mut page = read_page(&mut e, &conv.id, Want::Newest, 100, 100_000).unwrap();
+        apply_retention(&conv, &mut page.items, 100_000);
+        let shown = chat::render(&page.items, None, &HashMap::new());
+        assert_eq!(shown.iter().map(|m| m.id).collect::<Vec<_>>(), [3]);
+        assert_eq!(shown[0].text.as_deref(), Ok("visible reply"));
+        assert!(!page.items.iter().any(|i| i.id == 2 && i.msg.as_ref().is_ok_and(|m| matches!(m.body, Body::Text { .. }))));
+        assert_eq!(e.range(&conv.id), Some((1, 4, true)), "retention does not invent a history gap");
+        assert!(e.read_ids(&conv.id, &BTreeSet::from([2])).iter().any(|r|
+            matches!(&r.kind, Kind::Msg(m) if matches!(m.body, Body::Text { .. }))), "the backing cache was intentionally unpurged");
+        msgcache::remove_dir(&dir).unwrap();
     }
 
     #[test]

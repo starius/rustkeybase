@@ -218,6 +218,9 @@ impl Client {
                     known
                 }
             };
+            // Metadata refresh can tighten retention without adding a message id.
+            // Purge eligible cache contents even when its high-water mark is current.
+            for conv in &convs { o.cache_conv_changed(conv).await; }
             let now = chat::now_ms();
             Ok(convs
                 .iter()
