@@ -154,11 +154,10 @@ pub(super) async fn choose_files(context: FileContext, start: PathBuf) -> Attach
     if !use_portal().await {
         return AttachMsg::ShowPicker(context);
     }
-    let files = rfd::AsyncFileDialog::new()
-        .set_title("Attach files")
-        .set_directory(start)
-        .pick_files()
-        .await;
+    let picker = rfd::AsyncFileDialog::new().set_title("Attach files").set_directory(start);
+    let files = if context.reselecting() {
+        picker.pick_file().await.map(|file| vec![file])
+    } else { picker.pick_files().await };
     if files.is_none() {
         kbcore::log_info!("the portal file dialog returned nothing (cancelled or failed)");
     }

@@ -124,6 +124,11 @@ pub struct FileContext {
     pub(super) mode: PickMode,
     dialog: Option<u64>,
     pub(super) save_path: Option<PathBuf>,
+    reselect: Option<DialogContext>,
+}
+
+impl FileContext {
+    pub(super) fn reselecting(&self) -> bool { self.reselect.is_some() }
 }
 
 /// The exact attachment and caption that produced a dialog callback.
@@ -144,6 +149,8 @@ pub enum AttachMsg {
     Path(String),
     AddPath,
     Browse,
+    /// Replace the current attachment, preserving its caption.
+    Reselect,
     /// Open the built-in file browser.
     ShowPicker(FileContext),
     Picker(FileContext, u64, PickerMsg),
@@ -309,7 +316,7 @@ impl App {
             PickMode::Save(target, _) if *target == conv => None,
             _ => return None,
         };
-        let context = FileContext { session, request: self.req(), conv, mode, dialog, save_path };
+        let context = FileContext { session, request: self.req(), conv, mode, dialog, save_path, reselect: None };
         self.native_picker_finished();
         self.files.picker = None;
         self.files.picking = Some(context.clone());
@@ -333,6 +340,9 @@ impl App {
             && self.session.as_ref().is_some_and(|s| s.generation == context.session)
             && self.files.picking.as_ref() == Some(context)
             && context.dialog.is_none_or(|epoch| self.files.dialog.as_ref().is_some_and(|d| d.epoch == epoch && d.conv == context.conv))
+            && context.reselect.as_ref().is_none_or(|row| self.files.dialog.as_ref().is_some_and(|d| {
+                d.epoch == row.epoch && d.index == row.index && d.source_revision == row.source_revision
+            }))
     }
 
     /// Cancel only attachment dialogs, preserving active uploads and downloads.
@@ -559,8 +569,8 @@ impl App {
                         },
                     ));
                 }
-                if changed && d.files.iter().skip(d.index).any(|(path, _)| path == &p) {
-                    d.error = Some("The file changed. Review the newly selected file before sending.".into());
+                if d.files.iter().skip(d.index).any(|(path, _)| path == &p) {
+                    d.error = changed.then(|| "The file changed. Review the newly selected file before sending.".into());
                     continue;
                 }
                 d.files.push((p, String::new()));
@@ -570,6 +580,40 @@ impl App {
             }
         }
         Task::batch(tasks)
+    }
+
+    fn reselect_file(&mut self, context: &FileContext, paths: Vec<PathBuf>) -> Task<Msg> {
+        let Some(row) = &context.reselect else { return Task::none(); };
+        let Some(d) = self.files.dialog.as_mut() else { return Task::none(); };
+        if paths.len() != 1 {
+            d.error = Some("Choose exactly one file to replace this attachment.".into());
+            return Task::none();
+        }
+        let path = paths.into_iter().next().unwrap();
+        let Some(metadata) = std::fs::metadata(&path).ok().filter(|m| m.is_file()) else {
+            d.error = Some("The selected file is unavailable. Choose it again.".into());
+            return Task::none();
+        };
+        if d.files.iter().skip(d.index).enumerate().any(|(offset, (p, _))| d.index + offset != row.index && *p == path) {
+            d.error = Some("That file is already selected. Choose another file for this attachment.".into());
+            return Task::none();
+        }
+        let Some((old, _)) = d.files.get_mut(row.index) else { return Task::none(); };
+        let old = std::mem::replace(old, path.clone());
+        d.previews.remove(&old);
+        if !d.files.iter().any(|(p, _)| *p == old) { d.versions.remove(&old); }
+        let version = FileVersion::from_metadata(&metadata);
+        d.versions.insert(path.clone(), version);
+        d.source_revision += 1;
+        d.error = None;
+        if let Some(parent) = path.parent() { self.files.last_dir = Some(parent.to_path_buf()); }
+        let epoch = d.epoch;
+        if is_image(&path) {
+            d.previews.insert(path.clone(), None);
+            Task::perform(kbcore::attachments::decode_local_preview_versioned(path.clone(), version), move |r| {
+                wrap(AttachMsg::LocalPreview(epoch, path.clone(), version, r.ok().map(|(width, height, rgba)| Image { width, height, rgba })))
+            })
+        } else { operation::focus(CAPTION_ID) }
     }
 
     /// Start uploading the dialog's file `i`.
@@ -638,6 +682,15 @@ impl App {
                 let task = pick_files(context, self.files.last_dir.clone().unwrap_or_else(picker::home_dir));
                 return self.watch_file_picker(task);
             }
+            AttachMsg::Reselect => {
+                let Some(row) = self.files.dialog.as_ref().filter(|d| d.files.get(d.index).is_some())
+                    .map(|d| DialogContext { epoch: d.epoch, index: d.index, source_revision: d.source_revision }) else { return Task::none(); };
+                let Some(mut context) = self.file_context(PickMode::Open) else { return Task::none(); };
+                context.reselect = Some(row);
+                self.files.picking = Some(context.clone());
+                let task = pick_files(context, self.files.last_dir.clone().unwrap_or_else(picker::home_dir));
+                return self.watch_file_picker(task);
+            }
             AttachMsg::Browse => {
                 let Some(context) = self.file_context(PickMode::Open) else { return Task::none() };
                 let task = pick_files(context, self.files.last_dir.clone().unwrap_or_else(picker::home_dir));
@@ -652,6 +705,7 @@ impl App {
                 self.files.picking = None;
                 self.native_picker_finished();
                 if self.selected.as_ref() == Some(&context.conv) && !paths.is_empty() {
+                    if context.reselect.is_some() { return self.reselect_file(&context, paths); }
                     let first_new = self.files.dialog.as_ref().map_or(0, |dialog| dialog.files.len());
                     let added = self.add_files(context.conv, paths);
                     if let Some(directory) = self.files.dialog.as_ref().and_then(|dialog| dialog.files.get(first_new))
@@ -1271,10 +1325,14 @@ mod tests {
         let epoch = dialog.epoch;
         assert_eq!(dialog.files, [(file.0.clone(), String::new())]);
         drop_file(&mut app);
-        assert_eq!(app.files.dialog.as_ref().unwrap().files.len(), 2, "more dropped files join the visible upload");
+        assert_eq!(app.files.dialog.as_ref().unwrap().files.len(), 1, "dropping the same selected path does not duplicate it");
+        let second = TempFile::new();
+        drop(app.update(Msg::OnWindow(app.main_window, Box::new(Msg::Attach(AttachMsg::Dropped(second.0.clone()))))));
+        assert_eq!(app.files.dialog.as_ref().unwrap().files.len(), 2, "another dropped file joins the visible upload");
+        let unseen = TempFile::new();
         // An existing upload behind a profile does not make that upload visible.
         drop(app.on_people(PeopleMsg::OpenProfile("bob".into())));
-        drop_file(&mut app);
+        drop(app.update(Msg::OnWindow(app.main_window, Box::new(Msg::Attach(AttachMsg::Dropped(unseen.0.clone()))))));
         assert_eq!(app.files.dialog.as_ref().unwrap().epoch, epoch);
         assert_eq!(app.files.dialog.as_ref().unwrap().files.len(), 2);
         drop(app.on_people(PeopleMsg::CloseProfile));
@@ -1282,7 +1340,7 @@ mod tests {
         app.files.last_dir = Some(std::env::temp_dir());
         drop(app.show_picker(context));
         assert!(app.files.picker.is_some());
-        drop_file(&mut app);
+        drop(app.update(Msg::OnWindow(app.main_window, Box::new(Msg::Attach(AttachMsg::Dropped(unseen.0.clone()))))));
         assert!(app.files.picker.is_some());
         assert_eq!(app.files.dialog.as_ref().unwrap().files.len(), 2, "the file browser owns its selection");
     }
@@ -1330,6 +1388,37 @@ mod tests {
         assert!(a.files.uploads.get(&conv).is_none_or(Vec::is_empty), "a click from the old confirmation cannot send the new source");
         drop(a.on_attach(AttachMsg::Next));
         assert_eq!(a.files.uploads[&conv].len(), 1);
+    }
+
+    #[test]
+    fn file_reselection_replaces_the_failed_row_and_preserves_its_caption() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        let original = TempFile::new();
+        let replacement = TempFile::new();
+        drop(a.add_files(conv.clone(), vec![original.0.clone()]));
+        drop(a.on_attach(AttachMsg::Caption("keep this caption".into())));
+        std::fs::remove_file(&original.0).unwrap();
+        drop(a.on_attach(AttachMsg::Next));
+        assert!(a.files.dialog.as_ref().unwrap().error.is_some());
+        let stale_send = a.files.dialog.as_ref().unwrap().message(AttachMsg::SendAll);
+        drop(a.on_attach(AttachMsg::Reselect));
+        let context = a.files.picking.clone().unwrap();
+        drop(a.on_attach(AttachMsg::Picked(context, vec![replacement.0.clone()])));
+        let d = a.files.dialog.as_ref().unwrap();
+        assert_eq!(d.files, vec![(replacement.0.clone(), "keep this caption".into())]);
+        assert!(d.error.is_none());
+        drop(a.update(stale_send));
+        assert!(a.files.uploads.get(&conv).is_none_or(Vec::is_empty));
+        // Repeating the chooser and ordinary addition must not enqueue duplicates.
+        drop(a.on_attach(AttachMsg::Reselect));
+        let context = a.files.picking.clone().unwrap();
+        drop(a.on_attach(AttachMsg::Picked(context, vec![replacement.0.clone()])));
+        drop(a.add_files(conv.clone(), vec![replacement.0.clone()]));
+        assert_eq!(a.files.dialog.as_ref().unwrap().files.len(), 1);
+        drop(a.on_attach(AttachMsg::Next));
+        assert_eq!(a.files.uploads[&conv].len(), 1);
+        assert_eq!(a.files.uploads[&conv][0].title, "keep this caption");
     }
 
     #[test]
@@ -1861,8 +1950,9 @@ mod tests {
     fn queued_attachment_controls_belong_to_their_original_caption_and_recipient() {
         let mut a = app("me", "c");
         let path = TempFile::new();
+        let second = TempFile::new();
         let context = open(&mut a);
-        let _ = a.update(Msg::Attach(AttachMsg::Picked(context, vec![path.0.clone(), path.0.clone()])));
+        let _ = a.update(Msg::Attach(AttachMsg::Picked(context, vec![path.0.clone(), second.0.clone()])));
         let d = a.files.dialog.as_ref().unwrap();
         let old_caption = d.message(AttachMsg::Caption("caption of the first file".into()));
         let next = d.message(AttachMsg::Next);

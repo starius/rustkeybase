@@ -408,7 +408,7 @@ impl App {
             col = col.push(t(e.as_str(), 12.0, style::SEMIBOLD, p.red_dark));
             if d.files.get(d.index).is_some() {
                 col = col.push(button(t("Choose file again…", 14.0, style::SEMIBOLD, p.blue_dark))
-                    .padding([8, 16]).on_press(d.message(AttachMsg::Browse))
+                    .padding([8, 16]).on_press(d.message(AttachMsg::Reselect))
                     .style(style::btn(p, Btn::Secondary)));
             }
         }
