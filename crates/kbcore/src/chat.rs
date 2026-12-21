@@ -447,8 +447,14 @@ pub async fn find_conversations(rpc: &Rpc, tlfid: &[u8]) -> Result<Vec<Conversat
 async fn query_inbox(
     rpc: &Rpc,
     topic: i64,
-    extra: Vec<(&str, Value)>,
+    mut extra: Vec<(&str, Value)>,
 ) -> Result<Vec<Conversation>> {
+    // The documented remote default only returns unfiled/favorite chats. Keep muted and
+    // hidden memberships in the local inbox too; the GUI filters hidden rows.
+    // Canonical lookup deliberately supplies its own all-status selection.
+    if !extra.iter().any(|(key, _)| *key == "status") {
+        extra.push(("status", Value::Array([0, 1, 2, 4].into_iter().map(Value::from).collect())));
+    }
     let mut out = Vec::new();
     let mut next: Option<Vec<u8>> = None;
     loop {
@@ -5290,6 +5296,67 @@ pub(crate) mod tests {
         let mut framed = msgpack::encode(&Value::from(response.len() as u64));
         framed.extend(response);
         server.write_all(&framed).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbox_queries_preserve_muted_hidden_chats_and_membership_filters() {
+        for mode in ["full", "ids", "topic"] {
+            let topic = if mode == "topic" { TOPIC_DEV } else { TOPIC_CHAT };
+            let row = |status: i64, member: i64| {
+                let tlf = [9u8; 16];
+                let tid = [status as u8 + 10 * member as u8; 16];
+                let id = sha256(&[tlf.as_slice(), tid.as_slice(), topic.to_string().as_bytes()].concat());
+                msgpack::map([
+                    ("metadata", msgpack::map([
+                        ("conversationID", msgpack::bin(id)),
+                        ("idTriple", msgpack::map([
+                            ("tlfid", msgpack::bin(tlf)), ("topicType", topic.into()),
+                            ("topicID", msgpack::bin(tid)),
+                        ])),
+                        ("status", status.into()), ("membersType", MEMBERS_TEAM.into()),
+                    ])),
+                    ("readerInfo", msgpack::map([("status", member.into())])),
+                ])
+            };
+            let rows: Vec<_> = [0, 2].into_iter().flat_map(|member| (0..=5).map(move |status| row(status, member))).collect();
+            let id = |r: &Value| bytes(field(r, "metadata").unwrap(), "conversationID");
+            // Include blocked/reported IDs to ensure the explicit status filter still excludes them.
+            let ids: Vec<_> = rows.iter().filter(|r| int(field(r, "metadata").unwrap(), "status") >= 2)
+                .map(id).collect();
+            let (rpc, mut server) = Rpc::test_connection();
+            let task = tokio::spawn(async move {
+                match mode {
+                    "full" => get_inbox(&rpc, &[]).await,
+                    "ids" => get_inbox(&rpc, &ids).await,
+                    _ => get_inbox_topic(&rpc, &ids, topic).await,
+                }
+            });
+            let request = action_request(&mut server).await;
+            assert_eq!(request[2].as_str(), Some("chat.1.remote.getInboxRemote"));
+            let query = field(&request[3].as_array().unwrap()[0], "query").unwrap();
+            let statuses = list(query, "status");
+            let statuses = if statuses.is_empty() { vec![0.into(), 1.into()] } else { statuses.to_vec() };
+            let members = list(query, "memberStatus");
+            assert_eq!(members.len(), if mode == "topic" { 6 } else { 0 }, "do not alter membership selection");
+            let members = if members.is_empty() { vec![0.into(), 3.into(), 4.into()] } else { members.to_vec() };
+            let ids = list(query, "convIDs");
+            // Model documented remote defaults rather than returning every fixture unconditionally.
+            let returned = rows.into_iter().filter(|r| {
+                let metadata = field(r, "metadata").unwrap();
+                statuses.contains(field(metadata, "status").unwrap())
+                    && members.contains(field(field(r, "readerInfo").unwrap(), "status").unwrap())
+                    && (ids.is_empty() || ids.contains(field(metadata, "conversationID").unwrap()))
+            }).collect();
+            let full = msgpack::map([("conversations", Value::Array(returned))]);
+            action_response(&mut server, &request, msgpack::map([("inbox", msgpack::map([("full", full)]))])).await;
+            let convs = task.await.unwrap().unwrap();
+            let mut found: Vec<_> = convs.iter().map(|c| (c.status, c.member_status)).collect();
+            found.sort_unstable();
+            let expected: Vec<_> = if mode == "full" { vec![(0, 0), (1, 0), (2, 0), (4, 0)] }
+                else if mode == "ids" { vec![(2, 0), (4, 0)] }
+                else { vec![(2, 0), (2, 2), (4, 0), (4, 2)] };
+            assert_eq!(found, expected, "{mode}");
+        }
     }
 
     #[tokio::test]

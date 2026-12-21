@@ -464,6 +464,53 @@ mod tests {
     }
 
     #[test]
+    fn muted_and_hidden_memberships_keep_drafts_across_a_full_resync() {
+        for hidden in [false, true] {
+            let mut app = app();
+            app.new_chat = None;
+            let conv = ConvId("one".into());
+            let mut chat = summary("one", "alice,me");
+            chat.is_team = false;
+            chat.channel = None;
+            chat.participants = vec!["alice".into(), "me".into()];
+            chat.muted = !hidden;
+            chat.hidden = hidden;
+            let initial = app.inbox.in_flight.unwrap();
+            drop(app.on_data(Data::Inbox(initial, Ok(vec![chat.clone()]))));
+            drop(app.update(Msg::Select(conv.clone())));
+            app.set_draft(&conv, "unfinished message in a retained membership");
+            let path = std::env::temp_dir().join(format!("rk-inbox-draft-{}.txt", getrandom::u64().unwrap()));
+            std::fs::write(&path, "public synthetic attachment").unwrap();
+            drop(app.on_attach(AttachMsg::Dropped(path.clone())));
+            drop(app.on_attach(AttachMsg::Caption("unfinished attachment caption".into())));
+
+            // The core RPC regression models the default status filter; its retained
+            // muted/hidden summaries must not look like a departure to the GUI.
+            drop(app.on_event(Event::Resync));
+            let request = app.inbox.in_flight.unwrap();
+            drop(app.on_data(Data::Inbox(request, Ok(vec![chat.clone()]))));
+            assert_eq!(app.selected.as_ref(), Some(&conv));
+            assert_eq!(app.drafts[&conv].text().trim_end(), "unfinished message in a retained membership");
+            assert_eq!(app.files.dialog.as_ref().unwrap().files,
+                vec![(path.clone(), "unfinished attachment caption".into())]);
+            assert!(app.files.uploads.is_empty());
+            let (visible, teams) = app.inbox_groups(app.inbox.data.as_ref().unwrap());
+            assert!(teams.is_empty());
+            assert_eq!(visible.iter().any(|c| c.id == conv), !hidden);
+            app.filter = "alice".into();
+            assert_eq!(app.inbox_groups(app.inbox.data.as_ref().unwrap()).0.len(), 1);
+            if hidden {
+                // The service restores hidden conversations to unfiled on activity.
+                chat.hidden = false;
+                drop(app.on_event(Event::ConvUpdated(chat)));
+                app.filter.clear();
+                assert_eq!(app.inbox_groups(app.inbox.data.as_ref().unwrap()).0.len(), 1);
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn a_full_inbox_closes_previously_known_missing_chats_after_newer_pushes_merge() {
         for scenario in ["omitted", "left", "rejoined", "unknown"] {
             let mut app = app();
