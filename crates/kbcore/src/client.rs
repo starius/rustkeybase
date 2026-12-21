@@ -1328,9 +1328,8 @@ struct Online {
     rotations: std::sync::OnceLock<mpsc::UnboundedSender<rotate::Job>>,
     /// Team ids of KBFS TLFs (`team/id`; server data, checked against the loaded team's chain).
     tlf_teams: Mutex<HashMap<Vec<u8>, String>>,
-    /// Per conversation: hashes claimed by the messages verified so far (prev/replay checks
-    /// across pages and pushes).
-    index: Mutex<HashMap<Vec<u8>, chat::ThreadIndex>>,
+    /// Per-conversation verification state across pages and pushes.
+    index: Mutex<HashMap<Vec<u8>, VerifiedHistory>>,
     /// Per conversation: the verified items of the history loaded so far (newest page, older
     /// pages, pushes), so an older page is rendered with the newer edits, deletes and
     /// reactions that target it. Reset when the thread is reloaded.
@@ -1643,12 +1642,7 @@ impl Online {
         self.retry_unknown_senders(conv, &team, boxed, &mut items, &mut users)
             .await;
         // The checks across messages (replays, forks) run in order, after the parallel part.
-        self.index
-            .lock()
-            .unwrap()
-            .entry(conv.id.clone())
-            .or_default()
-            .check(&mut items);
+        self.check_history(conv, &team, &mut items);
         // A cached delete can strip a freshly verified reaction. Remember
         // only its row ID for this delivery, never its body or other content.
         if let Some(parents) = parents {
@@ -1657,6 +1651,31 @@ impl Online {
         // What the message cache saw deleted stays deleted, whatever the server sends again.
         self.cache_purge_known(conv, &mut items).await;
         Ok(Unboxed { items, team, users })
+    }
+
+    /// Only accepted messages can raise the session's deletion cutoff.
+    /// Retire plaintext immediately, even if a later lookup fails or times out.
+    fn check_history(&self, conv: &Conversation, team: &Team, items: &mut [Item]) {
+        let (upto, advanced) = {
+            let mut index = self.index.lock().unwrap();
+            let history = index.entry(conv.id.clone()).or_default();
+            history.claims.check(items);
+            let previous = history.cutoff;
+            history.cutoff = previous.max(cached::history_cutoff(items, team).unwrap_or_default());
+            (history.cutoff, history.cutoff > previous)
+        };
+        if upto == 0 { return; }
+        if advanced {
+            if let Some(loaded) = self.loaded.lock().unwrap().get_mut(&conv.id) {
+                for (_, item) in loaded.items.range_mut(..upto) {
+                    msgcache::purge_item(item);
+                }
+            }
+            self.emit(Event::HistoryDeleted(conv.id_hex(), upto));
+        }
+        for item in items.iter_mut().filter(|item| item.id < upto) {
+            msgcache::purge_item(item);
+        }
     }
 
     async fn recent(&self, conv_id: &[u8]) -> Result<(Conversation, Unboxed)> {
@@ -2047,12 +2066,7 @@ impl Online {
                     .iter()
                     .map(|b| chat::unbox_with(b, conv, &keys, &users, &chat::EkKeys::none()))
                     .collect();
-                self.index
-                    .lock()
-                    .unwrap()
-                    .entry(conv.id.clone())
-                    .or_default()
-                    .check(&mut fetched);
+                self.check_history(conv, &u.team, &mut fetched);
                 // Rendered with their edits, deletes and explosions, so a quote never shows
                 // text its sender changed or took back.
                 for m in chat::render(&fetched, Some(&u.team), &users) {
@@ -2732,7 +2746,6 @@ impl Online {
     /// Keep the failed push at the head of its conversation, even if no more pushes arrive.
     /// No later message may make the GUI treat a gap as a synchronized tail.
     async fn deliver_activity(&self, conv_id: &[u8], batch: &activity::Batch) {
-        let mut published_cutoff = 0;
         // A delete of an exploding reaction can wipe the loaded body even
         // if a subsequent lookup fails. Preserve verified IDs across retries.
         let mut parents = ReactionParents::new();
@@ -2742,7 +2755,7 @@ impl Online {
             }
             let r = tokio::time::timeout(
                 CONV_TIMEOUT,
-                self.guard(self.on_activity(conv_id, batch, &mut published_cutoff, &mut parents)),
+                self.guard(self.on_activity(conv_id, batch, &mut parents)),
             ).await;
             self.outcome(module_path!(), "chat push", &r);
             if self.is_closed() { return; }
@@ -2761,8 +2774,7 @@ impl Online {
 
     /// Stage message deliveries so an interrupted attempt can be retried.
     async fn on_activity(
-        &self, conv_id: &[u8], batch: &activity::Batch, published_cutoff: &mut u64,
-        parents: &mut ReactionParents,
+        &self, conv_id: &[u8], batch: &activity::Batch, parents: &mut ReactionParents,
     ) -> Result<(Conversation, Vec<Event>)> {
         let conv = self.refresh_conversation(conv_id).await?;
         let id = conv.id_hex();
@@ -2797,19 +2809,6 @@ impl Online {
             // Pushes and targeted lookups never establish contiguous cache coverage.
             self.cache_items(&conv, &u.team, &u.items, &boxed, None).await;
             self.remember(conv_id, &u, false);
-            if let Some(upto) = cached::history_cutoff(&u.items, &u.team) {
-                if let Some(loaded) = self.loaded.lock().unwrap().get_mut(conv_id) {
-                    for (_, item) in loaded.items.range_mut(..upto) {
-                        msgcache::purge_item(item);
-                    }
-                }
-                // Retire known-deleted plaintext immediately, including search
-                // hits and alerts. An unrelated change lookup can still fail.
-                if upto > *published_cutoff {
-                    self.emit(Event::HistoryDeleted(id.clone(), upto));
-                    *published_cutoff = upto;
-                }
-            }
             // Render the batch together. A text already edited or deleted by another
             // push in this batch must not first be delivered in its original form.
             for m in self.shown(&conv, &u, &u.items).await? {
@@ -3093,6 +3092,13 @@ struct Prefetch {
     conv: Vec<u8>,
     before: u64,
     task: tokio::task::JoinHandle<Result<(Vec<Value>, bool)>>,
+}
+
+#[derive(Default)]
+struct VerifiedHistory {
+    claims: chat::ThreadIndex,
+    /// Only verified admin deletions, independent of cache or retention hints.
+    cutoff: u64,
 }
 
 #[derive(Default)]
@@ -3642,6 +3648,17 @@ impl Client {
     /// (`RecvError::Lagged`) and should refetch.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
+    }
+
+    /// Admin history deletions seen this session. Subscribe first, then
+    /// take this snapshot on startup or after missing broadcast events.
+    pub async fn history_cutoffs(&self) -> Vec<(String, u64)> {
+        let Ok((_, session, _)) = self.current().await else { return Vec::new() };
+        let Some(o) = session.get().filter(|o| !o.is_closed()) else { return Vec::new() };
+        o.index.lock().unwrap().iter()
+            .filter(|(_, history)| history.cutoff > 0)
+            .map(|(id, history)| (hex::encode(id), history.cutoff))
+            .collect()
     }
 
     pub fn vault_state(&self) -> VaultPresence {

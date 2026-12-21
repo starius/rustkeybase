@@ -889,7 +889,16 @@ impl Backend for RealBackend {
 
     fn events(&self) -> EventStream {
         let Ok(c) = &self.client else { return Box::pin(stream::empty()) };
-        Box::pin(stream::unfold(c.subscribe(), |mut rx| async move {
+        // Subscribe before reading the snapshot so a concurrent deletion
+        // cannot fall through. Replay locally without flooding the broadcast.
+        Box::pin(stream::unfold((c.clone(), c.subscribe(), None), |(c, mut rx, replay)| async move {
+            let mut replay = match replay {
+                Some(pending) => pending,
+                None => c.history_cutoffs().await,
+            };
+            if let Some((id, upto)) = replay.pop() {
+                return Some((Event::HistoryDeleted(ConvId(id), upto), (c, rx, Some(replay))));
+            }
             let ev = match rx.recv().await {
                 Ok(kc::Event::NewMessage(id, m)) => Event::NewMessage(ConvId(id), message(m)),
                 Ok(kc::Event::Changed(id, m)) => Event::Changed(ConvId(id), message(m)),
@@ -904,10 +913,10 @@ impl Backend for RealBackend {
                 Ok(kc::Event::TeamWarning { team, message }) => Event::TeamWarning(format!("{team}: {message}")),
                 Ok(kc::Event::TeamWarningCleared { team, message }) => Event::TeamWarningCleared(format!("{team}: {message}")),
                 Ok(kc::Event::DeviceRevoked { store_id }) => Event::DeviceRevoked(store_id),
-                Err(RecvError::Lagged(_)) => Event::Resync,
+                Err(RecvError::Lagged(_)) => return Some((Event::Resync, (c, rx, None))),
                 Err(RecvError::Closed) => return None,
             };
-            Some((ev, rx))
+            Some((ev, (c, rx, Some(replay))))
         }))
     }
 }

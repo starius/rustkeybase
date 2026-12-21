@@ -410,13 +410,13 @@ fn admin_ids(items: &[Item], team: &Team) -> BTreeSet<u64> {
         .iter()
         .filter_map(|it| {
             let m = it.msg.as_ref().ok()?;
-            let role = team.role(&format!("{}%{}", m.sender_uid, m.sender_eldest_seqno));
-            let ok = match m.body {
-                Body::Delete { .. } => !team.implicit && role >= Role::Admin,
-                Body::DeleteHistory { .. } => role >= Role::Admin,
+            let allowed = match m.body {
+                Body::Delete { .. } => !team.implicit,
+                Body::DeleteHistory { .. } => true,
                 _ => false,
             };
-            ok.then_some(it.id)
+            (allowed && team.role(&format!("{}%{}", m.sender_uid, m.sender_eldest_seqno)) >= Role::Admin)
+                .then_some(it.id)
         })
         .collect()
 }
@@ -709,12 +709,7 @@ impl Online {
         self.refetch(conv, &mut page.items, &fetch, true).await?;
         page.fetch = fetch;
         let (users, _) = self.recheck_cached(conv, &mut page.items).await;
-        self.index
-            .lock()
-            .unwrap()
-            .entry(conv.id.clone())
-            .or_default()
-            .check(&mut page.items);
+        self.check_history(conv, &team, &mut page.items);
         let items = std::mem::take(&mut page.items);
         Ok(Some((Unboxed { items, team, users }, page)))
     }

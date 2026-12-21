@@ -145,6 +145,58 @@ async fn burst_behind_a_slow_refresh_replays_in_order_in_bounded_pages() {
     s.finish().await;
 }
 
+#[tokio::test]
+async fn tail_sync_retires_history_deleted_while_disconnected() {
+    let mut s = Session::new();
+    let sender = s.chat.users.values().next().unwrap();
+    let mut team = Team::default();
+    team.id = hex::encode(&s.chat.conv.tlfid);
+    team.public = true;
+    team.members.insert(format!("{}%{}", sender.uid, sender.subchain_start), crate::team::Role::Admin);
+    s.online.teams.put(&team.id.clone(), Arc::new(team));
+
+    // The dispatcher fixture normally has no cache. Give this account
+    // a synthetic uid so a real tail refresh can extend the cached range.
+    let online = s.online.clone();
+    online.store.data.lock().unwrap().uid = sender.uid.clone();
+    let cache = online.store.cache().await.unwrap();
+    let conv = s.chat.conv.clone();
+    let initial = [s.message(35)];
+    let u = online.unbox(&conv, &initial).await.unwrap();
+    online.remember(&conv.id, &u, true);
+    online.cache_items(&conv, &u.team, &u.items, &initial, Some((35, 35, false))).await;
+
+    let history = map([
+        ("messageType", chat::MT_DELETEHISTORY.into()),
+        ("deletehistory", map([("upto", 80.into())])),
+    ]);
+    let delete = boxed(&s.chat, 81, history, chat::MT_DELETEHISTORY);
+    let page = vec![delete.clone(), s.message(80), s.message(35)];
+    let (sync, ()) = tokio::join!(online.sync_tail(&conv, &cache), s.thread(page));
+    assert!(sync.unwrap());
+    assert_eq!(cache.with(|e| Ok(e.known_deletes(&conv.id, &BTreeSet::new()).purge_below)).unwrap(), 80);
+    assert_eq!(s.events.try_recv().unwrap(), Event::HistoryDeleted(conv.id_hex(), 80));
+    assert!(matches!(online.loaded.lock().unwrap()[&conv.id].items[&35].msg.as_ref().unwrap().body, Body::Deleted));
+
+    // A later lookup or a retried push can return the same control record.
+    online.unbox(&conv, &[delete]).await.unwrap();
+    assert!(s.events.is_empty());
+
+    // A replacement subscription missed the event and needs the same
+    // cutoff, without a second broadcast or another history request.
+    let client = Client::new(s.directory.join("vault.bin"));
+    *client.shared.state.lock().await = Lock::Unlocked {
+        store: online.store.clone(),
+        session: Arc::new(OnceCell::new_with(Some(online.clone()))),
+    };
+    assert_eq!(client.history_cutoffs().await, [(conv.id_hex(), 80)]);
+    client.lock().await;
+    assert!(client.history_cutoffs().await.is_empty());
+    drop(cache);
+    drop(online);
+    s.finish().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unrelated_retry_cannot_withhold_or_repeat_a_verified_history_cutoff() {
     let mut s = Session::new();
