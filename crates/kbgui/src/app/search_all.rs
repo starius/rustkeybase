@@ -762,6 +762,58 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_retires_global_hits_and_late_pages_without_losing_search_preferences() {
+        for state in ["running", "stopped", "done", "limit"] {
+            let mut a = with_threads(app());
+            let selected = ConvId("x".into());
+            let other = ConvId("y".into());
+            a.selected = Some(selected.clone());
+            a.threads.remove(&other);
+            a.set_draft(&selected, "unfinished message");
+            let initial = a.inbox.in_flight.unwrap();
+            let inbox = a.inbox.data.clone().unwrap();
+            drop(a.on_data(Data::Inbox(initial, Ok(inbox))));
+            drop(a.on_event(Event::Connection(Connection::Connected)));
+            a.ui.all_search_regex = true;
+            a.all_from = "alice".into();
+            let run = start(&mut a, "hello");
+            a.all_event(run, Some(conv_ev("y", AllCursor::Done, vec![msg(1, "hello deleted history")])));
+            let context = a.all.as_ref().unwrap().context();
+            assert_eq!(ids(&a), [("y".into(), vec![1])]);
+            let (_task, observer) = observe_run(&mut a);
+            match state {
+                "stopped" => drop(a.all_update(AllMsg::Stop)),
+                "done" => a.all_event(run, Some(AllEvent::End { paused: false })),
+                "limit" => a.all_event(run, Some(AllEvent::End { paused: true })),
+                _ => {}
+            }
+            // The missed history deletion belongs to a chat with no loaded thread.
+            drop(a.on_event(Event::Connection(Connection::Offline)));
+            drop(a.on_event(Event::Connection(Connection::Connected)));
+            assert!(a.all.is_none(), "retained hits need re-verification: {state}");
+            assert!(observer.is_aborted(), "resync also stops an old search stream");
+            assert_eq!(a.filter, "hello");
+            assert_eq!(a.all_from, "alice");
+            assert!(a.ui.all_search_regex && !a.ui.search_regex);
+            assert_eq!(a.drafts[&selected].text().trim_end(), "unfinished message");
+            assert_eq!(a.selected.as_ref(), Some(&selected));
+            assert!(!a.threads.contains_key(&other));
+            assert!(a.threads[&selected].msgs.loading(), "selected-thread recovery still runs");
+
+            a.all_event(run, Some(conv_ev("y", AllCursor::Done, vec![msg(1, "hello stale page")])));
+            assert!(a.all.is_none());
+            let fresh = start(&mut a, "hello");
+            assert_ne!(fresh, run);
+            a.all_event(run, Some(conv_ev("y", AllCursor::Done, vec![msg(1, "hello stale page")])));
+            assert!(ids(&a).is_empty());
+            assert_eq!(a.all_update(AllMsg::ForSearch(context, Box::new(AllMsg::Open(other, 1)))).units(), 0);
+            assert_eq!(a.selected.as_ref(), Some(&selected), "old rendered actions cannot navigate");
+            a.all_event(fresh, Some(conv_ev("x", AllCursor::Done, vec![msg(3, "hello fresh history")])));
+            assert_eq!(ids(&a), [("x".into(), vec![3])]);
+        }
+    }
+
+    #[test]
     fn history_deletion_retires_global_hits_without_a_loaded_thread() {
         let mut a = app();
         let run = start(&mut a, "hello");

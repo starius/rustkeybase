@@ -1679,6 +1679,9 @@ impl App {
     /// other threads are dropped and reloaded when opened. Outboxes survive.
     fn resync(&mut self) -> Task<Msg> {
         self.deferred_notifications = Default::default();
+        // Other conversations may have lost history while disconnected. Drop
+        // retained hits and their stream; keep the query/options for a fresh scan.
+        self.all = None;
         let selected = self.selected.clone();
         self.threads.retain(|id, _| Some(id) == selected.as_ref());
         self.bot_cmds_req.clear();
