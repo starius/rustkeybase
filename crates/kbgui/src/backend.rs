@@ -562,6 +562,8 @@ pub enum Event {
     Changed(ConvId, ChatMessage),
     /// A verified administrator removed messages strictly below this ID.
     HistoryDeleted(ConvId, MsgId),
+    /// Live delivery lost a message in this conversation.
+    ThreadStale(ConvId),
     /// The unread badge count of a conversation changed.
     Unread(ConvId, u32),
     /// Total unread visible messages, including messages that do not notify on desktop.

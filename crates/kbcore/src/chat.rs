@@ -3729,7 +3729,7 @@ fn past_note(m: &Message, what: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn rotate_requests_from_gregor() {
         let body = br#"{"team_id":"EF3799E574CAAD017C68370058E58124","generation":11,"score":0,"reset_users":null}"#;
@@ -3931,9 +3931,9 @@ mod tests {
     }
 
     /// A public conversation (all-zero key) with one sender whose device key is `[5; 32]`.
-    struct Fixture {
-        conv: Conversation,
-        users: HashMap<String, User>,
+    pub(crate) struct Fixture {
+        pub(crate) conv: Conversation,
+        pub(crate) users: HashMap<String, User>,
         signer: SigningKey,
     }
 
@@ -3952,7 +3952,7 @@ mod tests {
         assert!(c.unread());
     }
 
-    fn fixture() -> Fixture {
+    pub(crate) fn fixture() -> Fixture {
         use crate::user::{Device, KeyInfo};
         let mut tlf = vec![1u8; 16];
         tlf[15] = 0x2e; // public team id
@@ -4015,7 +4015,7 @@ mod tests {
     }
 
     /// Box a message the way `boxV2orV3orV4` does.
-    fn boxed(f: &Fixture, id: u64, body: Value, typ: i64) -> Value {
+    pub(crate) fn boxed(f: &Fixture, id: u64, body: Value, typ: i64) -> Value {
         boxed_with(f, id, body, typ, &[0; 32], 1, None)
     }
 
@@ -4171,7 +4171,7 @@ mod tests {
         assert!(unbox(&b, &f.conv, &keys, &f.users).msg.is_err());
     }
 
-    fn text(s: &str) -> Value {
+    pub(crate) fn text(s: &str) -> Value {
         msgpack::map([
             ("messageType", Value::from(MT_TEXT)),
             ("text", msgpack::map([("body", Value::from(s))])),
@@ -5208,7 +5208,7 @@ mod tests {
         assert!(matches!(wiped.msg.as_ref().unwrap().body, Body::Empty));
     }
 
-    async fn action_request(server: &mut tokio::io::DuplexStream) -> Vec<Value> {
+    pub(crate) async fn action_request(server: &mut tokio::io::DuplexStream) -> Vec<Value> {
         use tokio::io::AsyncReadExt;
         let size = match server.read_u8().await.unwrap() {
             n @ 0..=127 => n as usize,
@@ -5221,7 +5221,7 @@ mod tests {
         msgpack::decode(&bytes).unwrap().as_array().unwrap().clone()
     }
 
-    async fn action_response(server: &mut tokio::io::DuplexStream, request: &[Value], reply: Value) {
+    pub(crate) async fn action_response(server: &mut tokio::io::DuplexStream, request: &[Value], reply: Value) {
         use tokio::io::AsyncWriteExt;
         let response = msgpack::encode(&Value::Array(vec![1.into(), request[1].clone(), Value::Nil, reply]));
         let mut framed = msgpack::encode(&Value::from(response.len() as u64));

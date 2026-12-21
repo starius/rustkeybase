@@ -3076,6 +3076,23 @@ impl App {
         match ev {
             Event::Connection(c) => return Task::batch([self.set_connection(c), self.mark_read()]),
             Event::HistoryDeleted(id, upto) => self.purge_history(&id, upto),
+            Event::ThreadStale(id) => {
+                let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+                // A detached window already needs a newer page before it can show
+                // live messages. Preserve its viewport unless a pre-gap fetch could
+                // still attach it to the live tail.
+                if t.newer && !t.msgs.loading() && !t.fetching_window() {
+                    return Task::none();
+                }
+                // Treat the old rows like a cached preview, including on failure.
+                // Supersede any request which might have started before the gap.
+                t.previewed = true;
+                return if self.selected.as_ref() == Some(&id) {
+                    self.load_thread(id)
+                } else {
+                    self.background(id)
+                };
+            }
             Event::NewMessage(id, mut m) | Event::Changed(id, mut m) if self.deleted.by_history(&id, m.id) => {
                 window::wipe(&mut m);
                 return Task::none();

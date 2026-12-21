@@ -1211,6 +1211,37 @@ mod app_tests {
     }
 
     #[test]
+    fn lost_push_invalidates_only_that_tail_until_a_fresh_page_arrives() {
+        let (mut a, conv) = unread_window();
+        let other = ConvId("other".into());
+        a.threads.entry(other.clone()).or_default().msgs.data = Some(vec![msg(1, "other")]);
+        drop(a.load_thread(conv.clone()));
+        let stale = a.threads[&conv].msgs.in_flight.unwrap();
+        drop(a.on_event(Event::ThreadStale(conv.clone())));
+        let repair = a.threads[&conv].msgs.in_flight.unwrap();
+        assert_ne!(repair, stale);
+        drop(a.on_event(Event::NewMessage(conv.clone(), msg(1002, "later"))));
+        drop(a.on_data(Data::Thread(conv.clone(), stale, Ok((vec![msg(1000, "old")], None)))));
+        drop(a.on_data(Data::Thread(conv.clone(), repair, Err(BackendError("offline".into())))));
+        drop(a.on_event(Event::NewMessage(conv.clone(), msg(1003, "after failure"))));
+        assert_eq!(ids(&a, &conv), (900..=1000).collect::<Vec<_>>());
+        assert_eq!(a.conv(&conv).unwrap().read_upto, 900);
+        assert!(a.threads[&conv].previewed && !a.reads.contains_key(&conv));
+        assert_eq!(ids(&a, &other), [1]);
+
+        drop(a.load_thread(conv.clone()));
+        let retry = a.threads[&conv].msgs.in_flight.unwrap();
+        drop(a.on_event(Event::NewMessage(conv.clone(), msg(1004, "during retry"))));
+        let rows = (1000..=1003).map(|id| msg(id, "fresh")).collect();
+        drop(a.on_data(Data::Thread(conv.clone(), retry, Ok((rows, Some(1000))))));
+        assert_eq!(ids(&a, &conv), [1000, 1001, 1002, 1003, 1004]);
+        assert_eq!(a.conv(&conv).unwrap().read_upto, 1004);
+        drop(a.on_event(Event::ThreadStale(other.clone())));
+        assert!(!a.threads.contains_key(&other));
+        assert!(a.threads[&conv].has_live_tail());
+    }
+
+    #[test]
     fn pushes_cannot_mark_a_gap_read_on_either_side_of_a_failed_preview_sync() {
         for timing in ["before preview", "during sync", "after failure"] {
             let (mut a, conv) = unread_window();

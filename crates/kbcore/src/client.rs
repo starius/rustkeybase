@@ -418,6 +418,8 @@ pub enum Event {
     Changed(String, ChatMessage),
     /// A verified administrator removed messages strictly below this ID.
     HistoryDeleted(String, u64),
+    /// A push could not be recovered. Reload this thread before appending later messages.
+    ThreadStale(String),
     ConvUpdated(ConvSummary),
     /// A local preference/description readback or cached snippet refresh. This is not
     /// evidence of new membership and must not restore a conversation already removed.
@@ -2713,20 +2715,46 @@ impl Online {
         Ok(())
     }
 
-    /// A pushed activity of one conversation: emit the new message (or the messages it
-    /// changes) and the conversation's new summary.
-    async fn on_activity(&self, conv_id: Vec<u8>, boxed: Option<Value>) -> Result<()> {
-        let conv = self.refresh_conversation(&conv_id).await?;
+    /// Keep the failed push at the head of its conversation, even if no more pushes arrive.
+    /// No later message may make the GUI treat a gap as a synchronized tail.
+    async fn deliver_activity(&self, conv_id: &[u8], boxed: Option<&Value>) {
+        for delay in [0, 1, 3] {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            let r = tokio::time::timeout(
+                CONV_TIMEOUT,
+                self.guard(self.on_activity(conv_id, boxed)),
+            ).await;
+            self.outcome(module_path!(), "chat push", &r);
+            if self.is_closed() { return; }
+            if let Ok(Ok((conv, events))) = r {
+                for event in events { self.emit(event); }
+                // The summary has its own timeout. A slow snippet cannot cause a second
+                // delivery of a message that already reached the client.
+                self.emit(Event::ConvUpdated(self.summary(&conv).await));
+                return;
+            }
+        }
+        if boxed.is_some() {
+            self.emit(Event::ThreadStale(hex::encode(conv_id)));
+        }
+    }
+
+    /// Prepare all events before publishing any, so an interrupted attempt can be retried.
+    async fn on_activity(&self, conv_id: &[u8], boxed: Option<&Value>) -> Result<(Conversation, Vec<Event>)> {
+        let conv = self.refresh_conversation(conv_id).await?;
         let id = conv.id_hex();
+        let mut events = Vec::new();
         if boxed.is_none() {
             // Membership, retention policy or expunge changes.
             self.cache_conv_changed(&conv).await;
         }
         if let Some(boxed) = boxed {
-            let u = self.unbox(&conv, std::slice::from_ref(&boxed)).await?;
-            self.cache_items(&conv, &u.team, &u.items, std::slice::from_ref(&boxed), None)
+            let u = self.unbox(&conv, std::slice::from_ref(boxed)).await?;
+            self.cache_items(&conv, &u.team, &u.items, std::slice::from_ref(boxed), None)
                 .await;
-            self.remember(&conv_id, &u, false);
+            self.remember(conv_id, &u, false);
             let targets = match u.items.first().map(|i| i.msg.as_ref().map(|m| &m.body)) {
                 Some(Ok(
                     Body::Edit { target, .. }
@@ -2736,30 +2764,29 @@ impl Online {
                 Some(Ok(Body::Delete { targets })) => targets.clone(),
                 Some(Ok(Body::DeleteHistory { .. })) => {
                     if let Some(upto) = cached::history_cutoff(&u.items, &u.team) {
-                        if let Some(loaded) = self.loaded.lock().unwrap().get_mut(&conv_id) {
+                        if let Some(loaded) = self.loaded.lock().unwrap().get_mut(conv_id) {
                             for (_, item) in loaded.items.range_mut(..upto) {
                                 msgcache::purge_item(item);
                             }
                         }
-                        self.emit(Event::HistoryDeleted(id.clone(), upto));
+                        events.push(Event::HistoryDeleted(id.clone(), upto));
                     }
                     vec![]
                 }
                 _ => {
                     for m in self.shown(&conv, &u, &u.items).await? {
-                        self.emit(Event::NewMessage(id.clone(), m));
+                        events.push(Event::NewMessage(id.clone(), m));
                     }
                     vec![]
                 }
             };
             if !targets.is_empty() {
-                for m in self.changed(&conv, &boxed, &targets).await? {
-                    self.emit(Event::Changed(id.clone(), m));
+                for m in self.changed(&conv, boxed, &targets).await? {
+                    events.push(Event::Changed(id.clone(), m));
                 }
             }
         }
-        self.emit(Event::ConvUpdated(self.summary(&conv).await));
-        Ok(())
+        Ok((conv, events))
     }
 
     /// The new state of messages changed by the pushed edit/reaction/delete in `pushed`:
@@ -2936,18 +2963,12 @@ fn start_dispatcher(
             };
             for (conv_id, boxed) in pushed {
                 let tx = workers.entry(conv_id.clone()).or_insert_with(|| {
-                    let (tx, mut wrx) = mpsc::unbounded_channel();
+                    let (tx, mut wrx) = mpsc::unbounded_channel::<Option<Value>>();
                     let weak = weak.clone();
                     tasks.spawn(async move {
                         while let Some(boxed) = wrx.recv().await {
                             let Some(o) = weak.upgrade() else { return };
-                            // A failure only loses this push; the GUI refetches on demand.
-                            let r = tokio::time::timeout(
-                                CONV_TIMEOUT,
-                                o.on_activity(conv_id.clone(), boxed),
-                            )
-                            .await;
-                            o.outcome(module_path!(), "chat push", &r);
+                            o.deliver_activity(&conv_id, boxed.as_ref()).await;
                         }
                     });
                     tx
@@ -4317,6 +4338,9 @@ pub fn unread_marker(from: u64) -> Result<u64> {
 }
 
 #[cfg(test)]
+mod activity_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -4347,18 +4371,17 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test]
-    async fn dispatcher_reaps_completed_typing_tasks_while_idle_and_stops_its_workers() {
+    pub(super) fn dispatcher_session(conn: ChatConn) -> (PathBuf, Arc<Online>, broadcast::Receiver<Event>) {
         let directory = std::env::temp_dir().join(format!("kb-dispatcher-{}", hex::encode(crate::crypto::random_bytes::<8>())));
         let state = VaultState::default();
         let vault = Vault::create_with(&directory.join("vault.bin"), "synthetic dispatcher password", &state,
             crate::vault::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 }).unwrap();
-        let (events, mut received) = broadcast::channel(16);
+        let (events, received) = broadcast::channel(16);
         let online = Arc::new(Online {
             api: Api::for_test("http://127.0.0.1:9/".into()), device_id: "synthetic-device".into(), keys: DeviceKeys::generate(),
             merkle: Arc::new(Merkle::new(None)),
             me: Mutex::new(Arc::new(Me { user: User { uid: "synthetic-own-user".into(), ..Default::default() }, puks: PukRing::default() })),
-            me_refreshed: Default::default(), store: Store::new(vault, state), conn: ChatConn::disconnected_for_test(),
+            me_refreshed: Default::default(), store: Store::new(vault, state), conn,
             users: Cache::new(), teams: Cache::new(), convs: Default::default(), send_lifetimes: Default::default(),
             pending_sends: Default::default(), subteam_ids: Default::default(), auditor: Default::default(),
             rotations: Default::default(), tlf_teams: Default::default(), index: Default::default(), loaded: Default::default(),
@@ -4367,6 +4390,12 @@ mod tests {
             events, closed: watch::channel(false).0, paper_only: false, ephemeral: Default::default(),
             ident: Default::default(), reloads: Default::default(),
         });
+        (directory, online, received)
+    }
+
+    #[tokio::test]
+    async fn dispatcher_reaps_completed_typing_tasks_while_idle_and_stops_its_workers() {
+        let (directory, online, mut received) = dispatcher_session(ChatConn::disconnected_for_test());
         let (pushes, incoming) = mpsc::unbounded_channel();
         let (count, mut observed) = watch::channel(usize::MAX);
         let dispatcher = start_dispatcher(&online, incoming, Some(count));
