@@ -197,6 +197,16 @@ pub enum SearchMsg {
     Step(bool),
 }
 
+impl Thread {
+    /// A preview can predate an edit found by a fresh scan. Live changes
+    /// received during the scan are tracked separately in both searches.
+    pub(crate) fn synced_message(&self, id: MsgId) -> Option<&ChatMessage> {
+        if self.previewed { return None; }
+        let rows = self.msgs.data.as_ref()?;
+        rows.binary_search_by_key(&id, |m| m.id).ok().map(|i| &rows[i])
+    }
+}
+
 impl App {
     /// Epoch for local search controls; captures no account names or query text.
     pub(crate) fn search_options_generation(&self) -> u64 { self.generation }
@@ -396,7 +406,7 @@ impl App {
         let (Some(q), Some(t)) = (&s.query, self.threads.get(&s.conv)) else {
             return Task::none();
         };
-        let held = t.msgs.data.as_deref().filter(|_| !t.newer && !t.msgs.loading());
+        let held = t.msgs.data.as_deref().filter(|_| t.has_live_tail() && !t.msgs.loading());
         if let Some(msgs) = held {
             for m in msgs.iter().rev().filter(|m| shows(q, m)) {
                 if s.hit_ids.insert(m.id) {
@@ -506,10 +516,10 @@ impl App {
                 }
                 // The scan comes from the server, maybe before a change: what was seen since
                 // (pushes, explosions, deletes, the thread's own copy) wins.
-                let held = self.threads.get(&conv).and_then(|t| t.msgs.data.as_ref());
+                let thread = self.threads.get(&conv);
                 for m in p.hits {
                     let m = super::settle(&self.exploded, &self.deleted, &conv, m);
-                    let m = held.and_then(|d| d.binary_search_by_key(&m.id, |x| x.id).ok().map(|i| d[i].clone())).unwrap_or(m);
+                    let m = thread.and_then(|t| t.synced_message(m.id)).cloned().unwrap_or(m);
                     let Some(m) = s.current(m).filter(|m| shows(&q, m)) else { continue };
                     s.add_hit(m);
                 }
@@ -714,6 +724,25 @@ mod tests {
             assert_eq!(ids(&app), [2]);
             assert_eq!(app.search.as_ref().unwrap().scanned, 105);
         }
+    }
+
+    #[test]
+    fn a_failed_cached_preview_cannot_hide_a_fresh_local_hit() {
+        let (mut app, conv) = app_with_thread(false);
+        app.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
+        app.threads.remove(&conv);
+        drop(app.load_thread(conv.clone()));
+        let request = app.threads[&conv].msgs.in_flight.unwrap();
+        drop(app.on_data(Data::ThreadCached(conv.clone(), request, Ok(Some((vec![msg(5, "red")], None))))));
+        drop(app.on_data(Data::Thread(conv.clone(), request, Err(BackendError("offline".into())))));
+        search(&mut app, "blue");
+        let s = app.search.as_ref().unwrap();
+        assert_eq!((s.status.clone(), s.resume), (SearchStatus::Running, None));
+        let mut fresh = msg(5, "blue");
+        fresh.sender = "search_result".into();
+        page(&mut app, vec![fresh], 1, None);
+        assert_eq!(ids(&app), [5]);
+        drop(click_rendered_hit(&app, "search_result"));
     }
 
     #[test]

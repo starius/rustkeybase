@@ -576,10 +576,7 @@ impl App {
                 for m in hits {
                     let mut m = super::settle(exploded, deleted, &conv, m);
                     // What was seen since (the open thread's copy, a change) wins.
-                    let held = threads
-                        .get(&conv)
-                        .and_then(|t| t.msgs.data.as_ref())
-                        .and_then(|d| d.binary_search_by_key(&m.id, |x| x.id).ok().map(|i| &d[i]));
+                    let held = threads.get(&conv).and_then(|t| t.synced_message(m.id));
                     let h = match a.changed.get(&(conv.clone(), m.id)) {
                         Some(Changed::Hit(h)) => Some(h.clone()),
                         Some(Changed::Gone | Changed::NoHit) => None,
@@ -715,6 +712,23 @@ mod tests {
 
     fn plan(convs: &[&str]) -> AllEvent {
         AllEvent::Plan(AllPlan { convs: convs.iter().map(|c| ConvState::new(c.to_string())).collect() })
+    }
+
+    #[test]
+    fn an_online_global_hit_wins_over_a_failed_preview_but_not_a_live_change() {
+        let mut a = with_threads(app());
+        let conv = ConvId("x".into());
+        a.threads.remove(&conv);
+        drop(a.load_thread(conv.clone()));
+        let request = a.threads[&conv].msgs.in_flight.unwrap();
+        let stale = vec![msg(1, "red"), msg(2, "red")];
+        drop(a.on_data(Data::ThreadCached(conv.clone(), request, Ok(Some((stale, None))))));
+        drop(a.on_data(Data::Thread(conv.clone(), request, Err(BackendError("offline".into())))));
+        let run = start(&mut a, "blue");
+        a.all_event(run, Some(AllEvent::Phase(AllPhase::Online)));
+        drop(a.on_event(Event::Changed(conv, msg(2, "green"))));
+        a.all_event(run, Some(conv_ev("x", AllCursor::Done, vec![msg(1, "blue"), msg(2, "blue")])));
+        assert_eq!(ids(&a), [("x".into(), vec![1])]);
     }
 
     #[test]

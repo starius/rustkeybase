@@ -462,7 +462,9 @@ impl App {
         let loaded = t.first_last().is_some_and(|(a, b)| a <= msg && msg <= b)
             || (t.first_last().is_some_and(|(_, b)| msg > b) && t.has_live_tail())
             || (t.first_last().is_some_and(|(a, _)| msg < a) && !t.more);
-        if loaded {
+        // A hit from a fresh scan can have different text in a failed preview.
+        // Fetch its current window even if the cached row has the same ID.
+        if loaded && (!t.previewed || t.msgs.loading()) {
             // A newer choice in this window supersedes a pending jump elsewhere.
             // Only discard that request's extra copies, never a newer page's pushes.
             if t.around.take().is_some() { t.clear_during(); }
@@ -1239,7 +1241,7 @@ mod app_tests {
     }
 
     #[test]
-    fn a_cached_page_keeps_its_raw_history_cursor_for_paging_and_search_when_sync_fails() {
+    fn a_failed_cached_page_keeps_its_paging_cursor_but_search_starts_at_the_tail() {
         for cursor in [Some(93), None] {
             let (mut a, conv) = app();
             a.threads.remove(&conv);
@@ -1258,7 +1260,8 @@ mod app_tests {
             drop(a.search_update(SearchMsg::Toggle));
             drop(a.search_update(SearchMsg::Input("not on this page".into())));
             drop(a.search_update(SearchMsg::Submit));
-            assert_eq!(matches!(a.search.as_ref().unwrap().status, SearchStatus::Running), cursor.is_some());
+            assert_eq!(a.search.as_ref().unwrap().status, SearchStatus::Running);
+            assert_eq!(a.search.as_ref().unwrap().scanned, 0);
             drop(a.load_older_for_test(&conv));
             assert_eq!(a.threads[&conv].older_loading, cursor.is_some());
         }

@@ -275,14 +275,9 @@ impl App {
     /// One row per hit, newest first: avatar, author, the text (matches highlighted) and time.
     fn search_results<'a>(&'a self, s: &'a Search, thread: Option<&'a Thread>) -> El<'a> {
         let p = self.pal();
-        // The thread's own state of a hit, when it holds it (it follows edits and deletes).
-        let held = |id: MsgId| -> Option<&'a ChatMessage> {
-            let d = thread?.msgs.data.as_ref()?;
-            d.binary_search_by_key(&id, |m| m.id).ok().map(|k| &d[k])
-        };
         let today = jiff::Zoned::now().date();
         let rows = s.hits.iter().enumerate().filter_map(|(i, hit)| {
-            let m = held(hit.id).unwrap_or(hit);
+            let m = thread.and_then(|t| t.synced_message(hit.id)).unwrap_or(hit);
             if !search_matches(s.query.as_ref()?, m) {
                 return None;
             }
