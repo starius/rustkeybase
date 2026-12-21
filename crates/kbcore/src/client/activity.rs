@@ -22,6 +22,8 @@ impl Default for Messages {
 pub(super) struct Batch {
     metadata: bool,
     messages: Messages,
+    /// Absolute local deadlines captured before any queue or retry wait.
+    expiries: Mutex<BTreeMap<u64, i64>>,
 }
 
 impl Batch {
@@ -42,6 +44,8 @@ impl Batch {
             self.messages = Messages::Reload;
             return;
         };
+        if matches!(self.messages, Messages::Reload) { return; }
+        self.record_expiries(std::slice::from_ref(&boxed), chat::now_ms());
         let (first, last) = match &mut self.messages {
             Messages::Reload => return,
             Messages::Live(v) if v.len() < MAX_BOXED => {
@@ -71,6 +75,7 @@ impl Batch {
             Messages::Fetch { first, last } if *last - *first >= u64::from(PAGE) => {
                 let next = *first + u64::from(PAGE);
                 self.messages = Messages::Fetch { first: next, last: *last };
+                *self.expiries.get_mut().unwrap() = batch.expiries.get_mut().unwrap().split_off(&next);
                 *last = next - 1;
             }
             _ => {}
@@ -86,6 +91,19 @@ impl Batch {
         matches!(self.messages, Messages::Reload)
     }
 
+    fn record_expiries(&self, boxed: &[Value], received: i64) {
+        let mut expiries = self.expiries.lock().unwrap();
+        for boxed in boxed {
+            if let (Some(id), Some(explode)) = (msg_id(boxed), chat::explode_of(boxed, received)) {
+                expiries.entry(id).and_modify(|at| *at = (*at).min(explode.etime)).or_insert(explode.etime);
+            }
+        }
+    }
+
+    pub(super) fn expiries(&self) -> BTreeMap<u64, i64> {
+        self.expiries.lock().unwrap().clone()
+    }
+
     pub(super) async fn records(&self, online: &Online, conv: &[u8]) -> Result<Cow<'_, [Value]>> {
         match &self.messages {
             Messages::Live(v) => Ok(Cow::Borrowed(v)),
@@ -93,6 +111,7 @@ impl Batch {
             Messages::Fetch { first, last } => {
                 let ids: Vec<_> = (*first..=*last).collect();
                 let mut boxed = chat::get_messages(&online.rpc().await?, conv, &ids).await?;
+                self.record_expiries(&boxed, chat::now_ms());
                 boxed.sort_by_key(msg_id);
                 if !boxed.iter().map(msg_id).eq(ids.into_iter().map(Some)) {
                     return Err(client_err("incomplete live message range"));
@@ -121,5 +140,33 @@ mod tests {
         batch.push(push(u64::MAX));
         assert!(batch.take_page().reload());
         assert!(!batch.pending());
+    }
+
+    #[test]
+    fn queued_replay_pages_and_repeated_receipts_keep_the_first_absolute_expiry() {
+        let exploding = |id: u64| map([
+            ("clientHeader", map([("em", map([("l", 30.into()), ("g", 1.into())]))])),
+            ("serverHeader", map([("messageID", id.into()), ("ctime", 1_000.into()), ("n", 1_000.into())])),
+        ]);
+        let mut live = Batch::default();
+        let before = chat::now_ms();
+        live.push(Some(exploding(1)));
+        let after = chat::now_ms();
+        let captured = live.expiries()[&1];
+        assert!(captured >= before + 30_000 && captured <= after + 30_000);
+        live.record_expiries(&[exploding(1)], after + 90_000);
+        assert_eq!(live.expiries()[&1], captured, "production push capture survives a later receipt");
+        let mut batch = Batch::default();
+        for id in 1..=150 {
+            let boxed = exploding(id);
+            batch.record_expiries(std::slice::from_ref(&boxed), 10_000);
+            batch.push(Some(boxed));
+        }
+        let page = batch.take_page();
+        assert_eq!(page.expiries().len(), PAGE as usize);
+        assert_eq!(batch.expiries().len(), 50);
+        page.record_expiries(&[exploding(1)], 45_000);
+        assert_eq!(page.expiries()[&1], 40_000, "retrying after expiry cannot restart the lifetime");
+        assert_eq!(batch.expiries()[&150], 40_000, "queue waits retain receipt-time deadlines");
     }
 }

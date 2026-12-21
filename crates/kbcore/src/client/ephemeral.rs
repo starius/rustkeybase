@@ -157,7 +157,8 @@ impl Online {
         chat::EkKeys {
             device_dh: Some(&self.keys.dh),
             team,
-            now,
+            now: chat::now_ms(),
+            deadlines: Default::default(),
             device_ctime,
         }
     }

@@ -34,7 +34,7 @@ use crate::chat::{self, Conversation, Item};
 use crate::msgpack::Value;
 use crate::team::Team;
 use crate::user::{LinkId, User, UserSource};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -196,6 +196,7 @@ impl Online {
         boxed: &[Value],
         items: &mut [Item],
         users: &mut HashMap<String, User>,
+        deadlines: &BTreeMap<u64, i64>,
     ) {
         let again = chat::reload_unknown_senders(items, boxed, users, |uid| async move {
             self.force_user(&uid).await
@@ -205,9 +206,11 @@ impl Online {
             return;
         }
         let retry: Vec<Value> = again.iter().map(|&i| boxed[i].clone()).collect();
-        let ek = self.ek_keys(conv, &retry).await;
+        let mut ek = self.ek_keys(conv, &retry).await;
+        ek.deadlines = deadlines.clone();
         let keys = chat::Keys::of(conv, team);
         for (&i, b) in again.iter().zip(&retry) {
+            ek.now = chat::now_ms();
             items[i] = chat::unbox_with(b, conv, &keys, users, &ek);
         }
     }

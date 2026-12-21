@@ -80,6 +80,34 @@ impl Session {
     }
 }
 
+#[tokio::test]
+async fn authenticated_expiry_survives_reunboxing_and_rejected_items_cannot_poison_it() {
+    let s = Session::new();
+    let mut team = Team::default();
+    team.public = true;
+    let source = s.message(101);
+    let mut first = chat::unbox(&source, &s.chat.conv, &chat::Keys::Public, &s.chat.users);
+    let earliest = chat::now_ms() + 60_000;
+    first.explode = Some(chat::Explode { lifetime: 30, generation: 1, etime: earliest });
+    let mut rejected = first.clone();
+    rejected.msg = Err("synthetic authentication failure".into());
+    rejected.explode.as_mut().unwrap().etime = 1;
+    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut rejected));
+    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut first));
+    assert_eq!(first.explode.unwrap().etime, earliest);
+    assert!(matches!(first.msg.as_ref().unwrap().body, Body::Text { .. }));
+    let mut replay = first.clone();
+    replay.explode.as_mut().unwrap().etime += 30_000;
+    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut replay));
+    assert_eq!(replay.explode.unwrap().etime, earliest, "a later unbox cannot relax a verified expiry");
+    replay.explode.as_mut().unwrap().etime = 1;
+    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut replay));
+    let mut after_expiry = first;
+    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut after_expiry));
+    assert_eq!(after_expiry.msg.unwrap().body, Body::Exploded);
+    s.finish().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn failed_refresh_cannot_lose_message_or_let_the_next_push_pass_it() {
     let mut s = Session::new();

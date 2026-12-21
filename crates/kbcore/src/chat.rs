@@ -1170,6 +1170,8 @@ pub struct EkKeys<'a> {
     pub team: HashMap<u64, std::result::Result<Zeroizing<[u8; 32]>, String>>,
     /// The local time the messages are received at (`rtime`, ms).
     pub now: i64,
+    /// Earlier absolute deadlines recorded for these message IDs in this session.
+    pub deadlines: BTreeMap<u64, i64>,
     /// When our device was added (ms), to explain messages from before it.
     pub device_ctime: i64,
 }
@@ -1181,8 +1183,16 @@ impl EkKeys<'_> {
             device_dh: None,
             team: HashMap::new(),
             now: now_ms(),
+            deadlines: BTreeMap::new(),
             device_ctime: 0,
         }
+    }
+
+    fn explode_of(&self, boxed: &Value) -> Option<Explode> {
+        let mut explode = explode_of(boxed, self.now)?;
+        let id = field(boxed, "serverHeader").map(|header| uint(header, "messageID")).unwrap_or_default();
+        if let Some(&earlier) = self.deadlines.get(&id) { explode.etime = explode.etime.min(earlier); }
+        Some(explode)
     }
 
     fn unavailable(&self, ctime: i64) -> Error {
@@ -1476,7 +1486,9 @@ pub async fn unbox_parallel(
         dh: Option<crate::crypto::DhKey>,
         ek_team: HashMap<u64, std::result::Result<Zeroizing<[u8; 32]>, String>>,
         now: i64,
+        deadlines: BTreeMap<u64, i64>,
         device_ctime: i64,
+        started: std::time::Instant,
         cancelled: std::sync::Arc<AtomicBool>,
     }
     let cancelled = std::sync::Arc::new(AtomicBool::new(false));
@@ -1488,7 +1500,9 @@ pub async fn unbox_parallel(
         dh: ek.device_dh.cloned(),
         ek_team: ek.team,
         now: ek.now,
+        deadlines: ek.deadlines,
         device_ctime: ek.device_ctime,
+        started: std::time::Instant::now(),
         cancelled,
     });
     let boxed: std::sync::Arc<[Value]> = boxed.into();
@@ -1504,10 +1518,11 @@ pub async fn unbox_parallel(
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let keys = Keys::of(&job.conv, &job.team);
-                let ek = EkKeys {
+                let mut ek = EkKeys {
                     device_dh: job.dh.as_ref(),
                     team: job.ek_team.clone(),
                     now: job.now,
+                    deadlines: job.deadlines.clone(),
                     device_ctime: job.device_ctime,
                 };
                 let mut out = Unboxed(Vec::with_capacity(chunk));
@@ -1515,6 +1530,9 @@ pub async fn unbox_parallel(
                     if job.cancelled.load(Ordering::Relaxed) {
                         return out;
                     }
+                    // A worker can wait for a pool permit past a deadline.
+                    let elapsed = job.started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+                    ek.now = job.now.saturating_add(elapsed);
                     out.0.push(unbox_with(b, &job.conv, &keys, &job.users, &ek));
                 }
                 out
@@ -1552,7 +1570,7 @@ pub fn unbox_with(
     ek: &EkKeys,
 ) -> Item {
     let sh = field(boxed, "serverHeader").cloned().unwrap_or(Value::Nil);
-    let explode = explode_of(boxed, ek.now);
+    let explode = ek.explode_of(boxed);
     let mut sender = None;
     let msg = unbox_inner(boxed, &sh, conv, keys, users, ek, &mut sender)
         .map_err(|e| e.to_string());
@@ -1575,7 +1593,7 @@ fn unbox_inner(
     ek: &EkKeys,
     authenticated_sender: &mut Option<(String, String)>,
 ) -> Result<Message> {
-    let explode = explode_of(boxed, ek.now);
+    let explode = ek.explode_of(boxed);
     if sh.is_nil() {
         return Err(chat_err("no server header"));
     }
@@ -3138,6 +3156,7 @@ pub async fn send_with(
                 device_dh: Some(e.device_dh),
                 team: HashMap::from([(e.generation, Ok(e.seed.clone()))]),
                 now: now_ms(),
+                deadlines: BTreeMap::new(),
                 device_ctime: 0,
             }
         }
@@ -4916,6 +4935,7 @@ pub(crate) mod tests {
                 HashMap::new()
             },
             now,
+            deadlines: BTreeMap::new(),
             device_ctime: 0,
         };
         let ours: &'static DhKey = Box::leak(Box::new(ours));
@@ -4942,6 +4962,13 @@ pub(crate) mod tests {
                 etime: 310_000
             })
         );
+        // A retry can reuse the original server header long after receipt. The
+        // earlier deadline must prevent body opening even without the body key.
+        let mut delayed = keys(Some(ours), false, 310_001);
+        delayed.deadlines.insert(2, 310_000);
+        let expired = unbox_with(&b4, &f.conv, &Keys::Public, &users, &delayed);
+        assert_eq!(expired.explode.unwrap().etime, 310_000);
+        assert_eq!(expired.msg.unwrap().body, Body::Exploded);
         // Not addressed to this device, no team EK, or a forged MAC: unavailable / refused.
         let other: &'static DhKey = Box::leak(Box::new(DhKey::from_secret(&[9; 32])));
         let e = unbox_with(

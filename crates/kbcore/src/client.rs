@@ -1612,6 +1612,25 @@ impl Online {
     async fn unbox_with_parents(
         &self, conv: &Conversation, boxed: &[Value], parents: Option<&mut ReactionParents>,
     ) -> Result<Unboxed> {
+        self.unbox_with_deadlines(conv, boxed, parents, BTreeMap::new()).await
+    }
+
+    async fn unbox_with_deadlines(
+        &self, conv: &Conversation, boxed: &[Value], parents: Option<&mut ReactionParents>,
+        mut deadlines: BTreeMap<u64, i64>,
+    ) -> Result<Unboxed> {
+        // Capture receipt before team, sender or ephemeral-key lookups can wait.
+        let received = chat::now_ms();
+        for boxed in boxed {
+            if let (Some(id), Some(explode)) = (msg_id(boxed), chat::explode_of(boxed, received)) {
+                deadlines.entry(id).and_modify(|at| *at = (*at).min(explode.etime)).or_insert(explode.etime);
+            }
+        }
+        if let Some(history) = self.index.lock().unwrap().get(&conv.id) {
+            for (id, at) in &mut deadlines {
+                if let Some(&earlier) = history.expiries.get(id) { *at = (*at).min(earlier); }
+            }
+        }
         let need = chat::team_generation_needed(conv, boxed);
         let team = self.conv_team(conv, need).await?;
         let me = self.me();
@@ -1626,12 +1645,16 @@ impl Online {
                 users.insert(uid, u);
             }
         }
-        let ek = self.ek_keys(conv, boxed).await;
+        let mut ek = self.ek_keys(conv, boxed).await;
+        ek.deadlines = deadlines.clone();
         let mut items: Vec<Item> = if boxed.len() < UNBOX_PARALLEL_MIN {
             let keys = chat::Keys::of(conv, &team);
             boxed
                 .iter()
-                .map(|b| chat::unbox_with(b, conv, &keys, &users, &ek))
+                .map(|b| {
+                    ek.now = chat::now_ms();
+                    chat::unbox_with(b, conv, &keys, &users, &ek)
+                })
                 .collect()
         } else {
             let (items, back) =
@@ -1639,7 +1662,7 @@ impl Online {
             users = back;
             items
         };
-        self.retry_unknown_senders(conv, &team, boxed, &mut items, &mut users)
+        self.retry_unknown_senders(conv, &team, boxed, &mut items, &mut users, &deadlines)
             .await;
         // The checks across messages (replays, forks) run in order, after the parallel part.
         self.check_history(conv, &team, &mut items);
@@ -1660,6 +1683,18 @@ impl Online {
             let mut index = self.index.lock().unwrap();
             let history = index.entry(conv.id.clone()).or_default();
             history.claims.check(items);
+            // Only authenticated records establish deadlines for later deliveries.
+            // Keep them alongside the session's authenticated header/body claims.
+            for item in items.iter_mut().filter(|item| item.msg.is_ok()) {
+                if let Some(explode) = &mut item.explode {
+                    let at = history.expiries.entry(item.id).or_insert(explode.etime);
+                    *at = (*at).min(explode.etime);
+                    explode.etime = *at;
+                    if *at <= chat::now_ms() {
+                        ephemeral::wipe(&mut item.msg.as_mut().expect("verified message").body);
+                    }
+                }
+            }
             let previous = history.cutoff;
             history.cutoff = previous.max(cached::history_cutoff(items, team).unwrap_or_default());
             (history.cutoff, history.cutoff > previous)
@@ -1793,12 +1828,15 @@ impl Online {
             return Ok((shown, page.older));
         }
         let rpc = self.rpc().await?;
-        let (boxed, more) = self.raw_before(&rpc, conv_id, before).await?;
+        let (boxed, more, received) = self.raw_before(&rpc, conv_id, before).await?;
         let next = boxed.iter().filter_map(msg_id).min().filter(|_| more);
         if let Some(n) = next {
             self.prefetch_before(&rpc, conv_id, n);
         }
-        let mut page = self.unbox(&conv, &boxed).await?;
+        let deadlines = boxed.iter().filter_map(|boxed| {
+            Some((msg_id(boxed)?, chat::explode_of(boxed, received)?.etime))
+        }).collect();
+        let mut page = self.unbox_with_deadlines(&conv, &boxed, None, deadlines).await?;
         let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
         let known = self.cache_known(&conv, &mut page.items).await;
         let covered = cached::covered_below(&boxed, before, more);
@@ -1903,7 +1941,7 @@ impl Online {
 
     /// A raw page of up to [`PAGE`] messages older than `before`: the one fetched ahead if it
     /// is that one.
-    async fn raw_before(&self, rpc: &Rpc, conv_id: &[u8], before: u64) -> Result<(Vec<Value>, bool)> {
+    async fn raw_before(&self, rpc: &Rpc, conv_id: &[u8], before: u64) -> Result<(Vec<Value>, bool, i64)> {
         let ahead = self.prefetch.lock().unwrap().take();
         if let Some(p) = ahead {
             if p.conv == conv_id && p.before == before {
@@ -1915,13 +1953,16 @@ impl Online {
             }
         }
         chat::get_thread_before(rpc, conv_id, PAGE, before).await
+            .map(|(boxed, more)| (boxed, more, chat::now_ms()))
     }
 
     /// Fetch the raw page before `before` in the background, for the next [`Self::older`].
     fn prefetch_before(&self, rpc: &Rpc, conv_id: &[u8], before: u64) {
         let (rpc, conv) = (rpc.clone(), conv_id.to_vec());
-        let task =
-            tokio::spawn(async move { chat::get_thread_before(&rpc, &conv, PAGE, before).await });
+        let task = tokio::spawn(async move {
+            chat::get_thread_before(&rpc, &conv, PAGE, before).await
+                .map(|(boxed, more)| (boxed, more, chat::now_ms()))
+        });
         let old = self.prefetch.lock().unwrap().replace(Prefetch {
             conv: conv_id.to_vec(),
             before,
@@ -2789,7 +2830,7 @@ impl Online {
         }
         let boxed = batch.records(self, conv_id).await?;
         if !boxed.is_empty() {
-            let u = self.unbox_with_parents(&conv, &boxed, Some(parents)).await?;
+            let u = self.unbox_with_deadlines(&conv, &boxed, Some(parents), batch.expiries()).await?;
             // Capture verified links before applying the delete. A reaction can
             // already have lost its body in both the cache and server history.
             let mut targets = BTreeSet::new();
@@ -3091,12 +3132,14 @@ type Around = (Vec<ChatMessage>, Option<u64>, Option<u64>);
 struct Prefetch {
     conv: Vec<u8>,
     before: u64,
-    task: tokio::task::JoinHandle<Result<(Vec<Value>, bool)>>,
+    task: tokio::task::JoinHandle<Result<(Vec<Value>, bool, i64)>>,
 }
 
 #[derive(Default)]
 struct VerifiedHistory {
     claims: chat::ThreadIndex,
+    /// Earliest authenticated absolute deadline; never relaxed by a fresh unbox.
+    expiries: BTreeMap<u64, i64>,
     /// Only verified admin deletions, independent of cache or retention hints.
     cutoff: u64,
 }
