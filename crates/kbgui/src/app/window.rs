@@ -515,7 +515,7 @@ impl App {
         let ids: std::collections::HashSet<MsgId> = msgs.iter().map(|m| m.id).collect();
         let gone = t.drop_msgs(|id| !ids.contains(&id));
         t.msgs.data = Some(msgs);
-        t.previewed = false;
+        t.previewed &= newer.is_some();
         t.msgs.touch();
         t.below.clear();
         // Paging restarts from the new window (any page of the old one is dropped).
@@ -1208,6 +1208,64 @@ mod app_tests {
         assert_eq!((t.cursor, t.newer_cursor), (Some(995), None));
         assert!(!t.newer);
         assert_eq!(a.conv(&conv).unwrap().read_upto, 1002);
+    }
+
+    #[test]
+    fn reconnect_retains_rows_without_authorizing_read_until_the_live_end_is_replaced() {
+        for (initialized, detached) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut a, conv) = unread_window();
+            a.threads.get_mut(&conv).unwrap().newer = detached;
+            // This models an already initialized account before a real reconnect.
+            if initialized {
+                let request = a.inbox.in_flight.unwrap();
+                a.focused = false;
+                let inbox = a.inbox.data.clone().unwrap();
+                drop(a.on_data(Data::Inbox(request, Ok(inbox))));
+                a.focused = true;
+            }
+            drop(a.set_connection(Connection::Connected));
+            a.focused = false;
+            drop(a.on_event(Event::Connection(Connection::Offline)));
+            a.focused = true;
+            drop(a.on_event(Event::Connection(Connection::Connected)));
+            let repair = a.threads[&conv].msgs.in_flight.unwrap();
+            assert!(a.threads[&conv].previewed, "every retained window is unsynchronized");
+            drop(a.on_data(Data::Thread(conv.clone(), repair, Err(BackendError("offline".into())))));
+            drop(a.on_event(Event::NewMessage(conv.clone(), msg(1002, "later"))));
+            drop(a.mark_read());
+            assert_eq!(ids(&a, &conv), (900..=1000).collect::<Vec<_>>());
+            assert_eq!(a.conv(&conv).unwrap().read_upto, 900);
+            assert!(!a.reads.contains_key(&conv));
+            drop(a.go_recent(conv.clone()));
+            let repair = a.threads[&conv].msgs.in_flight.unwrap();
+            let rows = (1000..=1002).map(|id| msg(id, "fresh")).collect();
+            drop(a.on_data(Data::Thread(conv.clone(), repair, Ok((rows, Some(1000))))));
+            assert!(a.threads[&conv].has_live_tail());
+            assert_eq!(a.conv(&conv).unwrap().read_upto, 1002);
+        }
+    }
+
+    #[test]
+    fn detached_windows_wait_for_the_live_end_before_reading_or_overriding_scans() {
+        let (mut a, conv) = unread_window();
+        let t = a.threads.get_mut(&conv).unwrap();
+        t.newer = true;
+        t.newer_cursor = Some(1000);
+        drop(a.mark_read());
+        assert!(!a.reads.contains_key(&conv));
+        assert!(a.threads[&conv].synced_message(1000).is_none());
+        drop(a.on_event(Event::ThreadStale(conv.clone())));
+        assert!(a.threads[&conv].previewed);
+        assert!(!a.threads[&conv].msgs.loading(), "keep the detached viewport");
+        drop(a.load_newer(conv.clone()));
+        let request = a.threads[&conv].newer_req;
+        drop(a.on_data(Data::Newer(conv.clone(), request, Ok((vec![msg(1001, "fresh")], None)))));
+        assert!(!a.threads[&conv].has_live_tail(), "appending pages cannot repair missed edits in retained rows");
+        assert!(a.threads[&conv].synced_message(1000).is_none());
+        drop(a.go_recent(conv.clone()));
+        let repair = a.threads[&conv].msgs.in_flight.unwrap();
+        drop(a.on_data(Data::Thread(conv.clone(), repair, Ok((vec![msg(1000, "edited while offline"), msg(1001, "fresh")], Some(999))))));
+        assert!(a.threads[&conv].has_live_tail());
     }
 
     #[test]

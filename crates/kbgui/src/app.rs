@@ -422,7 +422,7 @@ pub struct Thread {
     cursor: Option<MsgId>,
     /// Older-page request id: a page for an earlier request (before a reload) is dropped.
     older_req: u64,
-    /// The displayed messages are a cached preview until a synced page replaces them.
+    /// Displayed rows may be stale until a successful fetch replaces the live end.
     previewed: bool,
     /// Pushed changes of messages older than the loaded window: they win over the page that
     /// later brings those messages (which may have been fetched before the change).
@@ -445,8 +445,8 @@ impl Drop for Thread {
 }
 
 impl Thread {
-    /// A cached preview may have missed messages before the first live push.
-    fn has_live_tail(&self) -> bool {
+    /// Only a synchronized live end may accept pushes as contiguous history.
+    pub(crate) fn has_live_tail(&self) -> bool {
         !self.newer && !self.previewed
     }
 
@@ -1658,7 +1658,7 @@ impl App {
         if let Some(id) = selected {
             // A lagged subscriber can miss the stale-thread event itself.
             // Do not append or mark past that gap if the reload fails.
-            if let Some(t) = self.threads.get_mut(&id) && !t.newer {
+            if let Some(t) = self.threads.get_mut(&id) {
                 t.previewed = true;
             }
             tasks.push(self.load_bot_commands(&id));
@@ -1697,7 +1697,7 @@ impl App {
         if !self.viewing_chat(&id) || self.kept_unread.as_ref().is_some_and(|(k, _)| *k == id) {
             return Task::none();
         }
-        let Some(last) = self.threads.get(&id).filter(|t| !t.previewed).and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
+        let Some(last) = self.threads.get(&id).filter(|t| t.has_live_tail()).and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
             return Task::none();
         };
         match self.conv(&id) {
@@ -3115,6 +3115,7 @@ impl App {
             Event::ThreadStale(id) => {
                 self.retire_deferred_notifications(|conv| conv == &id);
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
+                t.previewed = true;
                 // A detached window already needs a newer page before it can show
                 // live messages. Preserve its viewport unless a pre-gap fetch could
                 // still attach it to the live tail.
@@ -3123,7 +3124,6 @@ impl App {
                 }
                 // Treat the old rows like a cached preview, including on failure.
                 // Supersede any request which might have started before the gap.
-                t.previewed = true;
                 return if self.selected.as_ref() == Some(&id) {
                     self.load_thread(id)
                 } else {

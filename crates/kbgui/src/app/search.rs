@@ -212,7 +212,7 @@ impl Thread {
     /// A preview can predate an edit found by a fresh scan. Live changes
     /// received during the scan are tracked separately in both searches.
     pub(crate) fn synced_message(&self, id: MsgId) -> Option<&ChatMessage> {
-        if self.previewed { return None; }
+        if !self.has_live_tail() { return None; }
         let rows = self.msgs.data.as_ref()?;
         rows.binary_search_by_key(&id, |m| m.id).ok().map(|i| &rows[i])
     }
@@ -754,6 +754,25 @@ mod tests {
         page(&mut app, vec![fresh], 1, None);
         assert_eq!(ids(&app), [5]);
         drop(click_rendered_hit(&app, "search_result"));
+    }
+
+    #[test]
+    fn a_retained_detached_window_cannot_hide_a_fresh_local_hit_after_resync() {
+        let (mut app, conv) = app_with_thread(false);
+        app.inbox.data = Some(vec![super::super::tests::summary(&conv)]);
+        let thread = app.threads.get_mut(&conv).unwrap();
+        thread.msgs.data = Some(vec![msg(5, "red")]);
+        thread.newer = true;
+        drop(app.on_event(Event::Resync));
+        let request = app.threads[&conv].msgs.in_flight.unwrap();
+        drop(app.on_data(Data::Thread(conv.clone(), request, Err(BackendError("offline".into())))));
+        drop(app.load_newer(conv.clone()));
+        let newer = app.threads[&conv].newer_req;
+        drop(app.on_data(Data::Newer(conv.clone(), newer, Ok((vec![msg(8, "unrelated later row")], None)))));
+        search(&mut app, "blue");
+        assert_eq!(app.search.as_ref().unwrap().status, SearchStatus::Running);
+        page(&mut app, vec![msg(5, "blue")], 1, None);
+        assert_eq!(ids(&app), [5]);
     }
 
     #[test]

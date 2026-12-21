@@ -742,6 +742,26 @@ mod tests {
     }
 
     #[test]
+    fn a_retained_detached_window_cannot_hide_a_fresh_global_hit_after_resync() {
+        let mut a = with_threads(app());
+        let conv = ConvId("x".into());
+        a.selected = Some(conv.clone());
+        let thread = a.threads.get_mut(&conv).unwrap();
+        thread.msgs.data = Some(vec![msg(1, "red")]);
+        thread.newer = true;
+        drop(a.on_event(Event::Resync));
+        let request = a.threads[&conv].msgs.in_flight.unwrap();
+        drop(a.on_data(Data::Thread(conv.clone(), request, Err(BackendError("offline".into())))));
+        drop(a.load_newer(conv.clone()));
+        let newer = a.threads[&conv].newer_req;
+        drop(a.on_data(Data::Newer(conv.clone(), newer, Ok((vec![msg(8, "unrelated later row")], None)))));
+        let run = start(&mut a, "blue");
+        a.all_event(run, Some(AllEvent::Phase(AllPhase::Online)));
+        a.all_event(run, Some(conv_ev("x", AllCursor::Done, vec![msg(1, "blue")])));
+        assert_eq!(ids(&a), [("x".into(), vec![1])]);
+    }
+
+    #[test]
     fn history_deletion_retires_global_hits_without_a_loaded_thread() {
         let mut a = app();
         let run = start(&mut a, "hello");
