@@ -381,6 +381,10 @@ impl App {
         let Some(mut dialog) = self.files.dialog.take() else { return; };
         if let Some(handle) = dialog.preview_handle.take() { handle.abort(); }
         dialog.previews.clear();
+        // Earlier rows belong to submitted uploads now, including their captions.
+        for (_, mut caption) in dialog.files.drain(..dialog.index.min(dialog.files.len())) { caption.zeroize(); }
+        dialog.index = 0;
+        dialog.versions.retain(|path, _| dialog.files.iter().any(|(file, _)| file == path));
         if dialog.index < dialog.files.len() || !dialog.path.is_empty() {
             self.files.drafts.insert(dialog.conv.clone(), dialog);
         }
@@ -1448,6 +1452,28 @@ mod tests {
         drop(a.enter_main(Account { username: "me".into() }));
         drop(a.update(Msg::Select(ConvId("chat".into()))));
         assert!(a.files.dialog.is_none(), "locking discards every account-local dialog");
+    }
+
+    #[test]
+    fn suspending_a_partly_submitted_dialog_retains_only_unsent_rows_and_captions() {
+        let mut a = app("me", "chat");
+        let chat = ConvId("chat".into());
+        let first = TempFile::new();
+        let second = TempFile::new();
+        drop(a.add_files(chat.clone(), vec![first.0.clone(), second.0.clone()]));
+        drop(a.on_attach(AttachMsg::Caption("submitted caption".into())));
+        drop(a.on_attach(AttachMsg::Next)); // The task is never polled or posted.
+        let upload = a.files.uploads[&chat][0].id;
+        drop(a.on_attach(AttachMsg::Caption("unfinished caption".into())));
+        drop(a.set_foreground(false, false));
+        let draft = &a.files.drafts[&chat];
+        assert_eq!(draft.files, vec![(second.0.clone(), "unfinished caption".into())]);
+        assert_eq!(draft.index, 0);
+        assert!(!draft.versions.contains_key(&first.0));
+        assert!(draft.versions.contains_key(&second.0));
+        drop(a.on_attach(AttachMsg::CancelUpload(chat.clone(), upload)));
+        drop(a.set_foreground(true, false));
+        assert_eq!(a.files.dialog.as_ref().unwrap().files, vec![(second.0.clone(), "unfinished caption".into())]);
     }
 
     #[test]
