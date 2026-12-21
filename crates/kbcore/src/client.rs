@@ -2523,6 +2523,9 @@ impl Online {
                 EXPLODING_PAPER_ONLY.into()
             }));
         }
+        if lifetime.is_some() && conv.public() {
+            return Err(Error::Ephemeral("Public conversations do not support exploding messages.".into()));
+        }
         let me = self.me();
         let cx = chat::SendCtx {
             conv,
@@ -2541,15 +2544,6 @@ impl Online {
         // which we do not derive: refuse rather than send it past the bot.
         if draft.bot_uid.is_some() && lifetime.is_some() {
             return Err(Error::ExplodingBotUnsupported);
-        }
-        // A purely local unsupported route must not start a timer for text that
-        // cannot be posted. Existing earlier-attempt deadlines remain unchanged.
-        if let Some(l) = lifetime {
-            self.scheduled_prepared(conv.id.as_slice(), outbox_id, l).await?;
-            self.pending_sends.lock().unwrap().prepared(conv.id.as_slice(), outbox_id, l, Instant::now());
-            let mut m = self.send_lifetimes.lock().unwrap();
-            let e = m.entry(outbox_id.to_vec()).or_insert(l);
-            *e = (*e).min(l);
         }
         if let Some(b) = &draft.bot_uid {
             self.ensure_teambot_key(&u.team, &hex::encode(b)).await?;
@@ -2574,10 +2568,29 @@ impl Online {
         // last await): a stricter one learned meanwhile (a push) means preparing it again.
         let read = || self.latest(conv).forced_lifetime();
         let check = || self.check_scheduled_deadline(&conv.id, outbox_id);
-        let live = chat::LivePolicy::new(&read).with_send_check(&check);
+        let prepare = || -> futures_util::future::BoxFuture<'_, Result<()>> { Box::pin(async {
+            if let Some(l) = lifetime {
+                self.scheduled_prepared(&conv.id, outbox_id, l).await?;
+                self.pending_sends.lock().unwrap().prepared(&conv.id, outbox_id, l, Instant::now());
+                let mut m = self.send_lifetimes.lock().unwrap();
+                let e = m.entry(outbox_id.to_vec()).or_insert(l);
+                *e = (*e).min(l);
+            }
+            Ok(())
+        }) };
+        let started = || self.scheduled_post_started(&conv.id, outbox_id);
+        let live = chat::LivePolicy::new(&read).with_send_check(&check)
+            .with_post_hooks(&prepare, &started);
         match chat::send_with(&rpc, &self.api, &cx, &newest, outbox_id, draft, ek.as_ref(), Some(&live)).await {
             // Retried with the lifetime the refusal saw (not read again: it may relax).
             Err(Error::Ephemeral(m)) if m == chat::RETENTION_TIGHTENED => {
+                // This first scheduled attempt has not reached transport. Return
+                // it for review instead of spending its newly armed timer on a
+                // second preparation. An earlier uncertain attempt keeps its
+                // immutable payload and original deadline on the usual retry path.
+                if self.store.first_scheduled_unposted(&conv.id, outbox_id) {
+                    return Err(Error::Ephemeral(m));
+                }
                 Ok(Err(shortest(lifetime, live.refused_at())))
             }
             r => r.map(Ok),

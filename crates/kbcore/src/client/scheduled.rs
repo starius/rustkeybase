@@ -15,6 +15,7 @@ pub(super) struct Runtime {
     opened_at_ms: i64,
     recovered: AtomicBool,
     active: AtomicBool,
+    claim: Mutex<Option<Claim>>,
     next_attempt: Mutex<HashMap<(ScheduledId, u64), Instant>>,
     service_retry: Mutex<Option<Instant>>,
     deadline: watch::Sender<Option<Instant>>,
@@ -26,6 +27,7 @@ impl Runtime {
             opened_at_ms: chat::now_ms(),
             recovered: AtomicBool::new(false),
             active: AtomicBool::new(false),
+            claim: Mutex::new(None),
             next_attempt: Mutex::new(HashMap::new()),
             service_retry: Mutex::new(None),
             deadline: watch::channel(None).0,
@@ -47,6 +49,16 @@ impl Runtime {
     }
 }
 
+/// Bound to the durable claim owned by this runtime's single dispatcher. A local
+/// preparation is distinct from handing the same immutable payload to transport.
+struct Claim {
+    conv: String,
+    id: ScheduledId,
+    revision: u64,
+    first: bool,
+    post_started: bool,
+}
+
 /// Cancellation releases the dispatch claim in memory. Its durable Sending record remains
 /// immutable and becomes Uncertain at the next local recovery, never a new automatic send.
 struct Active(Arc<Store>);
@@ -65,6 +77,7 @@ impl Active {
 impl Drop for Active {
     fn drop(&mut self) {
         self.0.scheduled.deadline.send_replace(None);
+        *self.0.scheduled.claim.lock().unwrap() = None;
         self.0.scheduled.active.store(false, Ordering::SeqCst);
     }
 }
@@ -300,6 +313,13 @@ async fn claim_message(
             Ok(true)
         })
         .await?;
+    if let Some(claimed) = &claimed {
+        *store.scheduled.claim.lock().unwrap() = Some(Claim {
+            conv: claimed.message.conv.clone(), id: claimed.message.id,
+            revision: claimed.message.revision, first: candidate.message.status == ScheduledStatus::Pending,
+            post_started: false,
+        });
+    }
     Ok(claimed)
 }
 
@@ -571,6 +591,10 @@ impl Client {
             .guard(store.update(|d| {
                 let current = owner(d)?;
                 let stored = checked(&mut d.scheduled, id, revision, &current)?;
+                if stored.message.status == ScheduledStatus::Sending
+                    && store.scheduled.active.load(Ordering::SeqCst) {
+                    return Err(failure("This scheduled message is already sending."));
+                }
                 if expire(stored, chat::now_ms())? {
                     expired = true;
                     return Ok(true);
@@ -759,7 +783,12 @@ impl Client {
                     }
                     Err(error) => {
                         store.scheduled.defer_service(&error);
-                        record_scheduled_send_failure(&store, &claimed, candidate.message.status, &error).await?;
+                        if record_scheduled_send_failure(&store, &claimed, candidate.message.status, &error).await? {
+                            // No post was attempted: an explicit edit may choose a new
+                            // timer. Do not retain local hints from discarded boxing.
+                            online.send_lifetimes.lock().unwrap().remove(claimed.message.id.as_slice());
+                            online.pending_sends.lock().unwrap().forget(&conv, claimed.message.id);
+                        }
                     }
                 }
                 Ok(outcome)
@@ -775,14 +804,17 @@ fn validate_scheduled_reply(items: &[chat::Item], parent: u64) -> Result<()> {
 /// First-attempt local refusals are editable. A retry may follow an earlier post,
 /// so it must keep the original ID and payload even when this attempt was local.
 async fn record_scheduled_send_failure(store: &Arc<Store>, claimed: &StoredMessage,
-    previous: ScheduledStatus, error: &Error) -> Result<()> {
+    previous: ScheduledStatus, error: &Error) -> Result<bool> {
+    let posted = store.scheduled.claim.lock().unwrap().as_ref().is_some_and(|c|
+        c.id == claimed.message.id && c.revision == claimed.message.revision && c.post_started);
     let definitive = previous == ScheduledStatus::Pending
-        && matches!(error, Error::MessageTooLong | Error::ReplyUnavailable | Error::ExplodingBotUnsupported);
+        && !posted;
     let reason = if definitive {
         match error {
             Error::ReplyUnavailable => "The reply target is unavailable. Edit this scheduled message and remove its reply before sending.".into(),
             Error::ExplodingBotUnsupported => "Exploding messages to restricted bots are not supported. Edit this message, its timer, or the chat retention policy before sending.".into(),
-            _ => "This message exceeds Keybase's byte limit after mentions are encoded. Edit its text before sending.".into(),
+            Error::MessageTooLong => "This message exceeds Keybase's byte limit after mentions are encoded. Edit its text before sending.".into(),
+            _ => format!("This message was not posted: {}. Review or edit it before sending.", error.kind()),
         }
     } else { format!("Delivery is uncertain: {}. Retry checks the same outgoing identifier.", error.kind()) };
     store.update(|data| {
@@ -801,7 +833,8 @@ async fn record_scheduled_send_failure(store: &Arc<Store>, claimed: &StoredMessa
             bump(&mut stored.message)?;
         }
         Ok(true)
-    }).await
+    }).await?;
+    Ok(definitive)
 }
 
 impl Store {
@@ -915,6 +948,26 @@ async fn send_before_expiry<T>(
 }
 
 impl Online {
+    /// Only the exact active scheduled claim can be marked. Ordinary sends with
+    /// unrelated outgoing IDs cannot change this account's scheduled outcome.
+    pub(super) fn scheduled_post_started(&self, conv: &[u8], outbox: &[u8]) {
+        let Ok(id) = ScheduledId::try_from(outbox) else { return };
+        if !self.store.scheduled.active.load(Ordering::SeqCst) { return; }
+        let claim = self.store.read(|data| {
+            let current = owner(data).ok()?;
+            let stored = data.scheduled.messages.get(&id)?;
+            (stored.owner == current && stored.message.conv == hex::encode(conv)
+                && stored.message.status == ScheduledStatus::Sending
+                && stored.claim_store == Some(self.store.id))
+                .then_some((id, stored.message.revision))
+        });
+        if let Some((id, revision)) = claim
+            && let Some(active) = self.store.scheduled.claim.lock().unwrap().as_mut()
+            && active.id == id && active.revision == revision {
+            active.post_started = true;
+        }
+    }
+
     pub(super) fn check_scheduled_deadline(&self, conv: &[u8], outbox: &[u8]) -> Result<()> {
         let Ok(id) = ScheduledId::try_from(outbox) else {
             return Ok(());
@@ -941,6 +994,13 @@ impl Online {
 }
 
 impl Store {
+    pub(super) fn first_scheduled_unposted(&self, conv: &[u8], outbox: &[u8]) -> bool {
+        self.scheduled.active.load(Ordering::SeqCst)
+            && self.scheduled.claim.lock().unwrap().as_ref().is_some_and(|claim|
+                claim.first && !claim.post_started && claim.id.as_slice() == outbox
+                    && claim.conv == hex::encode(conv))
+    }
+
     fn check_scheduled_deadline(&self, conv: &[u8], id: ScheduledId) -> Result<()> {
         if self.closed() {
             return Err(self.closed_error());
@@ -1166,6 +1226,11 @@ mod tests {
             let candidate = store.read(|data| data.scheduled.messages[&message.id].clone());
             let active = Active::acquire(&store).unwrap();
             let claimed = claim_message(&store, &candidate).await.unwrap().unwrap();
+            if matches!(error, Error::Decode(_)) {
+                // This case models a reply received after entering the post
+                // transport, unlike the locally checked typed refusals.
+                store.scheduled.claim.lock().unwrap().as_mut().unwrap().post_started = true;
+            }
             record_scheduled_send_failure(&store, &claimed, candidate.message.status, &error).await.unwrap();
             let current = fixture.client.scheduled_messages().await.unwrap().pop().unwrap();
             let editable = !retry && matches!(error, Error::ReplyUnavailable | Error::MessageTooLong);
@@ -2153,6 +2218,85 @@ mod tests {
         tokio::time::advance(Duration::from_secs(31)).await;
         assert!(matches!(task.await.unwrap(), Err(Error::Ephemeral(_))));
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_first_preparation_keeps_exploding_text_editable_without_arming_expiry() {
+        let f = Fixture::new().await;
+        let original = ScheduledDraft { text: SecretString::new("keep this unposted scheduled text".into()),
+            lifetime: Some(30), ..Default::default() };
+        let message = f.client.schedule_message(CONV, &original, chat::now_ms() + 60_000).await.unwrap();
+        let store = f.store().await;
+        let active = Active::acquire(&store).unwrap();
+        let candidate = store.read(|data| data.scheduled.messages[&message.id].clone());
+        let claimed = claim_message(&store, &candidate).await.unwrap().unwrap();
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(send_before_expiry(async move {
+            wait.await.unwrap();
+            Err::<(), _>(Error::Ephemeral("synthetic key preparation refused before posting".into()))
+        }, store.scheduled.deadline.subscribe()));
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "key preparation must not spend the message's lifetime");
+        assert!(store.read(|d| d.scheduled.messages[&message.id].plaintext_until_ms.is_none()));
+        assert!(store.scheduled.deadline.borrow().is_none());
+        ready.send(()).unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        record_scheduled_send_failure(&store, &claimed, candidate.message.status, &error).await.unwrap();
+        let visible = f.client.scheduled_messages().await.unwrap().pop().unwrap();
+        assert_eq!(visible.status, ScheduledStatus::Review);
+        assert_eq!(visible.draft, original);
+        assert!(visible.plaintext_until_ms.is_none());
+        f.client.update_scheduled_message(message.id, visible.revision, &draft("edited before any post"),
+            chat::now_ms() + 120_000).await.unwrap();
+        drop(active);
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn first_unposted_policy_refusal_disarms_instead_of_repreparing_under_its_timer() {
+        for retry in [false, true] {
+            let f = Fixture::new().await;
+            let original = ScheduledDraft { text: SecretString::new("unposted policy change".into()),
+                lifetime: Some(60), ..Default::default() };
+            let message = f.client.schedule_message(CONV, &original, chat::now_ms() + 60_000).await.unwrap();
+            let store = f.store().await;
+            if retry {
+                store.update(|d| {
+                    let stored = d.scheduled.messages.get_mut(&message.id).unwrap();
+                    stored.message.status = ScheduledStatus::RetryPending;
+                    stored.prepared_lifetime = Some(60);
+                    stored.plaintext_until_ms = Some(chat::now_ms() + 60_000);
+                    Ok(true)
+                }).await.unwrap();
+            }
+            let active = Active::acquire(&store).unwrap();
+            let candidate = store.read(|d| d.scheduled.messages[&message.id].clone());
+            let claimed = claim_message(&store, &candidate).await.unwrap().unwrap();
+            let current = store.read(|d| owner(d).unwrap());
+            let conv = hex::decode(CONV).unwrap();
+            store.record_scheduled_lifetime(&conv, message.id, 60, &current.uid, &current.device_id).await.unwrap();
+            let until = store.read(|d| d.scheduled.messages[&message.id].plaintext_until_ms);
+            assert_eq!(store.first_scheduled_unposted(&conv, &message.id), !retry,
+                "the post path must return a first no-post refusal instead of starting another EK preparation");
+            if !retry {
+                // A GUI action cannot expire the active unposted claim while its
+                // durable hook is still finishing; the dispatch result settles it.
+                store.update(|d| { d.scheduled.messages.get_mut(&message.id).unwrap().plaintext_until_ms = Some(1); Ok(true) }).await.unwrap();
+                assert!(f.client.retry_scheduled_message(message.id, claimed.message.revision).await.is_err());
+                assert_eq!(store.read(|d| d.scheduled.messages[&message.id].message.draft.clone()), original);
+            }
+            let definitive = record_scheduled_send_failure(&store, &claimed, candidate.message.status,
+                &Error::Ephemeral(chat::RETENTION_TIGHTENED.into())).await.unwrap();
+            assert_eq!(definitive, !retry);
+            let stored = store.read(|d| d.scheduled.messages[&message.id].clone());
+            assert_eq!(stored.message.draft, original);
+            assert_eq!(stored.message.status, if retry { ScheduledStatus::Uncertain } else { ScheduledStatus::Review });
+            assert_eq!(stored.plaintext_until_ms, if retry { until } else { None });
+            assert_eq!(stored.prepared_lifetime, retry.then_some(60));
+            drop(active);
+            f.finish().await;
+        }
     }
 
     #[tokio::test]

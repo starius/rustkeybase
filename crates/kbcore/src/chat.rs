@@ -3075,6 +3075,8 @@ pub struct LivePolicy<'a> {
     read: &'a (dyn Fn() -> Option<u64> + Sync),
     refused_at: std::sync::Mutex<Option<u64>>,
     before_post: Option<&'a (dyn Fn() -> Result<()> + Sync)>,
+    prepare_post: Option<&'a (dyn Fn() -> futures_util::future::BoxFuture<'a, Result<()>> + Sync)>,
+    post_started: Option<&'a (dyn Fn() + Sync)>,
 }
 
 impl<'a> LivePolicy<'a> {
@@ -3083,6 +3085,8 @@ impl<'a> LivePolicy<'a> {
             read,
             refused_at: Default::default(),
             before_post: None,
+            prepare_post: None,
+            post_started: None,
         }
     }
 
@@ -3090,6 +3094,18 @@ impl<'a> LivePolicy<'a> {
     /// preparation and once more immediately before submitting the boxed message.
     pub(crate) fn with_send_check(mut self, check: &'a (dyn Fn() -> Result<()> + Sync)) -> Self {
         self.before_post = Some(check);
+        self
+    }
+
+    /// Durable account-local preparation after boxing, immediately before the post.
+    /// The synchronous marker runs only after its final deadline/policy checks pass.
+    pub(crate) fn with_post_hooks(
+        mut self,
+        prepare: &'a (dyn Fn() -> futures_util::future::BoxFuture<'a, Result<()>> + Sync),
+        started: &'a (dyn Fn() + Sync),
+    ) -> Self {
+        self.prepare_post = Some(prepare);
+        self.post_started = Some(started);
         self
     }
 
@@ -3273,7 +3289,16 @@ pub async fn send_with(
         macs: e.mac_recipients.as_deref().map(|r| (e.device_dh, r)),
     });
     let boxed = box_message_with(&o, draft.typ, draft.body, box_ek.as_ref())?;
+    if let Some(prepare) = live_forced.and_then(|live| live.prepare_post) { prepare().await?; }
     if let Some(live) = live_forced { live.check_send()?; }
+    // The durable hook awaited disk I/O. Honor a policy tightened during that wait
+    // before submitting the already-boxed message, and never mark this as a post.
+    if let Some(live) = live_forced {
+        if !live.allows(draft.typ, ek.map(|e| e.lifetime)) {
+            return Err(Error::Ephemeral(RETENTION_TIGHTENED.into()));
+        }
+        if let Some(started) = live.post_started { started(); }
+    }
     match post(rpc, &cx.conv.id, boxed, &at, draft.channel).await {
         Ok(posted) => {
             let item = unbox_with(&posted, cx.conv, &keys, cx.users, &ek_keys);
@@ -5937,6 +5962,39 @@ pub(crate) mod tests {
         policy.store(0, Ordering::SeqCst);
         assert_eq!(live.refused_at(), Some(300));
         assert!(live.allows(MT_TEXT, None));
+    }
+
+    #[tokio::test]
+    async fn public_exploding_refusal_precedes_the_durable_post_hook() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut f = fixture();
+        f.conv.visibility = VISIBILITY_PUBLIC;
+        let mut team = Team::default();
+        team.id = hex::encode(&f.conv.tlfid);
+        team.public = true;
+        team.implicit = true;
+        let me = f.users.values().next().unwrap();
+        let merkle = crate::merkle::Merkle::new(None);
+        let cx = SendCtx { conv: &f.conv, team: Some(&team), me,
+            device_id: me.devices.keys().next().unwrap(), signer: &f.signer,
+            users: &f.users, merkle: &merkle };
+        let api = crate::api::Api::for_test("http://127.0.0.1:9/".into());
+        let (rpc, _server) = Rpc::test_connection();
+        let dh = DhKey::from_secret(&[7; 32]);
+        let ek = EkSend { lifetime: 30, generation: 1, seed: Zeroizing::new([8; 32]),
+            device_dh: &dh, mac_recipients: None };
+        let armed = AtomicBool::new(false);
+        let posted = AtomicBool::new(false);
+        let prepare = || -> futures_util::future::BoxFuture<'_, Result<()>> { Box::pin(async {
+            armed.store(true, Ordering::SeqCst); Ok(())
+        }) };
+        let started = || posted.store(true, Ordering::SeqCst);
+        let read = || None;
+        let live = LivePolicy::new(&read).with_post_hooks(&prepare, &started);
+        let error = send_with(&rpc, &api, &cx, &[], &[9; 16],
+            Draft::text("synthetic public refusal", None).unwrap(), Some(&ek), Some(&live)).await.unwrap_err();
+        assert!(error.to_string().contains("public conversations"));
+        assert!(!armed.load(Ordering::SeqCst) && !posted.load(Ordering::SeqCst));
     }
 
     #[test]
