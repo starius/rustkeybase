@@ -19,7 +19,7 @@ pub(super) struct State {
 struct Live {
     last: MsgId,
     at: u64,
-    mentions: BTreeMap<MsgId, (bool, bool)>,
+    mentions: BTreeMap<MsgId, (bool, bool, Option<i64>)>,
 }
 
 impl App {
@@ -49,8 +49,9 @@ impl App {
                                 std::ops::Bound::Excluded(chat.read_upto),
                                 std::ops::Bound::Unbounded,
                             ))
-                            .any(|(_, (direct, channel))| {
-                                *direct || (*channel && chat.notifications.channel_wide)
+                            .any(|(_, (direct, channel, expires))| {
+                                expires.is_none_or(|at| at > crate::view::now_ms())
+                                    && (*direct || (*channel && chat.notifications.channel_wide))
                             })
                     })
                     || self.threads.get(&chat.id).is_some_and(|thread| {
@@ -96,6 +97,7 @@ impl App {
         if message.id <= old_read
             || message.sender.eq_ignore_ascii_case(&self.me)
             || matches!(message.body, Body::Deleted | Body::Exploded { .. })
+            || message.explode.is_some_and(|at| at <= crate::view::now_ms())
         {
             if live.last == message.id {
                 live.last = 0;
@@ -107,11 +109,21 @@ impl App {
             return;
         };
         if flags.0 || flags.1 {
-            live.mentions.insert(message.id, flags);
+            live.mentions.insert(message.id, (flags.0, flags.1, message.explode));
         }
         while live.mentions.len() > MAX_LIVE_MENTIONS {
             live.mentions.pop_first();
         }
+    }
+
+    pub(super) fn has_expiring_attention(&self) -> bool {
+        self.attention.live.values().any(|live| live.mentions.values().any(|(_, _, expires)| expires.is_some()))
+    }
+
+    pub(super) fn expired_attention(&self, now: i64) -> Vec<(ConvId, MsgId)> {
+        self.attention.live.iter().flat_map(|(conv, live)| live.mentions.iter()
+            .filter(move |(_, (_, _, expires))| expires.is_some_and(|at| at <= now))
+            .map(move |(&id, _)| (conv.clone(), id))).collect()
     }
 
     /// Expiry or a page tombstone can retire a mention without a Changed push. Keep the
@@ -122,6 +134,10 @@ impl App {
         {
             // A badge request already in flight can still include the retired mention.
             live.at = self.next_req;
+            self.attention.invalid_badges.insert(conv.clone(), self.next_req);
+            // An outstanding request owns its retry/cooldown. Its stale result
+            // will schedule reconciliation without the update tail bypassing it.
+            if self.attention.request.is_none() { self.attention.refresh = true; }
         }
     }
 

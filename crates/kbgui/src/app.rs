@@ -1195,7 +1195,7 @@ impl App {
             subs.push(iced::time::every(cache::REFRESH).map(|_| Msg::Cache(CacheMsg::Refresh)));
         }
         // Typing indicators expire; exploding messages count down and explode.
-        if !self.suspended && (!self.typing.is_empty() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing() || self.schedules.messages.iter().any(|m| matches!(m.status, crate::scheduled::ScheduledStatus::Pending | crate::scheduled::ScheduledStatus::Sending | crate::scheduled::ScheduledStatus::RetryPending | crate::scheduled::ScheduledStatus::Uncertain))) {
+        if !self.suspended && (!self.typing.is_empty() || self.has_expiring_attention() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing() || self.schedules.messages.iter().any(|m| matches!(m.status, crate::scheduled::ScheduledStatus::Pending | crate::scheduled::ScheduledStatus::Sending | crate::scheduled::ScheduledStatus::RetryPending | crate::scheduled::ScheduledStatus::Uncertain))) {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
         Subscription::batch(subs)
@@ -1340,7 +1340,8 @@ impl App {
         }
         let due: Vec<(ConvId, MsgId)> =
             self.edit_deadlines.iter().filter(|(_, d)| **d <= now).map(|(k, _)| k.clone()).collect();
-        for (conv, id) in gone.into_iter().chain(due) {
+        let attention = self.expired_attention(now);
+        for (conv, id) in gone.into_iter().chain(due).chain(attention) {
             self.purge_exploded(&conv, id);
         }
     }

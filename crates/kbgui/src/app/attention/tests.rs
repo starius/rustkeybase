@@ -236,6 +236,40 @@ fn expired_or_deleted_mentions_do_not_keep_an_ordinary_unread_chat_orange() {
 }
 
 #[test]
+fn expired_mentions_in_unopened_chats_do_not_keep_ordinary_unread_orange() {
+    let (mut app, id) = app(NotificationMode::Mentions);
+    let mut mention = message(11, "@me");
+    mention.explode = Some(1);
+    incoming(&mut app, &id, mention);
+    incoming(&mut app, &id, message(12, "ordinary unread"));
+    drop(app.on_event(Event::Unread(id.clone(), 0)));
+    drop(app.on_event(Event::UnreadTotal(id.clone(), Some(1))));
+    drop(app.update(Msg::Tick));
+    assert!(!app.threads.contains_key(&id));
+    assert!(app.chat_has_unread(app.conv(&id).unwrap()));
+    assert!(!app.chat_has_attention(app.conv(&id).unwrap()));
+    assert!(!app.account_has_attention());
+}
+
+#[test]
+fn live_mention_deadlines_expire_without_a_loaded_thread_or_a_badge_push() {
+    let (mut app, id) = app(NotificationMode::Mentions);
+    let mut mention = message(11, "@me");
+    mention.explode = Some(crate::view::now_ms() + 60_000);
+    incoming(&mut app, &id, mention);
+    incoming(&mut app, &id, message(12, "ordinary unread"));
+    drop(app.on_event(Event::Unread(id.clone(), 1)));
+    drop(app.on_event(Event::UnreadTotal(id.clone(), Some(2))));
+    assert!(app.account_has_attention() && app.has_expiring_attention());
+    app.attention.live.get_mut(&id).unwrap().mentions.get_mut(&11).unwrap().2 = Some(1);
+    drop(app.update(Msg::Tick));
+    assert!(!app.threads.contains_key(&id));
+    assert!(!app.has_expiring_attention());
+    assert!(app.chat_has_unread(app.conv(&id).unwrap()));
+    assert!(!app.account_has_attention(), "an old desktop count cannot revive expired mention evidence");
+}
+
+#[test]
 fn retiring_a_live_mention_preserves_unrelated_unread_evidence_before_a_badge_arrives() {
     let (mut app, id) = app(NotificationMode::Mentions);
     let other = ConvId("other".into());
@@ -273,6 +307,7 @@ fn badge_refresh_cannot_restore_an_expired_mention_or_be_starved_by_duplicate_ex
     drop(app.attention_done(old, Ok(vec![count(1, 2)])));
     assert!(!app.account_has_attention());
     assert!(app.attention.invalid_badges.contains_key(&id), "retry the pre-expiry request");
+    assert_eq!(app.attention.request, Some(old), "the stale query retains its bounded retry timer");
 
     drop(app.attention_retry(old));
     let fresh = app.attention.request.unwrap();
