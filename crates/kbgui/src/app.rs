@@ -579,6 +579,7 @@ pub struct App {
     /// The notification setting; `None` (nothing is notified) until loaded from the vault.
     pub notify: Option<NotifyLevel>,
     deferred_notifications: notify::Deferred,
+    notified_messages: notify::Delivered,
     /// A privacy change is being saved (including its reload after a failure).
     pub notify_busy: bool,
     /// The app's window (the others are notification popups).
@@ -1110,6 +1111,7 @@ impl App {
             logout_error: None,
             notify: None,
             deferred_notifications: Default::default(),
+            notified_messages: Default::default(),
             notify_busy: false,
             main_window,
             popups: Vec::new(),
@@ -1603,6 +1605,7 @@ impl App {
 
     fn enter_main(&mut self, acct: Account) -> Task<Msg> {
         self.retire_auth();
+        self.notified_messages = Default::default();
         self.generation += 1;
         let (tx, rx) = oneshot::channel();
         self.session = Some(Session { generation: self.generation, _cancel: tx, cancelled: rx.shared() });
@@ -1865,6 +1868,7 @@ impl App {
         let origin = notify::NotificationOrigin::Message {
             conv: conv.clone(), id: m.id, mentions: notify::mention_flags(m, &self.me).unwrap_or_default(), expires: m.explode,
         };
+        if !self.notified_messages.claim(conv, m.id) { return Task::none(); }
         self.show_notification(origin, summary, body)
     }
 
@@ -3012,6 +3016,7 @@ impl App {
     fn end_session(&mut self) {
         self.retire_auth();
         self.deferred_notifications = Default::default();
+        self.notified_messages = Default::default();
         self.session = None;
         self.startup_retry = Default::default();
         self.schedules = Schedules::default();

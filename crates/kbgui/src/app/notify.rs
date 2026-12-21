@@ -73,6 +73,27 @@ pub(super) fn mention_flags(message: &ChatMessage, me: &str) -> Option<(bool, bo
 
 const MAX_DEFERRED: usize = 128;
 const DEFERRED_TTL: std::time::Duration = std::time::Duration::from_secs(90);
+const MAX_NOTIFIED: usize = 4096;
+
+/// Successful eligibility checks claim an ID before asynchronous delivery. Keep this
+/// session history separate from pending bodies, which policy changes may discard.
+#[derive(Default)]
+pub(super) struct Delivered {
+    order: std::collections::VecDeque<(ConvId, MsgId)>,
+    ids: std::collections::HashSet<(ConvId, MsgId)>,
+}
+
+impl Delivered {
+    pub(super) fn claim(&mut self, conv: &ConvId, id: MsgId) -> bool {
+        let key = (conv.clone(), id);
+        if !self.ids.insert(key.clone()) { return false; }
+        self.order.push_back(key);
+        if self.order.len() > MAX_NOTIFIED {
+            self.ids.remove(&self.order.pop_front().expect("full notification history"));
+        }
+        true
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Deferred {
@@ -481,6 +502,42 @@ mod tests {
         app.inbox.data = Some(vec![chat]);
         app.notifier = test_notifier(|_, _| Err(Failure::NoBus));
         (app, conv)
+    }
+
+    #[test]
+    fn replay_after_a_deferred_alert_or_policy_change_does_not_notify_twice() {
+        let (mut app, conv) = native_app();
+        app.notifier.unavailable.store(true, SeqCst);
+        let summary = app.inbox.data.as_mut().unwrap().pop().unwrap();
+        let message = message(Body::Text("first message".into()));
+        drop(app.notify(&conv, &message));
+        assert!(app.has_deferred_notifications());
+        app.inbox.data.as_mut().unwrap().push(summary.clone());
+        drop(app.flush_deferred_notifications());
+        assert_eq!(app.popups.len(), 1);
+        drop(app.notify(&conv, &message));
+        assert_eq!(app.popups.len(), 1, "a delayed push repeats the delivered ID");
+        drop(app.notify_policy_changed());
+        drop(app.notify(&conv, &message));
+        assert!(app.popups.is_empty(), "policy fences do not reset delivered IDs");
+        app.end_session();
+        drop(app.enter_main(Account { username: "me".into() }));
+        app.inbox.data = Some(vec![summary]);
+        app.notify = Some(NotifyLevel::Full);
+        drop(app.notify(&conv, &message));
+        assert_eq!(app.popups.len(), 1, "a new session has its own notification history");
+    }
+
+    #[test]
+    fn delivered_notification_history_is_bounded_and_distinguishes_conversations() {
+        let mut delivered = Delivered::default();
+        let conv = ConvId("one".into());
+        for id in 1..=MAX_NOTIFIED as u64 { assert!(delivered.claim(&conv, id)); }
+        assert!(!delivered.claim(&conv, MAX_NOTIFIED as u64));
+        assert!(delivered.claim(&ConvId("another".into()), MAX_NOTIFIED as u64));
+        assert_eq!(delivered.ids.len(), MAX_NOTIFIED);
+        assert_eq!(delivered.order.len(), MAX_NOTIFIED);
+        assert!(delivered.claim(&conv, 1), "only the oldest remembered ID is evicted");
     }
 
     #[tokio::test]
