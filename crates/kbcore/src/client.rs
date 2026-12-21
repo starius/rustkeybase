@@ -207,6 +207,7 @@ async fn finish_provisioning(
 // =============================================================================================
 // `Client`: the GUI-facing façade
 
+mod activity;
 mod teams;
 pub use teams::{ChannelCreationOutcome, ChannelInfo, TeamInfo, TeamMember};
 
@@ -2697,7 +2698,7 @@ impl Online {
             .into_iter()
             .next()
             .ok_or_else(|| client_err("posted message not found"))?;
-        self.changed(&conv, &pushed, &targets).await
+        self.changed(&conv, std::slice::from_ref(&pushed), &targets).await
     }
 
     /// The usernames typing into a conversation are only shown, never trusted: resolve the
@@ -2717,14 +2718,15 @@ impl Online {
 
     /// Keep the failed push at the head of its conversation, even if no more pushes arrive.
     /// No later message may make the GUI treat a gap as a synchronized tail.
-    async fn deliver_activity(&self, conv_id: &[u8], boxed: Option<&Value>) {
+    async fn deliver_activity(&self, conv_id: &[u8], batch: &activity::Batch) {
+        let mut published_cutoff = 0;
         for delay in [0, 1, 3] {
             if delay != 0 {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
             }
             let r = tokio::time::timeout(
                 CONV_TIMEOUT,
-                self.guard(self.on_activity(conv_id, boxed)),
+                self.guard(self.on_activity(conv_id, batch, &mut published_cutoff)),
             ).await;
             self.outcome(module_path!(), "chat push", &r);
             if self.is_closed() { return; }
@@ -2736,52 +2738,56 @@ impl Online {
                 return;
             }
         }
-        if boxed.is_some() {
+        if batch.has_messages() {
             self.emit(Event::ThreadStale(hex::encode(conv_id)));
         }
     }
 
-    /// Prepare all events before publishing any, so an interrupted attempt can be retried.
-    async fn on_activity(&self, conv_id: &[u8], boxed: Option<&Value>) -> Result<(Conversation, Vec<Event>)> {
+    /// Stage message deliveries so an interrupted attempt can be retried.
+    async fn on_activity(
+        &self, conv_id: &[u8], batch: &activity::Batch, published_cutoff: &mut u64,
+    ) -> Result<(Conversation, Vec<Event>)> {
         let conv = self.refresh_conversation(conv_id).await?;
         let id = conv.id_hex();
         let mut events = Vec::new();
-        if boxed.is_none() {
+        if batch.refresh_cache() {
             // Membership, retention policy or expunge changes.
             self.cache_conv_changed(&conv).await;
         }
-        if let Some(boxed) = boxed {
-            let u = self.unbox(&conv, std::slice::from_ref(boxed)).await?;
-            self.cache_items(&conv, &u.team, &u.items, std::slice::from_ref(boxed), None)
-                .await;
+        if batch.reload() {
+            events.push(Event::ThreadStale(id));
+            return Ok((conv, events));
+        }
+        let boxed = batch.records(self, conv_id).await?;
+        if !boxed.is_empty() {
+            let u = self.unbox(&conv, &boxed).await?;
+            // Pushes and targeted lookups never establish contiguous cache coverage.
+            self.cache_items(&conv, &u.team, &u.items, &boxed, None).await;
             self.remember(conv_id, &u, false);
-            let targets = match u.items.first().map(|i| i.msg.as_ref().map(|m| &m.body)) {
-                Some(Ok(
-                    Body::Edit { target, .. }
-                    | Body::Reaction { target, .. }
-                    | Body::AttachmentUploaded { target, .. },
-                )) => vec![*target],
-                Some(Ok(Body::Delete { targets })) => targets.clone(),
-                Some(Ok(Body::DeleteHistory { .. })) => {
-                    if let Some(upto) = cached::history_cutoff(&u.items, &u.team) {
-                        if let Some(loaded) = self.loaded.lock().unwrap().get_mut(conv_id) {
-                            for (_, item) in loaded.items.range_mut(..upto) {
-                                msgcache::purge_item(item);
-                            }
-                        }
-                        events.push(Event::HistoryDeleted(id.clone(), upto));
+            if let Some(upto) = cached::history_cutoff(&u.items, &u.team) {
+                if let Some(loaded) = self.loaded.lock().unwrap().get_mut(conv_id) {
+                    for (_, item) in loaded.items.range_mut(..upto) {
+                        msgcache::purge_item(item);
                     }
-                    vec![]
                 }
-                _ => {
-                    for m in self.shown(&conv, &u, &u.items).await? {
-                        events.push(Event::NewMessage(id.clone(), m));
-                    }
-                    vec![]
+                // Retire known-deleted plaintext immediately, including search
+                // hits and alerts. An unrelated change lookup can still fail.
+                if upto > *published_cutoff {
+                    self.emit(Event::HistoryDeleted(id.clone(), upto));
+                    *published_cutoff = upto;
                 }
-            };
+            }
+            let mut targets: BTreeSet<_> = u.items.iter().filter_map(|i| i.msg.as_ref().ok())
+                .flat_map(chat::targets).collect();
+            // Render the batch together. A text already edited or deleted by another
+            // push in this batch must not first be delivered in its original form.
+            for m in self.shown(&conv, &u, &u.items).await? {
+                targets.remove(&m.id);
+                events.push(Event::NewMessage(id.clone(), m));
+            }
             if !targets.is_empty() {
-                for m in self.changed(&conv, boxed, &targets).await? {
+                let targets: Vec<_> = targets.into_iter().collect();
+                for m in self.changed(&conv, &boxed, &targets).await? {
                     events.push(Event::Changed(id.clone(), m));
                 }
             }
@@ -2796,15 +2802,16 @@ impl Online {
     async fn changed(
         &self,
         conv: &Conversation,
-        pushed: &Value,
+        pushed: &[Value],
         targets: &[u64],
     ) -> Result<Vec<ChatMessage>> {
         let (_, mut all) = self.recent(&conv.id).await?;
         all.items = self.action_history(conv, &mut all, targets, false).await?;
-        if let Some(p) = msg_id(pushed)
-            && !all.items.iter().any(|i| i.id == p)
-        {
-            let extra = self.unbox(conv, std::slice::from_ref(pushed)).await?;
+        let missing: Vec<_> = pushed.iter().filter(|b| {
+            msg_id(b).is_some_and(|p| !all.items.iter().any(|i| i.id == p))
+        }).cloned().collect();
+        if !missing.is_empty() {
+            let extra = self.unbox(conv, &missing).await?;
             all.users.extend(extra.users);
             all.items.extend(extra.items);
             all.items.sort_by_key(|i| i.id);
@@ -2861,8 +2868,8 @@ fn msg_id(b: &Value) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
-/// Forward connection events; pushes are handled by one worker per conversation (in order
-/// within a conversation, each with its own timeout), so a slow conversation stalls no other.
+/// Forward connection events. Conversations take turns in a small worker pool,
+/// with at most one page in flight and one bounded backlog per conversation.
 fn spawn_dispatcher(o: &Arc<Online>, rx: mpsc::UnboundedReceiver<ConnEvent>) {
     drop(start_dispatcher(o, rx, #[cfg(test)] None));
 }
@@ -2875,16 +2882,38 @@ fn start_dispatcher(
     let weak = Arc::downgrade(o);
     let mut closed = o.closed.subscribe();
     tokio::spawn(async move {
-        let mut workers: HashMap<Vec<u8>, mpsc::UnboundedSender<Option<Value>>> = HashMap::new();
+        const CHAT_WORKERS: usize = 8;
+        const TYPING_WORKERS: usize = 8;
+        // A conversation in pending is either ready once or running once, never both.
+        let mut pending = HashMap::<Vec<u8>, activity::Batch>::new();
+        let mut ready = std::collections::VecDeque::<Vec<u8>>::new();
+        let mut running = HashMap::new();
         let mut tasks = tokio::task::JoinSet::new(); // aborted when the dispatcher ends
         loop {
+            while running.len() < CHAT_WORKERS && let Some(id) = ready.pop_front() {
+                let Some(o) = weak.upgrade() else { return };
+                let batch = pending.get_mut(&id).expect("queued conversation").take_page();
+                let conv_id = id.clone();
+                let job = tasks.spawn(async move { o.deliver_activity(&conv_id, &batch).await });
+                running.insert(job.id(), id);
+            }
             #[cfg(test)]
             if let Some(count) = &task_count { count.send_replace(tasks.len()); }
             let ev = tokio::select! {
                 _ = closed.wait_for(|c| *c) => return,
                 // Completed typing work still occupies a JoinSet entry until reaped.
                 // Keep draining even when no further pushes arrive.
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+                Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                    let job = match &result { Ok((id, ())) => *id, Err(e) => e.id() };
+                    if let Some(id) = running.remove(&job) {
+                        if result.is_err() && let Some(o) = weak.upgrade() {
+                            o.emit(Event::ThreadStale(hex::encode(&id)));
+                        }
+                        if pending[&id].pending() { ready.push_back(id); }
+                        else { pending.remove(&id); }
+                    }
+                    continue;
+                }
                 ev = rx.recv() => match ev {
                     Some(ev) => ev,
                     None => return,
@@ -2936,6 +2965,8 @@ fn start_dispatcher(
                     typing,
                     ..
                 }) => {
+                    // Typing indicators expire on their own. Never queue them behind messages.
+                    if tasks.len() - running.len() >= TYPING_WORKERS { continue; }
                     let o = o.clone();
                     tasks.spawn(async move {
                         let r =
@@ -2962,18 +2993,10 @@ fn start_dispatcher(
                     .collect(),
             };
             for (conv_id, boxed) in pushed {
-                let tx = workers.entry(conv_id.clone()).or_insert_with(|| {
-                    let (tx, mut wrx) = mpsc::unbounded_channel::<Option<Value>>();
-                    let weak = weak.clone();
-                    tasks.spawn(async move {
-                        while let Some(boxed) = wrx.recv().await {
-                            let Some(o) = weak.upgrade() else { return };
-                            o.deliver_activity(&conv_id, boxed.as_ref()).await;
-                        }
-                    });
-                    tx
-                });
-                let _ = tx.send(boxed);
+                pending.entry(conv_id.clone()).or_insert_with(|| {
+                    ready.push_back(conv_id);
+                    activity::Batch::default()
+                }).push(boxed);
             }
         }
     })
@@ -4376,7 +4399,7 @@ mod tests {
         let state = VaultState::default();
         let vault = Vault::create_with(&directory.join("vault.bin"), "synthetic dispatcher password", &state,
             crate::vault::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 }).unwrap();
-        let (events, received) = broadcast::channel(16);
+        let (events, received) = broadcast::channel(256);
         let online = Arc::new(Online {
             api: Api::for_test("http://127.0.0.1:9/".into()), device_id: "synthetic-device".into(), keys: DeviceKeys::generate(),
             merkle: Arc::new(Merkle::new(None)),

@@ -1211,6 +1211,19 @@ mod app_tests {
     }
 
     #[test]
+    fn lagged_subscription_cannot_append_or_mark_read_across_a_failed_resync() {
+        let (mut a, conv) = unread_window();
+        drop(a.on_event(Event::Resync));
+        let repair = a.threads[&conv].msgs.in_flight.unwrap();
+        drop(a.on_event(Event::NewMessage(conv.clone(), msg(1002, "during sync"))));
+        drop(a.on_data(Data::Thread(conv.clone(), repair, Err(BackendError("offline".into())))));
+        drop(a.on_event(Event::NewMessage(conv.clone(), msg(1003, "after failure"))));
+        assert_eq!(ids(&a, &conv), (900..=1000).collect::<Vec<_>>());
+        assert_eq!(a.conv(&conv).unwrap().read_upto, 900);
+        assert!(!a.reads.contains_key(&conv));
+    }
+
+    #[test]
     fn lost_push_invalidates_only_that_tail_until_a_fresh_page_arrives() {
         let (mut a, conv) = unread_window();
         let other = ConvId("other".into());

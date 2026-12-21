@@ -1650,6 +1650,11 @@ impl App {
         self.reset_mention_names(true);
         let mut tasks = vec![self.load_inbox(), self.load_following(false)];
         if let Some(id) = selected {
+            // A lagged subscriber can miss the stale-thread event itself.
+            // Do not append or mark past that gap if the reload fails.
+            if let Some(t) = self.threads.get_mut(&id) && !t.newer {
+                t.previewed = true;
+            }
             tasks.push(self.load_bot_commands(&id));
             tasks.push(self.load_mention_members(&id));
             tasks.push(self.load_thread(id));
