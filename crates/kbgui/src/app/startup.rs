@@ -6,6 +6,7 @@ pub(super) struct StartupRetry {
     pub request: Option<u64>,
     pub initialized: bool,
     pub stopped: bool,
+    pub refresh_after_inbox: bool,
     failures: u8,
 }
 
@@ -153,9 +154,13 @@ mod tests {
             assert!(app.threads[&conversation].previewed);
             if succeeds {
                 drop(app.on_data(Data::Inbox(retry, Ok(vec![]))));
-                assert!(app.startup_retry.initialized, "accept the retained request's success");
-                assert!(!app.inbox.loading());
+                assert!(!app.startup_retry.initialized, "the reused snapshot still needs a serial refresh");
+                let fresh = app.inbox.in_flight.expect("refresh after the retained snapshot finishes");
+                assert_ne!(fresh, retry);
                 assert!(app.startup_retry.request.is_none());
+                drop(app.on_data(Data::Inbox(fresh, Ok(vec![]))));
+                assert!(app.startup_retry.initialized);
+                assert!(!app.inbox.loading());
             } else {
                 drop(app.on_data(Data::Inbox(retry, Err(BackendError("still offline".into())))));
                 let timer = app.startup_retry.request.expect("accept failure and continue startup recovery");
@@ -163,6 +168,133 @@ mod tests {
                 assert!(app.inbox.loading());
                 assert_ne!(app.inbox.in_flight, Some(retry));
             }
+        }
+    }
+
+    #[test]
+    fn reconnect_coalesces_one_fresh_startup_inbox_after_an_older_snapshot() {
+        for (first_connected, foreground) in [(true, true), (true, false), (false, true)] {
+            let mut app = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0;
+            drop(app.enter_main(Account { username: "synthetic".into() }));
+            app.foreground = foreground;
+            let initial = app.inbox.in_flight.unwrap();
+            if first_connected { drop(app.set_connection(Connection::Connected)); }
+            // Its remote list is already captured. Reconnects must neither duplicate
+            // that expensive in-flight verification nor trust its old omissions.
+            let reconnects = if first_connected { 3 } else { 1 };
+            for _ in 0..reconnects {
+                drop(app.set_connection(Connection::Offline));
+                drop(app.set_connection(Connection::Connecting));
+                drop(app.set_connection(Connection::Connected));
+                assert_eq!(app.inbox.in_flight, Some(initial));
+                assert!(app.startup_retry.refresh_after_inbox);
+            }
+            if first_connected {
+                drop(app.on_event(Event::Resync));
+                assert_eq!(app.inbox.in_flight, Some(initial), "a lagged event coalesces too");
+            }
+            let pending = ConvId("pending-summary".into());
+            let known = super::super::tests::summary(&pending);
+            app.apply_summary(known.clone());
+            app.set_draft(&pending, "keep this pending conversation draft");
+            drop(app.on_event(Event::Unread(pending.clone(), 2)));
+            drop(app.on_data(Data::Inbox(initial, Ok(vec![]))));
+            let fresh = app.inbox.in_flight.expect("one serial inbox follows the stale success");
+            assert_ne!(fresh, initial);
+            assert!(!app.startup_retry.initialized);
+            assert!(!app.startup_retry.refresh_after_inbox);
+            assert_eq!(app.conv(&pending).unwrap().unread_count, 2);
+            assert_eq!(app.drafts[&pending].text(), "keep this pending conversation draft");
+            // Even a duplicate completion of the retained request cannot create a third.
+            drop(app.on_data(Data::Inbox(initial, Ok(vec![]))));
+            assert_eq!(app.inbox.in_flight, Some(fresh));
+            let missed = ConvId("new-dm-while-offline".into());
+            assert!(app.conv(&missed).is_none());
+            let new_dm = super::super::tests::summary(&missed);
+            drop(app.on_data(Data::Inbox(fresh, Ok(vec![known, new_dm]))));
+            assert!(app.conv(&missed).is_some(), "discover the new DM without a later push");
+            assert!(app.startup_retry.initialized);
+            assert!(!app.inbox.loading());
+            assert!(!app.startup_retry.refresh_after_inbox);
+            assert_eq!(app.drafts[&pending].text(), "keep this pending conversation draft");
+            drop(app.set_connection(Connection::Connected));
+            assert!(!app.inbox.loading(), "one fresh completion settles the reconnect burst");
+        }
+    }
+
+    #[test]
+    fn an_inbox_snapshot_finishing_offline_waits_for_one_fresh_reconnect_request() {
+        for first_connected in [false, true] {
+            let mut app = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0;
+            drop(app.enter_main(Account { username: "synthetic".into() }));
+            if first_connected { drop(app.set_connection(Connection::Connected)); }
+            let initial = app.inbox.in_flight.unwrap();
+            drop(app.set_connection(Connection::Offline));
+            drop(app.on_data(Data::Inbox(initial, Ok(vec![]))));
+            assert_eq!(app.connection, Connection::Offline, "old verification cannot prove connectivity");
+            assert!(!app.startup_retry.initialized);
+            assert!(!app.inbox.loading(), "do not start a premature full sync during the outage");
+            let timer = app.startup_retry.request.expect("keep the existing bounded startup recovery");
+            drop(app.set_connection(Connection::Connecting));
+            assert!(!app.inbox.loading());
+            drop(app.set_connection(Connection::Connected));
+            let fresh = app.inbox.in_flight.expect("the real reconnect starts the serial replacement");
+            assert_ne!(fresh, initial);
+            assert!(app.startup_retry.request.is_none());
+            assert!(!app.startup_retry.refresh_after_inbox);
+            drop(app.on_data(Data::StartupRetry(timer)));
+            assert_eq!(app.inbox.in_flight, Some(fresh));
+            let missed = ConvId("offline-dm".into());
+            drop(app.on_data(Data::Inbox(fresh, Ok(vec![super::super::tests::summary(&missed)]))));
+            assert!(app.conv(&missed).is_some());
+            assert!(app.startup_retry.initialized);
+            assert!(!app.inbox.loading(), "one fresh success finishes this outage");
+        }
+    }
+
+    #[test]
+    fn stale_startup_refreshes_keep_retry_and_account_failure_fences() {
+        for definitive in [false, true] {
+            let mut app = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0;
+            drop(app.enter_main(Account { username: "synthetic".into() }));
+            drop(app.set_connection(Connection::Connected));
+            let initial = app.inbox.in_flight.unwrap();
+            drop(app.set_connection(Connection::Offline));
+            drop(app.set_connection(Connection::Connected));
+            drop(app.on_data(Data::Inbox(initial, Ok(vec![]))));
+            let fresh = app.inbox.in_flight.unwrap();
+            let error = BackendError("synthetic account unavailable".into());
+            drop(app.on_data(if definitive { Data::InboxStopped(fresh, error) } else { Data::Inbox(fresh, Err(error)) }));
+            assert!(!app.inbox.loading());
+            assert!(!app.startup_retry.initialized);
+            assert_eq!(app.startup_retry.stopped, definitive);
+            if definitive {
+                assert!(app.startup_retry.request.is_none());
+                drop(app.set_connection(Connection::Offline));
+                drop(app.set_connection(Connection::Connected));
+                assert!(!app.inbox.loading());
+            } else {
+                let timer = app.startup_retry.request.expect("a fresh transient failure still retries startup");
+                drop(app.on_data(Data::StartupRetry(timer)));
+                assert!(app.inbox.loading());
+                assert_ne!(app.inbox.in_flight, Some(fresh));
+            }
+        }
+        for replacement in [false, true] {
+            let mut app = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0;
+            drop(app.enter_main(Account { username: "synthetic".into() }));
+            let generation = app.generation;
+            let initial = app.inbox.in_flight.unwrap();
+            drop(app.set_connection(Connection::Connected));
+            drop(app.set_connection(Connection::Offline));
+            drop(app.set_connection(Connection::Connected));
+            assert!(app.startup_retry.refresh_after_inbox);
+            app.end_session();
+            if replacement { drop(app.enter_main(Account { username: "replacement".into() })); }
+            let next = app.inbox.in_flight;
+            drop(app.update(Msg::Data(generation, Box::new(Data::Inbox(initial, Ok(vec![]))))));
+            assert_eq!(app.inbox.in_flight, next);
+            assert!(!app.startup_retry.refresh_after_inbox);
         }
     }
 

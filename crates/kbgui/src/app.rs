@@ -1654,6 +1654,7 @@ impl App {
 
     pub(crate) fn load_inbox(&mut self) -> Task<Msg> {
         self.startup_retry.request = None;
+        self.startup_retry.refresh_after_inbox = false;
         let req = self.req();
         self.inbox_removals.clear();
         self.inbox_badges.clear();
@@ -1698,9 +1699,11 @@ impl App {
         self.bot_cmds_req.clear();
         self.mention_members.clear();
         self.reset_mention_names(true);
-        // A startup retry may already be waiting for connectivity. Keep its
-        // request current instead of starting another full inbox synchronization.
+        // Keep a pending startup request instead of duplicating its work. Its
+        // remote snapshot may predate the disconnect, so fetch once more after
+        // it completes; repeated reconnects coalesce into this one flag.
         let inbox = if !self.startup_retry.initialized && self.inbox.loading() {
+            self.startup_retry.refresh_after_inbox = true;
             Task::none()
         } else {
             self.load_inbox()
@@ -2773,13 +2776,23 @@ impl App {
                 let accepted = self.inbox.finish(req, r);
                 if accepted { self.inbox_removals.clear(); self.inbox_badges.clear(); }
                 if accepted && self.inbox.error.is_none() {
+                    let refresh = self.startup_retry.refresh_after_inbox;
                     self.startup_retry = Default::default();
-                    self.startup_retry.initialized = true;
+                    // A reused pre-reconnect snapshot is useful for display, but
+                    // does not complete startup. set_connection starts its one
+                    // serial replacement through the normal guarded path.
+                    self.startup_retry.initialized = !refresh;
                     // A missed leave can appear as an omission. Check after pending rejoins merge.
                     for summary in self.inbox.data.iter().flatten() { previous.remove(&summary.id); }
                     if !previous.is_empty() { self.close_left_chats(|id| previous.contains(id)); }
                     for id in self.reads.keys().cloned().collect::<Vec<_>>() {
                         self.read_summary(&id, Some(req));
+                    }
+                    // Verification of an old snapshot can finish after the socket
+                    // went offline. It says nothing about connectivity now; let a
+                    // real reconnect or the bounded startup retry fetch its replacement.
+                    if refresh && self.connection != Connection::Connected {
+                        return self.schedule_startup_retry();
                     }
                     // The fetch succeeded, so we are online (the Connected
                     // push may have been sent before we subscribed). Re-mark
@@ -3135,6 +3148,12 @@ impl App {
     }
 
     fn set_connection(&mut self, c: Connection) -> Task<Msg> {
+        // The initial Connected push may predate our subscription. Remember an
+        // observed outage even if was_connected is still false (Connecting can
+        // arrive between Offline and Connected).
+        if c == Connection::Offline && !self.startup_retry.initialized && self.inbox.loading() {
+            self.startup_retry.refresh_after_inbox = true;
+        }
         let reconnected = c == Connection::Connected && self.connection != c && self.was_connected;
         self.was_connected |= c == Connection::Connected;
         self.connection = c;
