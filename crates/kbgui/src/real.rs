@@ -860,6 +860,7 @@ impl Backend for RealBackend {
                     typ: d.typ,
                     active: d.active,
                     unconfirmed: d.unconfirmed,
+                    revocation_pending: d.revocation_pending,
                     added: d.added * 1000,
                     revoked: d.revoked.map(|t| t * 1000),
                     last_used: d.last_used.map(|t| t * 1000),

@@ -247,6 +247,7 @@ fn profile_device_revocation_and_new_chat_keep_their_busy_cancel_guards() {
             typ: "desktop".into(),
             active: true,
             unconfirmed: false,
+            revocation_pending: false,
             added: 0,
             revoked: None,
             last_used: None,

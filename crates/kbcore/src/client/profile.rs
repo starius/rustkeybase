@@ -254,13 +254,21 @@ impl Client {
         self.change_password(new).await
     }
 
-    /// Our devices (active first), from our freshly verified sigchain. An unsettled
-    /// revocation of ours is reconciled first (its error says if it still is not).
+    /// Our devices (active first), from our freshly verified sigchain. Keep an
+    /// unsettled revocation visible and retryable instead of blocking this list.
     pub async fn devices(&self) -> Result<Vec<DeviceEntry>> {
         let o = self.online().await?;
         o.guard(timed("devices", async {
-            o.revoke_barrier().await?;
             o.reload_me().await?;
+            if let Some(p) = o.store.read(|d| d.pending_revoke.clone()) {
+                if p.lease_id.is_empty() {
+                    if let Ok(_one) = o.ident.revoking.try_lock() {
+                        o.settle_revoke(&p).await?;
+                    }
+                } else {
+                    o.reconcile_revoke(&p).await?;
+                }
+            }
             let used = devices::last_used_times(&o.api).await.unwrap_or_default();
             Ok(o.device_list(&used))
         }))
@@ -349,13 +357,19 @@ pub const LOGOUT_UNCHECKED: &str = "Couldn't check that you can sign in again, s
 fn revoke_pending(p: &PendingRevoke) -> Error {
     Error::Device(format!(
         "the revocation of {} is not confirmed yet; keys are not published until our \
-         sigchain shows it (Devices checks again)",
+         sigchain shows it. Retry revocation of this device from Devices",
         if p.device_name.is_empty() {
             &p.device_id
         } else {
             &p.device_name
         }
     ))
+}
+
+enum RevokeStart {
+    Fresh,
+    Retry(PendingRevoke),
+    Applied,
 }
 
 impl Online {
@@ -382,6 +396,81 @@ impl Online {
             .await
     }
 
+    /// Called only after reloading our anchored self. Unknown never clears the
+    /// publication barrier, including after a cancelled or expired lease.
+    async fn reconcile_revoke(&self, p: &PendingRevoke) -> Result<devices::Settled> {
+        let settled = devices::settled(&self.me().user, p);
+        if settled != devices::Settled::Unknown {
+            self.settle_revoke(p).await?;
+        }
+        Ok(settled)
+    }
+
+    /// Begin an explicitly requested revocation under the revoking and publication
+    /// write locks, after reloading our anchored self. Only the same target may
+    /// recover an Unknown outcome; a lost reply after an applied post is success.
+    async fn start_revoke(&self, device_id: &str) -> Result<RevokeStart> {
+        let Some(p) = self.store.read(|d| d.pending_revoke.clone()) else {
+            return Ok(RevokeStart::Fresh);
+        };
+        if p.lease_id.is_empty() {
+            self.settle_revoke(&p).await?;
+            return Ok(RevokeStart::Fresh);
+        }
+        match self.reconcile_revoke(&p).await? {
+            devices::Settled::Applied if p.device_id == device_id => Ok(RevokeStart::Applied),
+            devices::Settled::Applied | devices::Settled::NotApplied => Ok(RevokeStart::Fresh),
+            devices::Settled::Unknown => {
+                if p.device_id != device_id {
+                    return Err(revoke_pending(&p));
+                }
+                // Go cancels failed leases before trying again. A lost cancel reply
+                // or an already cancelled lease must not prevent requesting a new
+                // lease. Cancellation is NOT settlement: retain the barrier even
+                // when this call succeeds, and let preparation fail conservatively
+                // if the server still refuses a new lease for these keys.
+                let _ = devices::cancel_lease(&self.api, &p.lease_id).await;
+                Ok(RevokeStart::Retry(p))
+            }
+        }
+    }
+
+    /// A retry's replacement record must continue to cover the earlier uncertain
+    /// post, even when cancellation succeeded but the anchored chain still lags.
+    async fn record_revoke_attempt(&self, previous: &PendingRevoke, next: &PendingRevoke) -> Result<()> {
+        let mut old_kids = previous.kids.clone();
+        let mut next_kids = next.kids.clone();
+        old_kids.sort();
+        next_kids.sort();
+        if previous.device_id != next.device_id || old_kids != next_kids
+            || next.seqno < previous.seqno || next.lease_id.is_empty()
+        {
+            return Err(Error::Device("the device or revocation keys changed; reload Devices before retrying".into()));
+        }
+        let previous = previous.clone();
+        let next = next.clone();
+        self.store.update(move |d| {
+            if d.pending_revoke.as_ref() != Some(&previous) {
+                return Err(Error::Device("the pending revocation changed; reload Devices before retrying".into()));
+            }
+            d.pending_revoke = Some(next);
+            Ok(true)
+        }).await
+    }
+
+    async fn post_revoke_attempt(&self, prepared: &devices::Prepared, retry: bool) -> Result<()> {
+        if let Err(e) = devices::post_revoke(&self.api, prepared).await {
+            // A retry can be rejected because the EARLIER post already landed but
+            // the Merkle chain has not caught up. Its replacement still covers that
+            // post: never clear it merely because the new request was refused.
+            if !retry && crate::provision::is_rejection(&e) {
+                self.settle_revoke(&prepared.record).await?;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// The key publication barrier: while a revocation of ours is recorded and our anchored
     /// chain does not settle it (the device's keys revoked: done; the chain past the link with
     /// them still active: it failed), no per-user, user EK, team EK or team keys are published
@@ -399,10 +488,8 @@ impl Online {
             return self.settle_revoke(&p).await;
         }
         self.reload_me().await?;
-        match devices::settled(&self.me().user, &p) {
-            devices::Settled::Applied | devices::Settled::NotApplied => {
-                self.settle_revoke(&p).await
-            }
+        match self.reconcile_revoke(&p).await? {
+            devices::Settled::Applied | devices::Settled::NotApplied => Ok(()),
             devices::Settled::Unknown => Err(revoke_pending(&p)),
         }
     }
@@ -419,6 +506,11 @@ impl Online {
     fn device_list(&self, used: &HashMap<String, i64>) -> Vec<DeviceEntry> {
         let mut list = devices::list(&self.me().user, &self.device_id, used);
         self.store.mark_unconfirmed_paper_keys(&mut list);
+        if let Some(p) = self.store.read(|d| d.pending_revoke.clone()) {
+            for device in &mut list {
+                device.revocation_pending = device.id == p.device_id;
+            }
+        }
         list
     }
 
@@ -441,20 +533,26 @@ impl Online {
         // Lock order: EK keygen, then the publication fence (publish_user_ek takes them so).
         let keygen = self.ephemeral.lib.lock_keygen().await;
         let _fence = self.ident.publish.write().await;
-        self.revoke_barrier().await?;
         self.reload_me().await?;
+        let previous = match self.start_revoke(device_id).await? {
+            RevokeStart::Applied => return Ok(()),
+            RevokeStart::Fresh => None,
+            RevokeStart::Retry(p) => Some(p),
+        };
         let me = self.me();
         let kids = devices::device_kids(&me.user, device_id);
         // Recorded before the lease: from here on keys are not published until settled.
-        let mut record = PendingRevoke {
+        let mut record = previous.clone().unwrap_or_else(|| PendingRevoke {
             device_id: device_id.to_string(),
             kids: kids.iter().map(Kid::to_hex).collect(),
             // The revoke link follows the per-user key link, if any (replaced once prepared).
             seqno: me.user.tail.map_or(0, |t| t.0) + 1 + u64::from(!me.user.puks.is_empty()),
             at: crate::provision::unix_now(),
             ..Default::default()
-        };
-        self.set_pending_revoke(Some(record.clone())).await?;
+        });
+        if previous.is_none() {
+            self.set_pending_revoke(Some(record.clone())).await?;
+        }
         let ek = (!self.paper_only).then(|| self.ek());
         let prepared = devices::prepare_revoke(
             &self.api,
@@ -471,19 +569,20 @@ impl Online {
         let prepared = match prepared {
             Ok(p) => p,
             Err(e) => {
-                self.settle_revoke(&record).await?;
+                if previous.is_none() {
+                    self.settle_revoke(&record).await?;
+                }
                 return Err(e);
             }
         };
         // Durable (with the lease) before posting.
-        record = prepared.record.clone();
-        self.set_pending_revoke(Some(record.clone())).await?;
-        if let Err(e) = devices::post_revoke(&self.api, &prepared).await {
-            if crate::provision::is_rejection(&e) {
-                self.settle_revoke(&record).await?;
-            }
+        if let Err(e) = self.record_revoke_attempt(&record, &prepared.record).await {
+            // Never posted: cancelling only avoids holding an unused server lease.
+            let _ = devices::cancel_lease(&self.api, &prepared.record.lease_id).await;
             return Err(e);
         }
+        record = prepared.record.clone();
+        self.post_revoke_attempt(&prepared, previous.is_some()).await?;
         let r = devices::finish_revoke(
             &self.api,
             &self.merkle,
@@ -501,6 +600,10 @@ impl Online {
         self.settle_revoke(&record).await
     }
 }
+
+#[cfg(test)]
+#[path = "revoke_tests.rs"]
+mod revoke_tests;
 
 #[cfg(test)]
 mod tests {

@@ -409,6 +409,9 @@ impl App {
                 12.0, style::SEMIBOLD, p.red_dark,
             ));
         }
+        if d.revocation_pending {
+            info = info.push(t("Revocation not confirmed", 12.0, style::SEMIBOLD, p.orange));
+        }
         // No key-storage secret on an account without a password (its login could not fetch
         // it, or an older version never did): nothing here can give it (see Add a device).
         let label = match self.people.devices.readiness {
@@ -436,10 +439,11 @@ impl App {
             );
         } else if d.active {
             r = r.push(
-                button(t("Revoke…", 13.0, style::SEMIBOLD, p.red_dark))
+                button(t(if d.revocation_pending { "Retry revocation…" } else { "Revoke…" }, 13.0, style::SEMIBOLD, p.red_dark))
                     .padding([6, 12])
                     .on_press_maybe(
-                        (!self.people.devices.busy)
+                        (!self.people.devices.busy && (d.revocation_pending
+                            || !self.people.devices.list.iter().flatten().any(|r| r.revocation_pending)))
                             .then(|| Msg::People(PeopleMsg::AskRevoke(Some(d.id.clone())))),
                     )
                     .style(style::btn(p, Btn::Secondary)),
@@ -552,7 +556,7 @@ impl App {
         }
         if let Some(n) = &dv.revoked {
             col = col.push(
-                container(t(format!("Revoked \u{201c}{n}\u{201d}. Your per-user key was rotated for your other devices."), 13.0, style::SEMIBOLD, Color::WHITE))
+                container(t(format!("Revocation of \u{201c}{n}\u{201d} is confirmed."), 13.0, style::SEMIBOLD, Color::WHITE))
                     .padding([6, 16])
                     .width(Fill)
                     .style(style::bg(p.green_dark)),
@@ -568,6 +572,15 @@ impl App {
                 ))
                 .padding([6, 16]),
             );
+        }
+        if dv.confirm.is_none() && let Some(e) = &dv.revoke_error {
+            col = col.push(container(t(e.clone(), 13.0, style::SEMIBOLD, p.red_dark)).padding([6, 16]));
+        }
+        if dv.list.iter().flatten().any(|d| d.revocation_pending) {
+            col = col.push(container(t(
+                "A device revocation is not confirmed. Retry the marked device to finish it. Signing out remains blocked until its outcome is known.",
+                13.0, style::SEMIBOLD, p.orange,
+            )).padding([6, 16]));
         }
         match &dv.list {
             Some(list) => {
@@ -624,7 +637,11 @@ impl App {
         let p = self.pal();
         let dv = &self.people.devices;
         // The official dialog: "Are you sure you want to revoke {device}?" (never this device).
-        let title = format!("Are you sure you want to revoke \u{201c}{}\u{201d}?", d.name);
+        let title = if d.revocation_pending {
+            format!("Retry revoking \u{201c}{}\u{201d}?", d.name)
+        } else {
+            format!("Are you sure you want to revoke \u{201c}{}\u{201d}?", d.name)
+        };
         let mut col = column![t(title, 18.0, style::BOLD, p.black)].spacing(12);
         let explain = if d.typ == "backup" {
             "The paper key will stop working: it can no longer sign in or provision devices."
@@ -645,6 +662,8 @@ impl App {
                 button(t(
                     if dv.busy {
                         "Revoking…"
+                    } else if d.revocation_pending {
+                        "Retry revocation"
                     } else {
                         "Yes, delete it"
                     },

@@ -35,6 +35,8 @@ pub struct DeviceEntry {
     pub active: bool,
     /// A paper key made here whose phrase has not been confirmed saved.
     pub unconfirmed: bool,
+    /// An earlier local revocation is still awaiting a verified outcome.
+    pub revocation_pending: bool,
     /// When its signing key was delegated (unix seconds).
     pub added: i64,
     /// When it was revoked (unix seconds).
@@ -63,6 +65,7 @@ pub fn list(me: &User, current: &str, last_used: &HashMap<String, i64>) -> Vec<D
                 typ: d.typ.clone(),
                 active,
                 unconfirmed: false,
+                revocation_pending: false,
                 added: sib.delegated_ctime,
                 revoked: sib.revoked_at.map(|(_, t)| t),
                 last_used: last_used.get(&d.id).copied().filter(|_| active),
@@ -130,7 +133,7 @@ impl LogoutSafety {
 /// Keys made here whose phrases were never confirmed are excluded entirely.
 pub fn logout_safety(list: &[DeviceEntry], vault_paper: Option<&str>) -> LogoutSafety {
     let methods: Vec<_> = list.iter().filter(|device| {
-        device.active && match device.typ.as_str() {
+        device.active && !device.revocation_pending && match device.typ.as_str() {
             "desktop" | "mobile" => !device.current,
             "backup" => !device.unconfirmed && (!device.current || vault_paper == Some(device.id.as_str())),
             _ => false,
@@ -346,6 +349,20 @@ pub struct Prepared {
     link_id: [u8; 32],
     kids: Vec<Kid>,
     user_ek: Option<NewUserEk>,
+}
+
+#[cfg(test)]
+impl Prepared {
+    /// Transport/state-machine fixture; production requests always use prepare_revoke.
+    pub(crate) fn for_test(record: PendingRevoke) -> Self {
+        Self {
+            body: json!({"sigs": [], "downgrade_lease_id": record.lease_id}),
+            record,
+            link_id: [0; 32],
+            kids: Vec::new(),
+            user_ek: None,
+        }
+    }
 }
 
 /// Free a downgrade lease (Go's `CancelDowngradeLease`): a post under it can no longer land.
@@ -710,7 +727,7 @@ mod tests {
     fn active_recovery_candidates_always_require_explicit_exact_selection() {
         let e = |id: &str, typ: &str, active: bool, current: bool| DeviceEntry {
             id: id.into(), name: format!("{id} name"), typ: typ.into(), active,
-            unconfirmed: false, added: 0, revoked: None, last_used: None, current,
+            unconfirmed: false, revocation_pending: false, added: 0, revoked: None, last_used: None, current,
         };
         let me = e("me", "desktop", true, true);
         assert_eq!(logout_safety(std::slice::from_ref(&me), None), LogoutSafety::Blocked);

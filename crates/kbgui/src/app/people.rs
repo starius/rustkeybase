@@ -77,7 +77,8 @@ pub struct Devices {
 impl Devices {
     /// An active, usable paper key is on the sigchain (`None` until the list is loaded).
     pub fn has_paper_key(&self) -> Option<bool> {
-        self.list.as_ref().map(|l| l.iter().any(|d| d.active && d.typ == "backup" && !d.unconfirmed))
+        self.list.as_ref().map(|l| l.iter().any(|d| d.active && d.typ == "backup"
+            && !d.unconfirmed && !d.revocation_pending))
     }
 }
 
@@ -298,10 +299,12 @@ impl App {
                 }
                 d.revoke_error = None;
                 d.confirm = id.and_then(|id| {
+                    let pending = d.list.iter().flatten().find(|r| r.revocation_pending);
                     d.list
                         .iter()
                         .flatten()
-                        .find(|r| r.id == id && r.active && !r.current)
+                        .find(|r| r.id == id && r.active && !r.current
+                            && pending.is_none_or(|p| p.id == id))
                         .cloned()
                 });
             }
@@ -387,7 +390,20 @@ impl App {
                 let d = &mut self.people.devices;
                 d.loading = false;
                 match r {
-                    Ok(list) => d.list = Some(list),
+                    Ok(list) => {
+                        if let Some(old) = d.confirm.take()
+                            && let Some(row) = list.iter().find(|row| row.id == old.id) {
+                            let pending = list.iter().find(|row| row.revocation_pending);
+                            if row.active && !row.current && pending.is_none_or(|p| p.id == row.id) {
+                                d.confirm = Some(row.clone());
+                            } else if !row.active {
+                                d.revoked = Some(row.name.clone());
+                                d.added = None;
+                                d.revoke_error = None;
+                            }
+                        }
+                        d.list = Some(list);
+                    }
                     Err(e) => d.error = Some(e.0),
                 }
             }
@@ -404,7 +420,10 @@ impl App {
                         d.added = None;
                         return self.load_devices();
                     }
-                    Err(e) => d.revoke_error = Some(e.0),
+                    Err(e) => {
+                        d.revoke_error = Some(e.0);
+                        return self.load_devices();
+                    }
                 }
             }
         }
@@ -697,11 +716,81 @@ mod tests {
             typ: "desktop".into(),
             active,
             unconfirmed: false,
+            revocation_pending: false,
             added: 0,
             revoked: None,
             last_used: None,
             current: false,
         }
+    }
+
+    #[test]
+    fn interrupted_revocation_refreshes_the_dialog_and_remains_retryable() {
+        use crate::app::press_test_util::PointerUi;
+        use iced::mouse;
+        let mut a = app();
+        drop(a.enter_main(Account { username: "me".into() }));
+        drop(a.on_people(PeopleMsg::SetTab(Tab::Devices)));
+        let old = a.people.devices.refresh;
+        drop(a.on_people_data(PeopleData::Devices(old, Ok(vec![row("phone", true), row("laptop", true)]))));
+        drop(a.on_people(PeopleMsg::AskRevoke(Some("phone".into()))));
+        drop(a.on_people(PeopleMsg::ConfirmRevoke));
+        assert!(a.people.devices.busy);
+        let refresh = a.on_people_data(PeopleData::Revoked("phone".into(), Err(BackendError("connection lost".into()))));
+        assert!(refresh.units() > 0);
+        assert!(a.people.devices.loading && !a.people.devices.busy);
+        let request = a.people.devices.refresh;
+        let mut pending = row("phone", true);
+        pending.revocation_pending = true;
+        drop(a.on_people_data(PeopleData::Devices(request, Ok(vec![pending.clone(), row("laptop", true)]))));
+        assert!(a.people.devices.confirm.as_ref().unwrap().revocation_pending);
+        assert_eq!(a.people.devices.revoke_error.as_deref(), Some("connection lost"));
+        drop(a.on_people_data(PeopleData::Devices(old, Ok(vec![row("phone", false)]))));
+        assert!(a.people.devices.confirm.as_ref().unwrap().revocation_pending, "old refresh cannot dismiss the recovery dialog");
+        drop(a.on_people(PeopleMsg::AskRevoke(None)));
+        drop(a.on_people(PeopleMsg::AskRevoke(Some("laptop".into()))));
+        assert!(a.people.devices.confirm.is_none(), "another target is unavailable while recovery is pending");
+        let mut ui = PointerUi::new();
+        let point = ui.label(&a, "Retry revocation…");
+        drop(ui.event(&a, mouse::Event::ButtonPressed(mouse::Button::Left), point));
+        let messages = ui.event(&a, mouse::Event::ButtonReleased(mouse::Button::Left), point);
+        assert!(messages.into_iter().any(|m| matches!(m,
+            Msg::People(PeopleMsg::AskRevoke(Some(id))) if id == "phone")));
+        drop(a.on_people(PeopleMsg::AskRevoke(Some("phone".into()))));
+        drop(a.on_people(PeopleMsg::ConfirmRevoke));
+        drop(a.on_people_data(PeopleData::Revoked("phone".into(), Err(BackendError("reply lost".into())))));
+        let request = a.people.devices.refresh;
+        drop(a.on_people_data(PeopleData::Devices(request, Ok(vec![row("phone", false), row("laptop", true)]))));
+        assert!(a.people.devices.confirm.is_none());
+        assert_eq!(a.people.devices.revoked.as_deref(), Some("phone"));
+        assert!(a.people.devices.revoke_error.is_none());
+    }
+
+    #[test]
+    fn pending_paper_revocation_is_not_a_usable_recovery_key() {
+        let mut devices = Devices::default();
+        let mut paper = row("paper", true);
+        paper.typ = "backup".into();
+        paper.revocation_pending = true;
+        devices.list = Some(vec![paper]);
+        assert_eq!(devices.has_paper_key(), Some(false));
+    }
+
+    #[test]
+    fn fresh_pending_target_cannot_leave_another_devices_confirmation_open() {
+        let mut a = app();
+        drop(a.enter_main(Account { username: "me".into() }));
+        drop(a.on_people(PeopleMsg::SetTab(Tab::Devices)));
+        let first = a.people.devices.refresh;
+        drop(a.on_people_data(PeopleData::Devices(first, Ok(vec![row("phone", true), row("laptop", true)]))));
+        drop(a.on_people(PeopleMsg::ReloadDevices));
+        let refresh = a.people.devices.refresh;
+        drop(a.on_people(PeopleMsg::AskRevoke(Some("laptop".into()))));
+        assert_eq!(a.people.devices.confirm.as_ref().unwrap().id, "laptop");
+        let mut pending = row("phone", true);
+        pending.revocation_pending = true;
+        drop(a.on_people_data(PeopleData::Devices(refresh, Ok(vec![pending, row("laptop", true)]))));
+        assert!(a.people.devices.confirm.is_none(), "fresh metadata permits retrying only the pending phone");
     }
 
     #[test]

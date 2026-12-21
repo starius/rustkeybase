@@ -220,17 +220,23 @@ Follower/following lists use [`user/list_followers_for_display`](https://github.
   red banner in the conversation, a mark in the inbox and the problems listed on the profile. Opening the profile
   runs an active identify (web/DNS proofs fetched too).
 - Follow refuses without a fresh checked identify (made just before signing); unfollow requires an active track.
-- Revoke (Client and `kbcli revoke`): refuses the last device; the current device only with an explicit choice
-  (GUI dialog), after which the app logs out and deletes its vault (the official client deprovisions).
+- Revoke (Client and `kbcli revoke`): refuses the last device and the current device. To retire this computer,
+  sign out here and revoke it from another device; revocation never deletes this computer's credentials.
   A revocation is recorded in the vault (`pending_revoke`: device, KIDs, link seqno, lease) before the lease is
   taken and again with the lease before `key/multi` is posted. While it is recorded, key publication waits (user and
   team EKs, team changes and creation, implicit team creation, another revoke): it settles when our anchored chain
   shows the device's keys revoked (applied) or moves past the link's seqno with them active (never landed); nothing
-  else clears it (no timeout; a cancelled lease proves nothing while the chain may lag). A definitive refusal clears
-  it at once; a record without a lease (and no revocation running) was never posted. Publishers hold the read side of
+  else clears it (no timeout; a cancelled lease proves nothing while the chain may lag). A definitive refusal of the
+  first post clears it; a record without a lease (and no revocation running) was never posted. The device list remains
+  available and marks an unsettled target with Retry revocation. An explicit retry is allowed only for that target.
+  It attempts to cancel the old lease, then prepares a fresh request while retaining the original barrier. Cancellation
+  errors (including lost replies) do not settle the revocation or prevent requesting a new lease. Preparation failures
+  leave the old record in place. Before posting, the replacement must name the same device and KIDs and have a seqno
+  no earlier than the original, so its barrier covers either request. A refusal of the retry cannot clear it: the first
+  request might already have landed while the anchored chain lags. Sign-out still requires settlement.
+  Publishers hold the read side of
   a lock through their post, a revocation the write side from recording through settlement (after the EK keygen
-  lock), and our refreshed self is installed before the record is cleared. A self-revoke logs out only if the
-  session it started in is still current.
+  lock), and our refreshed self is installed before the record is cleared.
   As Go's `RevokeEngine`, a new user EK signed by the new PUK goes in the same `key/multi` call (`user_ek:
   {sig, boxes}`), boxed for the non-stale device EKs of our devices except the revoked one, under the EK keygen
   lock; if it cannot be made (no device EKs, paper-key-only mode, a failed request) the revocation goes ahead

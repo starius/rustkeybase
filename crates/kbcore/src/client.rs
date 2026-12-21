@@ -5365,6 +5365,7 @@ mod tests {
             let list = ["computer-a", "computer-b"].into_iter().map(|id| DeviceEntry {
                 id: id.into(), name: id.into(), typ: "desktop".into(), active: id != "computer-a" || a_active,
                 current: id == current, unconfirmed: false, added: 0, revoked: None, last_used: None,
+                revocation_pending: false,
             }).collect::<Vec<_>>();
             logout_safety(&list, None)
         };

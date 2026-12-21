@@ -565,6 +565,7 @@ pub struct DeviceRow {
     pub typ: String,
     pub active: bool,
     pub unconfirmed: bool,
+    pub revocation_pending: bool,
     pub added: Timestamp,
     pub revoked: Option<Timestamp>,
     pub last_used: Option<Timestamp>,

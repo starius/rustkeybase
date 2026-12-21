@@ -640,7 +640,8 @@ mod tests {
         let safety = |ids: &[&str]| {
             let mut list: Vec<_> = ids.iter().map(|&id| DeviceEntry {
                 id: id.into(), name: "same public label".into(), typ: "backup".into(),
-                active: true, unconfirmed: false, added: 0, revoked: None, last_used: None, current: false,
+                active: true, unconfirmed: false, revocation_pending: false,
+                added: 0, revoked: None, last_used: None, current: false,
             }).collect();
             store_of(&c).mark_unconfirmed_paper_keys(&mut list);
             logout_safety(&list, None)
