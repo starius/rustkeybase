@@ -50,6 +50,9 @@ context   = "manifest" || uid                                         (manifest)
 The manifest (msgpack, sealed as above) holds, per conversation: the cached id range, the chunk
 list (file, version, size, hash, record count), pending superseder links (§3.2), purge marks,
 access statistics for eviction (§5), and the manifest's **generation**.
+The named field `ranges_v2` replaces `convs`, whose ranges could cover messages never
+stored during an overlapping tail sync. On upgrade the old ranges are ignored and their
+chunks collected. The separate `kept` field retains purge marks and delete tombstones.
 
 The vault holds the current generation (`VaultState.cache.generation`). A commit:
 

@@ -171,6 +171,46 @@ fn roundtrip_files_and_no_plaintext() {
 }
 
 #[test]
+fn upgrading_discards_false_coverage_but_keeps_deletions() {
+    // Older tail sync could claim 161..260 after storing only 251..260.
+    // Write its actual named manifest with that false lower bound.
+    #[derive(Serialize)]
+    struct LegacyManifest<'a> {
+        generation: u64,
+        convs: &'a BTreeMap<String, ConvEntry>,
+        kept: &'a BTreeMap<String, Kept>,
+    }
+    let dir = tmpdir();
+    let mut g = 0;
+    let conv = [1u8; 32];
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let mut p = page(&conv, 251, 260, false);
+    p.items[8] = msg(259, ALICE, Body::Delete { targets: vec![201] });
+    p.items[9] = msg(260, BOB, Body::DeleteHistory { upto: 180 });
+    p.admin.insert(260);
+    commit(&mut e, &mut g, vec![Change::Ingest(p)]);
+    e.m.convs.get_mut(&hex::encode(conv)).unwrap().lo = 161;
+    let old = LegacyManifest { generation: g, convs: &e.m.convs, kept: &e.m.kept };
+    let plain = rmp_serde::to_vec_named(&old).unwrap();
+    let sealed = seal(&KEY, KIND_MANIFEST, g, &manifest_context(UID), &plain).unwrap();
+    std::fs::write(dir.join(MANIFEST), sealed).unwrap();
+    drop(e);
+
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    assert_eq!(e.range(&conv), None);
+    assert_eq!(files(&dir), vec![MANIFEST.to_string()]);
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 161, 258, false))]);
+    drop(e);
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    assert_eq!(e.range(&conv), Some((161, 258, false)));
+    let rows = texts(&mut e, &conv);
+    assert_eq!(rows[&179], "<deleted>");
+    assert!(rows[&200].starts_with("message number 200"));
+    assert_eq!(rows[&201], "<deleted>");
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
 fn a_queued_search_read_cannot_discard_a_rewritten_chunk() {
     let dir = tmpdir();
     let mut g = 0;

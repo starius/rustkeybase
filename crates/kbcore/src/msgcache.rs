@@ -768,7 +768,10 @@ pub struct Manifest {
     /// otherwise keep to stay under the cap, and still holds at least
     /// [`FULL_CLEAR_PERCENT`] of it (`docs/protocol/cache.md` §5).
     pub full_since: i64,
-    /// Hex conversation id -> its cached range.
+    /// Hex conversation id -> its cached range. Ignore the old `convs` field:
+    /// overlapping tail sync could claim history it never stored. Opening
+    /// collects the unreferenced chunks while preserving `kept` below.
+    #[serde(rename = "ranges_v2")]
     pub convs: BTreeMap<String, ConvEntry>,
     /// Hex conversation id -> what is known of its deletions, kept whatever happens to its
     /// cached range (eviction of chunks or of the whole conversation, damage, a range started
