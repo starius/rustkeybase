@@ -1199,7 +1199,7 @@ impl App {
             subs.push(iced::time::every(cache::REFRESH).map(|_| Msg::Cache(CacheMsg::Refresh)));
         }
         // Typing indicators expire; exploding messages count down and explode.
-        if !self.suspended && (!self.typing.is_empty() || self.has_deferred_notifications() || self.has_expiring_attention() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing() || self.schedules.messages.iter().any(|m| matches!(m.status, crate::scheduled::ScheduledStatus::Pending | crate::scheduled::ScheduledStatus::Sending | crate::scheduled::ScheduledStatus::RetryPending | crate::scheduled::ScheduledStatus::Uncertain))) {
+        if !self.suspended && (!self.typing.is_empty() || self.has_deferred_notifications() || self.has_expiring_attention() || self.any_live_exploding() || !self.edit_deadlines.is_empty() || self.has_outgoing() || self.schedules.editor.as_ref().is_some_and(|editor| editor.plaintext_until_ms.is_some()) || self.schedules.messages.iter().any(|m| matches!(m.status, crate::scheduled::ScheduledStatus::Pending | crate::scheduled::ScheduledStatus::Sending | crate::scheduled::ScheduledStatus::RetryPending | crate::scheduled::ScheduledStatus::Uncertain))) {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick));
         }
         Subscription::batch(subs)

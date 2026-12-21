@@ -40,7 +40,7 @@ pub struct ScheduleEditor {
     pub error: Option<String>,
     pub conflict: bool,
     base: Option<(ScheduledDraft, i64)>,
-    plaintext_until_ms: Option<i64>,
+    pub(super) plaintext_until_ms: Option<i64>,
     may_explode: bool,
     original: Option<(kbcore::vault::SecretString, Option<Compose>)>,
 }
@@ -983,6 +983,30 @@ mod tests {
         a.schedules.editor.as_mut().unwrap().plaintext_until_ms = Some(crate::view::now_ms() - 1);
         a.expire_scheduled_views();
         assert!(a.schedules.editor.is_none());
+    }
+
+    #[test]
+    fn a_delivered_schedule_editor_keeps_its_plaintext_expiry_timer_subscribed() {
+        let mut a = app();
+        let idle = a.subscription_for(false).units();
+        let mut queued = message(35, "chat", crate::view::now_ms() + 3_600_000, false);
+        queued.draft.lifetime = Some(30);
+        a.schedules.messages = vec![queued.clone()];
+        drop(a.scheduled_update(ScheduledMsg::Edit(queued.id, queued.revision)));
+        let editor = a.schedules.editor.as_mut().unwrap();
+        editor.body = text_editor::Content::with_text("unsaved text after delivery");
+        editor.plaintext_until_ms = Some(crate::view::now_ms() + 20_000);
+        editor.conflict = true;
+        // A delivered record disappears from the next queue snapshot, and this
+        // conversation has never loaded a thread that could keep Tick alive.
+        a.schedules.messages.clear();
+        a.expire_scheduled_views();
+        assert!(a.threads.is_empty() && !a.has_outgoing());
+        assert_eq!(a.subscription_for(false).units(), idle + 1);
+        a.schedules.editor.as_mut().unwrap().plaintext_until_ms = Some(crate::view::now_ms() - 1);
+        drop(a.update(Msg::Tick));
+        assert!(a.schedules.editor.is_none());
+        assert_eq!(a.subscription_for(false).units(), idle);
     }
 
     #[test]
