@@ -171,6 +171,34 @@ fn roundtrip_files_and_no_plaintext() {
 }
 
 #[test]
+fn a_queued_search_read_cannot_discard_a_rewritten_chunk() {
+    let dir = tmpdir();
+    let mut g = 0;
+    let mut e = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let conv = [1u8; 32];
+    let top = BLOCK + 1;
+    commit(&mut e, &mut g, vec![Change::Ingest(page(&conv, 1, top, true))]);
+    let queued = e.jobs(&conv, top, top).pop().unwrap();
+
+    // While the search waits for a worker, a push rewrites the newest chunk.
+    let push = Ingest {
+        conv: conv.to_vec(),
+        items: vec![text(top + 1, BOB, "new arrival")],
+        ..Default::default()
+    };
+    commit(&mut e, &mut g, vec![Change::Ingest(push)]);
+    assert!(queued.run().is_err(), "the original file is gone");
+    assert!(!e.bad_block(&conv, queued.block, queued.version));
+    assert_eq!(e.range(&conv), Some((1, top + 1, true)));
+    commit(&mut e, &mut g, vec![]);
+    let mut reopened = Engine::open(&dir, &KEY, UID, g).unwrap();
+    let all = texts(&mut reopened, &conv);
+    assert_eq!(all.len() as u64, top + 1);
+    assert_eq!(all[&(top + 1)], "new arrival");
+    remove_dir(&dir).unwrap();
+}
+
+#[test]
 fn chunks_are_bound_to_their_place() {
     let dir = tmpdir();
     let mut g = 0;

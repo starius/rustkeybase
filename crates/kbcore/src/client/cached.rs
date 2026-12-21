@@ -851,7 +851,7 @@ impl Online {
                 // this future is dropped first.
                 let permit = pool.acquire_owned().await.map_err(client_err)?;
                 let fence = store.fence().await?;
-                let block = job.block;
+                let (block, version) = (job.block, job.version);
                 let r = tokio::task::spawn_blocking(move || {
                     let (_permit, _fence) = (permit, fence);
                     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -861,20 +861,18 @@ impl Online {
                 })
                 .await
                 .map_err(client_err)?;
-                Ok::<_, Error>((block, r))
+                Ok::<_, Error>((block, version, r))
             }
         });
         let mut recs: Vec<Record> = Vec::new();
         for r in futures_util::future::join_all(runs).await {
-            let (block, r) = r?;
+            let (block, version, r) = r?;
             match r {
                 Ok(v) => recs.extend(v.into_iter().filter(|r| (from..before).contains(&r.id))),
                 Err(e) => {
-                    crate::log::failed(module_path!(), "reading a message cache chunk", &e);
-                    let _ = cache.with(|eng| {
-                        eng.bad_block(&conv.id, block);
-                        Ok(())
-                    });
+                    if cache.with(|eng| Ok(eng.bad_block(&conv.id, block, version))).unwrap_or(false) {
+                        crate::log::failed(module_path!(), "reading a message cache chunk", &e);
+                    }
                     return Ok(None);
                 }
             }

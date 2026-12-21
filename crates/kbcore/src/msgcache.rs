@@ -934,6 +934,8 @@ pub struct BlockJob {
     context: Vec<u8>,
     hash: String,
     pub block: u64,
+    /// The exact chunk this job reads. A later write can replace it at the same block.
+    pub version: u64,
 }
 
 impl BlockJob {
@@ -1199,14 +1201,19 @@ impl Engine {
             context: chunk_context(&self.uid, conv, block, c.version, &c.file),
             hash: c.hash.clone(),
             block,
+            version: c.version,
         }
     }
 
-    /// A chunk failed to read: drop it and everything older of the conversation (the newer
-    /// part stays contiguous). Persisted with the next commit.
-    pub fn bad_block(&mut self, conv: &[u8], block: u64) {
+    /// Drop a failed chunk and everything older so the newer part stays contiguous.
+    /// A search may still be reading a file a commit just replaced. Return false if the
+    /// failed chunk is no longer current, leaving the replacement and its history alone.
+    pub fn bad_block(&mut self, conv: &[u8], block: u64, version: u64) -> bool {
         let key = hex::encode(conv);
-        let Some(e) = self.m.convs.get_mut(&key) else { return };
+        let Some(e) = self.m.convs.get_mut(&key) else { return false };
+        if e.chunks.get(&block).is_none_or(|c| c.version != version) {
+            return false;
+        }
         let gone: Vec<u64> = e.chunks.range(..=block).map(|(b, _)| *b).collect();
         for b in gone {
             if let Some(c) = e.chunks.remove(&b) {
@@ -1218,6 +1225,7 @@ impl Engine {
         if e.lo > e.hi || e.chunks.is_empty() {
             self.m.convs.remove(&key);
         }
+        true
     }
 
     /// The records of `conv` with ids in `[from, to]` (in the range), in id order. A chunk
@@ -1229,7 +1237,7 @@ impl Engine {
                 Ok(recs) => out.extend(recs.into_iter().filter(|r| (from..=to).contains(&r.id))),
                 Err(e) => {
                     crate::log::failed(module_path!(), "reading a message cache chunk", &e);
-                    self.bad_block(conv, job.block);
+                    self.bad_block(conv, job.block, job.version);
                     out.retain(|r| r.id >= (job.block + 1) * BLOCK);
                 }
             }
