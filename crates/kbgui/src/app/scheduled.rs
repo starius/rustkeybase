@@ -48,6 +48,8 @@ pub enum ScheduledMsg {
     Compose,
     Edit(ScheduledId, u64),
     Body(u64, text_editor::Action),
+    RemoveReply(u64),
+    CopyText(ScheduledId, u64),
     Date(u64, String),
     Time(u64, String),
     Save(u64),
@@ -303,6 +305,20 @@ impl App {
                     original: None,
                 });
                 return operation::focus(SCHEDULE_EDITOR);
+            }
+            ScheduledMsg::RemoveReply(token) => {
+                if let Some(editor) = self.schedules.editor.as_mut().filter(|editor| editor.token == token && !self.schedules.saving) {
+                    editor.reply_to = None;
+                    editor.error = None;
+                }
+            }
+            ScheduledMsg::CopyText(id, revision) => {
+                self.expire_scheduled_views();
+                if let Some(message) = self.schedules.messages.iter().find(|message| message.id == id && message.revision == revision
+                    && message.status == ScheduledStatus::Uncertain) {
+                    let text = message.draft.text.expose().to_string();
+                    return self.update_inner(Msg::CopyValue(text));
+                }
             }
             ScheduledMsg::Body(token, action) => {
                 if let Some(editor) = self
@@ -874,6 +890,63 @@ mod tests {
             assert_eq!(app.schedules.editor.as_ref().unwrap().body.text().trim_end(), command);
             assert!(app.schedules.editor.as_ref().unwrap().error.is_some());
         }
+    }
+
+    #[test]
+    fn scheduled_reply_editor_can_explicitly_detach_a_parent_without_losing_multiline_text() {
+        use crate::app::press_test_util::PointerUi;
+        use iced::mouse;
+        let mut app = app();
+        app.people.tab = Tab::Scheduled;
+        app.schedules.busy = false;
+        let mut pending = message(7, "chat", crate::view::now_ms() + 3_600_000, false);
+        let text = "first line\nsecond synthetic line\nthird line remains available";
+        pending.status = ScheduledStatus::Review;
+        pending.draft.text = kbcore::vault::SecretString::new(text.into());
+        pending.draft.reply_to = Some(42);
+        app.schedules.messages = vec![pending];
+        drop(app.scheduled_update(ScheduledMsg::Edit([7; 16], 1)));
+        let mut ui = PointerUi::new();
+        let point = ui.label(&app, "Remove reply");
+        for event in [mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+            for message in ui.event(&app, event, point) { drop(app.update(message)); }
+        }
+        let editor = app.schedules.editor.as_ref().unwrap();
+        assert_eq!(editor.reply_to, None);
+        assert_eq!(editor.body.text().trim_end(), text);
+        assert!(app.outboxes.is_empty(), "removing the parent never sends the text immediately");
+    }
+
+    #[tokio::test]
+    async fn uncertain_schedules_offer_the_full_text_without_mutating_the_original_payload() {
+        use iced_runtime::{Action, clipboard};
+        let mut app = app();
+        let mut message = message(8, "chat", crate::view::now_ms(), false);
+        let text = "first displayed line\nsecond synthetic line\nthird line";
+        message.status = ScheduledStatus::Uncertain;
+        message.draft.text = kbcore::vault::SecretString::new(text.into());
+        message.draft.reply_to = Some(42);
+        app.schedules.messages = vec![message.clone()];
+        let mut effects = iced_runtime::task::into_stream(app.scheduled_update(ScheduledMsg::CopyText([8; 16], 1))).unwrap();
+        let mut copied = false;
+        while let Some(action) = effects.next().await {
+            if let Action::Clipboard(clipboard::Action::Write { contents, .. }) = action {
+                assert_eq!(contents, text);
+                copied = true;
+                break;
+            }
+        }
+        assert!(copied);
+        assert_eq!(app.schedules.messages[0], message);
+        assert_eq!(app.scheduled_update(ScheduledMsg::CopyText([8; 16], 0)).units(), 0);
+        drop(app.scheduled_update(ScheduledMsg::Edit([8; 16], 1)));
+        assert!(app.schedules.editor.is_none(), "ambiguous payloads remain immutable");
+        // A click can arrive after the deadline but before the next timer tick.
+        app.schedules.messages[0].plaintext_until_ms = Some(crate::view::now_ms() - 1);
+        assert_eq!(app.schedules.messages[0].status, ScheduledStatus::Uncertain);
+        assert_eq!(app.scheduled_update(ScheduledMsg::CopyText([8; 16], 1)).units(), 0);
+        assert_eq!(app.schedules.messages[0].status, ScheduledStatus::Expired);
+        assert!(app.schedules.messages[0].draft.text.expose().is_empty());
     }
 
     #[test]

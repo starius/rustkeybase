@@ -715,7 +715,13 @@ impl Client {
                                 "This schedule belongs to another account or device.",
                             ));
                         }
-                        let (conversation, _) = Box::pin(online.recent(&conv)).await?;
+                        let (conversation, mut history) = Box::pin(online.recent(&conv)).await?;
+                        if let Some(parent) = candidate.message.draft.reply_to {
+                            if !history.items.iter().any(|message| message.id == parent) {
+                                history = Box::pin(online.history_to(&conversation, parent)).await?;
+                            }
+                            validate_scheduled_reply(&history.items, parent)?;
+                        }
                         if conversation.forced_lifetime().is_some() && online.paper_only {
                             return Err(Error::Ephemeral(EXPLODING_PAPER_ONLY_FORCED.into()));
                         }
@@ -729,7 +735,13 @@ impl Client {
                     *store.scheduled.next_attempt.lock().unwrap() =
                         Some(Instant::now() + RETRY_DELAY);
                     let transient = transient_preparation(&error);
-                    let reason = format!("Scheduled delivery is delayed: {}.", error.kind());
+                    let reason = if matches!(&error, Error::ReplyUnavailable) {
+                        if candidate.message.status == ScheduledStatus::RetryPending {
+                            "The original delivery is uncertain and its reply is unavailable. Check the chat; copy its full text before removing the local copy if needed.".into()
+                        } else {
+                            "The reply target is unavailable. Edit this scheduled message and remove its reply before sending.".into()
+                        }
+                    } else { format!("Scheduled delivery is delayed: {}.", error.kind()) };
                     let mut changed = false;
                     store
                         .update(|d| {
@@ -806,45 +818,48 @@ impl Client {
                     Err(error) => {
                         *store.scheduled.next_attempt.lock().unwrap() =
                             Some(Instant::now() + RETRY_DELAY);
-                    let mut reason = format!(
-                            "Delivery is uncertain: {}. Retry checks the same outgoing identifier.",
-                            error.kind()
-                        );
-                    let editable_size_refusal = candidate.message.status == ScheduledStatus::Pending
-                            && matches!(&error, Error::MessageTooLong);
-                    if editable_size_refusal { reason = "This message exceeds Keybase's byte limit after mentions are encoded. Edit its text before sending.".into(); }
-                    store
-                            .update(|d| {
-                                let current = owner(d)?;
-                                let stored = checked(
-                                    &mut d.scheduled,
-                                    claimed.message.id,
-                                    claimed.message.revision,
-                                    &current,
-                                )?;
-                            if editable_size_refusal {
-                                // This fixed local error occurs before postRemote is called.
-                                // A new send can safely become editable; ambiguous retries cannot.
-                                stored.message.status = ScheduledStatus::Review;
-                                stored.message.error = Some(reason);
-                                stored.claim_store = None;
-                                stored.prepared_lifetime = None;
-                                stored.plaintext_until_ms = None;
-                                bump(&mut stored.message)?;
-                            } else if !expire(stored, chat::now_ms())? {
-                                    stored.message.status = ScheduledStatus::Uncertain;
-                                    stored.message.error = Some(reason);
-                                    bump(&mut stored.message)?;
-                                }
-                                Ok(true)
-                            })
-                            .await?;
+                        record_scheduled_send_failure(&store, &claimed, candidate.message.status, &error).await?;
                     }
                 }
                 Ok(outcome)
             })
             .await
     }
+}
+
+fn validate_scheduled_reply(items: &[chat::Item], parent: u64) -> Result<()> {
+    chat::target_sender(items, parent).map(|_| ()).map_err(|_| Error::ReplyUnavailable)
+}
+
+/// First-attempt local refusals are editable. A retry may follow an earlier post,
+/// so it must keep the original ID and payload even when this attempt was local.
+async fn record_scheduled_send_failure(store: &Arc<Store>, claimed: &StoredMessage,
+    previous: ScheduledStatus, error: &Error) -> Result<()> {
+    let definitive = previous == ScheduledStatus::Pending
+        && matches!(error, Error::MessageTooLong | Error::ReplyUnavailable);
+    let reason = if definitive {
+        match error {
+            Error::ReplyUnavailable => "The reply target is unavailable. Edit this scheduled message and remove its reply before sending.".into(),
+            _ => "This message exceeds Keybase's byte limit after mentions are encoded. Edit its text before sending.".into(),
+        }
+    } else { format!("Delivery is uncertain: {}. Retry checks the same outgoing identifier.", error.kind()) };
+    store.update(|data| {
+        let current = owner(data)?;
+        let stored = checked(&mut data.scheduled, claimed.message.id, claimed.message.revision, &current)?;
+        if definitive {
+            stored.message.status = ScheduledStatus::Review;
+            stored.message.error = Some(reason);
+            stored.claim_store = None;
+            stored.prepared_lifetime = None;
+            stored.plaintext_until_ms = None;
+            bump(&mut stored.message)?;
+        } else if !expire(stored, chat::now_ms())? {
+            stored.message.status = ScheduledStatus::Uncertain;
+            stored.message.error = Some(reason);
+            bump(&mut stored.message)?;
+        }
+        Ok(true)
+    }).await
 }
 
 fn transient_preparation(error: &Error) -> bool {
@@ -1018,6 +1033,77 @@ mod tests {
         }
         for text in ["ordinary text", "/unknown literal"] {
             valid_draft(&draft(text)).unwrap();
+        }
+    }
+
+    fn reply_item(body: chat::Body) -> chat::Item {
+        chat::Item { id: 42, ctime: 1, msg: Ok(chat::Message {
+            id: 42, ctime: 1, typ: chat::MT_TEXT, sender_uid: "aa".repeat(16),
+            sender_device: String::new(), sender_name: "synthetic_sender".into(), device_name: String::new(),
+            revoked_later: false, past_incarnation: false, sender_eldest_seqno: 1, body,
+            header_hash: [0; 32], body_hash: None, prev: vec![], outbox_id: vec![], bot_uid: None,
+        }), explode: None, sender: None, cached_edit: None }
+    }
+
+    #[test]
+    fn scheduled_reply_validation_rejects_missing_deleted_and_exploded_parents_locally() {
+        let parent = reply_item(chat::Body::Text { body: "synthetic parent".into(), reply_to: None });
+        validate_scheduled_reply(std::slice::from_ref(&parent), 42).unwrap();
+        let mut unverified = parent;
+        unverified.msg = Err("synthetic unavailable sender".into());
+        for items in [vec![], vec![reply_item(chat::Body::Deleted)], vec![reply_item(chat::Body::Exploded)], vec![unverified]] {
+            let error = validate_scheduled_reply(&items, 42).unwrap_err();
+            assert!(matches!(error, Error::ReplyUnavailable));
+            assert!(!transient_preparation(&error));
+        }
+    }
+
+    #[tokio::test]
+    async fn definitive_first_attempt_reply_rejection_restores_editability_but_prior_attempts_stay_immutable() {
+        for (retry, error) in [(false, Error::ReplyUnavailable), (true, Error::ReplyUnavailable),
+            (false, Error::MessageTooLong), (false, Error::Decode("remote says message not found".into()))] {
+            let fixture = Fixture::new().await;
+            let text = "first synthetic line\nsecond complete line\nthird line must remain editable";
+            let mut original = draft(text);
+            original.reply_to = Some(42);
+            let message = fixture.client.schedule_message(CONV, &original, chat::now_ms() + 60_000).await.unwrap();
+            let store = fixture.store().await;
+            if retry {
+                store.update(|data| {
+                    let stored = data.scheduled.messages.get_mut(&message.id).unwrap();
+                    stored.message.status = ScheduledStatus::Uncertain;
+                    bump(&mut stored.message)?;
+                    Ok(true)
+                }).await.unwrap();
+                let current = fixture.client.scheduled_messages().await.unwrap().pop().unwrap();
+                fixture.client.retry_scheduled_message(message.id, current.revision).await.unwrap();
+            }
+            // Preparation rejects an unavailable parent before a claim. This check also
+            // models the parent vanishing after preparation but before send_once posts.
+            assert!(matches!(validate_scheduled_reply(&[reply_item(chat::Body::Deleted)], 42), Err(Error::ReplyUnavailable)));
+            let candidate = store.read(|data| data.scheduled.messages[&message.id].clone());
+            let active = Active::acquire(&store).unwrap();
+            let claimed = claim_message(&store, &candidate).await.unwrap().unwrap();
+            record_scheduled_send_failure(&store, &claimed, candidate.message.status, &error).await.unwrap();
+            let current = fixture.client.scheduled_messages().await.unwrap().pop().unwrap();
+            let editable = !retry && matches!(error, Error::ReplyUnavailable | Error::MessageTooLong);
+            assert_eq!(current.status, if editable { ScheduledStatus::Review } else { ScheduledStatus::Uncertain });
+            assert_eq!(current.draft, original);
+            assert_eq!(current.id, message.id);
+            if editable {
+                assert!(store.read(|data| data.scheduled.messages[&message.id].claim_store.is_none()));
+                let mut detached = current.draft.clone();
+                detached.reply_to = None;
+                let updated = fixture.client.update_scheduled_message(current.id, current.revision, &detached,
+                    chat::now_ms() + 120_000).await.unwrap();
+                assert_eq!(updated.draft.text.expose(), text);
+                assert_eq!(updated.draft.reply_to, None);
+            } else {
+                assert!(fixture.client.update_scheduled_message(current.id, current.revision, &draft("changed"),
+                    chat::now_ms() + 120_000).await.is_err());
+            }
+            drop(active);
+            fixture.finish().await;
         }
     }
 

@@ -227,6 +227,8 @@ impl App {
                 ));
             }
         } else if message.status == ScheduledStatus::Uncertain {
+            actions = actions.push(self.small_btn("Copy full text", Btn::Secondary,
+                Some(self.schedule_message(ScheduledMsg::CopyText(id, revision)))));
             actions = actions.push(self.small_btn(
                 "Check or retry delivery",
                 Btn::Primary,
@@ -326,6 +328,12 @@ impl App {
         ]
         .spacing(14)
         .width(520);
+        if editor.reply_to.is_some() {
+            content = content.push(row![
+                t("Reply to an earlier message", 12.0, style::REGULAR, p.black_50).width(Fill),
+                self.small_btn("Remove reply", Btn::Secondary, idle.then(|| message(ScheduledMsg::RemoveReply(token)))),
+            ].spacing(8).align_y(Alignment::Center));
+        }
         if let Some(error) = editor.error.as_ref().or(self.schedules.error.as_ref()) {
             content = content.push(t(error, 13.0, style::REGULAR, p.red_dark));
         }

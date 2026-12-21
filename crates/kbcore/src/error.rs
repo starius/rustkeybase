@@ -11,6 +11,9 @@ pub enum Error {
     /// A deterministic local refusal before posting a text (including encoded mentions).
     #[error("the message exceeds Keybase's text or encrypted-body byte limit")]
     MessageTooLong,
+    /// A locally checked reply target cannot be used; no post was attempted.
+    #[error("the reply target is missing, deleted, exploded, or could not be verified")]
+    ReplyUnavailable,
     #[error("vault: {0}")]
     Vault(String),
     #[error("wrong password or corrupted vault")]
@@ -65,6 +68,7 @@ impl Error {
             Error::Crypto(_) => "crypto".into(),
             Error::Decode(_) => "decode".into(),
             Error::MessageTooLong => "message size".into(),
+            Error::ReplyUnavailable => "reply target unavailable".into(),
             Error::Vault(_) => "vault".into(),
             Error::VaultAuth => "vault: wrong password or corrupted".into(),
             Error::VaultInUse => "vault in use".into(),

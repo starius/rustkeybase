@@ -2339,7 +2339,7 @@ impl Online {
             u = self.history_to(&conv, p).await?;
         }
         let parent = match reply_to {
-            Some(p) => Some((p, chat::target_sender(&u.items, p)?)),
+            Some(p) => Some((p, chat::target_sender(&u.items, p).map_err(|_| Error::ReplyUnavailable)?)),
             None => None,
         };
         let draft = chat::Draft::text(text, parent.as_ref().map(|(p, uid)| (*p, uid.as_str())))?;
