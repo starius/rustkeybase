@@ -906,6 +906,7 @@ pub enum Msg {
     Resend(ConvId, OutboxId),
     RestoreOutgoing(ConvId, OutboxId),
     CopyOutgoing(ConvId, OutboxId),
+    DiscardOutgoing(ConvId, OutboxId),
     ToggleTheme,
     ToggleAbout,
     /// Handled by the multi-account host.
@@ -2232,7 +2233,7 @@ impl App {
                 let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) else {
                     return Task::none();
                 };
-                if o.rejected { return Task::none(); }
+                if o.rejected || o.expired { return Task::none(); }
                 o.error = None;
                 let (text, reply_to, explode) = (o.text.clone(), o.reply_to, o.explode);
                 return self.send(id, out, text, reply_to, explode);
@@ -2241,9 +2242,14 @@ impl App {
             Msg::CopyOutgoing(conv, out) => {
                 self.expire_outgoing(Instant::now());
                 if self.selected.as_ref() == Some(&conv) && self.is_signed_in()
-                    && let Some(message) = self.outboxes.get(&conv).and_then(|messages| messages.iter().find(|m| m.id == out && m.rejected)) {
+                    && let Some(message) = self.outboxes.get(&conv).and_then(|messages| messages.iter().find(|m| m.id == out && m.rejected && !m.expired)) {
                     let text = message.text.clone();
                     return self.update_inner(Msg::CopyValue(text));
+                }
+            }
+            Msg::DiscardOutgoing(conv, out) => {
+                if self.selected.as_ref() == Some(&conv) && self.is_signed_in() && !self.has_modal() {
+                    self.acknowledge_outgoing(&conv, out);
                 }
             }
             Msg::Hover(h) => self.hovered = Some(h),
@@ -2900,7 +2906,8 @@ impl App {
                     return self.settle_sent_message(&id, m).0;
                 }
                 Err(e) => {
-                    if let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out)) {
+                    if let Some(o) = self.outboxes.get_mut(&id).and_then(|v| v.iter_mut().find(|o| o.id == out))
+                        && !o.expired {
                         o.error = Some(e.0);
                     }
                 }
@@ -2965,7 +2972,7 @@ impl App {
             }
             Data::SendReplyUnavailable(conv, out) => {
                 self.reject_outgoing(&conv, out, "The reply target is unavailable. Restore the full text without its reply before sending again.");
-                if let Some(message) = self.outboxes.get_mut(&conv).and_then(|messages| messages.iter_mut().find(|m| m.id == out)) {
+                if let Some(message) = self.outboxes.get_mut(&conv).and_then(|messages| messages.iter_mut().find(|m| m.id == out && !m.expired)) {
                     message.reply_unavailable = true;
                 }
             }

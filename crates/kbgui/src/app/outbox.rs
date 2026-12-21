@@ -12,6 +12,8 @@ pub struct Outgoing {
     pub error: Option<String>,
     pub rejected: bool,
     pub reply_unavailable: bool,
+    /// The local plaintext deadline elapsed; only an acknowledgement/dismissal remains.
+    pub expired: bool,
     serial: u64,
     deadline: Option<Instant>,
     handle: Option<iced::task::Handle>,
@@ -21,7 +23,7 @@ impl Outgoing {
     pub(super) fn new(id: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>, serial: u64) -> Self {
         let now = Instant::now();
         let deadline = explode.map(|l| now.checked_add(Duration::from_secs(l)).unwrap_or(now));
-        Self { id, text, reply_to, explode, error: None, rejected: false, reply_unavailable: false, serial, deadline, handle: None }
+        Self { id, text, reply_to, explode, error: None, rejected: false, reply_unavailable: false, expired: false, serial, deadline, handle: None }
     }
 
     pub fn remaining(&self) -> Option<i64> {
@@ -85,7 +87,7 @@ impl App {
     }
 
     pub(super) fn has_outgoing(&self) -> bool {
-        self.outboxes.values().any(|v| !v.is_empty())
+        self.outboxes.values().flatten().any(|o| !o.expired)
     }
 
     pub(super) fn send(&mut self, conv: ConvId, out: OutboxId, text: String, reply_to: Option<MsgId>, explode: Option<u64>) -> Task<Msg> {
@@ -95,6 +97,11 @@ impl App {
             text.zeroize();
             return Task::none();
         };
+        if o.expired {
+            let mut text = text;
+            text.zeroize();
+            return Task::none();
+        }
         // A refusal of a later retry says nothing about an earlier unconfirmed post.
         let retry = o.handle.is_some();
         if let Some(handle) = o.handle.take() { handle.abort(); }
@@ -130,6 +137,7 @@ impl App {
 
     pub(super) fn reject_outgoing(&mut self, conv: &ConvId, out: OutboxId, error: &str) {
         if let Some(message) = self.outboxes.get_mut(conv).and_then(|messages| messages.iter_mut().find(|m| m.id == out)) {
+            if message.expired { return; }
             if let Some(handle) = message.handle.take() { handle.abort(); }
             message.rejected = true;
             message.error = Some(error.into());
@@ -145,7 +153,7 @@ impl App {
     pub(super) fn restore_outgoing(&mut self, conv: ConvId, out: OutboxId) -> Task<Msg> {
         self.expire_outgoing(Instant::now());
         if !self.can_restore_outgoing(&conv) { return Task::none(); }
-        let Some(message) = self.outboxes.get(&conv).and_then(|messages| messages.iter().find(|m| m.id == out && m.rejected)) else { return Task::none() };
+        let Some(message) = self.outboxes.get(&conv).and_then(|messages| messages.iter().find(|m| m.id == out && m.rejected && !m.expired)) else { return Task::none() };
         let (text, reply_to, lifetime) = (message.text.clone(), message.reply_to.filter(|_| !message.reply_unavailable), message.explode);
         self.set_draft(&conv, &text);
         if let Some(reply) = reply_to.filter(|id| !self.target_gone(&conv, *id)) { self.compose.insert(conv.clone(), Compose::Reply(reply)); }
@@ -158,11 +166,21 @@ impl App {
 
     pub(super) fn expire_outgoing(&mut self, now: Instant) {
         for (conv, outgoing) in &mut self.outboxes {
-            outgoing.retain(|o| {
+            for o in outgoing {
                 let expired = o.deadline.is_some_and(|deadline| deadline <= now);
-                if expired { self.outbox_state.forget.push((conv.clone(), o.id)); }
-                !expired
-            });
+                if expired && !o.expired {
+                    if let Some(handle) = o.handle.take() { handle.abort(); }
+                    o.text.zeroize();
+                    o.reply_to = None;
+                    if let Some(error) = &mut o.error { error.zeroize(); }
+                    o.error = Some("Exploding message not confirmed sent. Its local copy has expired.".into());
+                    o.rejected = false;
+                    o.reply_unavailable = false;
+                    o.expired = true;
+                    o.deadline = None;
+                    self.outbox_state.forget.push((conv.clone(), o.id));
+                }
+            }
         }
     }
 
@@ -175,10 +193,12 @@ impl App {
     }
 
     pub(super) fn poll_outbox_metadata(&mut self) -> Task<Msg> {
-        if self.outbox_state.query.is_some() || (!self.has_outgoing() && self.outbox_state.forget.is_empty()) || self.secret_clip.closing {
+        if self.outbox_state.query.is_some()
+            || (!self.outboxes.values().flatten().any(|o| !o.expired) && self.outbox_state.forget.is_empty())
+            || self.secret_clip.closing {
             return Task::none();
         }
-        let entries: Vec<_> = self.outboxes.iter().flat_map(|(conv, entries)| entries.iter().map(|o| (conv.clone(), o.id, o.serial))).collect();
+        let entries: Vec<_> = self.outboxes.iter().flat_map(|(conv, entries)| entries.iter().filter(|o| !o.expired).map(|o| (conv.clone(), o.id, o.serial))).collect();
         let requested = entries.iter().map(|(conv, id, _)| (conv.clone(), *id)).collect();
         let forget = std::mem::take(&mut self.outbox_state.forget);
         let request = self.req();
@@ -199,7 +219,7 @@ impl App {
         if let Ok(deadlines) = result {
             for (conv, id, deadline) in deadlines {
                 let Some((_, _, serial)) = query.entries.iter().find(|(c, o, _)| *c == conv && *o == id) else { continue };
-                if let Some(o) = self.outboxes.get_mut(&conv).and_then(|v| v.iter_mut().find(|o| o.id == id && o.serial == *serial)) {
+                if let Some(o) = self.outboxes.get_mut(&conv).and_then(|v| v.iter_mut().find(|o| o.id == id && o.serial == *serial && !o.expired)) {
                     o.deadline = Some(o.deadline.map_or(deadline, |old| old.min(deadline)));
                     // A shorter deadline learned after the send future started must cancel
                     // that future too once Tick expires this copy.
@@ -344,7 +364,9 @@ mod tests {
         let _ = a.on_data(Data::Sent(conv.clone(), out, Err(BackendError("reply timed out".into()))));
         assert_eq!(a.outboxes[&conv][0].text, "private outgoing text");
         a.expire_outgoing(deadline);
-        assert!(a.outboxes[&conv].is_empty());
+        assert!(a.outboxes[&conv][0].expired);
+        assert!(a.outboxes[&conv][0].text.is_empty());
+        assert!(a.outboxes[&conv][0].reply_to.is_none());
         assert!(handle.is_aborted(), "the actual pending future is cancelled with its plaintext copy");
         assert_eq!(a.update_inner(Msg::Resend(conv.clone(), out)).units(), 0);
         let fresh = queue(&mut a, &conv, Some(30));
@@ -465,7 +487,7 @@ mod tests {
         let handle = a.outboxes[&conv][0].handle.as_ref().unwrap().clone();
         let query = query(&mut a);
         a.outgoing_deadlines(query, Ok(vec![(conv.clone(), out, Instant::now() - Duration::from_secs(1))]));
-        assert!(a.outboxes[&conv].is_empty());
+        assert!(a.outboxes[&conv][0].expired && a.outboxes[&conv][0].text.is_empty());
         assert!(handle.is_aborted());
         assert!(a.outbox_state.forget.contains(&(conv, out)));
     }
@@ -515,6 +537,32 @@ mod tests {
         assert_eq!((pending.id, &pending.text, pending.reply_to, pending.explode, pending.deadline),
             (out, &original, Some(7), Some(30), deadline));
         assert!(pending.error.as_ref().is_some_and(|error| error.contains("earlier attempt")));
+    }
+
+    #[test]
+    fn expiry_retains_a_body_free_outcome_until_acknowledgement_or_discard() {
+        for acknowledged in [false, true] {
+            let (mut a, conv) = app();
+            let out = queue(&mut a, &conv, Some(30));
+            let deadline = a.outboxes[&conv][0].deadline.unwrap();
+            a.expire_outgoing(deadline);
+            // In the real completion path expiry runs before the timeout result.
+            drop(a.on_data(Data::Sent(conv.clone(), out, Err(BackendError("late timeout detail".into())))));
+            let entry = &a.outboxes[&conv][0];
+            assert!(entry.expired && entry.text.is_empty() && entry.reply_to.is_none());
+            assert!(entry.handle.is_none() && entry.remaining().is_none());
+            assert_eq!(entry.error.as_deref(), Some("Exploding message not confirmed sent. Its local copy has expired."));
+            assert_eq!(a.update_inner(Msg::Resend(conv.clone(), out)).units(), 0);
+            assert_eq!(a.update_inner(Msg::RestoreOutgoing(conv.clone(), out)).units(), 0);
+            assert_eq!(a.update_inner(Msg::CopyOutgoing(conv.clone(), out)).units(), 0);
+            assert!(a.drafts.get(&conv).is_none_or(|d| d.is_empty()));
+            if acknowledged {
+                drop(a.on_data(Data::Event(Event::NewMessage(conv.clone(), message(42, out, crate::view::now_ms() + 60_000)))));
+            } else {
+                drop(a.update(Msg::DiscardOutgoing(conv.clone(), out)));
+            }
+            assert!(a.outboxes[&conv].is_empty());
+        }
     }
 
 }

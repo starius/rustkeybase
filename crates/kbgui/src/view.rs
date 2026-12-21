@@ -1350,7 +1350,9 @@ impl App {
                 c = c.push(self.reply_quote(&self.quote_of(id, r)));
             }
             let oid = u64::from_le_bytes(o.id.0[..8].try_into().unwrap_or_default());
-            c = c.push(self.markdown(&o.text, self.channels(), p.black_35, false, None, (1, oid)));
+            if !o.expired {
+                c = c.push(self.markdown(&o.text, self.channels(), p.black_35, false, None, (1, oid)));
+            }
             if let Some(left) = o.remaining() {
                 c = c.push(
                     row![icon(Icon::Timer, 11.0, p.black_35), t(format!("Unconfirmed · local copy clears in {}", kbcore::ephemeral::format_short(left)), 10.0, style::BOLD, p.black_35)]
@@ -1362,7 +1364,10 @@ impl App {
                 c = c.push(
                     row![
                         t(format!("Failed to send: {e}"), 12.0, style::SEMIBOLD, p.red_dark),
-                        if o.rejected {
+                        if o.expired {
+                            row![button(t("Discard", 12.0, style::BOLD, p.blue_dark)).padding(0)
+                                .on_press(Msg::DiscardOutgoing(id.clone(), o.id)).style(style::plain(None))]
+                        } else if o.rejected {
                             row![
                                 button(t(if o.reply_unavailable { "Restore without reply" } else { "Restore draft" }, 12.0, style::BOLD, p.blue_dark)).padding(0)
                                     .on_press_maybe(self.can_restore_outgoing(id).then(|| Msg::RestoreOutgoing(id.clone(), o.id)))
