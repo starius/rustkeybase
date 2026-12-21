@@ -27,7 +27,7 @@ fn badges(app: &mut App, id: &ConvId, count: u32, total: Option<u32>) {
 }
 
 #[test]
-fn a_late_inbox_snapshot_cannot_undo_newer_badge_pushes_in_either_direction() {
+fn a_late_inbox_keeps_newer_badges_while_titles_follow_the_read_marker() {
     for (old, count, total) in [(0, 3, Some(3)), (4, 0, Some(0)), (4, 2, None)] {
         let (mut app, chat) = app(old);
         let request = load(&mut app);
@@ -37,7 +37,17 @@ fn a_late_inbox_snapshot_cannot_undo_newer_badge_pushes_in_either_direction() {
         assert_eq!((shown.unread_count, shown.unread_total), (count, total));
         assert_eq!(app.chat_has_attention(shown), count > 0);
         assert_eq!(app.account_has_attention(), count > 0);
-        assert_eq!(app.chat_has_unread(shown), count > 0);
+        // Badge totals can be zero for unread muted history. They retire
+        // attention, but only a refreshed read marker clears that title.
+        assert_eq!(app.chat_has_unread(shown), chat.unread || count > 0);
+        if count == 0 {
+            let mut read = shown.clone();
+            read.read_upto = read.max_id;
+            read.unread = false;
+            app.apply_summary(read);
+            assert!(!app.chat_has_unread(app.conv(&chat.id).unwrap()));
+            assert!(!app.account_has_attention());
+        }
     }
 }
 

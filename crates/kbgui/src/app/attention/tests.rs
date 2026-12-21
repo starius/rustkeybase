@@ -417,6 +417,52 @@ fn a_complete_metadata_refresh_clears_absent_conversations_without_fetching_hist
     );
 }
 
+#[test]
+fn muted_unread_markers_survive_omitted_badges_until_a_fresh_read_summary() {
+    for mode in [NotificationMode::AnyActivity, NotificationMode::Mentions, NotificationMode::Never] {
+        let (mut app, id) = app(mode);
+        let mut summary = app.conv(&id).unwrap().clone();
+        summary.muted = true;
+        summary.read_upto = 10;
+        summary.max_id = 18;
+        summary.unread = true;
+        summary.unread_total = Some(8);
+        app.apply_summary(summary);
+        app.attention.refresh = true;
+        drop(app.refresh_attention());
+        let request = app.attention.request.unwrap();
+        // The real full-unread RPC omits muted chats instead of reporting their
+        // unread-history total. Absence establishes zero badges, not a read marker.
+        drop(app.attention_done(request, Ok(vec![])));
+        let chat = app.conv(&id).unwrap();
+        assert_eq!((chat.read_upto, chat.max_id, chat.unread_total), (10, 18, Some(0)));
+        assert!(chat.unread && app.chat_has_unread(chat));
+        assert!(!app.chat_has_attention(chat) && !app.account_has_attention());
+        assert!(app.threads.is_empty(), "the unread title does not require opening the chat");
+
+        let mut read = chat.clone();
+        read.read_upto = 18;
+        read.unread = false;
+        app.apply_summary(read);
+        assert!(!app.chat_has_unread(app.conv(&id).unwrap()), "fresh marker confirmation clears bold");
+    }
+}
+
+#[test]
+fn zero_badges_clear_attention_without_overriding_the_title_read_marker() {
+    let (mut app, id) = app(NotificationMode::AnyActivity);
+    let chat = app.conv_mut(&id).unwrap();
+    chat.read_upto = 10;
+    chat.max_id = 18;
+    chat.unread = true;
+    chat.unread_count = 1;
+    chat.unread_total = Some(1);
+    assert!(app.account_has_attention());
+    drop(app.on_event(Event::UnreadTotal(id.clone(), Some(0))));
+    assert!(app.chat_has_unread(app.conv(&id).unwrap()));
+    assert!(!app.account_has_attention(), "badge zero still settles orange before the next marker");
+}
+
 fn invalidated_unloaded_mentions() -> (App, ConvId, u64) {
     let (mut app, id) = app(NotificationMode::AnyActivity);
     let chat = app.conv_mut(&id).unwrap();

@@ -146,7 +146,9 @@ impl App {
     }
 
     pub fn chat_has_unread(&self, conv: &ConvSummary) -> bool {
-        conv.unread_total.map_or(conv.unread || conv.unread_count > 0, |total| total > 0)
+        // Muted chats can be omitted from full badge snapshots even though their
+        // conversation marker still reports unread history. Keep that title bold.
+        conv.unread || conv.unread_total.map_or(conv.unread_count > 0, |total| total > 0)
             || self.live_unread(conv) || self.scheduled_unread(&conv.id) > 0
     }
 

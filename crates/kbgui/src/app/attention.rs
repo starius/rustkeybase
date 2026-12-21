@@ -26,7 +26,11 @@ struct Live {
 
 impl App {
     pub fn chat_has_attention(&self, chat: &ConvSummary) -> bool {
-        if chat.muted || chat.left || chat.error.is_some() || !self.chat_has_unread(chat) {
+        // Badge totals may settle attention before a newer read-marker summary.
+        // Unlike the title's bold state, a zero must still retire stale dots.
+        let unread = chat.unread_total.map_or(chat.unread || chat.unread_count > 0, |total| total > 0)
+            || self.live_unread(chat) || self.scheduled_unread(&chat.id) > 0;
+        if chat.muted || chat.left || chat.error.is_some() || !unread {
             return false;
         }
         match chat.notifications.desktop {
