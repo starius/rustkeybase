@@ -1935,6 +1935,8 @@ impl App {
         let boxed = container(row![self.attach_button(), timer, editor, schedule].spacing(2).align_y(Alignment::Center))
             .padding(2)
             .style(style::rounded(p.white, 4.0, Some(border)));
+        // A queued first-page focus must not target another navigation or a modal's underlay.
+        let boxed = if self.has_modal() { boxed } else { boxed.id(self.composer_scope(id)) };
         let typers: Vec<String> = self.typing.get(id).map(|v| v.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default();
         let hints: El<'a> = if typers.is_empty() {
             let modifier = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };

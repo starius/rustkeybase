@@ -1006,6 +1006,11 @@ impl App {
             compose: self.compose.get(conv).copied() }
     }
 
+    pub(crate) fn composer_scope(&self, conv: &ConvId) -> iced::widget::Id {
+        format!("composer:{}:{}:{}", self.generation, conv.0,
+            self.composer_versions.get(conv).copied().unwrap_or_default()).into()
+    }
+
     fn composer_current(&self, origin: &ComposerContext) -> bool {
         self.conversation_current(&origin.conversation)
             && self.composer_versions.get(&origin.conversation.conv).copied().unwrap_or_default() == origin.version
@@ -2869,7 +2874,7 @@ impl App {
                         let searching = self.search.as_ref().is_some_and(|s| s.conv == id);
                         if self.people.tab == Tab::Chat && !searching && !self.filter_active && !self.has_modal() {
                             self.text_selection = None;
-                            tasks.push(operation::focus(COMPOSER_ID));
+                            tasks.push(focus_unclaimed_composer(self.composer_scope(&id)));
                         }
                     }
                     return Task::batch(tasks);
@@ -3388,6 +3393,28 @@ fn settle_quoted_parent(
 /// The thread is bottom-anchored, so offset 0 is the newest message.
 fn to_bottom<T>(conv: &ConvId) -> Task<T> {
     operation::snap_to(thread_id(conv), scrollable::RelativeOffset::START)
+}
+
+/// A delayed page may focus its own composer only if no field now owns focus.
+/// Query the actual widget tree, including unnamed inputs, then focus within
+/// the rendered navigation's scope without an asynchronous message round trip.
+fn focus_unclaimed_composer(scope: iced::widget::Id) -> Task<Msg> {
+    use iced::advanced::widget::{Id, Operation, operation as widget_operation};
+    use widget_operation::{Outcome, focusable::Focusable};
+    struct Unclaimed { scope: Id, focused: bool }
+    impl Operation for Unclaimed {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+        fn focusable(&mut self, _: Option<&Id>, _: iced::Rectangle, state: &mut dyn Focusable) {
+            self.focused |= state.is_focused();
+        }
+        fn finish(&self) -> Outcome<()> {
+            if self.focused { Outcome::None } else {
+                Outcome::Chain(Box::new(widget_operation::scope(self.scope.clone(),
+                    widget_operation::focusable::focus(Id::new(COMPOSER_ID)))))
+            }
+        }
+    }
+    iced_runtime::task::effect(iced_runtime::Action::widget(Unclaimed { scope, focused: false }))
 }
 
 /// Shared by the Main view's input boundary and the subscription that owns the action.

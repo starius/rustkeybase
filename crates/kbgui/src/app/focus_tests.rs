@@ -862,3 +862,69 @@ async fn unavailable_pending_metadata_cannot_render_or_submit_a_composer() {
         assert!(app.outboxes.is_empty() && backend.send_requests().is_empty(), "{state}");
     }
 }
+
+#[tokio::test]
+async fn delayed_first_and_preview_sync_preserve_an_empty_global_search_focus() {
+    use iced::keyboard::{Location, Modifiers, key};
+    for preview in [false, true] {
+        let (mut app, conv, mut renderer) = fixture();
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        app.backend = Handle(backend.clone());
+        drop(app.update(Msg::Select(conv.clone())));
+        let request = app.threads[&conv].msgs.in_flight.unwrap();
+        if preview {
+            drop(app.on_data(Data::ThreadCached(conv.clone(), request, Ok(Some((vec![], None))))));
+            assert!(app.threads[&conv].previewed);
+        }
+        assert!(app.filter.is_empty() && !app.filter_active);
+        let mut ui = build(&app, Cache::new(), &mut renderer);
+        click_global_input(&mut ui, &mut renderer);
+        let cache = ui.into_cache();
+        let completed = app.on_data(Data::Thread(conv.clone(), request, Ok((vec![], None))));
+        let mut ui = build(&app, cache, &mut renderer);
+        run(&mut ui, &renderer, completed).await;
+        assert_eq!(probe(&mut ui, &renderer).focused, [None], "preview={preview}");
+
+        let mut clipboard = CopyClipboard(vec!["private search query".into()]);
+        let mut messages = vec![];
+        let events = [iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::CTRL)), control_key("v")];
+        let _ = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+        let cache = ui.into_cache();
+        for message in messages.drain(..) { drop(app.update(message)); }
+        let mut ui = build(&app, cache, &mut renderer);
+        let enter = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: Location::Standard, modifiers: Modifiers::empty(), text: None, repeat: false,
+        });
+        let _ = ui.update(&[iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::empty())), enter],
+            mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+        drop(ui);
+        for message in messages { drop(app.update(message)); }
+        assert_eq!(app.filter, "private search query");
+        assert!(app.drafts[&conv].text().is_empty());
+        assert!(app.outboxes.is_empty() && backend.send_requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn queued_first_page_focus_cannot_target_a_later_navigation_or_modal() {
+    for modal in [false, true] {
+        let (mut app, conv, mut renderer) = fixture();
+        drop(app.update(Msg::Select(conv.clone())));
+        let completed = deliver_first_page(&mut app, &conv);
+        if modal {
+            // Deliberately leave the modal field unfocused: even an empty modal
+            // must prevent the already queued operation reaching its underlay.
+            drop(app.update(Msg::NewChat(true)));
+        } else {
+            let other = ConvId("later-conversation".into());
+            app.inbox.data.as_mut().unwrap().push(super::tests::summary(&other));
+            drop(app.update(Msg::Select(other.clone())));
+            drop(deliver_first_page(&mut app, &other));
+        }
+        let mut ui = build(&app, Cache::new(), &mut renderer);
+        run(&mut ui, &renderer, completed).await;
+        assert!(probe(&mut ui, &renderer).focused.is_empty(), "modal={modal}");
+    }
+}
