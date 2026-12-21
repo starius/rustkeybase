@@ -24,6 +24,7 @@ mod commands;
 mod mentions;
 pub use mentions::{mention_list_id, MentionToken};
 mod device_login;
+mod startup;
 mod signup;
 mod team_join;
 mod links;
@@ -516,6 +517,7 @@ pub struct App {
     pub inbox: Loadable<ConvSummary>,
     inbox_removals: inbox::Removals,
     inbox_badges: inbox::Badges,
+    startup_retry: startup::StartupRetry,
     pub filter: String,
     pub selected: Option<ConvId>,
     pub threads: HashMap<ConvId, Thread>,
@@ -676,6 +678,7 @@ pub struct App {
 pub enum Data {
     FullName(FullNameData),
     Inbox(u64, Res<Vec<ConvSummary>>),
+    StartupRetry(u64),
     Attention(u64, Res<Vec<kbcore::client::UnreadBadge>>),
     AttentionRetry(u64),
     NativeFallback(notify::NotificationOrigin, Option<notify::NativeFallback>),
@@ -1046,6 +1049,7 @@ impl App {
             inbox: Loadable::default(),
             inbox_removals: Default::default(),
             inbox_badges: Default::default(),
+            startup_retry: Default::default(),
             filter: String::new(),
             selected: None,
             threads: HashMap::new(),
@@ -1533,6 +1537,7 @@ impl App {
         self.me = acct.username;
         self.connection = Connection::Connecting;
         self.was_connected = false;
+        self.startup_retry = Default::default();
         self.screen = Screen::Main;
         let g = self.notify_gen;
         let notify = self.spawn(self.backend.notify_level(), move |r| Data::Notify(g, r, false));
@@ -1547,6 +1552,7 @@ impl App {
     }
 
     fn load_inbox(&mut self) -> Task<Msg> {
+        self.startup_retry.request = None;
         let req = self.req();
         self.inbox_removals.clear();
         self.inbox_badges.clear();
@@ -2574,6 +2580,7 @@ impl App {
             Data::Attention(request, result) => return self.attention_done(request, result),
             Data::AttentionRetry(request) => return self.attention_retry(request),
             Data::NativeFallback(origin, fallback) => return self.native_fallback(origin, fallback),
+            Data::StartupRetry(request) => return self.startup_retry_ready(request),
             Data::Inbox(req, mut r) => {
                 let mut previous = std::collections::HashSet::new();
                 if self.inbox.is_current(req) && let Ok(summaries) = &mut r {
@@ -2602,6 +2609,9 @@ impl App {
                     // the open thread read: the snapshot may predate it.
                     let online = self.set_connection(Connection::Connected);
                     return Task::batch([online, self.mark_read()]);
+                }
+                if accepted && self.inbox.error.is_some() {
+                    return self.schedule_startup_retry();
                 }
             }
             Data::ThreadCached(id, req, r) => {
@@ -2850,6 +2860,7 @@ impl App {
     fn end_session(&mut self) {
         self.retire_auth();
         self.session = None;
+        self.startup_retry = Default::default();
         self.schedules = Schedules::default();
         self.attention = attention::State::default();
         self.filter.zeroize();
@@ -2932,6 +2943,7 @@ impl App {
     fn set_connection(&mut self, c: Connection) -> Task<Msg> {
         let reconnected = c == Connection::Connected && self.connection != c && self.was_connected;
         self.was_connected |= c == Connection::Connected;
+        if c == Connection::Connected { self.startup_retry = Default::default(); }
         self.connection = c;
         // Pushes may have been missed while disconnected.
         if reconnected { self.resync() } else { Task::none() }
