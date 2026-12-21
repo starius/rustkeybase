@@ -1877,37 +1877,45 @@ impl Online {
         }
         let rpc = self.rpc().await?;
         let end = after.saturating_add(u64::from(PAGE));
-        let (boxed, _) = chat::get_thread_before(&rpc, conv_id, PAGE, end.saturating_add(1)).await?;
-        let deadlines = receipt_deadlines(&boxed, chat::now_ms());
-        // Everything above `after` is in the page if it reaches down to it.
-        let whole = boxed.len() < PAGE as usize
-            || boxed.iter().filter_map(msg_id).min().is_some_and(|m| m <= after + 1);
-        let boxed: Vec<Value> = boxed
-            .into_iter()
-            .filter(|b| msg_id(b).is_some_and(|id| id > after))
-            .collect();
-        let top = boxed.iter().filter_map(msg_id).max().unwrap_or(after);
-        let next = self.newer_cursor(&conv, top, end).await?;
-        let mut page = self.unbox_with_deadlines(&conv, &boxed, None, deadlines).await?;
-        let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
-        let known = self.cache_known(&conv, &mut page.items).await;
-        if whole && top > after {
-            self.cache_items(&conv, &page.team, &page.items, &boxed, Some((after + 1, top, false)))
-                .await;
+        // A message can arrive after an empty page but before its metadata refresh.
+        // Refetch once; a persistently empty advertised range must not spin or skip.
+        for _ in 0..2 {
+            let (boxed, _) = chat::get_thread_before(&rpc, conv_id, PAGE, end.saturating_add(1)).await?;
+            let deadlines = receipt_deadlines(&boxed, chat::now_ms());
+            // Everything above `after` is in the page if it reaches down to it.
+            let whole = boxed.len() < PAGE as usize
+                || boxed.iter().filter_map(msg_id).min().is_some_and(|m| m <= after + 1);
+            let boxed: Vec<Value> = boxed
+                .into_iter()
+                .filter(|b| msg_id(b).is_some_and(|id| id > after))
+                .collect();
+            let top = boxed.iter().filter_map(msg_id).max().unwrap_or(after);
+            let next = self.newer_cursor(&conv, top, end).await?;
+            if next == Some(after) {
+                continue;
+            }
+            let mut page = self.unbox_with_deadlines(&conv, &boxed, None, deadlines).await?;
+            let ids: BTreeSet<u64> = page.items.iter().map(|i| i.id).collect();
+            let known = self.cache_known(&conv, &mut page.items).await;
+            if whole && top > after {
+                self.cache_items(&conv, &page.team, &page.items, &boxed, Some((after + 1, top, false)))
+                    .await;
+            }
+            page.items.extend(known);
+            let shown = self.show_ids(&conv, page, &boxed, ids).await?;
+            return Ok((shown, next));
         }
-        page.items.extend(known);
-        let shown = self.show_ids(&conv, page, &boxed, ids).await?;
-        Ok((shown, next))
+        Err(client_err("Newer history did not advance. Retry or return to recent messages."))
     }
 
     /// The cursor after a newer page that went up to `top` of the ids up to `end`: `None` if
     /// nothing newer exists (the conversation is refreshed to know).
     async fn newer_cursor(&self, conv: &Conversation, top: u64, end: u64) -> Result<Option<u64>> {
         if top >= end {
-            return Ok(Some(end));
+            return Ok(Some(top));
         }
         let fresh = self.refresh_conversation(&conv.id).await?;
-        Ok((fresh.max_msgid > top).then_some(end))
+        Ok((fresh.max_msgid > top).then_some(top))
     }
 
     /// The page of history around message `id` (which replaces what is loaded), oldest first,

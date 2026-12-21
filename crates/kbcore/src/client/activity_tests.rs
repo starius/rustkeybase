@@ -53,6 +53,10 @@ impl Session {
     }
 
     async fn reply_inbox(&mut self, request: &[Value], success: bool) {
+        self.reply_inbox_max(request, success, 0).await;
+    }
+
+    async fn reply_inbox_max(&mut self, request: &[Value], success: bool, max: u64) {
         let c = &self.chat.conv;
         let triple = map([
             ("tlfid", bin(c.tlfid.clone())), ("topicType", c.topic_type.into()), ("topicID", bin(c.topic_id.clone())),
@@ -61,7 +65,9 @@ impl Session {
             ("conversationID", bin(c.id.clone())), ("idTriple", triple),
             ("membersType", chat::MEMBERS_TEAM.into()), ("visibility", c.visibility.into()),
         ]);
-        let conversations = Value::Array(vec![map([("metadata", md)])]);
+        let conversations = Value::Array(vec![map([
+            ("metadata", md), ("readerInfo", map([("maxMsgid", max.into())])),
+        ])]);
         let full = map([("conversations", conversations)]);
         let reply = if success { map([("inbox", map([("full", full)]))]) } else { Value::Nil };
         action_response(&mut self.server, request, reply).await;
@@ -77,6 +83,82 @@ impl Session {
         self.dispatcher.await.unwrap();
         drop(self.online);
         std::fs::remove_dir_all(self.directory).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn short_pages_resume_at_the_last_received_id_when_the_tail_grows() {
+    for around in [false, true] {
+        let mut s = Session::new();
+        let online = s.online.clone();
+        let mut conv = s.chat.conv.clone();
+        conv.max_msgid = 1000;
+        online.convs.lock().unwrap().insert(conv.id.clone(), conv.clone());
+        let first = (951..=1000).rev().map(|id| s.message(id)).collect();
+        let arrived = s.message(1001);
+        let load = async {
+            let (page, next) = if around {
+                let (page, _, next) = online.around(&conv.id, 1000).await.unwrap();
+                (page, next)
+            } else {
+                online.newer(&conv.id, 950).await.unwrap()
+            };
+            assert_eq!(page.iter().map(|m| m.id).collect::<Vec<_>>(), (951..=1000).collect::<Vec<_>>());
+            assert_eq!(next, Some(1000), "the refresh must not certify unfetched IDs");
+            let (page, next) = online.newer(&conv.id, next.unwrap()).await.unwrap();
+            assert_eq!(page.iter().map(|m| m.id).collect::<Vec<_>>(), vec![1001]);
+            assert_eq!(next, None);
+        };
+        tokio::join!(load, async {
+            s.thread_before(1051, first).await;
+            // Message 1001 arrives only after the first page was sent.
+            let request = s.request("chat.1.remote.getInboxRemote").await;
+            s.reply_inbox_max(&request, true, 1001).await;
+            s.thread_before(1101, vec![arrived]).await;
+            let request = s.request("chat.1.remote.getInboxRemote").await;
+            s.reply_inbox_max(&request, true, 1001).await;
+        });
+        drop(online);
+        s.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn empty_newer_pages_refetch_once_without_looping_or_claiming_a_live_tail() {
+    for state in ["at_tail", "arrived", "still_empty"] {
+        let mut s = Session::new();
+        let online = s.online.clone();
+        let mut conv = s.chat.conv.clone();
+        conv.max_msgid = 1000;
+        online.convs.lock().unwrap().insert(conv.id.clone(), conv.clone());
+        let old = s.message(1000);
+        let arrived = s.message(1001);
+        let load = async {
+            tokio::time::timeout(Duration::from_secs(10), online.newer(&conv.id, 1000))
+                .await.expect("empty paging must finish after at most one refetch")
+        };
+        let (result, ()) = tokio::join!(load, async {
+            // A raw page can contain only records at or below the requested cursor.
+            s.thread_before(1101, vec![old]).await;
+            let request = s.request("chat.1.remote.getInboxRemote").await;
+            let max = if state == "at_tail" { 1000 } else { 1001 };
+            s.reply_inbox_max(&request, true, max).await;
+            if state != "at_tail" {
+                s.thread_before(1101, if state == "arrived" { vec![arrived] } else { vec![] }).await;
+                let request = s.request("chat.1.remote.getInboxRemote").await;
+                s.reply_inbox_max(&request, true, 1001).await;
+            }
+        });
+        if state == "still_empty" {
+            assert!(matches!(result, Err(Error::Login(ref message)) if message.contains("Newer history did not advance")));
+        } else {
+            let (page, next) = result.unwrap();
+            let expected = if state == "arrived" { vec![1001] } else { vec![] };
+            assert_eq!(page.iter().map(|m| m.id).collect::<Vec<_>>(), expected);
+            assert_eq!(next, None);
+        }
+        drop(online);
+        s.finish().await;
     }
 }
 
@@ -435,6 +517,16 @@ impl Session {
 
     async fn thread(&mut self, messages: Vec<Value>) {
         let request = self.request("chat.1.remote.getThreadRemote").await;
+        let thread = map([("messages", Value::Array(messages))]);
+        action_response(&mut self.server, &request, map([("thread", thread)])).await;
+    }
+
+    async fn thread_before(&mut self, before: u64, messages: Vec<Value>) {
+        let request = self.request("chat.1.remote.getThreadRemote").await;
+        let arg = &request[3].as_array().unwrap()[0];
+        let pagination = crate::msgpack::get(arg, "pagination").unwrap();
+        let cursor = crate::msgpack::as_bytes(crate::msgpack::get(pagination, "next").unwrap()).unwrap();
+        assert_eq!(crate::msgpack::decode(&cursor).unwrap().as_u64(), Some(before));
         let thread = map([("messages", Value::Array(messages))]);
         action_response(&mut self.server, &request, map([("thread", thread)])).await;
     }
