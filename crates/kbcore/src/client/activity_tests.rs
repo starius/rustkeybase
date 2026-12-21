@@ -92,18 +92,18 @@ async fn authenticated_expiry_survives_reunboxing_and_rejected_items_cannot_pois
     let mut rejected = first.clone();
     rejected.msg = Err("synthetic authentication failure".into());
     rejected.explode.as_mut().unwrap().etime = 1;
-    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut rejected));
-    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut first));
+    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut rejected)).await;
+    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut first)).await;
     assert_eq!(first.explode.unwrap().etime, earliest);
     assert!(matches!(first.msg.as_ref().unwrap().body, Body::Text { .. }));
     let mut replay = first.clone();
     replay.explode.as_mut().unwrap().etime += 30_000;
-    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut replay));
+    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut replay)).await;
     assert_eq!(replay.explode.unwrap().etime, earliest, "a later unbox cannot relax a verified expiry");
     replay.explode.as_mut().unwrap().etime = 1;
-    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut replay));
+    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut replay)).await;
     let mut after_expiry = first;
-    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut after_expiry));
+    s.online.check_history(&s.chat.conv, &team, std::slice::from_mut(&mut after_expiry)).await;
     assert_eq!(after_expiry.msg.unwrap().body, Body::Exploded);
     s.finish().await;
 }
@@ -171,6 +171,104 @@ async fn burst_behind_a_slow_refresh_replays_in_order_in_bounded_pages() {
         assert!(matches!(s.event().await, Event::ConvUpdated(_)));
     }
     s.finish().await;
+}
+
+impl Session {
+    async fn client_with_cached_parent(&self) -> Client {
+        let online = &self.online;
+        let conv = &self.chat.conv;
+        let sender = self.chat.users.values().next().unwrap();
+        let mut team = Team::default();
+        team.id = hex::encode(&conv.tlfid);
+        team.public = true;
+        team.members.insert(format!("{}%{}", sender.uid, sender.subchain_start), crate::team::Role::Admin);
+        online.teams.put(&team.id.clone(), Arc::new(team));
+        online.convs.lock().unwrap().insert(conv.id.clone(), conv.clone());
+        online.store.update(|state| {
+            state.uid = online.me().user.uid.clone();
+            state.device_id = online.device_id.clone();
+            Ok(true)
+        }).await.unwrap();
+        let client = Client::new(self.directory.join("vault.bin"));
+        *client.shared.state.lock().await = Lock::Unlocked {
+            store: online.store.clone(),
+            session: Arc::new(OnceCell::new_with(Some(online.clone()))),
+        };
+
+        let initial = [self.message(79), self.message(80)];
+        let u = online.unbox(conv, &initial).await.unwrap();
+        online.cache_items(conv, &u.team, &u.items, &initial, Some((79, 80, false))).await;
+        let (before, _) = client.thread_cached(&conv.id_hex()).await.unwrap().unwrap();
+        assert_eq!(before[0].body, MsgBody::Text("message 79".into()));
+        client
+    }
+
+    fn delete_cached_parent(&self) -> Value {
+        let history = map([
+            ("messageType", chat::MT_DELETEHISTORY.into()),
+            ("deletehistory", map([("upto", 80.into())])),
+        ]);
+        boxed(&self.chat, 81, history, chat::MT_DELETEHISTORY)
+    }
+
+    async fn check_reopened_history(self, client: Client) {
+        client.unlock("synthetic dispatcher password").await.unwrap();
+        let (after, _) = client.thread_cached(&self.chat.conv.id_hex()).await.unwrap().unwrap();
+        assert_eq!(after.iter().map(|m| m.id).collect::<Vec<_>>(), [80]);
+        assert_eq!(after[0].body, MsgBody::Text("message 80".into()));
+        client.lock().await;
+        self.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn scheduled_reply_preflight_purges_cached_history_across_unlock() {
+    let mut s = Session::new();
+    let client = s.client_with_cached_parent().await;
+    let id = s.chat.conv.id_hex();
+    // The parent is on the recent page. Rejecting this reply never stores that page.
+    let draft = ScheduledDraft {
+        text: SecretString::new("scheduled reply".into()), reply_to: Some(79), lifetime: None,
+    };
+    let queued = client.schedule_message(&id, &draft, chat::now_ms() + 60_000).await.unwrap();
+    client.send_scheduled_now(queued.id, queued.revision).await.unwrap();
+    let page = vec![s.delete_cached_parent(), s.message(80), s.message(79)];
+    *s.online.me_refreshed.lock().await = Some(Instant::now());
+    let (poll, ()) = tokio::join!(client.poll_scheduled(), s.thread(page));
+    assert!(poll.unwrap().sent.is_none());
+    assert_eq!(client.scheduled_messages().await.unwrap()[0].status, ScheduledStatus::Review);
+    assert_eq!(client.history_cutoffs().await, [(id, 80)]);
+
+    client.lock().await;
+    s.check_reopened_history(client).await;
+}
+
+#[tokio::test]
+async fn locking_on_a_history_event_waits_for_the_purge_even_if_the_lookup_is_cancelled() {
+    let mut s = Session::new();
+    let client = s.client_with_cached_parent().await;
+    let online = s.online.clone();
+    let conv = s.chat.conv.clone();
+    let page = [s.delete_cached_parent()];
+    // Start with a cold cache. Hold the vault write until the lookup has
+    // been dropped and close has signaled cancellation on this same task.
+    online.store.cache.lock().unwrap().take().unwrap().close();
+    let writer = online.store.writer.lock().await;
+    let mut cancel = online.store.cancel.subscribe();
+    tokio::select! {
+        biased;
+        _ = online.unbox(&conv, &page) => panic!("lookup finished before the purge could commit"),
+        event = s.event() => assert_eq!(event, Event::HistoryDeleted(conv.id_hex(), 80)),
+    }
+    let mut closing = Box::pin(client.lock());
+    tokio::select! {
+        biased;
+        () = &mut closing => panic!("lock did not wait for the pending write"),
+        result = cancel.wait_for(|closed| *closed) => { result.unwrap(); }
+    }
+    drop(writer);
+    closing.await;
+    s.check_reopened_history(client).await;
 }
 
 #[tokio::test]

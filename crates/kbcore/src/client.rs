@@ -1665,7 +1665,7 @@ impl Online {
         self.retry_unknown_senders(conv, &team, boxed, &mut items, &mut users, &deadlines)
             .await;
         // The checks across messages (replays, forks) run in order, after the parallel part.
-        self.check_history(conv, &team, &mut items);
+        self.check_history(conv, &team, &mut items).await;
         // A cached delete can strip a freshly verified reaction. Remember
         // only its row ID for this delivery, never its body or other content.
         if let Some(parents) = parents {
@@ -1678,7 +1678,18 @@ impl Online {
 
     /// Only accepted messages can raise the session's deletion cutoff.
     /// Retire plaintext immediately, even if a later lookup fails or times out.
-    fn check_history(&self, conv: &Conversation, team: &Team, items: &mut [Item]) {
+    async fn check_history(&self, conv: &Conversation, team: &Team, items: &mut [Item]) {
+        // Reserve the cache writer before publishing a new cutoff. A lock
+        // immediately after the event must wait for the purge. This first
+        // look only decides whether to wait; claims can still reject a row.
+        let may_advance = cached::history_cutoff(items, team).is_some_and(|upto| {
+            self.index.lock().unwrap().get(&conv.id).is_none_or(|h| upto > h.cutoff)
+        });
+        let purge_op = if may_advance && self.store.cache().await.is_some() {
+            Some(self.store.cache_op.clone().lock_owned().await)
+        } else {
+            None
+        };
         let (upto, advanced) = {
             let mut index = self.index.lock().unwrap();
             let history = index.entry(conv.id.clone()).or_default();
@@ -1696,7 +1707,9 @@ impl Online {
                 }
             }
             let previous = history.cutoff;
-            history.cutoff = previous.max(cached::history_cutoff(items, team).unwrap_or_default());
+            if may_advance && !self.store.closed() {
+                history.cutoff = previous.max(cached::history_cutoff(items, team).unwrap_or_default());
+            }
             (history.cutoff, history.cutoff > previous)
         };
         if upto == 0 { return; }
@@ -1710,6 +1723,16 @@ impl Online {
         }
         for item in items.iter_mut().filter(|item| item.id < upto) {
             msgcache::purge_item(item);
+        }
+        if advanced && let Some(op) = purge_op {
+            // A lookup (e.g. scheduled reply preflight) may never ingest
+            // this page. The purge must also outlive a cancelled lookup.
+            let store = self.store.clone();
+            let purge = msgcache::Change::Purge { conv: conv.id.clone(), upto, before_ms: None };
+            let _ = tokio::spawn(async move {
+                let _op = op;
+                store.commit_in_op(vec![purge], false).await
+            }).await;
         }
     }
 
@@ -2107,7 +2130,7 @@ impl Online {
                     .iter()
                     .map(|b| chat::unbox_with(b, conv, &keys, &users, &chat::EkKeys::none()))
                     .collect();
-                self.check_history(conv, &u.team, &mut fetched);
+                self.check_history(conv, &u.team, &mut fetched).await;
                 // Rendered with their edits, deletes and explosions, so a quote never shows
                 // text its sender changed or took back.
                 for m in chat::render(&fetched, Some(&u.team), &users) {

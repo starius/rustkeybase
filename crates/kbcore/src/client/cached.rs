@@ -709,7 +709,7 @@ impl Online {
         self.refetch(conv, &mut page.items, &fetch, true).await?;
         page.fetch = fetch;
         let (users, _) = self.recheck_cached(conv, &mut page.items).await;
-        self.check_history(conv, &team, &mut page.items);
+        self.check_history(conv, &team, &mut page.items).await;
         let items = std::mem::take(&mut page.items);
         Ok(Some((Unboxed { items, team, users }, page)))
     }
