@@ -1607,6 +1607,12 @@ impl Online {
     /// Verify and decrypt messages of one conversation. A sender that cannot be verified only
     /// fails that sender's messages.
     async fn unbox(&self, conv: &Conversation, boxed: &[Value]) -> Result<Unboxed> {
+        self.unbox_with_parents(conv, boxed, None).await
+    }
+
+    async fn unbox_with_parents(
+        &self, conv: &Conversation, boxed: &[Value], parents: Option<&mut ReactionParents>,
+    ) -> Result<Unboxed> {
         let need = chat::team_generation_needed(conv, boxed);
         let team = self.conv_team(conv, need).await?;
         let me = self.me();
@@ -1643,19 +1649,26 @@ impl Online {
             .entry(conv.id.clone())
             .or_default()
             .check(&mut items);
+        // A cached delete can strip a freshly verified reaction. Remember
+        // only its row ID for this delivery, never its body or other content.
+        if let Some(parents) = parents {
+            parents.extend(items.iter().filter_map(|item| Some((item.id, reaction_parent(item)?))));
+        }
         // What the message cache saw deleted stays deleted, whatever the server sends again.
         self.cache_purge_known(conv, &mut items).await;
         Ok(Unboxed { items, team, users })
     }
 
     async fn recent(&self, conv_id: &[u8]) -> Result<(Conversation, Unboxed)> {
-        let (conv, u, _) = self.recent_page(conv_id).await?;
+        let (conv, u, _) = self.recent_page(conv_id, None).await?;
         Ok((conv, u))
     }
 
     /// The newest page and the cursor before it (its oldest raw message id; `None` if there is
     /// nothing older).
-    async fn recent_page(&self, conv_id: &[u8]) -> Result<(Conversation, Unboxed, Option<u64>)> {
+    async fn recent_page(
+        &self, conv_id: &[u8], parents: Option<&mut ReactionParents>,
+    ) -> Result<(Conversation, Unboxed, Option<u64>)> {
         let conv = self.conversation(conv_id).await?;
         let (boxed, next) =
             chat::get_thread(&self.rpc().await?, conv_id, THREAD_PAGE, None).await?;
@@ -1664,7 +1677,7 @@ impl Online {
             .filter_map(msg_id)
             .min()
             .filter(|_| next.is_some());
-        let u = self.unbox(&conv, &boxed).await?;
+        let u = self.unbox_with_parents(&conv, &boxed, parents).await?;
         Ok((conv, u, cursor))
     }
 
@@ -1674,11 +1687,19 @@ impl Online {
     async fn action_history(
         &self, conv: &Conversation, recent: &mut Unboxed, targets: &[u64], for_delete: bool,
     ) -> Result<Vec<Item>> {
+        let mut budget = chat::ACTION_TARGET_CALLS;
+        self.action_history_with_budget(conv, recent, targets, for_delete, &mut budget, None).await
+    }
+
+    async fn action_history_with_budget(
+        &self, conv: &Conversation, recent: &mut Unboxed, targets: &[u64], for_delete: bool,
+        budget: &mut usize, parents: Option<&mut ReactionParents>,
+    ) -> Result<Vec<Item>> {
         let mut items = recent.items.clone();
         if targets.iter().any(|t| !items.iter().any(|it| it.id == *t)) {
             let rpc = self.rpc().await?;
-            let boxed = chat::get_action_targets(&rpc, &conv.id, &items, targets, for_delete).await?;
-            let mut extra = self.unbox(conv, &boxed).await?;
+            let boxed = chat::get_action_targets(&rpc, &conv.id, &items, targets, for_delete, budget).await?;
+            let mut extra = self.unbox_with_parents(conv, &boxed, parents).await?;
             let known = self.cache_known(conv, &mut extra.items).await;
             self.cache_items(conv, &extra.team, &extra.items, &boxed, None).await;
             recent.users.extend(extra.users);
@@ -1708,7 +1729,7 @@ impl Online {
                 return Ok((shown, page.older));
             }
         }
-        let (conv, u, cursor) = self.recent_page(conv_id).await?;
+        let (conv, u, cursor) = self.recent_page(conv_id, None).await?;
         self.remember(conv_id, &u, true);
         Ok((self.shown(&conv, &u, &u.items).await?, cursor))
     }
@@ -2677,28 +2698,20 @@ impl Online {
             },
             false,
         );
-        let mut targets = vec![target];
-        // Removing a reaction deletes the reaction message, but changes its target.
-        if let Ok(m) = &item.msg
-            && let chat::Body::Delete { targets: t } = &m.body
-        {
-            for id in t {
-                if let Some(chat::Body::Reaction { target: r, .. }) = items
-                    .iter()
-                    .find(|i| i.id == *id)
-                    .and_then(|i| i.msg.as_ref().ok())
-                    .map(|m| &m.body)
-                {
-                    targets = vec![*r];
-                }
+        // A local delete lists the original first, followed by any edits
+        // and reactions. A reaction toggle deletes just the hidden reaction.
+        let row = match item.msg.as_ref().map(|m| &m.body) {
+            Ok(Body::Delete { targets }) if targets.len() == 1 => {
+                items.iter().find(|i| i.id == targets[0]).and_then(reaction_parent).unwrap_or(target)
             }
-        }
+            _ => target,
+        };
         let boxed = chat::get_messages(&self.rpc().await?, &conv.id, &[item.id]).await?;
         let pushed = boxed
             .into_iter()
             .next()
             .ok_or_else(|| client_err("posted message not found"))?;
-        self.changed(&conv, std::slice::from_ref(&pushed), &targets).await
+        self.changed(&conv, std::slice::from_ref(&pushed), &[row], &mut ReactionParents::new()).await
     }
 
     /// The usernames typing into a conversation are only shown, never trusted: resolve the
@@ -2720,13 +2733,16 @@ impl Online {
     /// No later message may make the GUI treat a gap as a synchronized tail.
     async fn deliver_activity(&self, conv_id: &[u8], batch: &activity::Batch) {
         let mut published_cutoff = 0;
+        // A delete of an exploding reaction can wipe the loaded body even
+        // if a subsequent lookup fails. Preserve verified IDs across retries.
+        let mut parents = ReactionParents::new();
         for delay in [0, 1, 3] {
             if delay != 0 {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
             }
             let r = tokio::time::timeout(
                 CONV_TIMEOUT,
-                self.guard(self.on_activity(conv_id, batch, &mut published_cutoff)),
+                self.guard(self.on_activity(conv_id, batch, &mut published_cutoff, &mut parents)),
             ).await;
             self.outcome(module_path!(), "chat push", &r);
             if self.is_closed() { return; }
@@ -2746,6 +2762,7 @@ impl Online {
     /// Stage message deliveries so an interrupted attempt can be retried.
     async fn on_activity(
         &self, conv_id: &[u8], batch: &activity::Batch, published_cutoff: &mut u64,
+        parents: &mut ReactionParents,
     ) -> Result<(Conversation, Vec<Event>)> {
         let conv = self.refresh_conversation(conv_id).await?;
         let id = conv.id_hex();
@@ -2760,7 +2777,23 @@ impl Online {
         }
         let boxed = batch.records(self, conv_id).await?;
         if !boxed.is_empty() {
-            let u = self.unbox(&conv, &boxed).await?;
+            let u = self.unbox_with_parents(&conv, &boxed, Some(parents)).await?;
+            // Capture verified links before applying the delete. A reaction can
+            // already have lost its body in both the cache and server history.
+            let mut targets = BTreeSet::new();
+            for m in u.items.iter().filter_map(|i| i.msg.as_ref().ok()) {
+                if let Body::Delete { targets: ids } = &m.body {
+                    let loaded = self.loaded.lock().unwrap();
+                    targets.extend(ids.iter().map(|&id| {
+                        if let Some(parent) = loaded.get(conv_id).and_then(|l| l.items.get(&id)).and_then(reaction_parent) {
+                            parents.insert(id, parent);
+                        }
+                        parents.get(&id).copied().unwrap_or(id)
+                    }));
+                } else {
+                    targets.extend(chat::targets(m));
+                }
+            }
             // Pushes and targeted lookups never establish contiguous cache coverage.
             self.cache_items(&conv, &u.team, &u.items, &boxed, None).await;
             self.remember(conv_id, &u, false);
@@ -2777,8 +2810,6 @@ impl Online {
                     *published_cutoff = upto;
                 }
             }
-            let mut targets: BTreeSet<_> = u.items.iter().filter_map(|i| i.msg.as_ref().ok())
-                .flat_map(chat::targets).collect();
             // Render the batch together. A text already edited or deleted by another
             // push in this batch must not first be delivered in its original form.
             for m in self.shown(&conv, &u, &u.items).await? {
@@ -2787,7 +2818,7 @@ impl Online {
             }
             if !targets.is_empty() {
                 let targets: Vec<_> = targets.into_iter().collect();
-                for m in self.changed(&conv, &boxed, &targets).await? {
+                for m in self.changed(&conv, &boxed, &targets, parents).await? {
                     events.push(Event::Changed(id.clone(), m));
                 }
             }
@@ -2804,9 +2835,20 @@ impl Online {
         conv: &Conversation,
         pushed: &[Value],
         targets: &[u64],
+        links: &mut ReactionParents,
     ) -> Result<Vec<ChatMessage>> {
-        let (_, mut all) = self.recent(&conv.id).await?;
-        all.items = self.action_history(conv, &mut all, targets, false).await?;
+        let (_, mut all, _) = self.recent_page(&conv.id, Some(links)).await?;
+        let mut budget = chat::ACTION_TARGET_CALLS;
+        all.items = self.action_history_with_budget(conv, &mut all, targets, false, &mut budget, Some(links)).await?;
+        // A previously unloaded reaction may only be identified by that
+        // lookup. Follow its signed target once, within the same RPC budget.
+        let rows: BTreeSet<_> = targets.iter().map(|&id| {
+            links.get(&id).copied().unwrap_or(id)
+        }).collect();
+        let parents: Vec<_> = rows.iter().copied().filter(|id| !targets.contains(id)).collect();
+        if !parents.is_empty() {
+            all.items = self.action_history_with_budget(conv, &mut all, &parents, false, &mut budget, None).await?;
+        }
         let missing: Vec<_> = pushed.iter().filter(|b| {
             msg_id(b).is_some_and(|p| !all.items.iter().any(|i| i.id == p))
         }).cloned().collect();
@@ -2817,7 +2859,7 @@ impl Online {
             all.items.sort_by_key(|i| i.id);
         }
         let shown = self.shown(conv, &all, &all.items).await?;
-        Ok(targets
+        Ok(rows
             .iter()
             .filter_map(|t| {
                 if let Some(m) = shown.iter().find(|m| m.id == *t) {
@@ -2853,6 +2895,18 @@ impl Online {
                 })
             })
             .collect())
+    }
+}
+
+/// Reaction ID to displayed row, scoped to one bounded delivery.
+type ReactionParents = HashMap<u64, u64>;
+
+/// Only a verified reaction body identifies its parent. The unsigned
+/// supersedes hint on a stripped message cannot stand in for the body.
+fn reaction_parent(item: &Item) -> Option<u64> {
+    match item.msg.as_ref().ok()?.body {
+        Body::Reaction { target, .. } if target > 0 && target < item.id => Some(target),
+        _ => None,
     }
 }
 

@@ -721,14 +721,17 @@ pub async fn get_messages(rpc: &Rpc, conv_id: &[u8], ids: &[u64]) -> Result<Vec<
     Ok(list(&res, "msgs").to_vec())
 }
 
+/// At most ten history calls including the recent posting page. An older
+/// reaction and its parent share this allowance.
+pub(crate) const ACTION_TARGET_CALLS: usize = 9;
+
 /// Fetch only the missing action targets, then their superseders and any
 /// deletes of those superseders. Server hints select IDs, never authorize
 /// changes. The caller verifies the returned records like any history page.
 pub(crate) async fn get_action_targets(
     rpc: &Rpc, conv_id: &[u8], recent: &[Item], targets: &[u64], for_delete: bool,
+    budget: &mut usize,
 ) -> Result<Vec<Value>> {
-    // At most the old ten history calls including the recent posting page.
-    let mut budget = 9;
     let mut have: BTreeSet<u64> = recent.iter().map(|i| i.id).collect();
     let mut want: BTreeSet<u64> = targets.iter().copied().collect();
     let mut boxed = Vec::new();
@@ -736,8 +739,8 @@ pub(crate) async fn get_action_targets(
         let missing: Vec<_> = want.difference(&have).copied().collect();
         if missing.is_empty() { break; }
         let calls = missing.len().div_ceil(100);
-        if calls > budget { return Err(chat_err("too many related messages to verify")); }
-        budget -= calls;
+        if calls > *budget { return Err(chat_err("too many related messages to verify")); }
+        *budget -= calls;
         let start = boxed.len();
         for chunk in missing.chunks(100) {
             for b in get_messages(rpc, conv_id, chunk).await? {
@@ -770,8 +773,8 @@ pub(crate) async fn get_action_targets(
         ]);
         let mut next = None;
         loop {
-            if budget == 0 { return Err(chat_err("too many related messages to verify")); }
-            budget -= 1;
+            if *budget == 0 { return Err(chat_err("too many related messages to verify")); }
+            *budget -= 1;
             let (page, more) = get_thread_page(rpc, conv_id, 100, next.as_deref(), Some(query.clone())).await?;
             if page.len() > 100 { return Err(chat_err("oversized history response")); }
             let mut reached_target = false;
@@ -5246,7 +5249,8 @@ pub(crate) mod tests {
         let (rpc, mut server) = Rpc::test_connection();
         let id = f.conv.id.clone();
         let task = tokio::spawn(async move {
-            get_action_targets(&rpc, &id, &[tail], &[100, 1200, 100], false).await
+            let mut budget = ACTION_TARGET_CALLS;
+            get_action_targets(&rpc, &id, &[tail], &[100, 1200, 100], false, &mut budget).await
         });
         for (ids, replies) in [(vec![100], vec![original]), (vec![101, 102], vec![edit, reaction]), (vec![103], vec![deleted])] {
             let request = action_request(&mut server).await;
@@ -5279,7 +5283,8 @@ pub(crate) mod tests {
         let (rpc, mut server) = Rpc::test_connection();
         let id = f.conv.id.clone();
         let task = tokio::spawn(async move {
-            get_action_targets(&rpc, &id, &[], &[100], true).await
+            let mut budget = ACTION_TARGET_CALLS;
+            get_action_targets(&rpc, &id, &[], &[100], true, &mut budget).await
         });
         for row in [original, edit(105, 100)] {
             let request = action_request(&mut server).await;
@@ -5316,7 +5321,8 @@ pub(crate) mod tests {
     async fn an_oversized_action_batch_is_refused_before_any_history_call() {
         let (rpc, _server) = Rpc::test_connection();
         let targets = (1..=1001).collect::<Vec<_>>();
-        let result = get_action_targets(&rpc, &[3; 32], &[], &targets, false).await;
+        let mut budget = ACTION_TARGET_CALLS;
+        let result = get_action_targets(&rpc, &[3; 32], &[], &targets, false, &mut budget).await;
         assert!(result.unwrap_err().to_string().contains("too many related messages"));
     }
 

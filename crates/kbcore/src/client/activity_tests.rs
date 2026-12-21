@@ -206,3 +206,139 @@ async fn short_burst_shares_a_refresh_and_applies_an_edit_before_delivery() {
     assert!(matches!(s.event().await, Event::ConvUpdated(_)));
     s.finish().await;
 }
+
+impl Session {
+    fn reaction(&self, id: u64, parent: u64) -> Value {
+        let uid = self.chat.users.keys().next().unwrap();
+        let body = chat::Draft::reaction(parent, ":+1:", uid).unwrap().body;
+        boxed(&self.chat, id, body, chat::MT_REACTION)
+    }
+
+    fn delete(&self, id: u64, targets: Vec<u64>) -> Value {
+        boxed(&self.chat, id, chat::Draft::delete(targets).body, chat::MT_DELETE)
+    }
+
+    async fn thread(&mut self, messages: Vec<Value>) {
+        let request = self.request("chat.1.remote.getThreadRemote").await;
+        let thread = map([("messages", Value::Array(messages))]);
+        action_response(&mut self.server, &request, map([("thread", thread)])).await;
+    }
+
+    async fn targeted(&mut self, id: u64, message: Value) {
+        let request = self.request("chat.1.remote.getMessagesRemote").await;
+        let arg = &request[3].as_array().unwrap()[0];
+        let ids = crate::msgpack::get(arg, "messageIDs").unwrap();
+        assert_eq!(ids, &Value::Array(vec![id.into()]));
+        action_response(&mut self.server, &request, map([("msgs", Value::Array(vec![message]))])).await;
+    }
+
+    async fn expect_parent(&mut self, id: u64) {
+        let Event::Changed(_, m) = self.event().await else { panic!("missing reaction parent refresh") };
+        assert_eq!(m.id, id);
+        assert_eq!(m.body, MsgBody::Text(format!("message {id}")));
+        assert!(m.reactions.is_empty());
+        assert!(matches!(self.event().await, Event::ConvUpdated(_)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn incoming_reaction_delete_emits_the_updated_parent() {
+    let mut s = Session::new();
+    let delete = s.delete(102, vec![101]);
+    s.push(delete.clone());
+    s.inbox(true).await;
+    s.thread(vec![delete, s.reaction(101, 100), s.message(100)]).await;
+    s.expect_parent(100).await;
+    s.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stripped_reaction_still_refreshes_its_loaded_parent_outside_the_recent_page() {
+    let mut s = Session::new();
+    let parent = s.message(100);
+    let mut reaction = s.reaction(1200, 100);
+    let c = &s.chat.conv;
+    let u = s.online.unbox(c, &[parent.clone(), reaction.clone()]).await.unwrap();
+    let shown = s.online.shown(c, &u, &u.items).await.unwrap();
+    assert_eq!(shown[0].reactions, vec![(":+1:".to_string(), vec!["alice".to_string()])]);
+    s.online.remember(&c.id, &u, true);
+
+    // Already removed from the server. Only the previously verified body
+    // ties this hidden message to the row still showing its reaction.
+    let Value::Map(fields) = &mut reaction else { unreachable!() };
+    fields.retain(|(key, _)| key.as_str() != Some("bodyCiphertext"));
+    let delete = s.delete(1201, vec![1200]);
+    s.push(delete.clone());
+    s.inbox(true).await;
+    s.thread(vec![delete, reaction]).await;
+    s.targeted(100, parent).await;
+    s.expect_parent(100).await;
+    s.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_unloaded_reaction_and_parent_are_resolved_by_id() {
+    let mut s = Session::new();
+    let delete = s.delete(1201, vec![105]);
+    s.push(delete.clone());
+    s.inbox(true).await;
+    s.thread(vec![delete]).await;
+    s.targeted(105, s.reaction(105, 100)).await;
+    s.targeted(100, s.message(100)).await;
+    s.expect_parent(100).await;
+    s.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reaction_delete_retry_keeps_the_parent_when_the_first_attempt_wipes_the_reaction() {
+    let mut s = Session::new();
+    let conv = &s.chat.conv;
+    let mut loaded = s.online.unbox(conv, &[s.message(100), s.reaction(101, 100)]).await.unwrap();
+    // Model the expiration metadata of a loaded reaction. The authorized
+    // delete below really wipes its body on the first attempt.
+    loaded.items.iter_mut().find(|item| item.id == 101).unwrap().explode =
+        Some(chat::Explode { generation: 1, lifetime: 60, etime: chat::now_ms() + 60_000 });
+    s.online.remember(&conv.id, &loaded, true);
+    drop(loaded);
+    let delete = s.delete(102, vec![101]);
+    s.push(delete.clone());
+    s.inbox(true).await;
+    let request = s.request("chat.1.remote.getThreadRemote").await;
+    assert!(matches!(s.online.loaded.lock().unwrap()[&s.chat.conv.id].items[&101]
+        .msg.as_ref().unwrap().body, Body::Exploded));
+    action_response(&mut s.server, &request, Value::Nil).await;
+    s.inbox(true).await;
+    s.thread(vec![delete, s.message(100)]).await;
+    s.expect_parent(100).await;
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn cached_delete_still_refreshes_the_remote_reaction_parent_without_restoring_its_body() {
+    let mut s = Session::new();
+    s.online.store.update(|state| {
+        state.uid = "aa".repeat(15) + "19";
+        Ok(true)
+    }).await.unwrap();
+    let page = [s.message(1200)];
+    let conv = &s.chat.conv;
+    let u = s.online.unbox(conv, &page).await.unwrap();
+    s.online.cache_items(conv, &u.team, &u.items, &page, Some((1200, 1200, false))).await;
+    let cache = s.online.cache_for(conv).await.unwrap();
+    assert!(cache.with(|e| Ok(e.range(&conv.id).is_some())).unwrap());
+    drop(cache);
+
+    let delete = s.delete(1201, vec![105]);
+    s.push(delete.clone());
+    s.inbox(true).await;
+    s.thread(vec![delete]).await;
+    let reaction = s.reaction(105, 100);
+    s.targeted(105, reaction.clone()).await;
+    s.targeted(100, s.message(100)).await;
+    s.expect_parent(100).await;
+    // The verified relationship identifies the row, while the cache's
+    // tombstone must still suppress the reaction's returned plaintext.
+    let again = s.online.unbox(&s.chat.conv, &[reaction]).await.unwrap();
+    assert!(matches!(again.items[0].msg.as_ref().unwrap().body, Body::Deleted));
+    s.finish().await;
+}
