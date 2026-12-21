@@ -676,9 +676,9 @@ impl Backend for RealBackend {
         })
     }
 
-    fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String) -> TransferStream<ChatMessage> {
+    fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String, expected: FileVersion) -> TransferStream<ChatMessage> {
         transfer(self.client.clone(), move |c, progress| async move {
-            Ok(message(c.upload_attachment(&conv.0, outbox_id.0, &path, &title, &*progress).await?))
+            Ok(message(c.upload_attachment_versioned(&conv.0, outbox_id.0, &path, &title, &*progress, expected).await?))
         })
     }
 

@@ -406,6 +406,11 @@ impl App {
         }
         if let Some(e) = &d.error {
             col = col.push(t(e.as_str(), 12.0, style::SEMIBOLD, p.red_dark));
+            if d.files.get(d.index).is_some() {
+                col = col.push(button(t("Choose file again…", 14.0, style::SEMIBOLD, p.blue_dark))
+                    .padding([8, 16]).on_press(d.message(AttachMsg::Browse))
+                    .style(style::btn(p, Btn::Secondary)));
+            }
         }
         let last = d.index + 1 >= d.files.len();
         let mut buttons = row![

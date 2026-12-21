@@ -5,7 +5,7 @@
 //! (run as an `iced::Subscription`). `MockBackend` implements it with fake
 //! data; the kbcore client will implement the same trait.
 
-pub use kbcore::attachments::SaveMode;
+pub use kbcore::attachments::{FileVersion, SaveMode};
 pub use kbcore::chat::notifications::{ChatNotifications, NotificationMode};
 pub use kbcore::signup::Availability;
 use std::fmt;
@@ -785,7 +785,7 @@ pub trait Backend: Send + Sync + 'static {
     /// failed or cancelled download removes only its own files. Yields the path written.
     fn download(&self, conv: ConvId, id: MsgId, dest: std::path::PathBuf, mode: SaveMode) -> TransferStream<std::path::PathBuf>;
     /// Upload `path` with caption `title` and post it (the same `outbox_id` is a retry).
-    fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String) -> TransferStream<ChatMessage>;
+    fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String, expected: FileVersion) -> TransferStream<ChatMessage>;
     /// Members, roles and description of named team `team`.
     fn team_info(&self, team: String) -> BoxFuture<TeamInfo>;
     /// Members of one channel; names and team roles are verified independently of the

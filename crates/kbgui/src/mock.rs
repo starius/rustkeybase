@@ -1247,8 +1247,8 @@ impl Backend for MockBackend {
         Box::pin(steps.chain(done))
     }
 
-    fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String) -> TransferStream<ChatMessage> {
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    fn upload(&self, conv: ConvId, outbox_id: OutboxId, path: std::path::PathBuf, title: String, expected: FileVersion) -> TransferStream<ChatMessage> {
+        let size = expected.size();
         let steps = stream::iter(0..=10u64).then(move |i| async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
             Transfer::Progress(i * size / 10, size)
@@ -1258,6 +1258,10 @@ impl Backend for MockBackend {
             let mut st = st.lock().unwrap();
             if let Some(m) = st.sent.get(&outbox_id) {
                 return Transfer::Done(Ok(m.clone()));
+            }
+            if let Err(error) = std::fs::metadata(&path).map_err(BackendError::from)
+                .and_then(|metadata| expected.check(&metadata).map_err(BackendError::from)) {
+                return Transfer::Done(Err(error));
             }
             let me = st.account.as_ref().map(|a| a.username.clone()).unwrap_or_default();
             st.next_id += 1;

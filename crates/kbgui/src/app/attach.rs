@@ -63,6 +63,7 @@ pub struct Upload {
     pub done: u64,
     pub total: u64,
     pub error: Option<String>,
+    version: Option<FileVersion>,
     handle: Option<iced::task::Handle>,
 }
 
@@ -80,6 +81,7 @@ impl Upload {
 pub struct Dialog {
     /// A unique opening, never reused across sessions.
     epoch: u64,
+    source_revision: u64,
     pub conv: ConvId,
     pub files: Vec<(PathBuf, String)>,
     pub index: usize,
@@ -89,6 +91,7 @@ pub struct Dialog {
     /// Previews of the chosen images (decoded on the bounded pool); `None` while loading,
     /// absent when there is none.
     pub previews: HashMap<PathBuf, Option<image::Handle>>,
+    versions: HashMap<PathBuf, FileVersion>,
 }
 
 /// All attachment state of a session.
@@ -128,6 +131,7 @@ pub struct FileContext {
 pub struct DialogContext {
     epoch: u64,
     index: usize,
+    source_revision: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -154,7 +158,7 @@ pub enum AttachMsg {
     /// Save to this path (`None`: cancelled). `Replace` only with the user's consent to
     /// overwrite (the portal's dialog asks itself; ours asks when the file exists).
     SaveTo(FileContext, Option<PathBuf>, SaveMode),
-    LocalPreview(u64, PathBuf, Option<Image>),
+    LocalPreview(u64, PathBuf, FileVersion, Option<Image>),
     CancelDownload(ConvId, MsgId, u64),
     DismissDownload(ConvId, MsgId, u64),
     ShowInFolder(PathBuf),
@@ -240,18 +244,20 @@ fn bounded_filename(name: &str) -> String {
 
 impl Dialog {
     pub fn message(&self, m: AttachMsg) -> Msg {
-        Msg::Attach(AttachMsg::Dialog(DialogContext { epoch: self.epoch, index: self.index }, Box::new(m)))
+        Msg::Attach(AttachMsg::Dialog(DialogContext { epoch: self.epoch, index: self.index, source_revision: self.source_revision }, Box::new(m)))
     }
 
     fn new(conv: ConvId, epoch: u64) -> Dialog {
         Dialog {
             epoch,
+            source_revision: 0,
             conv,
             files: vec![],
             index: 0,
             path: String::new(),
             error: None,
             previews: HashMap::new(),
+            versions: HashMap::new(),
         }
     }
 }
@@ -489,9 +495,17 @@ impl App {
         if u.handle.is_some() {
             return Task::none();
         }
+        let checked = std::fs::metadata(&u.path).ok().filter(|metadata| metadata.is_file())
+            .map(|metadata| FileVersion::from_metadata(&metadata));
+        let Some(version) = u.version.filter(|version| Some(*version) == checked) else {
+            if let Some(row) = self.files.uploads.get_mut(&conv).and_then(|rows| rows.iter_mut().find(|row| row.id == id)) {
+                row.error = Some("The file changed on disk. Attach it again to review the new file before sending.".into());
+            }
+            return Task::none();
+        };
         let s = self
             .backend
-            .upload(conv.clone(), id, u.path.clone(), u.title.clone());
+            .upload(conv.clone(), id, u.path.clone(), u.title.clone(), version);
         let c = conv.clone();
         let (task, handle) =
             self.spawn_stream(s, move |t| AttachData::Upload(c.clone(), id, Box::new(t)));
@@ -526,21 +540,28 @@ impl App {
         let epoch = d.epoch;
         let mut tasks = vec![operation::focus(CAPTION_ID)];
         for p in paths {
-            if p.is_file() {
-                if is_image(&p) && !d.previews.contains_key(&p) {
+            if let Ok(metadata) = std::fs::metadata(&p) && metadata.is_file() {
+                let version = FileVersion::from_metadata(&metadata);
+                d.source_revision += 1;
+                let changed = d.versions.insert(p.clone(), version).is_some_and(|old| old != version);
+                if is_image(&p) && (changed || !d.previews.contains_key(&p)) {
                     d.previews.insert(p.clone(), None);
                     let q = p.clone();
                     tasks.push(Task::perform(
-                        kbcore::attachments::decode_local_preview(p.clone()),
+                        kbcore::attachments::decode_local_preview_versioned(p.clone(), version),
                         move |r| {
                             let img = r.ok().map(|(width, height, rgba)| Image {
                                 width,
                                 height,
                                 rgba,
                             });
-                            wrap(AttachMsg::LocalPreview(epoch, q.clone(), img))
+                            wrap(AttachMsg::LocalPreview(epoch, q.clone(), version, img))
                         },
                     ));
+                }
+                if changed && d.files.iter().skip(d.index).any(|(path, _)| path == &p) {
+                    d.error = Some("The file changed. Review the newly selected file before sending.".into());
+                    continue;
                 }
                 d.files.push((p, String::new()));
                 d.error = None;
@@ -557,7 +578,8 @@ impl App {
             return Task::none();
         };
         let id = OutboxId::random();
-        let total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let Some(version) = d.versions.get(path).copied() else { return Task::none(); };
+        let total = version.size();
         self.files
             .uploads
             .entry(d.conv.clone())
@@ -569,9 +591,24 @@ impl App {
                 done: 0,
                 total,
                 error: None,
+                version: Some(version),
                 handle: None,
             });
         self.start_upload(d.conv.clone(), id)
+    }
+
+    fn upload_sources_current(&mut self, all: bool) -> bool {
+        let Some(dialog) = &mut self.files.dialog else { return false; };
+        let count = if all { dialog.files.len() } else { 1 };
+        for (path, _) in dialog.files.iter().skip(dialog.index).take(count) {
+            let current = std::fs::metadata(path).ok().filter(|metadata| metadata.is_file())
+                .map(|metadata| FileVersion::from_metadata(&metadata));
+            if current.is_none() || dialog.versions.get(path).copied() != current {
+                dialog.error = Some("A selected file changed or is unavailable. Choose it again to review it before sending.".into());
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn on_attach(&mut self, m: AttachMsg) -> Task<Msg> {
@@ -579,7 +616,8 @@ impl App {
             AttachMsg::Dialog(context, m) => {
                 let current = self.files.dialog.as_ref().is_some_and(|d| {
                     d.epoch == context.epoch && d.index == context.index
-                        && (matches!(&*m, AttachMsg::Cancel) || self.selected.as_ref() == Some(&d.conv))
+                        && (matches!(&*m, AttachMsg::Cancel)
+                            || (d.source_revision == context.source_revision && self.selected.as_ref() == Some(&d.conv)))
                 });
                 if current && !self.secret_clip.closing && self.session.is_some() && matches!(self.screen, Screen::Main) {
                     return self.on_attach(*m);
@@ -676,6 +714,7 @@ impl App {
                 }
             }
             AttachMsg::Next => {
+                if !self.upload_sources_current(false) { return Task::none(); }
                 let Some(mut d) = self.files.dialog.take() else {
                     return Task::none();
                 };
@@ -693,6 +732,7 @@ impl App {
                 return Task::batch([task, operation::focus(COMPOSER_ID)]);
             }
             AttachMsg::SendAll => {
+                if !self.upload_sources_current(true) { return Task::none(); }
                 let Some(d) = self.files.dialog.take() else {
                     return Task::none();
                 };
@@ -756,8 +796,8 @@ impl App {
                     return self.start_download(conv, id, dest, mode);
                 }
             }
-            AttachMsg::LocalPreview(epoch, p, img) => {
-                if let Some(d) = self.files.dialog.as_mut().filter(|d| d.epoch == epoch) {
+            AttachMsg::LocalPreview(epoch, p, version, img) => {
+                if let Some(d) = self.files.dialog.as_mut().filter(|d| d.epoch == epoch && d.versions.get(&p) == Some(&version)) {
                     match img {
                         Some(i) => {
                             if let Some(slot) = d.previews.get_mut(&p) {
@@ -1256,6 +1296,7 @@ mod tests {
         a.files.uploads.insert(conv.clone(), vec![Upload {
             id, path: file.0.clone(), title: String::new(), done: 0, total: 0,
             error: Some("synthetic upload failure".into()), handle: None,
+            version: Some(FileVersion::from_metadata(&std::fs::metadata(&file.0).unwrap())),
         }]);
         let retry = a.on_attach(AttachMsg::RetryUpload(conv.clone(), id));
         assert!(retry.units() > 0);
@@ -1266,6 +1307,45 @@ mod tests {
         assert!(handle.is_aborted(), "Cancel must still own the first retry's handle");
         assert!(a.files.uploads[&conv].is_empty());
         drop(retry); // No transfer was polled or posted.
+    }
+
+    #[test]
+    fn changed_attachment_sources_require_reconfirmation_without_losing_captions() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        let file = TempFile::new();
+        drop(a.add_files(conv.clone(), vec![file.0.clone()]));
+        drop(a.on_attach(AttachMsg::Caption("caption kept for review".into())));
+        let old_send = a.files.dialog.as_ref().unwrap().message(AttachMsg::Next);
+        std::fs::write(&file.0, b"a different source replaced the selected file").unwrap();
+        drop(a.on_attach(AttachMsg::Next));
+        assert!(a.files.uploads.get(&conv).is_none_or(Vec::is_empty), "a changed file must not start uploading");
+        let dialog = a.files.dialog.as_ref().expect("keep the dialog for reconfirmation");
+        assert!(dialog.error.is_some());
+        assert_eq!(dialog.files[0].1, "caption kept for review");
+        drop(a.add_files(conv.clone(), vec![file.0.clone()]));
+        assert_eq!(a.files.dialog.as_ref().unwrap().files.len(), 1, "choosing the changed path again reconfirms that file");
+        assert_eq!(a.files.dialog.as_ref().unwrap().files[0].1, "caption kept for review");
+        drop(a.update(old_send));
+        assert!(a.files.uploads.get(&conv).is_none_or(Vec::is_empty), "a click from the old confirmation cannot send the new source");
+        drop(a.on_attach(AttachMsg::Next));
+        assert_eq!(a.files.uploads[&conv].len(), 1);
+    }
+
+    #[test]
+    fn changed_sources_do_not_restart_a_failed_upload_under_the_old_id() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        let file = TempFile::new();
+        drop(a.add_files(conv.clone(), vec![file.0.clone()]));
+        drop(a.on_attach(AttachMsg::Next));
+        let id = a.files.uploads[&conv][0].id;
+        drop(a.on_attach_data(AttachData::Upload(conv.clone(), id, Box::new(Transfer::Done(Err(BackendError("synthetic refusal".into())))))));
+        std::fs::write(&file.0, b"replacement contents for another intended attachment").unwrap();
+        assert_eq!(a.on_attach(AttachMsg::RetryUpload(conv.clone(), id)).units(), 0);
+        let row = &a.files.uploads[&conv][0];
+        assert_eq!(row.id, id);
+        assert!(row.handle.is_none() && row.error.is_some());
     }
 
     #[test]
@@ -1478,7 +1558,7 @@ mod tests {
             let id = OutboxId([8; 16]);
             a.files.uploads.insert(conv.clone(), vec![Upload {
                 id, path: PathBuf::from("synthetic.txt"), title: String::new(), done: 0, total: 0,
-                error: None, handle: None,
+                error: None, handle: None, version: None,
             }]);
             let mut thread = Thread::default();
             thread.msgs.data = Some(Vec::new());
@@ -1505,7 +1585,7 @@ mod tests {
         let id = OutboxId([8; 16]);
         a.files.uploads.insert(conv.clone(), vec![Upload {
             id, path: PathBuf::from("synthetic.txt"), title: String::new(), done: 0, total: 0,
-            error: None, handle: None,
+            error: None, handle: None, version: None,
         }]);
         let message = ChatMessage {
             id: message_id, sender: "me".into(), sender_device: String::new(), outbox_id: Some(id), ts: 1,
@@ -1517,10 +1597,16 @@ mod tests {
         AttachData::Upload(conv.clone(), id, Box::new(Transfer::Done(Ok(message))))
     }
 
-    fn posted_upload(a: &mut App, conv: &ConvId, message_id: MsgId) -> (OutboxId, ChatMessage) {
+    fn posted_upload(a: &mut App, conv: &ConvId, message_id: MsgId) -> (OutboxId, ChatMessage, TempFile) {
         match completed_upload(a, conv, message_id) {
             AttachData::Upload(_, id, transfer) => match *transfer {
-                Transfer::Done(Ok(message)) => (id, message),
+                Transfer::Done(Ok(message)) => {
+                    let source = TempFile::new();
+                    let row = &mut a.files.uploads.get_mut(conv).unwrap()[0];
+                    row.path = source.0.clone();
+                    row.version = Some(FileVersion::from_metadata(&std::fs::metadata(&source.0).unwrap()));
+                    (id, message, source)
+                }
                 _ => unreachable!(),
             },
             _ => unreachable!(),
@@ -1533,7 +1619,7 @@ mod tests {
             let mut a = app("me", "chat");
             let conv = ConvId("chat".into());
             image_thread(&mut a, &conv, 2);
-            let (id, message) = posted_upload(&mut a, &conv, 100);
+            let (id, message, _source) = posted_upload(&mut a, &conv, 100);
             let pending = a.start_upload(conv.clone(), id);
             let handle = a.files.uploads[&conv][0].handle.as_ref().unwrap().clone();
             if error_first {
@@ -1559,7 +1645,7 @@ mod tests {
         for mismatch in ["sender", "unsigned", "conversation", "outbox"] {
             let mut a = app("me", "chat");
             let conv = ConvId("chat".into());
-            let (id, mut message) = posted_upload(&mut a, &conv, 100);
+            let (id, mut message, _source) = posted_upload(&mut a, &conv, 100);
             let pending = a.start_upload(conv.clone(), id);
             let handle = a.files.uploads[&conv][0].handle.as_ref().unwrap().clone();
             let mut incoming = conv.clone();
@@ -1586,7 +1672,7 @@ mod tests {
         image_thread(&mut a, &conv, 2);
         a.threads.get_mut(&conv).unwrap().newer = true;
         a.threads.get_mut(&conv).unwrap().newer_cursor = Some(2);
-        let (id, message) = posted_upload(&mut a, &conv, 100);
+        let (id, message, _source) = posted_upload(&mut a, &conv, 100);
         let pending = a.start_upload(conv.clone(), id);
         let handle = a.files.uploads[&conv][0].handle.as_ref().unwrap().clone();
         drop(a.on_data(Data::Thread(conv.clone(), 999, Ok((vec![message], Some(50))))));
@@ -1733,12 +1819,23 @@ mod tests {
         assert!(a.files.dialog.as_ref().unwrap().files.is_empty());
         assert_eq!(a.files.picking.as_ref(), Some(&current));
         let d = a.files.dialog.as_mut().unwrap();
+        let version = FileVersion::from_metadata(&std::fs::metadata(&path.0).unwrap());
+        d.versions.insert(path.0.clone(), version);
         d.previews.insert(path.0.clone(), None);
         let current_epoch = d.epoch;
         let image = Image { width: 1, height: 1, rgba: vec![1, 2, 3, 255] };
-        let _ = a.update(Msg::Attach(AttachMsg::LocalPreview(epoch, path.0.clone(), Some(image.clone()))));
+        let _ = a.update(Msg::Attach(AttachMsg::LocalPreview(epoch, path.0.clone(), version, Some(image.clone()))));
         assert!(a.files.dialog.as_ref().unwrap().previews[&path.0].is_none());
-        let _ = a.update(Msg::Attach(AttachMsg::LocalPreview(current_epoch, path.0.clone(), Some(image))));
+        let _ = a.update(Msg::Attach(AttachMsg::LocalPreview(current_epoch, path.0.clone(), version, Some(image.clone()))));
+        assert!(a.files.dialog.as_ref().unwrap().previews[&path.0].is_some());
+        std::fs::write(&path.0, b"a newly selected source version").unwrap();
+        let replacement = FileVersion::from_metadata(&std::fs::metadata(&path.0).unwrap());
+        let d = a.files.dialog.as_mut().unwrap();
+        d.versions.insert(path.0.clone(), replacement);
+        d.previews.insert(path.0.clone(), None);
+        drop(a.update(Msg::Attach(AttachMsg::LocalPreview(current_epoch, path.0.clone(), version, Some(image.clone())))));
+        assert!(a.files.dialog.as_ref().unwrap().previews[&path.0].is_none(), "a late old-version preview cannot replace the selected source's preview");
+        drop(a.update(Msg::Attach(AttachMsg::LocalPreview(current_epoch, path.0.clone(), replacement, Some(image)))));
         assert!(a.files.dialog.as_ref().unwrap().previews[&path.0].is_some());
     }
 

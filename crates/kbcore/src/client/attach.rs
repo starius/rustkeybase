@@ -93,6 +93,7 @@ impl Online {
         path: &Path,
         title: &str,
         progress: att::Progress<'_>,
+        expected: Option<att::FileVersion>,
     ) -> Result<ChatMessage> {
         // Admission covers conversation/team lookups too. Refresh after waiting, so a
         // retention policy tightened while queued is seen before any file is uploaded.
@@ -111,6 +112,7 @@ impl Online {
             title,
             progress,
             &upload,
+            expected,
         )
         .await?;
         let draft = chat::Draft::attachment(body);
@@ -183,8 +185,18 @@ impl Client {
     ) -> Result<ChatMessage> {
         let id = hex::decode(conv).map_err(client_err)?;
         let o = self.online().await?;
-        o.guard(o.upload(&id, &outbox_id, path, title, progress))
+        o.guard(o.upload(&id, &outbox_id, path, title, progress, None))
             .await
+    }
+
+    /// Upload only the local file version the GUI showed and confirmed.
+    pub async fn upload_attachment_versioned(
+        &self, conv: &str, outbox_id: [u8; 16], path: &Path, title: &str,
+        progress: att::Progress<'_>, expected: att::FileVersion,
+    ) -> Result<ChatMessage> {
+        let id = hex::decode(conv).map_err(client_err)?;
+        let o = self.online().await?;
+        o.guard(o.upload(&id, &outbox_id, path, title, progress, Some(expected))).await
     }
 }
 

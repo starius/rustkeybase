@@ -1243,11 +1243,12 @@ pub async fn upload_file(
     progress: Progress<'_>,
 ) -> Result<Value> {
     let upload = upload_slot().await?;
-    upload_file_in_slot(rpc, conv_id, outbox_id, path, title, progress, &upload).await
+    upload_file_in_slot(rpc, conv_id, outbox_id, path, title, progress, &upload, None).await
 }
 
 /// Use the slot the client acquired before its conversation/permission checks. Keeping
 /// the same slot through posting bounds the full operation without acquiring it twice.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn upload_file_in_slot(
     rpc: &Rpc,
     conv_id: &[u8],
@@ -1256,6 +1257,7 @@ pub(crate) async fn upload_file_in_slot(
     title: &str,
     progress: Progress<'_>,
     upload: &UploadSlot,
+    expected: Option<FileVersion>,
 ) -> Result<Value> {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     let filename = path
@@ -1263,6 +1265,7 @@ pub(crate) async fn upload_file_in_slot(
         .map(|f| f.to_string_lossy().into_owned())
         .ok_or_else(|| att_err("not a file"))?;
     let file = tokio::fs::File::open(path).await?.into_std().await;
+    if let Some(expected) = expected { expected.check(&file.metadata()?)?; }
     let (pre, file, size) = {
         let filename = filename.clone();
         let upload = upload.clone();
@@ -1275,7 +1278,9 @@ pub(crate) async fn upload_file_in_slot(
         .await
         .map_err(att_err)??
     };
+    if let Some(expected) = expected { expected.check(&file.metadata()?)?; }
     let file = tokio::fs::File::from_std(file);
+    let checker = if expected.is_some() { Some(file.try_clone().await?) } else { None };
     let params = get_s3_params(rpc, conv_id).await?;
     let main_total = sealed_size(size);
     let prev_total = pre
@@ -1329,6 +1334,11 @@ pub(crate) async fn upload_file_in_slot(
         Ok::<Option<Asset>, Error>(Some(asset))
     };
     let (mut object, preview) = tokio::try_join!(main, preview)?;
+    if let (Some(expected), Some(checker)) = (expected, checker) {
+        // The source is no longer read after this check. Never announce an asset
+        // assembled from a file changed in place during preprocessing/upload.
+        expected.check(&checker.metadata().await?)?;
+    }
     object.title = title.to_string();
     object.mime_type = pre.mime_type.clone();
     object.metadata = pre.metadata.clone();
@@ -1364,6 +1374,12 @@ pub struct FileVersion {
 }
 
 impl FileVersion {
+    pub fn size(self) -> u64 { self.len }
+
+    pub fn check(self, metadata: &std::fs::Metadata) -> Result<()> {
+        if self == Self::from_metadata(metadata) && metadata.is_file() { Ok(()) }
+        else { Err(att_err("The file changed on disk. Attach it again to review the new file before sending.")) }
+    }
     pub fn from_metadata(metadata: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -2177,12 +2193,26 @@ pub async fn decode_preview(data: Zeroizing<Vec<u8>>) -> Result<(u32, u32, Vec<u
 /// A preview of a local image for the attach dialog, on the same bounded pool: the file is
 /// size-checked, decoded within a budget and scaled to at most 640x640.
 pub async fn decode_local_preview(path: PathBuf) -> Result<(u32, u32, Vec<u8>)> {
+    local_preview(path, None).await
+}
+
+pub async fn decode_local_preview_versioned(path: PathBuf, expected: FileVersion) -> Result<(u32, u32, Vec<u8>)> {
+    local_preview(path, Some(expected)).await
+}
+
+async fn local_preview(path: PathBuf, expected: Option<FileVersion>) -> Result<(u32, u32, Vec<u8>)> {
     bounded(move || {
-        let len = std::fs::metadata(&path)?.len();
-        if len > MAX_LOCAL_PREVIEW_FILE {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&path)?;
+        let metadata = file.metadata()?;
+        let version = expected.unwrap_or_else(|| FileVersion::from_metadata(&metadata));
+        version.check(&metadata)?;
+        if metadata.len() > MAX_LOCAL_PREVIEW_FILE {
             return Err(att_err("too large for a preview"));
         }
-        let data = Zeroizing::new(std::fs::read(&path)?);
+        let mut data = Zeroizing::new(Vec::new());
+        (&mut file).take(MAX_LOCAL_PREVIEW_FILE + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_LOCAL_PREVIEW_FILE { return Err(att_err("too large for a preview")); }
         let mut img = decode(&data, MAX_LOCAL_PREVIEW_ALLOC)?;
         if img.width() > PREVIEW_SIZE || img.height() > PREVIEW_SIZE {
             img = img.resize(
@@ -2191,6 +2221,7 @@ pub async fn decode_local_preview(path: PathBuf) -> Result<(u32, u32, Vec<u8>)> 
                 image::imageops::FilterType::Triangle,
             );
         }
+        version.check(&file.metadata()?)?;
         let rgba = img.to_rgba8();
         Ok((rgba.width(), rgba.height(), rgba.into_raw()))
     })
@@ -2200,6 +2231,8 @@ pub async fn decode_local_preview(path: PathBuf) -> Result<(u32, u32, Vec<u8>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static FILE_UPLOAD_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[cfg(unix)]
     #[test]
@@ -2254,6 +2287,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_file_uploads_wait_before_io_and_cancel_without_losing_capacity() {
+        let _serialized = FILE_UPLOAD_TESTS.lock().await;
         let held = FILE_UPLOADS.acquire_many(MAX_FILE_UPLOADS as u32).await.unwrap();
         let (rpc, _server) = Rpc::test_connection();
         let progress = |_, _| {};
@@ -2273,7 +2307,7 @@ mod tests {
         let other = FILE_UPLOADS.acquire().await.unwrap();
         let error = tokio::time::timeout(
             Duration::from_millis(20),
-            upload_file_in_slot(&rpc, &[], &[], Path::new(""), "", &progress, &admitted),
+            upload_file_in_slot(&rpc, &[], &[], Path::new(""), "", &progress, &admitted, None),
         )
         .await
         .expect("an admitted upload must not acquire another slot");
@@ -2282,6 +2316,45 @@ mod tests {
         drop(other);
         drop(admitted);
         assert_eq!(FILE_UPLOADS.available_permits(), MAX_FILE_UPLOADS);
+    }
+
+    #[tokio::test]
+    async fn a_queued_upload_rejects_a_source_replaced_before_admission() {
+        let _serialized = FILE_UPLOAD_TESTS.lock().await;
+        use futures_util::FutureExt;
+        let directory = std::env::temp_dir().join(format!("kb-queued-source-{}", hex::encode(random_bytes::<8>())));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("selected.txt");
+        std::fs::write(&path, b"the selected contents").unwrap();
+        let version = FileVersion::from_metadata(&std::fs::metadata(&path).unwrap());
+        let held = FILE_UPLOADS.acquire_many(MAX_FILE_UPLOADS as u32).await.unwrap();
+        let (rpc, _server) = Rpc::test_connection();
+        let progress = |_, _| {};
+        let queued = async {
+            let slot = upload_slot().await?;
+            upload_file_in_slot(&rpc, &[], &[], &path, "", &progress, &slot, Some(version)).await
+        };
+        tokio::pin!(queued);
+        assert!(queued.as_mut().now_or_never().is_none());
+        std::fs::write(&path, b"a later export over the queued path").unwrap();
+        drop(held);
+        let error = tokio::time::timeout(Duration::from_secs(5), queued).await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("file changed"), "reject before asking the RPC connection for upload parameters: {error}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn upload_versions_notice_same_length_changes_to_an_open_source() {
+        let path = std::env::temp_dir().join(format!("kb-source-version-{}", hex::encode(random_bytes::<8>())));
+        std::fs::write(&path, b"old content").unwrap();
+        let opened = std::fs::File::open(&path).unwrap();
+        let version = FileVersion::from_metadata(&opened.metadata().unwrap());
+        std::fs::write(&path, b"new content").unwrap();
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(123)).unwrap();
+        assert!(version.check(&opened.metadata().unwrap()).is_err());
+        drop((opened, writer));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
