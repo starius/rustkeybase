@@ -256,14 +256,20 @@ impl App {
         let Some(change) = toggle(&text, head.min(anchor)..head.max(anchor), format) else {
             return Task::none();
         };
+        // Formatting must not silently remove a recipient, or turn a closing
+        // underscore into part of a different username in the protocol parser.
+        let mut next = text.clone();
+        next.replace_range(change.replace.clone(), &change.replacement);
+        if kbcore::chat::parse_mentions(&text) != kbcore::chat::parse_mentions(&next) {
+            self.banner = Some("Formatting would change who is mentioned. Leave @mentions outside formatting.".into());
+            return Task::none();
+        }
         content.move_to(text_editor::Cursor {
             position: position(&text, change.replace.end),
             selection: Some(position(&text, change.replace.start)),
         });
         // Calculate line/column positions from the intended text before the editor may
         // normalize pasted line endings. Positions remain valid for CRLF and LF alike.
-        let mut next = text.clone();
-        next.replace_range(change.replace, &change.replacement);
         let (head, anchor) = if head < anchor {
             (change.selected.start, change.selected.end)
         } else {
@@ -414,6 +420,31 @@ mod tests {
                 drop(app.update(Msg::Format(Format::Bold)));
                 assert_eq!(app.drafts[&conv].text(), text);
             }
+        }
+    }
+
+    #[test]
+    fn formatting_shortcuts_preserve_protocol_mention_recipients_before_sending() {
+        for (text, selected, format) in [
+            ("@bob please check", 0..4, Format::Bold),
+            ("@bob please check", 0..4, Format::Strike),
+            ("hello @bob", 0..10, Format::Italic),
+        ] {
+            let (mut app, conv) = app(text, selected, false);
+            let selection = app.drafts[&conv].selection();
+            drop(app.update(Msg::Format(format)));
+            assert_eq!(app.drafts[&conv].text(), text);
+            assert_eq!(app.drafts[&conv].selection(), selection);
+            assert!(app.banner.as_deref().is_some_and(|text| text.contains("who is mentioned")));
+        }
+        for format in [Format::Bold, Format::Italic, Format::Strike] {
+            let text = "hello @bob!";
+            let (mut app, conv) = app(text, 0..text.len(), false);
+            drop(app.update(Msg::Format(format)));
+            let formatted = app.drafts[&conv].text();
+            assert_ne!(formatted, text, "formatting that preserves recipients is allowed");
+            assert_eq!(kbcore::chat::parse_mentions(&formatted), kbcore::chat::parse_mentions(text));
+            assert!(app.banner.is_none());
         }
     }
 

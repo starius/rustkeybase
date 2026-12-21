@@ -2314,6 +2314,23 @@ pub const CHANNEL_MENTION_HERE: i64 = 2;
 /// without `@` and `#channel`; `@channel`/`@everyone`/`@here` excluded) and the channel mention.
 /// Code (``` blocks and `spans`) is skipped; quoted lines are not.
 pub fn parse_mentions(body: &str) -> (Vec<String>, i64) {
+    let (mut names, mut channel) = (Vec::new(), CHANNEL_MENTION_NONE);
+    for range in mention_ranges(body) {
+        let name = body[range.start + 1..range.end].split('#').next().unwrap();
+        match name.to_ascii_lowercase().as_str() {
+            "channel" | "everyone" => channel = CHANNEL_MENTION_ALL,
+            "here" if channel != CHANNEL_MENTION_ALL => channel = CHANNEL_MENTION_HERE,
+            "here" => {}
+            _ => names.push(name.to_string()),
+        }
+    }
+    (names, channel)
+}
+
+/// The original byte ranges of `@name` recognized by the protocol mention parser.
+/// An optional `#channel` suffix is excluded. Renderers must not infer recipients after
+/// removing formatting delimiters or quote prefixes.
+pub fn mention_ranges(body: &str) -> Vec<std::ops::Range<usize>> {
     // utils.ReplaceQuotedSubstrings: blank out ```…``` then `…` (non-greedy, across lines).
     let mut b = body.as_bytes().to_vec();
     for fence in [&b"```"[..], &b"`"[..]] {
@@ -2330,7 +2347,7 @@ pub fn parse_mentions(body: &str) -> (Vec<String>, i64) {
     }
     // atMentionRegExp: (?:^|[\s([/{:;.,!?"'])(@[a-zA-Z0-9][a-zA-Z0-9._]*[a-zA-Z0-9_]+(?:#[a-z0-9A-Z_-]+)?)
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let (mut names, mut channel) = (Vec::new(), CHANNEL_MENTION_NONE);
+    let mut ranges = Vec::new();
     let mut i = 0;
     while i < b.len() {
         let at_ok = b[i] == b'@'
@@ -2351,7 +2368,6 @@ pub fn parse_mentions(body: &str) -> (Vec<String>, i64) {
             i += 1;
             continue;
         }
-        let name = String::from_utf8_lossy(&b[start..end]).into_owned();
         let mut next = end;
         if b.get(end) == Some(&b'#') {
             let mut e = end + 1;
@@ -2362,15 +2378,10 @@ pub fn parse_mentions(body: &str) -> (Vec<String>, i64) {
                 next = e;
             }
         }
-        match name.to_lowercase().as_str() {
-            "channel" | "everyone" => channel = CHANNEL_MENTION_ALL,
-            "here" if channel != CHANNEL_MENTION_ALL => channel = CHANNEL_MENTION_HERE,
-            "here" => {}
-            _ => names.push(name),
-        }
+        ranges.push(i..end);
         i = next;
     }
-    (names, channel)
+    ranges
 }
 
 fn find_bytes(h: &[u8], n: &[u8]) -> Option<usize> {

@@ -51,12 +51,13 @@ struct Input<'a> {
     positions: Option<&'a [usize]>,
     base: usize,
     matches: &'a [(usize, usize)],
+    mentions: &'a [std::ops::Range<usize>],
 }
 
 impl<'a> Input<'a> {
     fn slice(self, range: std::ops::Range<usize>) -> Self {
         Self { text: &self.text[range.clone()], positions: self.positions.map(|p| &p[range.clone()]),
-            base: self.base + range.start, matches: self.matches }
+            base: self.base + range.start, matches: self.matches, mentions: self.mentions }
     }
 
     fn trim(self) -> Self {
@@ -125,7 +126,8 @@ pub fn parse(text: &str, channels: bool) -> Vec<Block> {
 
 fn parse_highlighted(text: &str, channels: bool, matches: &[(usize, usize)]) -> Vec<HighlightedBlock> {
     let mut out = Vec::new();
-    let mut rest = Input { text, positions: None, base: 0, matches };
+    let mentions = kbcore::chat::mention_ranges(text);
+    let mut rest = Input { text, positions: None, base: 0, matches, mentions: &mentions };
     // Fenced code first: ``` … ``` anywhere (Go/JS: anyScopeRegex), the rest is prose.
     while let Some(start) = rest.text.find("```") {
         let after = rest.slice(start + 3..rest.text.len());
@@ -184,7 +186,7 @@ pub fn parse_bounded_highlighted(text: &str, channels: bool, matches: &[(usize, 
     let mut cut = text.len().min(MAX_RENDER_BYTES);
     while !text.is_char_boundary(cut) { cut -= 1; }
     let plain = &text[..cut];
-    let input = Input { text: plain, positions: None, base: 0, matches: &merged };
+    let input = Input { text: plain, positions: None, base: 0, matches: &merged, mentions: &[] };
     (vec![HighlightedBlock { block: Block::Para(vec![Inline::Text(plain.to_string(), Style::default())]),
         highlights: vec![input.highlights(plain, false)] }], true)
 }
@@ -200,7 +202,7 @@ fn prose(text: Input<'_>, channels: bool, out: &mut Vec<HighlightedBlock>) {
         if lines.is_empty() { return; }
         let mut joined = String::new();
         let mut positions = Vec::new();
-        let track = !text.matches.is_empty();
+        let track = !text.matches.is_empty() || !text.mentions.is_empty();
         for (i, line) in lines.iter().enumerate() {
             if i > 0 {
                 joined.push('\n');
@@ -209,7 +211,7 @@ fn prose(text: Input<'_>, channels: bool, out: &mut Vec<HighlightedBlock>) {
             joined.push_str(line.text);
             if track { positions.extend((0..line.text.len()).map(|i| line.position(i))); }
         }
-        let input = Input { text: &joined, positions: track.then_some(positions.as_slice()), base: 0, matches: text.matches };
+        let input = Input { text: &joined, positions: track.then_some(positions.as_slice()), base: 0, matches: text.matches, mentions: text.mentions };
         let mut inl = Inlines::default();
         parse_inline(input, Style::default(), channels, &mut inl);
         out.push(HighlightedBlock { block: if quote { Block::Quote(inl.values) } else { Block::Para(inl.values) }, highlights: inl.highlights });
@@ -237,7 +239,8 @@ fn prose(text: Input<'_>, channels: bool, out: &mut Vec<HighlightedBlock>) {
 #[cfg(test)]
 pub fn inlines(text: &str, channels: bool) -> Vec<Inline> {
     let mut out = Inlines::default();
-    parse_inline(Input { text, positions: None, base: 0, matches: &[] }, Style::default(), channels, &mut out);
+    let mentions = kbcore::chat::mention_ranges(text);
+    parse_inline(Input { text, positions: None, base: 0, matches: &[], mentions: &mentions }, Style::default(), channels, &mut out);
     out.values
 }
 
@@ -361,7 +364,13 @@ fn inline_code_end(text: &str) -> Option<usize> {
 }
 
 fn parse_inline(input: Input<'_>, st: Style, channels: bool, out: &mut Inlines) {
-    let pairs = emphasis_pairs(input.text);
+    let pairs: Vec<_> = emphasis_pairs(input.text).into_iter().filter(|pair| {
+        // An underscore can be part of a protocol username. Treating it as a
+        // closing style marker would display and link a different account.
+        let close = input.position(pair.close);
+        let index = input.mentions.partition_point(|range| range.end <= close);
+        !input.mentions.get(index).is_some_and(|range| range.start < close && close < range.end)
+    }).collect();
     parse_inline_level(input, st, channels, out, &pairs, 0, 0);
 }
 
@@ -430,10 +439,10 @@ fn parse_inline_level(input: Input<'_>, st: Style, channels: bool, out: &mut Inl
             i += n;
             continue;
         }
-        if c == '@' && boundary_before(text, i) {
+        if c == '@' && let Ok(index) = input.mentions.binary_search_by_key(&input.position(i), |range| range.start) {
             let n = name_len(&rest[1..], &['.']);
             let name = rest[1..1 + n].trim_end_matches('.');
-            if name.len() >= 2 {
+            if name.len() >= 2 && input.position(i + name.len()) + 1 == input.mentions[index].end {
                 emit(out, Inline::Mention(name.to_string()), &mut plain, i..i + 1 + name.len(), input.slice(i..i + 1 + name.len()), false);
                 i += 1 + name.len();
                 continue;
@@ -650,6 +659,38 @@ mod tests {
         assert_eq!(inlines("*_x_*", false), vec![t("x", bi)]);
         assert_eq!(inlines("\\*not\\*", false), vec![t("*not*", N)]);
         assert_eq!(inlines("~gone~", false), vec![t("gone", Style { strike: true, ..N })]);
+    }
+
+    #[test]
+    fn highlighted_mentions_match_protocol_semantics_inside_formatting_and_quotes() {
+        for (text, expected) in [
+            ("*@bob* please check", vec![]),
+            ("_*@bob*_", vec![]),
+            ("*hello @bob*", vec!["bob"]),
+            ("_hello @bob_", vec!["bob_"]),
+            ("> 猫 _hello @bob_", vec!["bob_"]),
+            ("猫 *@bob* and *hello @carol*", vec!["carol"]),
+            ("> *@bob*\n> hello @carol", vec!["carol"]),
+            (">@bob\n> (@carol)", vec!["carol"]),
+            ("`@bob` and ```@carol``` @alice", vec!["alice"]),
+        ] {
+            let rendered: Vec<_> = parse(text, false).iter().flat_map(|block| match block {
+                Block::Para(inlines) | Block::Quote(inlines) => inlines.iter().filter_map(|inline| {
+                    if let Inline::Mention(name) = inline { Some(name.clone()) } else { None }
+                }).collect(),
+                Block::Code(_) => vec![],
+            }).collect();
+            assert_eq!(rendered, expected, "{text}");
+            assert_eq!(kbcore::chat::parse_mentions(text).0, expected, "{text}");
+        }
+        assert_eq!(inlines("*@bob*", false), vec![t("@bob", B)]);
+        let source = "猫\n> *@bob* and *hello @carol*";
+        let start = source.find("@carol").unwrap();
+        let (blocks, truncated) = parse_bounded_highlighted(source, false, &[(start, start + 6)]);
+        assert!(!truncated);
+        assert!(blocks.iter().any(|block| matches!(&block.block, Block::Quote(inlines)
+            if inlines.iter().zip(&block.highlights).any(|(inline, ranges)|
+                matches!(inline, Inline::Mention(name) if name == "carol") && ranges == &[(0, 6)]))));
     }
 
     #[test]
