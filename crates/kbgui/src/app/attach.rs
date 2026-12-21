@@ -92,6 +92,13 @@ pub struct Dialog {
     /// absent when there is none.
     pub previews: HashMap<PathBuf, Option<image::Handle>>,
     versions: HashMap<PathBuf, FileVersion>,
+    preview_handle: Option<iced::task::Handle>,
+}
+
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        if let Some(handle) = self.preview_handle.take() { handle.abort(); }
+    }
 }
 
 /// All attachment state of a session.
@@ -265,6 +272,7 @@ impl Dialog {
             error: None,
             previews: HashMap::new(),
             versions: HashMap::new(),
+            preview_handle: None,
         }
     }
 }
@@ -547,28 +555,13 @@ impl App {
             self.files.dialog = Some(Dialog::new(conv, epoch));
         }
         let d = self.files.dialog.as_mut().expect("created above");
-        let epoch = d.epoch;
         let mut tasks = vec![operation::focus(CAPTION_ID)];
         for p in paths {
             if let Ok(metadata) = std::fs::metadata(&p) && metadata.is_file() {
                 let version = FileVersion::from_metadata(&metadata);
                 d.source_revision += 1;
                 let changed = d.versions.insert(p.clone(), version).is_some_and(|old| old != version);
-                if is_image(&p) && (changed || !d.previews.contains_key(&p)) {
-                    d.previews.insert(p.clone(), None);
-                    let q = p.clone();
-                    tasks.push(Task::perform(
-                        kbcore::attachments::decode_local_preview_versioned(p.clone(), version),
-                        move |r| {
-                            let img = r.ok().map(|(width, height, rgba)| Image {
-                                width,
-                                height,
-                                rgba,
-                            });
-                            wrap(AttachMsg::LocalPreview(epoch, q.clone(), version, img))
-                        },
-                    ));
-                }
+                if changed { d.previews.remove(&p); }
                 if d.files.iter().skip(d.index).any(|(path, _)| path == &p) {
                     d.error = changed.then(|| "The file changed. Review the newly selected file before sending.".into());
                     continue;
@@ -579,6 +572,7 @@ impl App {
                 d.error = Some(format!("Not a file: {}", p.display()));
             }
         }
+        tasks.push(self.refresh_local_preview());
         Task::batch(tasks)
     }
 
@@ -607,13 +601,26 @@ impl App {
         d.source_revision += 1;
         d.error = None;
         if let Some(parent) = path.parent() { self.files.last_dir = Some(parent.to_path_buf()); }
+        Task::batch([self.refresh_local_preview(), operation::focus(CAPTION_ID)])
+    }
+
+    /// Only the current file needs a decoded preview. Dropping its abort-on-drop
+    /// handle cancels queued decoder work when advancing or closing the dialog.
+    fn refresh_local_preview(&mut self) -> Task<Msg> {
+        let Some(d) = self.files.dialog.as_mut() else { return Task::none(); };
+        let current = d.files.get(d.index).map(|(p, _)| p.clone());
+        d.previews.retain(|p, _| Some(p) == current.as_ref());
+        if current.as_ref().is_some_and(|p| d.previews.contains_key(p)) { return Task::none(); }
+        if let Some(handle) = d.preview_handle.take() { handle.abort(); }
+        let Some(path) = current.filter(|p| is_image(p)) else { return Task::none(); };
+        let Some(version) = d.versions.get(&path).copied() else { return Task::none(); };
+        d.previews.insert(path.clone(), None);
         let epoch = d.epoch;
-        if is_image(&path) {
-            d.previews.insert(path.clone(), None);
-            Task::perform(kbcore::attachments::decode_local_preview_versioned(path.clone(), version), move |r| {
-                wrap(AttachMsg::LocalPreview(epoch, path.clone(), version, r.ok().map(|(width, height, rgba)| Image { width, height, rgba })))
-            })
-        } else { operation::focus(CAPTION_ID) }
+        let (task, handle) = Task::perform(kbcore::attachments::decode_local_preview_versioned(path.clone(), version), move |r| {
+            wrap(AttachMsg::LocalPreview(epoch, path.clone(), version, r.ok().map(|(width, height, rgba)| Image { width, height, rgba })))
+        }).abortable();
+        d.preview_handle = Some(handle.abort_on_drop());
+        task
     }
 
     /// Start uploading the dialog's file `i`.
@@ -780,7 +787,7 @@ impl App {
                 d.index += 1;
                 if d.index < d.files.len() {
                     self.files.dialog = Some(d);
-                    return Task::batch([task, operation::focus(CAPTION_ID)]);
+                    return Task::batch([task, self.refresh_local_preview(), operation::focus(CAPTION_ID)]);
                 }
                 self.close_attachment_dialogs();
                 return Task::batch([task, operation::focus(COMPOSER_ID)]);
@@ -851,7 +858,9 @@ impl App {
                 }
             }
             AttachMsg::LocalPreview(epoch, p, version, img) => {
-                if let Some(d) = self.files.dialog.as_mut().filter(|d| d.epoch == epoch && d.versions.get(&p) == Some(&version)) {
+                if let Some(d) = self.files.dialog.as_mut().filter(|d| d.epoch == epoch && d.versions.get(&p) == Some(&version)
+                    && d.files.get(d.index).is_some_and(|(path, _)| *path == p)) {
+                    d.preview_handle = None;
                     match img {
                         Some(i) => {
                             if let Some(slot) = d.previews.get_mut(&p) {
@@ -1422,6 +1431,40 @@ mod tests {
     }
 
     #[test]
+    fn selecting_many_images_keeps_only_the_current_preview_and_cancels_old_work() {
+        let mut a = app("me", "chat");
+        let conv = ConvId("chat".into());
+        let marker = TempFile::new();
+        let dir = marker.0.with_extension("images");
+        std::fs::create_dir(&dir).unwrap();
+        let paths: Vec<_> = (0..1000).map(|i| {
+            let path = dir.join(format!("image-{i}.png"));
+            std::fs::write(&path, b"synthetic unpolled image").unwrap();
+            path
+        }).collect();
+        let task = a.add_files(conv.clone(), paths.clone());
+        assert!(task.units() <= 2, "one preview task plus focus, regardless of selected count");
+        let d = a.files.dialog.as_ref().unwrap();
+        assert_eq!(d.files.len(), 1000);
+        assert_eq!(d.previews.len(), 1);
+        let (epoch, version) = (d.epoch, d.versions[&paths[0]]);
+        let old_handle = d.preview_handle.as_ref().unwrap().clone();
+        // Advance before the first decode completes; old queued work must be canceled.
+        drop(a.on_attach(AttachMsg::Next));
+        assert!(old_handle.is_aborted());
+        let d = a.files.dialog.as_ref().unwrap();
+        assert_eq!(d.previews.len(), 1);
+        assert!(d.previews.contains_key(&paths[1]));
+        drop(a.on_attach(AttachMsg::LocalPreview(epoch, paths[0].clone(), version, Some(Image { width: 1, height: 1, rgba: vec![0; 4] }))));
+        assert_eq!(a.files.dialog.as_ref().unwrap().previews.len(), 1, "a late old image cannot be retained");
+        let handle = a.files.dialog.as_ref().unwrap().preview_handle.as_ref().unwrap().clone();
+        drop(a.on_attach(AttachMsg::Cancel));
+        assert!(handle.is_aborted());
+        drop(task); // No decoder or transfer is polled by this resource-bound test.
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn changed_sources_do_not_restart_a_failed_upload_under_the_old_id() {
         let mut a = app("me", "chat");
         let conv = ConvId("chat".into());
@@ -1909,6 +1952,7 @@ mod tests {
         assert_eq!(a.files.picking.as_ref(), Some(&current));
         let d = a.files.dialog.as_mut().unwrap();
         let version = FileVersion::from_metadata(&std::fs::metadata(&path.0).unwrap());
+        d.files.push((path.0.clone(), String::new()));
         d.versions.insert(path.0.clone(), version);
         d.previews.insert(path.0.clone(), None);
         let current_epoch = d.epoch;
