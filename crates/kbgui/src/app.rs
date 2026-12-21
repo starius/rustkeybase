@@ -420,6 +420,11 @@ impl Drop for Thread {
 }
 
 impl Thread {
+    /// A cached preview may have missed messages before the first live push.
+    fn has_live_tail(&self) -> bool {
+        !self.newer && !self.previewed
+    }
+
     /// A window request (around a message, or a newer page) is in flight.
     fn fetching_window(&self) -> bool {
         self.around.is_some() || self.newer_loading
@@ -455,7 +460,7 @@ impl Thread {
                 if self.msgs.loading() { self.msgs.push_pending(m); }
                 else { self.below.insert(m.id, m); }
             }
-            (_, Some(l)) if self.newer && m.id > l => self.msgs.push_pending(m),
+            (_, end) if !self.has_live_tail() && end.is_none_or(|l| m.id > l) => self.msgs.push_pending(m),
             _ => self.msgs.push(m),
         }
     }
@@ -1628,7 +1633,7 @@ impl App {
         if !self.viewing_chat(&id) || self.kept_unread.as_ref().is_some_and(|(k, _)| *k == id) {
             return Task::none();
         }
-        let Some(last) = self.threads.get(&id).and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
+        let Some(last) = self.threads.get(&id).filter(|t| !t.previewed).and_then(|t| t.msgs.data.as_ref()?.last()).map(|m| m.id) else {
             return Task::none();
         };
         match self.conv(&id) {
@@ -2622,9 +2627,12 @@ impl App {
             Data::ThreadCached(id, req, r) => {
                 let Some(t) = self.threads.get_mut(&id) else { return Task::none() };
                 // Only while the thread's own load is still on its way, and nothing is shown.
-                if let Ok(Some((msgs, cursor))) = r
-                    && t.msgs.preview(req, msgs, |m| cursor.is_none_or(|first| m.id >= first))
-                {
+                let Ok(Some((msgs, cursor))) = r else { return Task::none() };
+                // Even a push that beat this preview must wait for the fresh tail.
+                let last = msgs.last().map(|m| m.id);
+                if t.msgs.preview(req, msgs, |m| {
+                    last.is_some_and(|end| m.id <= end) && cursor.is_none_or(|first| m.id >= first)
+                }) {
                     t.previewed = true;
                     // This may remain the displayed page if the network sync fails.
                     t.cursor = cursor;
@@ -3061,8 +3069,9 @@ impl App {
                 let mut task = Task::none();
                 if let Some(t) = self.threads.get_mut(&id) {
                     t.note_during(&m);
-                    if t.newer {
-                        // Not after the loaded window: it comes with the newer pages.
+                    if !t.has_live_tail() {
+                        // Keep pushes for a fetch in flight. Otherwise the next synced
+                        // page will supply them along with any missed messages.
                         t.msgs.push_pending(m);
                     } else {
                         let appended = t.msgs.data.as_ref().is_some_and(|d| d.last().is_none_or(|l| l.id < m.id));

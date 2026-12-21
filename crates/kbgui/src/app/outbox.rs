@@ -62,7 +62,7 @@ impl App {
                 (thread.new_after, thread.marked_unread) = (None, false);
             }
             thread.note_during(&message);
-            if thread.newer {
+            if !thread.has_live_tail() {
                 thread.msgs.push_pending(message);
             } else {
                 thread.msgs.push(message);
@@ -73,7 +73,7 @@ impl App {
         }
         let bound = self.bound(conv);
         let scroll = !fenced && self.threads.get(conv).is_some_and(|thread| {
-            !thread.newer && thread.around.is_none() && !thread.msgs.loading()
+            thread.has_live_tail() && thread.around.is_none() && !thread.msgs.loading()
         });
         (bound, scroll)
     }

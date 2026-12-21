@@ -460,7 +460,7 @@ impl App {
         }
         if self.pending_page_up == Some(t.older_req) { self.pending_page_up = None; }
         let loaded = t.first_last().is_some_and(|(a, b)| a <= msg && msg <= b)
-            || (t.first_last().is_some_and(|(_, b)| msg > b) && !t.newer)
+            || (t.first_last().is_some_and(|(_, b)| msg > b) && t.has_live_tail())
             || (t.first_last().is_some_and(|(a, _)| msg < a) && !t.more);
         if loaded {
             // A newer choice in this window supersedes a pending jump elsewhere.
@@ -683,7 +683,7 @@ impl App {
         let Some(t) = self.threads.get_mut(&conv) else { return Task::none() };
         if self.pending_page_up == Some(t.older_req) { self.pending_page_up = None; }
         t.jump = None;
-        let gone = if t.newer || t.around.is_some() {
+        let gone = if !t.has_live_tail() || t.around.is_some() {
             let mut t = self.threads.remove(&conv).expect("checked above");
             let ids = t.drop_msgs(|_| true);
             for id in &ids {
@@ -719,7 +719,7 @@ impl App {
         if self.pending_page_up == Some(t.older_req) { self.pending_page_up = None; }
         t.jump = None;
         t.from_bottom = 0.0;
-        if t.newer || t.around.is_some() {
+        if t.newer || t.around.is_some() || (t.previewed && !t.msgs.loading()) {
             return Task::batch([self.load_thread(conv.clone()), to_bottom(&conv)]);
         }
         Task::batch([to_bottom(&conv), self.read_visible_tail(&conv)])
@@ -1203,6 +1203,39 @@ mod app_tests {
         assert_eq!((t.cursor, t.newer_cursor), (Some(995), None));
         assert!(!t.newer);
         assert_eq!(a.conv(&conv).unwrap().read_upto, 1002);
+    }
+
+    #[test]
+    fn pushes_cannot_mark_a_gap_read_on_either_side_of_a_failed_preview_sync() {
+        for timing in ["before preview", "during sync", "after failure"] {
+            let (mut a, conv) = unread_window();
+            a.threads.remove(&conv);
+            drop(a.load_thread(conv.clone()));
+            let request = a.threads[&conv].msgs.in_flight.unwrap();
+            let push = || Event::NewMessage(conv.clone(), msg(1001, "live"));
+            if timing == "before preview" { drop(a.on_event(push())); }
+            drop(a.on_data(Data::ThreadCached(conv.clone(), request, Ok(Some((
+                vec![msg(900, "cached")], Some(899),
+            ))))));
+            if timing == "during sync" { drop(a.on_event(push())); }
+            drop(a.on_data(Data::Thread(conv.clone(), request, Err(BackendError("offline".into())))));
+            if timing == "after failure" { drop(a.on_event(push())); }
+            drop(a.on_event(Event::Changed(conv.clone(), msg(1001, "edit"))));
+            drop(a.settle_sent_message(&conv, msg(1002, "sent")));
+            drop(a.mark_read());
+            assert_eq!(ids(&a, &conv), [900], "{timing}");
+            assert_eq!(a.conv(&conv).unwrap().read_upto, 900);
+            assert!(!a.reads.contains_key(&conv));
+
+            drop(a.load_thread(conv.clone()));
+            let request = a.threads[&conv].msgs.in_flight.unwrap();
+            drop(a.on_event(Event::NewMessage(conv.clone(), msg(1003, "during retry"))));
+            assert_eq!(ids(&a, &conv), [900]);
+            let rows = (901..=1002).map(|id| msg(id, "synced")).collect();
+            drop(a.on_data(Data::Thread(conv.clone(), request, Ok((rows, Some(901))))));
+            assert_eq!(ids(&a, &conv), (901..=1003).collect::<Vec<_>>());
+            assert_eq!(a.conv(&conv).unwrap().read_upto, 1003);
+        }
     }
 
     #[test]
