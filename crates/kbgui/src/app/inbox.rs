@@ -55,6 +55,10 @@ impl Badges {
         self.total.remove(id);
     }
 
+    pub(super) fn desktop_count(&self, id: &ConvId) -> Option<u32> {
+        self.desktop.get(id).copied()
+    }
+
     pub(super) fn apply(&self, summaries: &mut [ConvSummary]) {
         for summary in summaries {
             if let Some(count) = self.desktop.get(&summary.id) { summary.unread_count = *count; }

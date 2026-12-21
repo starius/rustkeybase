@@ -575,16 +575,19 @@ fn successful_badge_refreshes_coalesce_staggered_expiries() {
     app.inbox.data = Some(vec![chat]);
     let expire = |app: &mut App, n| {
         incoming(app, &id, ChatMessage { explode: Some(i64::MAX), ..message(n, "@me") });
-        app.conv_mut(&id).unwrap().unread_count = 1;
         app.attention.live.get_mut(&id).unwrap().mentions.get_mut(&n).unwrap().2 = Some(1);
         drop(app.update(Msg::Tick));
     };
+    drop(app.on_event(Event::Unread(id.clone(), 1)));
     expire(&mut app, 11);
     assert_eq!(backend.unread_badge_requests(), 1);
     let first = app.attention.request.unwrap();
     drop(app.attention_done(first, Ok(vec![kbcore::client::UnreadBadge {
         conv: id.0.clone(), desktop: 0, total: Some(9),
     }])));
+    // A real positive badge supersedes the refresh's pending zero. Later expiries
+    // arrive without another badge push, so they must share the same cooldown timer.
+    drop(app.on_event(Event::Unread(id.clone(), 1)));
     expire(&mut app, 12);
     let timer = app.attention.request.unwrap();
     for n in 13..20 { expire(&mut app, n); }
@@ -621,6 +624,47 @@ fn attention_expiry_preserves_inflight_page_guards_and_retires_preview_decodes()
         if let Some(request) = request {
             drop(app.on_data(Data::Thread(id.clone(), request, Ok((vec![original], None)))));
             assert!(matches!(app.msg(&id, 11).unwrap().body, Body::Exploded { .. }), "an older page cannot restore text");
+        }
+    }
+}
+
+
+#[test]
+fn mentions_expiring_before_initial_inbox_completion_invalidate_pending_desktop_counts() {
+    for (summary_count, pushed_count, refresh) in [(1, None, true), (0, Some(1), true), (1, Some(0), false)] {
+        let (mut app, id) = app(NotificationMode::Mentions);
+        let mut summary = app.inbox.data.take().unwrap().pop().unwrap();
+        summary.unread_count = summary_count;
+        drop(app.load_inbox());
+        let inbox = app.inbox.in_flight.unwrap();
+        app.apply_summary(summary);
+        if let Some(count) = pushed_count { drop(app.on_event(Event::Unread(id.clone(), count))); }
+        drop(app.on_event(Event::UnreadTotal(id.clone(), Some(2))));
+        incoming(&mut app, &id, ChatMessage { explode: Some(i64::MAX), ..message(11, "hello @me") });
+        incoming(&mut app, &id, message(12, "ordinary unread"));
+        app.attention.live.get_mut(&id).unwrap().mentions.get_mut(&11).unwrap().2 = Some(1);
+        drop(app.update(Msg::Tick));
+        assert_eq!(app.attention.invalid_badges.contains_key(&id), refresh);
+        assert_eq!(app.attention.request.is_some(), refresh);
+        assert!(app.inbox.data.is_none(), "the metadata and counts are still pending");
+
+        // The older snapshot omits the new conversation; its verified pending row and
+        // count-only pushes merge only now, after the mention's local expiry.
+        drop(app.update(Msg::Data(app.generation, Box::new(Data::Inbox(inbox, Ok(vec![]))))));
+        let chat = app.conv(&id).unwrap();
+        assert_eq!(chat.unread_count, pushed_count.unwrap_or(summary_count));
+        assert_eq!(chat.unread_total, Some(2));
+        assert!(app.chat_has_unread(chat));
+        assert!(!app.account_has_attention(), "pending stale counts must not restore the orange indicator");
+        if refresh {
+            let request = app.attention.request.unwrap();
+            drop(app.attention_done(request, Ok(vec![kbcore::client::UnreadBadge {
+                conv: id.0.clone(), desktop: 0, total: Some(1),
+            }])));
+            assert!(app.attention.invalid_badges.is_empty());
+            assert_eq!(app.conv(&id).unwrap().unread_total, Some(1));
+            assert!(app.chat_has_unread(app.conv(&id).unwrap()));
+            assert!(!app.account_has_attention());
         }
     }
 }

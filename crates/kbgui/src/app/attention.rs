@@ -134,10 +134,10 @@ impl App {
         // Expiry only changes the orange indicator when a mentions-policy chat
         // still has a nonzero server desktop count. Muted/Never chats and a
         // settled zero badge can retire their local evidence without syncAll.
-        let refresh = self.conv(conv).is_some_and(|chat| {
+        let refresh = self.conversation_summary(conv).is_some_and(|chat| {
             !chat.muted && !chat.left && chat.error.is_none()
                 && chat.notifications.desktop == NotificationMode::Mentions
-                && chat.unread_count > 0
+                && self.inbox_badges.desktop_count(conv).unwrap_or(chat.unread_count) > 0
         });
         if let Some(live) = self.attention.live.get_mut(conv)
             && live.mentions.remove(&id).is_some()
