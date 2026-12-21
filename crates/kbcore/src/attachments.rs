@@ -1503,13 +1503,14 @@ fn numbered(name: &str, n: u32) -> String {
 ///
 /// - `Replace`: plaintext goes to an owned temporary sibling, renamed over the destination by
 ///   `commit` once the download is verified; an existing file is untouched until then.
-/// - `New` and `Unique`: the destination name is reserved with `create_new` and the plaintext
-///   is written into that very file. Nothing is ever renamed over a name, so a file that
-///   appears there meanwhile can't be overwritten.
+/// - `New` and `Unique`: plaintext also goes to a private temporary sibling. Commit
+///   publishes it atomically without replacing anything at the final name. Numbered
+///   destinations are chosen at commit, so concurrent downloads remain distinct.
 pub struct OutputFile {
     out: Owned,
     /// `Replace`: where `out` (a temporary) is moved by `commit`.
     rename_to: Option<(PathBuf, FileVersion)>,
+    create_to: Option<(PathBuf, bool)>,
     file: Option<tokio::fs::File>,
 }
 
@@ -1526,38 +1527,29 @@ impl OutputFile {
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
             _ => PathBuf::from("."),
         };
-        let (out, file, rename_to) = match mode {
+        let rename_to = match mode {
             SaveMode::Replace | SaveMode::ReplaceConfirmed(_) => {
                 let current = FileVersion::at(dest)?;
                 if matches!(mode, SaveMode::ReplaceConfirmed(expected) if expected != current) {
                     return Err(att_err("the destination changed; choose Save As again"));
                 }
-                let tag = hex::encode(crate::crypto::random_bytes::<6>());
-                // A valid destination can already use the filesystem's full name limit.
-                // Keep the temporary sibling independent of its basename.
-                let (o, f) = Owned::create(dir.join(format!(".rustkeybase-{tag}.part"))).await?;
-                (o, f, Some((dest.to_path_buf(), current)))
+                Some((dest.to_path_buf(), current))
             }
             SaveMode::New => {
-                let (o, f) = Owned::create(dest.to_path_buf()).await?;
-                (o, f, None)
-            }
-            SaveMode::Unique => {
-                let mut n = 0;
-                loop {
-                    match Owned::create(dir.join(numbered(&name, n))).await {
-                        Ok((o, f)) => break (o, f, None),
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => {
-                            n += 1
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
+                if std::fs::symlink_metadata(dest).is_ok() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
                 }
+                None
             }
+            SaveMode::Unique => None,
         };
+        let create_to = rename_to.is_none().then(|| (dir.join(&name), mode == SaveMode::Unique));
+        let tag = hex::encode(crate::crypto::random_bytes::<6>());
+        let (out, file) = Owned::create(dir.join(format!(".rustkeybase-{tag}.part"))).await?;
         Ok(OutputFile {
             out,
             rename_to,
+            create_to,
             file: Some(file),
         })
     }
@@ -1578,10 +1570,45 @@ impl OutputFile {
         match self.rename_to.take() {
             Some((target, expected)) => self.replace(target, expected).await,
             None => {
-                self.out.keep = true;
-                Ok(self.out.path.clone())
+                let (target, unique) = self.create_to.take().expect("new output destination");
+                self.publish_new(target, unique).await
             }
         }
+    }
+
+    async fn publish_new(mut self, target: PathBuf, unique: bool) -> Result<PathBuf> {
+        let path = self.out.path.clone();
+        #[cfg(unix)]
+        let identity = self.out.id;
+        // Keep cleanup ownership in this future. If canceled before the queued
+        // worker starts, the temporary disappears and cannot be published later.
+        let result = tokio::task::spawn_blocking(move || {
+            let ours = std::fs::symlink_metadata(&path).is_ok_and(|metadata| {
+                #[cfg(unix)] {
+                    use std::os::unix::fs::MetadataExt;
+                    (metadata.dev(), metadata.ino()) == identity
+                }
+                #[cfg(not(unix))] { let _ = metadata; true }
+            });
+            if !ours { return Err(att_err("the temporary download was replaced")); }
+            let name = target.file_name().unwrap().to_string_lossy();
+            for n in 0..=10_000 {
+                let destination = if n == 0 { target.clone() } else { target.with_file_name(numbered(&name, n)) };
+                match publish_without_replacement(&path, &destination) {
+                    Ok(()) => return Ok(destination),
+                    Err(e) if unique && e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => {},
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            unreachable!("bounded numbered output loop")
+        }).await.map_err(att_err)?;
+        if result.is_ok() {
+            // Linux rename has removed the temporary. Other platforms may use a
+            // hard link; remove only that temporary name, leaving the published file.
+            if self.out.ours() { let _ = std::fs::remove_file(&self.out.path); }
+            self.out.keep = true;
+        }
+        result
     }
 
     async fn replace(mut self, target: PathBuf, expected: FileVersion) -> Result<PathBuf> {
@@ -1609,6 +1636,23 @@ impl OutputFile {
         if result.is_ok() { self.out.keep = true; }
         result
     }
+}
+
+/// Atomic publication of a completed temporary, never replacing an existing entry.
+#[cfg(target_os = "linux")]
+fn publish_without_replacement(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are owned NUL-terminated strings for this call. No
+    // descriptors or pointers are retained by renameat2.
+    let result = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish_without_replacement(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)
 }
 
 /// Delete `assets` of conversation `conv_id` from S3 after their messages were deleted (Go's
@@ -2671,37 +2715,58 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("x.txt");
-        // Two concurrent saves to the same new path: the second one fails at once.
+        // Concurrent saves remain private until commit; only one can publish.
         let mut first = OutputFile::create(&p, SaveMode::New).await.unwrap();
-        let second = OutputFile::create(&p, SaveMode::New).await;
-        assert!(matches!(second, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists));
+        let mut second = OutputFile::create(&p, SaveMode::New).await.unwrap();
+        assert!(!p.exists(), "partial plaintext is not exposed at the chosen name");
         use tokio::io::AsyncWriteExt;
         first.file().write_all(b"ours").await.unwrap();
+        second.file().write_all(b"second").await.unwrap();
         assert_eq!(first.commit().await.unwrap(), p);
+        assert!(second.commit().await.is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"ours");
         assert!(OutputFile::create(&p, SaveMode::New).await.is_err());
-        // A file installed at the name during a download is never overwritten.
+        // A document saved while downloading is never overwritten or mixed with ours.
         let r = dir.join("r.txt");
         let mut dl = OutputFile::create(&r, SaveMode::New).await.unwrap();
         dl.file().write_all(b"ours").await.unwrap();
-        std::fs::remove_file(&r).unwrap();
         std::fs::write(&r, b"theirs").unwrap();
         assert!(dl.commit().await.is_err());
         assert_eq!(std::fs::read(&r).unwrap(), b"theirs");
-        let dl = OutputFile::create(&dir.join("u.txt"), SaveMode::Unique).await.unwrap();
-        let u = dl.out.path.clone();
-        std::fs::remove_file(&u).unwrap();
+        let u = dir.join("u.txt");
+        let mut dl = OutputFile::create(&u, SaveMode::Unique).await.unwrap();
+        dl.file().write_all(b"verified attachment").await.unwrap();
         std::fs::write(&u, b"theirs").unwrap();
-        assert!(dl.commit().await.is_err());
+        let published = dl.commit().await.unwrap();
+        assert_eq!(published, dir.join("u (1).txt"));
         assert_eq!(std::fs::read(&u).unwrap(), b"theirs");
-        // No temporary files are left.
+        assert_eq!(std::fs::read(published).unwrap(), b"verified attachment");
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names.len(), 3, "{names:?}");
+        assert_eq!(names.len(), 4, "{names:?}");
         // A cancelled one leaves nothing behind.
         let q = dir.join("y.txt");
         drop(OutputFile::create(&q, SaveMode::New).await.unwrap());
         assert!(!q.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn canceling_a_new_download_preserves_a_document_saved_in_place() {
+        use tokio::io::AsyncWriteExt;
+        let dir = std::env::temp_dir().join(format!("kb-in-place-save-{}", hex::encode(random_bytes::<8>())));
+        std::fs::create_dir(&dir).unwrap();
+        for mode in [SaveMode::New, SaveMode::Unique] {
+            let dest = dir.join("report.csv");
+            let mut download = OutputFile::create(&dest, mode).await.unwrap();
+            download.file().write_all(b"partial download").await.unwrap();
+            // Ordinary export truncates the existing inode, if the download exposed it.
+            std::fs::write(&dest, b"document saved by another app").unwrap();
+            drop(download);
+            assert_eq!(std::fs::read(&dest).unwrap(), b"document saved by another app");
+            std::fs::remove_file(dest).unwrap();
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -2827,15 +2892,15 @@ mod tests {
             std::fs::write(&original, b"existing file").unwrap();
             for n in 1..=2 {
                 let mut download = OutputFile::create(&original, SaveMode::Unique).await.unwrap();
-                let candidate = download.out.path.clone();
+                let contents = format!("new file {n}");
+                download.file().write_all(contents.as_bytes()).await.unwrap();
+                assert_eq!(std::fs::read(&original).unwrap(), b"existing file");
+                let candidate = download.commit().await.unwrap();
                 let basename = candidate.file_name().unwrap().to_str().unwrap();
                 assert!(basename.len() <= 255);
                 assert!(basename.contains(&format!(" ({n})")), "the collision suffix remains distinct");
                 assert_ne!(candidate, original);
                 if ordinary_extension { assert_eq!(candidate.extension(), original.extension()); }
-                let contents = format!("new file {n}");
-                download.file().write_all(contents.as_bytes()).await.unwrap();
-                assert_eq!(download.commit().await.unwrap(), candidate);
                 assert_eq!(std::fs::read(&candidate).unwrap(), contents.as_bytes());
                 assert_eq!(std::fs::read(&original).unwrap(), b"existing file");
             }

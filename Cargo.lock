@@ -2401,6 +2401,7 @@ dependencies = [
  "hmac",
  "image",
  "jiff",
+ "libc",
  "md-5",
  "pgp",
  "rand",
