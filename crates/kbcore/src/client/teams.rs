@@ -7,9 +7,106 @@ use crate::channels::{self, TlfConv};
 use crate::team::{Role, root_team_id};
 use crate::teamops::{self, Change, Loader};
 use serde_json::Value as Json;
+use futures_util::{Stream, StreamExt, TryStreamExt};
 
 /// Team operations also load every member fresh, so they get more time.
 const TEAM_OP_TIMEOUT: Duration = Duration::from_secs(180);
+const CHANNEL_METADATA_CONCURRENCY: usize = 4;
+const CHANNEL_FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The channel creation was acknowledged. A later metadata or description failure
+/// must not invite the caller to create the same channel again.
+#[derive(Clone, Debug)]
+pub struct ChannelCreationOutcome {
+    pub id: String,
+    pub conversation: Option<ConvSummary>,
+    pub warning: Option<String>,
+}
+
+/// Metadata scans share a small concurrency bound and retain their input order.
+fn channel_metadata<I>(loads: I) -> impl Stream<Item = <I::Item as Future>::Output>
+where
+    I: IntoIterator,
+    I::Item: Future,
+{
+    futures_util::stream::iter(loads).buffered(CHANNEL_METADATA_CONCURRENCY)
+}
+
+/// Once creation has committed, all follow-up failures are partial-success
+/// warnings. Each phase has its own bound, outside the creation deadline.
+async fn finish_channel_creation(
+    id: &[u8],
+    description: impl Future<Output = Result<()>>,
+    summary: impl Future<Output = Result<ConvSummary>>,
+) -> ChannelCreationOutcome {
+    let mut warnings = Vec::new();
+    if let Err(e) = timed_for("channel description", CHANNEL_FINISH_TIMEOUT, description).await {
+        warnings.push(format!("The channel was created, but its description could not be confirmed: {e}. Check the channel settings before retrying the description."));
+    }
+    let conversation = match timed_for("created channel metadata", CHANNEL_FINISH_TIMEOUT, summary).await {
+        Ok(s) => {
+            if let Some(e) = &s.error {
+                warnings.push(format!("The channel was created, but its metadata could not be verified: {e}. Refresh the inbox to open it."));
+            }
+            Some(s)
+        }
+        Err(e) => {
+            warnings.push(format!("The channel was created, but its chat could not be loaded: {e}. Refresh the inbox to open it."));
+            None
+        }
+    };
+    ChannelCreationOutcome {
+        id: hex::encode(id), conversation,
+        warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
+    }
+}
+
+struct CreatedChannel {
+    id: Vec<u8>,
+    topic: String,
+    general: Option<Vec<u8>>,
+}
+
+struct CreationNames<'a> {
+    online: &'a Online,
+    general: Mutex<Option<Vec<u8>>>,
+}
+
+impl channels::ChannelNames for CreationNames<'_> {
+    /// Duplicate checks must verify every name from the current listing. Reuse
+    /// its authenticated #general instead of scanning the team again afterward.
+    async fn channel_names(&self, convs: &[Conversation]) -> Result<Vec<String>> {
+        let mut loads = Vec::with_capacity(convs.len());
+        for conv in convs { loads.push(self.online.channel_meta(conv)); }
+        let metadata: Vec<_> = channel_metadata(loads).try_collect().await?;
+        let names: Vec<_> = metadata.into_iter().map(|(name, _)| name).collect();
+        *self.general.lock().unwrap() = convs.iter().zip(&names)
+            .find(|(_, name)| name.as_str() == channels::DEFAULT_TOPIC)
+            .map(|(conv, _)| conv.id.clone());
+        Ok(names)
+    }
+}
+
+/// Verification needs one authenticated joined #general, not every channel's
+/// metadata. Skip channels we have not joined and stop as soon as it is found.
+async fn joined_general<F>(
+    convs: Vec<TlfConv>,
+    tlfid: &[u8],
+    load: impl Fn(TlfConv) -> F,
+) -> Option<TlfConv>
+where F: Future<Output = (TlfConv, Result<(String, String)>)>,
+{
+    let metadata = futures_util::stream::iter(convs.into_iter()
+        .filter(|c| c.joined() && c.conv.tlfid == tlfid)
+        .map(load)).buffer_unordered(CHANNEL_METADATA_CONCURRENCY);
+    tokio::pin!(metadata);
+    while let Some((c, name)) = metadata.next().await {
+        if name.is_ok_and(|(name, _)| name == channels::DEFAULT_TOPIC) {
+            return Some(c);
+        }
+    }
+    None
+}
 
 /// A member of a team (verified username and role).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,17 +209,6 @@ impl MemberChange {
     }
 }
 
-impl channels::ChannelNames for Online {
-    /// The verified names of `convs`, failing closed (for duplicate-name checks).
-    async fn channel_names(&self, convs: &[Conversation]) -> Result<Vec<String>> {
-        let mut v = Vec::new();
-        for c in convs {
-            v.push(self.channel_meta(c).await?.0);
-        }
-        Ok(v)
-    }
-}
-
 impl teamops::Loader for Online {
     /// Key box recipients are loaded fresh (never from the cache), checked against and added
     /// to the vault's pins.
@@ -199,6 +285,11 @@ impl Online {
         Ok(join_member(&t, &self.me().user))
     }
 
+    async fn joined_channel_metadata(&self, conv: TlfConv) -> (TlfConv, Result<(String, String)>) {
+        let metadata = self.channel_meta(&conv.conv).await;
+        (conv, metadata)
+    }
+
     /// A join acknowledgement is not membership: require the current user version on a
     /// freshly verified team chain and an authenticated, joined #general conversation.
     pub(super) async fn joined_team_conversation(&self, name: &str, expected_id: Option<&str>) -> Result<Option<ConvSummary>> {
@@ -208,14 +299,13 @@ impl Online {
         }
         if !join_member(&t, &self.me().user) { return Ok(None); }
         let tlfid = hex::decode(&t.id).map_err(client_err)?;
-        for (c, channel, _) in self.channel_list(&t).await? {
-            if channel == channels::DEFAULT_TOPIC && c.joined() && c.conv.tlfid == tlfid {
-                let summary = self.summary(&c.conv).await;
-                if summary.error.is_none() && !summary.left && summary.name == t.name && summary.is_team
-                    && summary.channel.as_deref() == Some(channels::DEFAULT_TOPIC)
-                {
-                    return Ok(Some(summary));
-                }
+        let convs = channels::tlf_conversations(&self.rpc().await?, &tlfid).await?;
+        if let Some(c) = joined_general(convs, &tlfid, |c| self.joined_channel_metadata(c)).await {
+            let summary = self.summary(&c.conv).await;
+            if summary.error.is_none() && !summary.left && summary.name == t.name && summary.is_team
+                && summary.channel.as_deref() == Some(channels::DEFAULT_TOPIC)
+            {
+                return Ok(Some(summary));
             }
         }
         Ok(None)
@@ -835,7 +925,7 @@ impl Online {
         self.store.update(|d| pin_team(d, &t)).await?;
         let general = self
             .create_channel_in(&t, channels::DEFAULT_TOPIC, "")
-            .await?;
+            .await?.id;
         let body = channels::system_create_team(&t.name, &me.user.username);
         // Best effort, as Go's `SendTeamChatCreateMessage`.
         if let Err(e) = self.post_body(&general, chat::MT_SYSTEM, body).await {
@@ -915,11 +1005,10 @@ impl Online {
     async fn channel_list(&self, t: &Team) -> Result<Vec<(TlfConv, String, String)>> {
         let tlfid = hex::decode(&t.id).map_err(client_err)?;
         let convs = channels::tlf_conversations(&self.rpc().await?, &tlfid).await?;
-        let mut out = Vec::new();
-        for c in convs {
+        let mut out: Vec<_> = channel_metadata(convs.into_iter().map(|c| async move {
             let (name, headline) = self.channel_meta(&c.conv).await.unwrap_or_default();
-            out.push((c, name, headline));
-        }
+            (c, name, headline)
+        })).collect().await;
         out.sort_by(|a, b| {
             (a.1 != channels::DEFAULT_TOPIC, &a.1).cmp(&(b.1 != channels::DEFAULT_TOPIC, &b.1))
         });
@@ -942,9 +1031,9 @@ impl Online {
             .collect())
     }
 
-    /// Create channel `topic` in `t` (we are its first member), post its description and the
-    /// "new channel" message in #general. Returns the conversation id.
-    async fn create_channel_in(&self, t: &Team, topic: &str, description: &str) -> Result<Vec<u8>> {
+    /// Commit channel `topic` in `t` (we are its first member). All optional
+    /// posts and metadata readback happen after the creation deadline.
+    async fn create_channel_in(&self, t: &Team, topic: &str, description: &str) -> Result<CreatedChannel> {
         let topic = channels::check_topic_name(topic)?;
         if description.chars().count() > channels::HEADLINE_MAX {
             return Err(Error::Team("the description is too long".into()));
@@ -961,36 +1050,11 @@ impl Online {
         let lock = self.team_lock(&t.id);
         let fence = lock.read().await;
         self.store.read(|d| send_barrier(d, t))?;
-        let id = channels::new_team_conversation(&rpc, &self.api, t, &sender, &topic, self).await?;
+        let names = CreationNames { online: self, general: Mutex::new(None) };
+        let id = channels::new_team_conversation(&rpc, &self.api, t, &sender, &topic, &names).await?;
         drop(fence);
-        self.refresh_conversation(&id).await?;
-        if topic != channels::DEFAULT_TOPIC {
-            // Go posts a join message into every new channel but #general.
-            let _ = self
-                .post_body(&id, chat::MT_JOIN, channels::join_body())
-                .await;
-            if !description.trim().is_empty() {
-                self.post_body(
-                    &id,
-                    chat::MT_HEADLINE,
-                    channels::headline_body(description.trim()),
-                )
-                .await?;
-            }
-            let general = self
-                .channel_list(t)
-                .await?
-                .into_iter()
-                .find(|(_, n, _)| n == channels::DEFAULT_TOPIC)
-                .map(|(c, _, _)| c.conv.id);
-            if let Some(g) = general {
-                let body = channels::system_new_channel(&me.user.username, &topic, &id);
-                if let Err(e) = self.post_body(&g, chat::MT_SYSTEM, body).await {
-                    crate::log::failed(module_path!(), "new channel system message", &e);
-                }
-            }
-        }
-        Ok(id)
+        let general = names.general.into_inner().unwrap();
+        Ok(CreatedChannel { id, topic, general })
     }
 
     async fn create_channel(
@@ -998,13 +1062,23 @@ impl Online {
         team: &str,
         topic: &str,
         description: &str,
-    ) -> Result<ConvSummary> {
+    ) -> Result<CreatedChannel> {
         let t = self.named_team(team, true).await?;
-        let id = self.create_channel_in(&t, topic, description).await?;
-        let conv = self.refresh_conversation(&id).await?;
-        let s = self.summary(&conv).await;
-        self.emit(Event::ConvUpdated(s.clone()));
-        Ok(s)
+        self.create_channel_in(&t, topic, description).await
+    }
+
+    /// Optional messages do not gate returning the confirmed creation outcome.
+    /// This runs under the originating session's cancellation guard.
+    async fn channel_announcements(&self, created: CreatedChannel) -> Result<()> {
+        if created.topic == channels::DEFAULT_TOPIC { return Ok(()); }
+        if let Err(e) = self.post_body(&created.id, chat::MT_JOIN, channels::join_body()).await {
+            crate::log::failed(module_path!(), "channel join message", &e);
+        }
+        if let Some(general) = created.general {
+            let body = channels::system_new_channel(&self.me().user.username, &created.topic, &created.id);
+            self.post_body(&general, chat::MT_SYSTEM, body).await?;
+        }
+        Ok(())
     }
 
     async fn join_channel(&self, conv_id: &[u8]) -> Result<ConvSummary> {
@@ -1185,17 +1259,40 @@ impl Client {
             .await
     }
 
-    /// Create channel `name` of `team` with an optional description; returns its summary.
+    /// Create channel `name` of `team` with an optional description. Once the
+    /// creation is acknowledged, return its ID and any follow-up warning.
     pub async fn create_channel(
         &self,
         team: &str,
         name: &str,
         description: &str,
-    ) -> Result<ConvSummary> {
-        self.team_op("create channel", async |o| {
-            o.create_channel(team, name, description).await
-        })
-        .await
+    ) -> Result<ChannelCreationOutcome> {
+        let o = self.online().await?;
+        let created = o.guard(timed_for("create channel", TEAM_OP_TIMEOUT,
+            o.create_channel(team, name, description))).await?;
+        let outcome = o.guard(async {
+            Ok(finish_channel_creation(&created.id, async {
+                if !description.trim().is_empty() {
+                    o.post_body(&created.id, chat::MT_HEADLINE,
+                        channels::headline_body(description.trim())).await?;
+                }
+                Ok(())
+            }, async {
+                let conv = o.refresh_conversation(&created.id).await?;
+                Ok(o.summary(&conv).await)
+            }).await)
+        }).await?;
+        if let Some(summary) = &outcome.conversation {
+            o.emit(Event::ConvUpdated(summary.clone()));
+        }
+        o.guard(async {
+            if let Err(e) = timed_for("channel announcements", CHANNEL_FINISH_TIMEOUT,
+                o.channel_announcements(created)).await {
+                crate::log::failed(module_path!(), "channel announcements", &e);
+            }
+            Ok(())
+        }).await?;
+        Ok(outcome)
     }
 
     /// Join a channel (hex conversation id from [`Client::channels`]).
@@ -1455,5 +1552,84 @@ mod channel_members_tests {
         assert!(!roles.contains_key("removed%1"));
         assert!(!roles.contains_key("server_advertised_stranger%1"));
         assert!(!roles.contains_key("parent_reader%1"), "parent readers are not implicit subteam admins");
+    }
+}
+
+
+#[cfg(test)]
+mod channel_creation_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn team_metadata_scans_are_concurrent_but_bounded() {
+        let active = AtomicUsize::new(0);
+        let maximum = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let names: Vec<_> = channel_metadata((0..200).map(|id| {
+            let (active, maximum) = (&active, &maximum);
+            async move {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                maximum.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                id
+            }
+        })).collect().await;
+        assert_eq!(names, (0..200).collect::<Vec<_>>(), "duplicate checks retain listing order");
+        assert_eq!(maximum.load(Ordering::SeqCst), CHANNEL_METADATA_CONCURRENCY);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(started.elapsed(), Duration::from_secs(25));
+    }
+
+    fn channel(id: u8, joined: bool) -> TlfConv {
+        TlfConv {
+            reader: joined,
+            conv: Conversation {
+                id: vec![id; 32], tlfid: vec![7; 16], topic_type: chat::TOPIC_CHAT,
+                topic_id: vec![], members_type: chat::MEMBERS_TEAM,
+                visibility: chat::VISIBILITY_PRIVATE, status: 0,
+                notifications: Default::default(), member_status: channels::MEMBER_ACTIVE,
+                read_msgid: 0, max_msgid: 1, mtime: 0, summaries: vec![],
+                reset_uids: vec![], finalized_by: None, supersedes: vec![],
+                superseded_by: vec![], retention: Default::default(), expunge_upto: 0,
+            },
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn join_verification_stops_at_authenticated_joined_general() {
+        let mut wrong_team = channel(250, true);
+        wrong_team.conv.tlfid = vec![8; 16];
+        let mut channels = vec![channel(0, false), wrong_team];
+        channels.extend((1..=200).map(|id| channel(id, true)));
+        let calls = AtomicUsize::new(0);
+        let found = tokio::time::timeout(Duration::from_secs(1), joined_general(
+            channels, &[7; 16], |c| {
+                let calls = &calls;
+                async move {
+                    assert!(!matches!(c.conv.id[0], 0 | 250), "unjoined/foreign channels are not metadata candidates");
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let name = if c.conv.id[0] == 2 { Ok((channels::DEFAULT_TOPIC.into(), String::new())) }
+                        else { std::future::pending::<Result<(String, String)>>().await };
+                    (c, name)
+                }
+            },
+        )).await.expect("unrelated metadata must not delay the required #general").unwrap();
+        assert_eq!(found.conv.id, vec![2; 32]);
+        assert!(calls.load(Ordering::SeqCst) <= CHANNEL_METADATA_CONCURRENCY);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_channel_creation_survives_followup_failure_and_timeout() {
+        let outcome = finish_channel_creation(&[3; 32],
+            std::future::pending::<Result<()>>(),
+            async { Err(client_err("metadata unavailable")) },
+        ).await;
+        assert_eq!(outcome.id, hex::encode([3; 32]));
+        assert!(outcome.conversation.is_none());
+        let warning = outcome.warning.unwrap();
+        assert!(warning.contains("channel was created") && warning.contains("description"));
+        assert!(warning.contains("timed out") && warning.contains("metadata unavailable"));
     }
 }

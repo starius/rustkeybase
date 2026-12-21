@@ -720,7 +720,7 @@ impl Backend for MockBackend {
         })
     }
 
-    fn create_channel(&self, team: String, name: String, description: String) -> BoxFuture<ConvSummary> {
+    fn create_channel(&self, team: String, name: String, description: String) -> BoxFuture<CreationOutcome> {
         self.call(move |st| {
             st.team(&team)?;
             let name = name.trim().trim_start_matches('#').to_string();
@@ -730,7 +730,7 @@ impl Backend for MockBackend {
             if st.convs.values().any(|c| c.summary.name == team && c.summary.channel.as_deref() == Some(&name)) {
                 return fail(&format!("#{name} already exists"));
             }
-            Ok(st.add_channel(&team, &name, description.trim()))
+            Ok(st.add_channel(&team, &name, description.trim()).into())
         })
     }
 

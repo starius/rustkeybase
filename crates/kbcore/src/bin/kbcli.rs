@@ -748,12 +748,17 @@ async fn run_app(cmd: &str, args: &[String]) -> Result<(), String> {
         "channel-create" => {
             let u = "channel-create <team> <name> [description]";
             let desc = args.get(3).cloned().unwrap_or_default();
-            let s = c
+            let outcome = c
                 .create_channel(&arg(1, u)?, &arg(2, u)?, &desc)
                 .await
                 .map_err(e)?;
-            print!("created; ");
-            print_conv(&s);
+            if let Some(summary) = outcome.conversation {
+                print!("created; ");
+                print_conv(&summary);
+            } else {
+                println!("created {}", outcome.id);
+            }
+            if let Some(warning) = outcome.warning { eprintln!("{warning}"); }
         }
         "channel-join" => {
             let u = "channel-join <team> <name>";

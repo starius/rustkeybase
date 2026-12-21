@@ -205,7 +205,7 @@ pub enum TeamData {
     /// Notification settings read back from the server after an explicit change.
     Notifications(PanelOperation, Res<ConvSummary>),
     LeftChannel(PanelOperation, ConvId, Res<()>),
-    Created(u64, Res<ConvSummary>),
+    Created(u64, Res<CreationOutcome>),
 }
 
 fn team_data(d: TeamData) -> Data {
@@ -523,8 +523,11 @@ impl App {
                 };
                 (d.busy, d.error, d.request) = (true, None, request);
                 let name = d.name.trim().to_string();
-                let fut = match &d.kind {
-                    DialogKind::Team => self.backend.create_team(name),
+                let fut: BoxFuture<CreationOutcome> = match &d.kind {
+                    DialogKind::Team => {
+                        let future = self.backend.create_team(name);
+                        Box::pin(async move { future.await.map(CreationOutcome::from) })
+                    }
                     DialogKind::Channel(team) => {
                         self.backend.create_channel(team.clone(), name, d.description.trim().to_string())
                     }
@@ -642,11 +645,16 @@ impl App {
             TeamData::Created(request, r) => {
                 let current = self.dialog.as_ref().is_some_and(|d| d.request == request && d.busy);
                 match r {
-                    Ok(s) => {
-                        let id = s.id.clone();
-                        self.apply_summary(s);
+                    Ok(outcome) => {
+                        let loaded = outcome.conversation.as_ref().is_some_and(|summary| summary.error.is_none());
+                        let id = outcome.id;
+                        if let Some(summary) = outcome.conversation { self.apply_summary(summary); }
+                        if let Some(warning) = outcome.warning { self.banner = Some(warning); }
                         if !current { return Task::none(); }
                         self.dialog = None;
+                        // Acknowledged creation is never left as a resubmittable
+                        // failed dialog. Refresh instead if metadata is unavailable.
+                        if !loaded { return self.load_inbox(); }
                         let select = self.update(Msg::Select(id.clone()));
                         let tab = if self.info.is_some() { InfoTab::Channels } else { InfoTab::Members };
                         let open = if self.info.is_some() { self.open_info(id, tab) } else { Task::none() };
@@ -1176,11 +1184,37 @@ mod tests {
         let current_request = a.dialog.as_ref().unwrap().request;
         assert_eq!(a.update(old_callback.wrap(Msg::Team(TeamMsg::DialogName("stale".into())))).units(), 0);
         assert!(a.dialog.as_ref().unwrap().name.is_empty());
-        drop(a.team_data(TeamData::Created(old_request, Ok(summary("created", "first", "general")))));
+        drop(a.team_data(TeamData::Created(old_request, Ok(summary("created", "first", "general").into()))));
         assert!(a.conv(&ConvId("created".into())).is_some());
         assert_eq!(a.dialog.as_ref().unwrap().request, current_request);
         assert_eq!(a.dialog.as_ref().unwrap().kind, DialogKind::Channel("u".into()));
         assert!(a.selected.is_none());
+    }
+
+    #[test]
+    fn partial_channel_creation_closes_the_dialog_and_keeps_the_warning() {
+        for loaded in [false, true] {
+            let mut app = app();
+            drop(app.update(Msg::LoggedIn(Ok(Account { username: "me".into() }))));
+            drop(app.team_update(TeamMsg::Dialog(Some(DialogKind::Channel("first".into())))));
+            drop(app.team_update(TeamMsg::DialogName("created".into())));
+            drop(app.team_update(TeamMsg::DialogSubmit));
+            let request = app.dialog.as_ref().unwrap().request;
+            let outcome = CreationOutcome {
+                id: ConvId("created".into()),
+                conversation: loaded.then(|| summary("created", "first", "created")),
+                warning: Some("Channel created, but its description could not be confirmed".into()),
+            };
+            let task = app.team_data(TeamData::Created(request, Ok(outcome)));
+            assert!(app.dialog.is_none(), "never offer to create an acknowledged channel twice");
+            assert!(app.banner.as_deref().unwrap().contains("description"));
+            if loaded {
+                assert_eq!(app.selected, Some(ConvId("created".into())));
+                assert!(app.conv(&ConvId("created".into())).is_some());
+            } else {
+                assert!(task.units() > 0, "refresh the inbox after failed post-creation metadata");
+            }
+        }
     }
 
     #[test]

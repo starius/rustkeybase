@@ -334,6 +334,23 @@ fn current_ticket(preview: &TeamJoinPreview, binding: &Binding) -> Result<()> {
     Ok(())
 }
 
+/// Acknowledged acceptance and verification have separate deadlines: a slow
+/// metadata scan is pending verification, not a failed request to join.
+async fn finish_join(
+    mut outcome: TeamJoinOutcome,
+    verification: impl Future<Output = Result<Option<ConvSummary>>>,
+) -> TeamJoinOutcome {
+    match timed_for("verify team join", Duration::from_secs(30), verification).await {
+        Ok(Some(summary)) => {
+            outcome.state = TeamJoinState::Joined;
+            outcome.conversation = Some(summary);
+        }
+        Ok(None) => {}
+        Err(e) => outcome.verification_error = Some(e.to_string()),
+    }
+    outcome
+}
+
 impl Client {
     /// Prepare a team-name request or a modern invitation, without accepting it.
     pub async fn prepare_team_join(&self, input: &str) -> Result<TeamJoinPreview> {
@@ -351,7 +368,7 @@ impl Client {
     /// session or user incarnation. The API acknowledgement alone is always pending.
     pub async fn accept_team_join(&self, preview: TeamJoinPreview) -> Result<TeamJoinOutcome> {
         let o = self.online().await?;
-        o.guard(timed_for("join team", Duration::from_secs(90), async {
+        let outcome = o.guard(timed_for("join team", Duration::from_secs(90), async {
             current_ticket(&preview, &Binding::of(&o))?;
             o.refresh_me().await?;
             current_ticket(&preview, &Binding::of(&o))?;
@@ -367,32 +384,27 @@ impl Client {
                 false
             };
             current_ticket(&preview, &Binding::of(&o))?;
-            let mut outcome = if member {
-                TeamJoinOutcome {
+            if member {
+                Ok(TeamJoinOutcome {
                     name: preview.name().into(),
                     state: TeamJoinState::PendingKeys,
                     conversation: None,
                     verification_error: None,
-                }
+                })
             } else {
-                post(&o.api, &preview, chat::now_ms().div_euclid(1000)).await?
-            };
-            match o
-                .joined_team_conversation(preview.name(), preview.0.team_id.as_deref())
-                .await
-            {
-                Ok(Some(c)) => {
-                    outcome.state = TeamJoinState::Joined;
-                    o.emit(Event::ConvUpdated(c.clone()));
-                    outcome.conversation = Some(c);
-                }
-                Ok(None) => {}
-                Err(e) if o.is_closed() => return Err(e),
-                Err(e) => outcome.verification_error = Some(e.to_string()),
+                post(&o.api, &preview, chat::now_ms().div_euclid(1000)).await
+            }
+        })).await?;
+        o.guard(async {
+            let outcome = finish_join(outcome, async {
+                current_ticket(&preview, &Binding::of(&o))?;
+                o.joined_team_conversation(preview.name(), preview.0.team_id.as_deref()).await
+            }).await;
+            if let Some(summary) = &outcome.conversation {
+                o.emit(Event::ConvUpdated(summary.clone()));
             }
             Ok(outcome)
-        }))
-        .await
+        }).await
     }
 }
 
@@ -418,6 +430,19 @@ mod tests {
             store: 7,
             uid: vector()["uid"].as_str().unwrap().into(),
             eldest: 5,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_join_is_not_failed_by_a_verification_timeout() {
+        for state in [TeamJoinState::Requested, TeamJoinState::PendingKeys] {
+            let outcome = finish_join(TeamJoinOutcome {
+                name: "large_team".into(), state, conversation: None, verification_error: None,
+            }, std::future::pending::<Result<Option<ConvSummary>>>()).await;
+            assert_eq!(outcome.name, "large_team");
+            assert_eq!(outcome.state, state);
+            assert!(outcome.conversation.is_none());
+            assert!(outcome.verification_error.unwrap().contains("timed out"));
         }
     }
 

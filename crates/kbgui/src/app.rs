@@ -1610,7 +1610,7 @@ impl App {
         Task::batch([self.load_inbox(), notify, device, cache, self.load_schedules(None), self.load_following(false)])
     }
 
-    fn load_inbox(&mut self) -> Task<Msg> {
+    pub(crate) fn load_inbox(&mut self) -> Task<Msg> {
         self.startup_retry.request = None;
         let req = self.req();
         self.inbox_removals.clear();

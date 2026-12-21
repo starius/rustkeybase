@@ -52,6 +52,21 @@ pub struct JoinOutcome {
     pub verification_error: Option<String>,
 }
 
+/// Acknowledged creation can have a failed metadata/description readback.
+/// Keep that partial success separate from a request that never succeeded.
+#[derive(Clone, Debug)]
+pub struct CreationOutcome {
+    pub id: ConvId,
+    pub conversation: Option<ConvSummary>,
+    pub warning: Option<String>,
+}
+
+impl From<ConvSummary> for CreationOutcome {
+    fn from(conversation: ConvSummary) -> Self {
+        Self { id: conversation.id.clone(), conversation: Some(conversation), warning: None }
+    }
+}
+
 /// Definitive local refusals are distinct from ambiguous transport failures.
 #[derive(Clone, Debug)]
 pub enum SendOutcome {
@@ -816,7 +831,7 @@ pub trait Backend: Send + Sync + 'static {
     fn set_team_description(&self, team: String, text: String) -> BoxFuture<()>;
     /// All channels of the team, joined or not.
     fn channels(&self, team: String) -> BoxFuture<Vec<ChannelInfo>>;
-    fn create_channel(&self, team: String, name: String, description: String) -> BoxFuture<ConvSummary>;
+    fn create_channel(&self, team: String, name: String, description: String) -> BoxFuture<CreationOutcome>;
     fn join_channel(&self, conv: ConvId) -> BoxFuture<ConvSummary>;
     fn leave_channel(&self, conv: ConvId) -> BoxFuture<()>;
     fn set_headline(&self, conv: ConvId, text: String) -> BoxFuture<ConvSummary>;

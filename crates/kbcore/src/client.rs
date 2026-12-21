@@ -208,7 +208,7 @@ async fn finish_provisioning(
 // `Client`: the GUI-facing façade
 
 mod teams;
-pub use teams::{ChannelInfo, TeamInfo, TeamMember};
+pub use teams::{ChannelCreationOutcome, ChannelInfo, TeamInfo, TeamMember};
 
 use crate::chat::{self, Activity, Body, Conversation, Item};
 use crate::conn::{ChatConn, ConnEvent, ConnState};

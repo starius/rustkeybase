@@ -758,8 +758,13 @@ impl Backend for RealBackend {
         })
     }
 
-    fn create_channel(&self, team: String, name: String, description: String) -> BoxFuture<ConvSummary> {
-        self.with(move |c| async move { Ok(summary(c.create_channel(&team, &name, &description).await?)) })
+    fn create_channel(&self, team: String, name: String, description: String) -> BoxFuture<CreationOutcome> {
+        self.with(move |c| async move {
+            let outcome = c.create_channel(&team, &name, &description).await?;
+            Ok(CreationOutcome {
+                id: ConvId(outcome.id), conversation: outcome.conversation.map(summary), warning: outcome.warning,
+            })
+        })
     }
 
     fn join_channel(&self, conv: ConvId) -> BoxFuture<ConvSummary> {
