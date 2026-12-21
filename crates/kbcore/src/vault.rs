@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -113,6 +113,9 @@ pub struct VaultState {
     /// Paper-only mode (no `device`), or a provisioning that has not finished yet (`device` is
     /// pending). Removed once this computer's own device is provisioned.
     pub paper_phrase: SecretString,
+    /// Paper devices created here whose phrases have not been confirmed saved. Only the
+    /// device IDs are kept, including across an interrupted publication or display.
+    pub unconfirmed_paper_keys: BTreeSet<String>,
     /// This computer's own device (F2 provisioning).
     pub device: Option<StoredDevice>,
     /// TOFU pins: uid -> eldest KID (hex).

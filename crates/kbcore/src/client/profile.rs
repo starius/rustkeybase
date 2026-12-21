@@ -241,7 +241,7 @@ impl Client {
             o.revoke_barrier().await?;
             o.reload_me().await?;
             let used = devices::last_used_times(&o.api).await.unwrap_or_default();
-            Ok(devices::list(&o.me().user, &o.device_id, &used))
+            Ok(o.device_list(&used))
         }))
         .await
     }
@@ -322,7 +322,7 @@ impl Client {
 }
 
 /// Why logging out was refused: nothing else can sign in.
-pub const LOGOUT_BLOCKED: &str = "This is your only device and you have no paper key: signing out would lock you out of your account for good. Create a paper key first.";
+pub const LOGOUT_BLOCKED: &str = "This is your only device and you have no confirmed paper key. Signing out would lock you out of your account for good. Create a paper key and write it down first.";
 /// Logging out was allowed, but deleting the vault failed (the session is closed already).
 pub const LOGOUT_FAILED: &str = "Logging out failed";
 /// Why logging out was not done when the check could not be made.
@@ -398,10 +398,16 @@ impl Online {
         Ok(g)
     }
 
+    fn device_list(&self, used: &HashMap<String, i64>) -> Vec<DeviceEntry> {
+        let mut list = devices::list(&self.me().user, &self.device_id, used);
+        self.store.mark_unconfirmed_paper_keys(&mut list);
+        list
+    }
+
     async fn logout_safety(&self) -> Result<devices::LogoutSafety> {
         self.revoke_barrier().await?;
         self.reload_me().await?;
-        let list = devices::list(&self.me().user, &self.device_id, &HashMap::new());
+        let list = self.device_list(&HashMap::new());
         // The paper key whose phrase this vault holds (paper-key-only mode, unfinished login).
         let vault_paper = self.store.read(|d| {
             (!d.paper_phrase.expose().is_empty()).then(|| d.device_id.clone())

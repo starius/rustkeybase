@@ -403,6 +403,12 @@ impl App {
             _ => {}
         }
         let mut info = column![name, t(detail, 12.0, style::REGULAR, p.black_50)].spacing(2);
+        if d.active && d.unconfirmed {
+            info = info.push(t(
+                "Saving this paper key was never confirmed. If you don't have the phrase, revoke it.",
+                12.0, style::SEMIBOLD, p.red_dark,
+            ));
+        }
         // No key-storage secret on an account without a password (its login could not fetch
         // it, or an older version never did): nothing here can give it (see Add a device).
         let label = match self.people.devices.readiness {
@@ -465,9 +471,9 @@ impl App {
             .spacing(4)
         } else {
             let mut c = column![
-                t("No password and no paper key", 14.0, style::BOLD, p.red_dark),
+                t("No password and no confirmed paper key", 14.0, style::BOLD, p.red_dark),
                 t(
-                    "Your account has no password and no paper key, so only your devices can sign in. If you lose them, you lose the account. Create a paper key and write it down.",
+                    "You need a device or a paper key to sign in. If you lose all your devices without saving a paper key, you lose the account. Create a paper key and write it down.",
                     13.0,
                     style::REGULAR,
                     p.black,

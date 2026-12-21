@@ -172,8 +172,8 @@ impl App {
                     "Here is your unique paper key, it will allow you to perform important Keybase tasks in the future. This is the only time you'll see this so be sure to write it down."
                         .into(),
                 ));
-                if let Some(ph) = &pg.phrase {
-                    col = col.push(self.secret_phrase(ph, SecretKind::PaperKey));
+                if let Some(key) = &pg.paper_key {
+                    col = col.push(self.secret_phrase(&key.phrase, SecretKind::PaperKey));
                 }
                 let mut points = Column::new().spacing(3);
                 for (i, s) in PAPER_POINTS.iter().enumerate() {
@@ -183,7 +183,7 @@ impl App {
                 col = col.push(
                     checkbox(pg.wrote)
                         .label("Yes, I wrote this down.")
-                        .on_toggle(|on| Msg::Signup(SignupMsg::Wrote(on)))
+                        .on_toggle_maybe(idle.then_some(|on| Msg::Signup(SignupMsg::Wrote(on))))
                         .size(16)
                         .text_size(14),
                 );
@@ -213,7 +213,7 @@ impl App {
                 col = col.push(self.signup_btn("Skip anyway", Btn::Secondary, idle.then_some(Msg::Signup(SignupMsg::Done))));
             }
             SignupStep::PaperShown => {
-                col = col.push(self.signup_btn("Done", Btn::Primary, pg.wrote.then_some(Msg::Signup(SignupMsg::Done))));
+                col = col.push(self.signup_btn("Done", Btn::Primary, (idle && pg.wrote).then_some(Msg::Signup(SignupMsg::Done))));
             }
         }
         let top: El<'a> = if back {

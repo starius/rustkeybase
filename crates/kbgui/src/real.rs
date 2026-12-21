@@ -326,10 +326,10 @@ impl Backend for RealBackend {
         })
     }
 
-    fn create_paper_key(&self) -> BoxFuture<Secret> {
+    fn create_paper_key(&self) -> BoxFuture<CreatedPaperKey> {
         self.with(|c| async move {
             let k = c.create_paper_key().await?;
-            Ok(zeroize::Zeroizing::new(k.phrase().to_string()))
+            Ok(CreatedPaperKey { id: k.device_id().into(), phrase: Secret::new(k.phrase().into()) })
         })
     }
 
@@ -337,8 +337,8 @@ impl Backend for RealBackend {
         self.with(|c| async move { c.paper_key_prompt().await })
     }
 
-    fn paper_key_prompt_done(&self) -> BoxFuture<()> {
-        self.with(|c| async move { c.paper_key_prompt_done().await })
+    fn paper_key_prompt_done(&self, saved: Option<String>) -> BoxFuture<()> {
+        self.with(move |c| async move { c.paper_key_prompt_done(saved.as_deref()).await })
     }
 
     fn finish_login(&self) -> BoxFuture<Option<Account>> {
@@ -801,6 +801,7 @@ impl Backend for RealBackend {
                     name: d.name,
                     typ: d.typ,
                     active: d.active,
+                    unconfirmed: d.unconfirmed,
                     added: d.added * 1000,
                     revoked: d.revoked.map(|t| t * 1000),
                     last_used: d.last_used.map(|t| t * 1000),

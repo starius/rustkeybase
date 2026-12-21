@@ -172,10 +172,10 @@ impl App {
     pub(crate) fn shown_secret(&self) -> Option<&str> {
         if !self.foreground { return None; }
         match &self.screen {
-            Screen::Signup(p) if p.step == SignupStep::PaperShown => p.phrase.as_ref().map(|s| s.as_str()),
+            Screen::Signup(p) if p.step == SignupStep::PaperShown => p.paper_key.as_ref().map(|key| key.phrase.as_str()),
             Screen::DeviceLink(p) => Some(p.login.0.phrase()),
             Screen::Main => match &self.people.devices.add.as_ref()?.stage {
-                AddStage::PaperShown { phrase, .. } => Some(phrase.as_str()),
+                AddStage::PaperShown { key, .. } => Some(key.phrase.as_str()),
                 AddStage::Code { handle, .. } => Some(handle.0.phrase()),
                 _ => None,
             },
@@ -401,7 +401,7 @@ mod tests {
     fn page(phrase: &str) -> Screen {
         let mut p = SignupPage::new();
         p.step = SignupStep::PaperShown;
-        p.phrase = Some(Zeroizing::new(phrase.into()));
+        p.paper_key = Some(CreatedPaperKey { id: "paper".into(), phrase: Zeroizing::new(phrase.into()) });
         Screen::Signup(Box::new(p))
     }
 

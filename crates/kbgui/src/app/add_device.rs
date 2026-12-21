@@ -40,7 +40,7 @@ pub enum AddStage {
     /// Approval consumed this exchange, but the device may already have been added.
     ApprovalFailed { name: String },
     /// A new paper key's phrase, shown once (wiped as the stage is dropped).
-    PaperShown { phrase: Secret, wrote: bool },
+    PaperShown { key: CreatedPaperKey, wrote: bool, busy: bool },
 }
 
 /// The "Add a device" dialog. Leaving it (close, lock) stops the exchange.
@@ -87,8 +87,9 @@ pub enum AddMsg {
     Finished(u64, Res<NewDevice>),
     /// "Create a paper key".
     Paper,
-    PaperMade(u64, Res<Secret>),
+    PaperMade(u64, Res<CreatedPaperKey>),
     Wrote(bool),
+    PaperSaved(u64, Res<()>),
 }
 
 fn clean(e: BackendError) -> String {
@@ -104,6 +105,16 @@ pub fn kind(typ: &str) -> &'static str {
 impl App {
     fn add_flow(&mut self, attempt: u64) -> Option<&mut AddFlow> {
         self.people.devices.add.as_mut().filter(|f| f.attempt == attempt)
+    }
+
+    /// Even a failed creation might have published a paper key. Refresh the device
+    /// list and any sign-out check after failure or after a saved acknowledgment.
+    fn refresh_after_paper_key(&mut self) -> Task<Msg> {
+        let mut tasks = vec![self.on_people(PeopleMsg::ReloadDevices)];
+        if self.confirm_logout {
+            tasks.push(self.check_logout());
+        }
+        Task::batch(tasks)
     }
 
     fn add_start(&mut self, n: u64, phone: bool) -> Task<Msg> {
@@ -139,11 +150,22 @@ impl App {
                 }
             }
             AddMsg::Close => {
+                if let Some(AddFlow { attempt, stage: AddStage::PaperShown { key, wrote, busy }, error, .. }) =
+                    &mut self.people.devices.add
+                {
+                    if !*wrote || *busy {
+                        return Task::none();
+                    }
+                    *busy = true;
+                    *error = None;
+                    let n = *attempt;
+                    let fut = self.backend.paper_key_prompt_done(Some(key.id.clone()));
+                    return self.spawn(fut, move |r| Data::Add(AddMsg::PaperSaved(n, r)));
+                }
                 let busy = matches!(
                     self.people.devices.add.as_ref().map(|f| (&f.stage, f.paper)),
                     Some((AddStage::Confirm { busy: true, .. } | AddStage::Password { busy: true, .. }, _))
                         | Some((AddStage::Starting { .. }, true))
-                        | Some((AddStage::PaperShown { wrote: false, .. }, _))
                 );
                 if busy {
                     return Task::none();
@@ -344,23 +366,31 @@ impl App {
             AddMsg::PaperMade(n, r) => {
                 let Some(f) = self.add_flow(n) else { return Task::none() };
                 match r {
-                    Ok(phrase) => f.stage = AddStage::PaperShown { phrase, wrote: false },
+                    Ok(key) => f.stage = AddStage::PaperShown { key, wrote: false, busy: false },
                     Err(e) => {
                         f.stage = AddStage::Choose;
                         f.error = Some(clean(e));
+                        return self.refresh_after_paper_key();
                     }
                 }
-                // The new paper key is in the device list either way (or it will show up), and
-                // a pending sign-out is checked again.
-                let mut tasks = vec![self.update(Msg::People(PeopleMsg::ReloadDevices))];
-                if self.confirm_logout {
-                    tasks.push(self.check_logout());
-                }
-                return Task::batch(tasks);
             }
             AddMsg::Wrote(on) => {
-                if let Some(AddFlow { stage: AddStage::PaperShown { wrote, .. }, .. }) = &mut self.people.devices.add {
+                if let Some(AddFlow { stage: AddStage::PaperShown { wrote, busy: false, .. }, .. }) = &mut self.people.devices.add {
                     *wrote = on;
+                }
+            }
+            AddMsg::PaperSaved(n, r) => {
+                let Some(f) = self.add_flow(n) else { return Task::none() };
+                let AddStage::PaperShown { busy, .. } = &mut f.stage else { return Task::none() };
+                if !*busy {
+                    return Task::none();
+                }
+                if let Err(e) = r {
+                    *busy = false;
+                    f.error = Some(clean(e));
+                } else {
+                    self.people.devices.add = None;
+                    return self.refresh_after_paper_key();
                 }
             }
             AddMsg::Finished(n, r) => {
@@ -586,8 +616,26 @@ mod tests {
         let _ = a.add_update(AddMsg::Readiness(n, Ok(AddReadiness::Ready)));
         assert!(matches!(stage(&a), AddStage::Starting { phone: false }));
         assert!(a.people.devices.add.as_ref().unwrap().paper);
-        let _ = a.add_update(AddMsg::PaperMade(n, Ok(Secret::new("visit clever x".to_string()))));
+        let key = CreatedPaperKey { id: "p".into(), phrase: Secret::new("visit clever x".into()) };
+        let _ = a.add_update(AddMsg::PaperMade(n, Ok(key)));
         assert!(matches!(stage(&a), AddStage::PaperShown { wrote: false, .. }));
+        a.confirm_logout = true;
+        drop(a.add_update(AddMsg::Close));
+        assert!(matches!(stage(&a), AddStage::PaperShown { busy: false, .. }));
+        drop(a.add_update(AddMsg::Wrote(true)));
+        drop(a.add_update(AddMsg::Close));
+        assert!(matches!(stage(&a), AddStage::PaperShown { busy: true, .. }));
+        drop(a.add_update(AddMsg::PaperSaved(n, Err(BackendError("disk full".into())))));
+        assert!(matches!(stage(&a), AddStage::PaperShown { key, busy: false, .. } if key.id == "p"));
+        assert_eq!(a.people.devices.add.as_ref().unwrap().error.as_deref(), Some("disk full"));
+        let check = a.logout_req;
+        drop(a.add_update(AddMsg::Close));
+        drop(a.add_update(AddMsg::PaperSaved(n + 1, Ok(()))));
+        assert_eq!(a.logout_req, check);
+        assert!(a.people.devices.add.is_some());
+        drop(a.add_update(AddMsg::PaperSaved(n, Ok(()))));
+        assert!(a.people.devices.add.is_none());
+        assert!(a.logout_req > check);
     }
 
     #[test]

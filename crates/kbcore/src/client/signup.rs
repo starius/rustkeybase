@@ -19,11 +19,17 @@ const LKS_TRIES: usize = 3;
 
 /// A paper key's phrase, to be shown once. Wiped from memory on drop; never stored or logged.
 pub struct PaperKey {
+    device_id: String,
     phrase: Zeroizing<String>,
     name: String,
 }
 
 impl PaperKey {
+    /// Identifies this exact paper key when confirming that its phrase was saved.
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
     pub fn phrase(&self) -> &str {
         &self.phrase
     }
@@ -81,9 +87,6 @@ impl Client {
         self.install(&store, epoch, &one, o, |_, _| Ok(())).await
     }
 
-    /// Make a paper key for the account (as Devices → Add → paper key): it is added by this
-    /// device, checked on our Merkle-anchored chain, and only then returned to be shown. It
-    /// needs the account's current key-storage secret, as adding a device does.
     /// Whether this computer's account was created here and its paper key step is not done
     /// yet (confirmed or explicitly skipped): the app shows that step again.
     pub async fn paper_key_prompt(&self) -> Result<bool> {
@@ -91,22 +94,25 @@ impl Client {
         Ok(store.read(|d| d.device.as_ref().is_some_and(|x| !x.pending && x.paper_prompt)))
     }
 
-    /// The paper key step after a sign-up is done: written down, or skipped after the warning.
-    pub async fn paper_key_prompt_done(&self) -> Result<()> {
+    /// Confirm only the paper key whose phrase was saved. Skipping the sign-up step
+    /// (`None`) leaves any previously interrupted attempts unconfirmed.
+    pub async fn paper_key_prompt_done(&self, saved: Option<&str>) -> Result<()> {
         let (store, _, _) = self.current().await?;
         store
             .update(|d| {
-                Ok(match d.device.as_mut() {
-                    Some(x) if x.paper_prompt => {
-                        x.paper_prompt = false;
-                        true
-                    }
-                    _ => false,
-                })
+                if let Some(id) = saved
+                    && !d.unconfirmed_paper_keys.remove(id)
+                {
+                    return Err(client_err("this paper key is not awaiting confirmation"));
+                }
+                let prompted = d.device.as_mut().is_some_and(|x| std::mem::take(&mut x.paper_prompt));
+                Ok(prompted || saved.is_some())
             })
             .await
     }
 
+    /// Add a paper key, check it on our Merkle-anchored chain and return the phrase to
+    /// show once. Call [`Self::paper_key_prompt_done`] with its ID after saving it.
     pub async fn create_paper_key(&self) -> Result<PaperKey> {
         let o = self.online().await?;
         o.guard(timed_for("paper key", PROVISION_TIMEOUT, o.paper_key()))
@@ -522,6 +528,22 @@ pub(super) async fn resume(
     complete(events, store, one, None).await
 }
 
+impl Store {
+    /// Record the device before publishing it. A timeout, lock or failed refresh can lose
+    /// the phrase even though the new paper device will appear on the verified chain.
+    async fn stage_paper_key(self: &Arc<Self>, id: &str) -> Result<()> {
+        self.update(|d| Ok(d.unconfirmed_paper_keys.insert(id.to_owned()))).await
+    }
+
+    pub(super) fn mark_unconfirmed_paper_keys(&self, list: &mut [crate::devices::DeviceEntry]) {
+        self.read(|d| {
+            for entry in list {
+                entry.unconfirmed = entry.typ == "backup" && d.unconfirmed_paper_keys.contains(&entry.id);
+            }
+        });
+    }
+}
+
 impl Online {
     /// `PaperKeyPrimary`: make a phrase, post its LKS record and its keys (signed by this
     /// device, with our per-user key boxed for it) under the publication fence, and wait for
@@ -537,6 +559,7 @@ impl Online {
         let enc = paper.device.keys.dh.kid();
         su::post_device_lks(&self.api, &paper.device.id, "backup", &[0; 32], lks.generation, &lks.client_half, &enc).await?;
         drop(lks);
+        self.store.stage_paper_key(&paper.device.id).await?;
         let sent = self.api.post_json("key/multi", &body, Auth::Required, &[SC_OK]).await;
         let polls = if sent.is_ok() { PROVISION_POLLS } else { RECONCILE_POLLS };
         let pin = me.user.eldest.clone();
@@ -564,6 +587,7 @@ impl Online {
         self.pin_verified_user(&u).await?;
         self.reload_me().await?;
         Ok(PaperKey {
+            device_id: paper.device.id,
             phrase: paper.phrase,
             name,
         })
@@ -591,6 +615,52 @@ mod tests {
             Lock::Unlocked { store, .. } => store.clone(),
             Lock::Locked => panic!("locked"),
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_paper_keys_never_authorize_logout_even_after_skipping_and_reopening() {
+        use crate::devices::{DeviceEntry, LogoutSafety, logout_safety};
+        let (dir, path) = fast_vault("unconfirmed-paper");
+        let c = Client::new(path);
+        c.unlock("password1").await.unwrap();
+        let store = store_of(&c);
+        store.update(|d| {
+            d.device = Some(StoredDevice { id: "desktop".into(), paper_prompt: true, ..Default::default() });
+            Ok(true)
+        }).await.unwrap();
+
+        // The post succeeded but the following reload failed. The verified chain on
+        // the next launch includes that backup even though no phrase was displayed.
+        store.stage_paper_key("interrupted").await.unwrap();
+        c.lock().await;
+        c.unlock("password1").await.unwrap();
+        assert!(c.paper_key_prompt().await.unwrap());
+        c.paper_key_prompt_done(None).await.unwrap();
+        assert!(!c.paper_key_prompt().await.unwrap());
+        let safety = |ids: &[&str]| {
+            let mut list: Vec<_> = ids.iter().map(|&id| DeviceEntry {
+                id: id.into(), name: "same public label".into(), typ: "backup".into(),
+                active: true, unconfirmed: false, added: 0, revoked: None, last_used: None, current: false,
+            }).collect();
+            store_of(&c).mark_unconfirmed_paper_keys(&mut list);
+            logout_safety(&list, None)
+        };
+        assert_eq!(safety(&["interrupted"]), LogoutSafety::Blocked);
+        // A second attempt gets as far as the display. Only saving that exact key
+        // changes the decision, and revoking it blocks sign-out again.
+        store_of(&c).stage_paper_key("shown").await.unwrap();
+        assert!(c.paper_key_prompt_done(Some("unrelated")).await.is_err());
+        assert_eq!(safety(&["interrupted", "shown"]), LogoutSafety::Blocked);
+        c.paper_key_prompt_done(Some("shown")).await.unwrap();
+        c.lock().await;
+        c.unlock("password1").await.unwrap();
+        let safe = LogoutSafety::Safe { other_devices: 0, paper_keys: 1 };
+        assert_eq!(safety(&["interrupted", "shown"]), safe);
+        assert_eq!(safety(&["interrupted"]), LogoutSafety::Blocked);
+        assert_eq!(safety(&["interrupted", "existing"]), safe);
+        assert!(store_of(&c).read(|d| d.paper_phrase.expose().is_empty()));
+        c.lock().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     async fn stage(store: &Arc<Store>, step: SignupStep) -> StoredDevice {

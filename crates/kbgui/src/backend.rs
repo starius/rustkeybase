@@ -20,6 +20,19 @@ use crate::scheduled::{ScheduleAction, ScheduleCommit, SchedulePoll, ScheduleSna
 pub type Secret = zeroize::Zeroizing<String>;
 pub use kbcore::client::TeamJoinState;
 
+/// Keep the acknowledgment tied to the exact phrase being displayed.
+#[derive(Clone)]
+pub struct CreatedPaperKey {
+    pub id: String,
+    pub phrase: Secret,
+}
+
+impl fmt::Debug for CreatedPaperKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedPaperKey").finish_non_exhaustive()
+    }
+}
+
 /// Invitation metadata is advertised by Keybase; membership is verified separately.
 #[derive(Clone, Debug)]
 pub struct JoinPreview {
@@ -510,6 +523,7 @@ pub struct DeviceRow {
     /// `desktop`, `mobile` or `backup` (paper key).
     pub typ: String,
     pub active: bool,
+    pub unconfirmed: bool,
     pub added: Timestamp,
     pub revoked: Option<Timestamp>,
     pub last_used: Option<Timestamp>,
@@ -631,12 +645,12 @@ pub trait Backend: Send + Sync + 'static {
     /// device `device_name` (docs/protocol/signup.md), then log in as it.
     fn signup(&self, username: String, device_name: String) -> BoxFuture<Account>;
     /// Make a paper key (signed by this device) and return its phrase, to be shown once.
-    fn create_paper_key(&self) -> BoxFuture<Secret>;
+    fn create_paper_key(&self) -> BoxFuture<CreatedPaperKey>;
     /// The account was created here and its paper key step is not done yet (kept in the vault,
     /// so it survives a restart).
     fn paper_key_prompt(&self) -> BoxFuture<bool>;
-    /// The paper key step is done: written down, or skipped after the warning.
-    fn paper_key_prompt_done(&self) -> BoxFuture<()>;
+    /// Confirm this key was written down, or skip the sign-up step after the warning.
+    fn paper_key_prompt_done(&self, saved: Option<String>) -> BoxFuture<()>;
     /// After unlocking: the account once usable. An interrupted provisioning is settled first;
     /// `Ok(None)` if it never added this computer (log in again). An error keeps it pending.
     fn finish_login(&self) -> BoxFuture<Option<Account>>;

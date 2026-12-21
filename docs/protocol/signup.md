@@ -192,11 +192,15 @@ above paper key?" is asked until answered yes.
   Until the step is confirmed or skipped, the vault records it (`paper_prompt`), so after a
   restart, or a sign-up finished at the next unlock, the app opens on that step again (a
   paper key made but not confirmed then stays on the account: revoke it if it was not
-  written down). `kbcli paperkey` also completes it.
+  written down). `kbcli paperkey` also completes it after successfully writing and
+  flushing the phrase.
   A paper key can later be made from Devices → Add a device → *Create a paper key*.
 - **Paper key safety.** The phrase is shown only after its keys are on our Merkle-anchored
   chain; it is never written to the vault, the log or anywhere else, lives only in
-  zeroizing memory, and is wiped when the page closes. A name collision with an existing
+  zeroizing memory, and is wiped when the page closes. Before posting `key/multi`, the
+  vault records the new device ID in `unconfirmed_paper_keys`. Sign-out ignores that
+  backup until the user confirms saving its phrase. Skipping the step, failing to reload,
+  or restarting the app leaves the ID unconfirmed. A name collision with an existing
   device is redrawn (Go does not check). It needs the stored LKS secret (current
   generation), as Go needs the passphrase stream; without it we say how to get it
   (as for adding a device).

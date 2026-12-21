@@ -90,23 +90,23 @@ impl App {
                 ));
                 actions = actions.push(close("Cancel", !(busy && f.paper)));
             }
-            AddStage::PaperShown { phrase, wrote } => {
+            AddStage::PaperShown { key, wrote, busy } => {
                 col = col
                     .push(t("Paper key generated!", 20.0, style::BOLD, p.black))
                     .push(body(
                         "Here is your unique paper key, it will allow you to perform important Keybase tasks in the future. This is the only time you'll see this so be sure to write it down."
                             .into(),
                     ))
-                    .push(self.secret_phrase(phrase, SecretKind::PaperKey))
+                    .push(self.secret_phrase(&key.phrase, SecretKind::PaperKey))
                     .push(body("The first two words are its public name in your devices. It is a full key to your account: anyone who has it can add devices and read everything, so this app never stores it. Keep it offline. If you lose a computer, sign in elsewhere with it and revoke that device; a device signed in with it is a normal device.".into()))
                     .push(
                         checkbox(*wrote)
                             .label("Yes, I wrote this down.")
-                            .on_toggle(|on| Msg::Add(AddMsg::Wrote(on)))
+                            .on_toggle_maybe((!*busy).then_some(|on| Msg::Add(AddMsg::Wrote(on))))
                             .size(16)
                             .text_size(14),
                     );
-                actions = actions.push(self.add_btn("Done", Btn::Primary, wrote.then_some(Msg::Add(AddMsg::Close))));
+                actions = actions.push(self.add_btn("Done", Btn::Primary, (*wrote && !*busy).then_some(Msg::Add(AddMsg::Close))));
             }
             AddStage::Password { input, changed, busy } => {
                 col = col.push(t("Enter your Keybase password", 20.0, style::BOLD, p.black));

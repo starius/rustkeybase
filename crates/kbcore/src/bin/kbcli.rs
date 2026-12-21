@@ -1241,11 +1241,12 @@ async fn run(args: &[String]) -> Result<(), String> {
                 let mut out = std::io::stdout().lock();
                 writeln!(out, "{}", k.phrase()).and_then(|_| out.flush())
             };
+            let id = k.device_id().to_owned();
             drop(k);
             // Only once the phrase was written out: the GUI's paper key step after a sign-up
             // is done.
             if shown.is_ok()
-                && let Err(e) = c.paper_key_prompt_done().await
+                && let Err(e) = c.paper_key_prompt_done(Some(&id)).await
             {
                 eprintln!("note: {e}");
             }

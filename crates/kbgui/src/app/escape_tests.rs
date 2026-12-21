@@ -126,16 +126,18 @@ fn adding_a_device_matches_close_button_guards_including_the_unrecorded_paper_ke
         ),
         (
             AddStage::PaperShown {
-                phrase: Secret::new("synthetic paper phrase".into()),
+                key: CreatedPaperKey { id: "p".into(), phrase: Secret::new("synthetic paper phrase".into()) },
                 wrote: false,
+                busy: false,
             },
             true,
             false,
         ),
         (
             AddStage::PaperShown {
-                phrase: Secret::new("synthetic paper phrase".into()),
+                key: CreatedPaperKey { id: "p".into(), phrase: Secret::new("synthetic paper phrase".into()) },
                 wrote: true,
+                busy: false,
             },
             true,
             true,
@@ -150,6 +152,10 @@ fn adding_a_device_matches_close_button_guards_including_the_unrecorded_paper_ke
             paper,
         });
         escape(&mut app, &conv);
+        if paper && closable {
+            assert!(matches!(app.people.devices.add.as_ref().unwrap().stage, AddStage::PaperShown { busy: true, .. }));
+            drop(app.add_update(AddMsg::PaperSaved(1, Ok(()))));
+        }
         assert_eq!(app.people.devices.add.is_none(), closable);
     }
 }
@@ -240,6 +246,7 @@ fn profile_device_revocation_and_new_chat_keep_their_busy_cancel_guards() {
             name: "Other device".into(),
             typ: "desktop".into(),
             active: true,
+            unconfirmed: false,
             added: 0,
             revoked: None,
             last_used: None,

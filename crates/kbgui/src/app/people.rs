@@ -75,9 +75,9 @@ pub struct Devices {
 }
 
 impl Devices {
-    /// An active paper key is on the sigchain (`None` until the list is loaded).
+    /// An active, usable paper key is on the sigchain (`None` until the list is loaded).
     pub fn has_paper_key(&self) -> Option<bool> {
-        self.list.as_ref().map(|l| l.iter().any(|d| d.active && d.typ == "backup"))
+        self.list.as_ref().map(|l| l.iter().any(|d| d.active && d.typ == "backup" && !d.unconfirmed))
     }
 }
 
@@ -684,6 +684,7 @@ mod tests {
             name: id.into(),
             typ: "desktop".into(),
             active,
+            unconfirmed: false,
             added: 0,
             revoked: None,
             last_used: None,

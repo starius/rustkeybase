@@ -1721,7 +1721,10 @@ mod tests {
                 drop(host.switch(host.entries[1].id));
                 drop(host.switch(id));
                 host.entries[0].app.people.devices.add = Some(app::AddFlow {
-                    attempt: 9, stage: app::AddStage::PaperShown { phrase: "replacement phrase".to_owned().into(), wrote: false },
+                    attempt: 9, stage: app::AddStage::PaperShown {
+                        key: crate::backend::CreatedPaperKey { id: "p".into(), phrase: "replacement phrase".to_owned().into() },
+                        wrote: false, busy: false,
+                    },
                     error: None, paper: true,
                 });
             }
@@ -1771,7 +1774,10 @@ mod tests {
         let mut host = host();
         host.entries[0].app.people.tab = app::Tab::Devices;
         host.entries[0].app.people.devices.add = Some(app::AddFlow {
-            attempt: 9, stage: app::AddStage::PaperShown { phrase: phrase.to_owned().into(), wrote: true },
+            attempt: 9, stage: app::AddStage::PaperShown {
+                key: crate::backend::CreatedPaperKey { id: "p".into(), phrase: phrase.to_owned().into() },
+                wrote: true, busy: false,
+            },
             error: None, paper: true,
         });
         host
@@ -1787,6 +1793,7 @@ mod tests {
         assert!(host.entries[0].app.secret_clip.shown.is_some());
         assert!(matches!(host.entries[0].app.screen, Screen::Main));
         drop(host.update(Msg::Ui(a, epoch, AppMsg::Add(app::AddMsg::Close))));
+        drop(host.update(Msg::Background(a, AppMsg::Add(app::AddMsg::PaperSaved(9, Ok(()))))));
         assert!(matches!(host.entries[0].app.screen, Screen::Main));
         assert!(host.entries[0].app.shown_secret().is_none());
         assert_ne!(host.epoch, epoch);
@@ -1819,7 +1826,8 @@ mod tests {
                     drop(host.update(Msg::ClipboardDone));
                 }
                 let start = app::clipboard_generation();
-                let closed = host.update(Msg::Ui(a, epoch, AppMsg::Add(app::AddMsg::Close)));
+                drop(host.update(Msg::Ui(a, epoch, AppMsg::Add(app::AddMsg::Close))));
+                let closed = host.update(Msg::Background(a, AppMsg::Add(app::AddMsg::PaperSaved(9, Ok(())))));
                 if !admit { assert!(actions(host.update(write)).await.is_empty()); }
                 let mut cleanup = iced_runtime::task::into_stream(closed).expect("cleanup");
                 let (mut reads, mut clears) = (0, 0_u8);

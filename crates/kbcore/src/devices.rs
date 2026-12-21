@@ -33,6 +33,8 @@ pub struct DeviceEntry {
     /// `desktop`, `mobile` or `backup` (paper key).
     pub typ: String,
     pub active: bool,
+    /// A paper key made here whose phrase has not been confirmed saved.
+    pub unconfirmed: bool,
     /// When its signing key was delegated (unix seconds).
     pub added: i64,
     /// When it was revoked (unix seconds).
@@ -60,6 +62,7 @@ pub fn list(me: &User, current: &str, last_used: &HashMap<String, i64>) -> Vec<D
                 name: d.name.clone(),
                 typ: d.typ.clone(),
                 active,
+                unconfirmed: false,
                 added: sib.delegated_ctime,
                 revoked: sib.revoked_at.map(|(_, t)| t),
                 last_used: last_used.get(&d.id).copied().filter(|_| active),
@@ -107,8 +110,8 @@ pub fn device_kids(me: &User, device_id: &str) -> Vec<Kid> {
 /// another device or a paper key counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogoutSafety {
-    /// Another active computer or phone, or an active paper key the vault does not hold, can
-    /// still sign in.
+    /// Another active computer or phone, or a usable paper key outside this vault, can
+    /// still sign in. Unconfirmed paper keys made here do not count.
     Safe { other_devices: usize, paper_keys: usize },
     /// The only way back is the paper key whose phrase is in this vault (paper-key-only mode,
     /// or an unfinished login): its other copy must be written down. `name`: its public name
@@ -128,7 +131,7 @@ pub fn logout_safety(list: &[DeviceEntry], vault_paper: Option<&str>) -> LogoutS
     let in_vault = |d: &DeviceEntry| vault_paper == Some(d.id.as_str());
     let paper_keys = list
         .iter()
-        .filter(|d| d.active && d.typ == "backup" && !in_vault(d))
+        .filter(|d| d.active && d.typ == "backup" && !d.unconfirmed && !in_vault(d))
         .count();
     if other_devices + paper_keys > 0 {
         return LogoutSafety::Safe { other_devices, paper_keys };
@@ -711,6 +714,7 @@ mod tests {
             name: format!("{id} name"),
             typ: typ.into(),
             active,
+            unconfirmed: false,
             added: 0,
             revoked: None,
             last_used: None,

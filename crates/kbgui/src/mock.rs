@@ -121,6 +121,7 @@ struct State {
     device: Option<String>,
     /// Signed up here and the paper key step is not done.
     paper_prompt: bool,
+    unconfirmed_paper_keys: HashSet<String>,
     convs: BTreeMap<String, Conv>,
     /// Outbox ids already sent, so retries are idempotent.
     sent: HashMap<OutboxId, ChatMessage>,
@@ -236,6 +237,7 @@ fn mock_logout_safety(st: &State, list: Vec<DeviceRow>) -> LogoutSafety {
             name: d.name,
             typ: d.typ,
             active: d.active,
+            unconfirmed: d.unconfirmed,
             added: 0,
             revoked: None,
             last_used: None,
@@ -502,14 +504,19 @@ impl Backend for MockBackend {
         self.call(|st| Ok(st.paper_prompt))
     }
 
-    fn paper_key_prompt_done(&self) -> BoxFuture<()> {
-        self.call(|st| {
+    fn paper_key_prompt_done(&self, saved: Option<String>) -> BoxFuture<()> {
+        self.call(move |st| {
+            if let Some(id) = saved
+                && !st.unconfirmed_paper_keys.remove(&id)
+            {
+                return fail("this paper key is not awaiting confirmation");
+            }
             st.paper_prompt = false;
             Ok(())
         })
     }
 
-    fn create_paper_key(&self) -> BoxFuture<Secret> {
+    fn create_paper_key(&self) -> BoxFuture<CreatedPaperKey> {
         self.call(|st| {
             if st.device.is_none() {
                 return fail("this app acts as your paper key: log out and log in again to sign this computer in as a device");
@@ -519,8 +526,10 @@ impl Backend for MockBackend {
             }
             let phrase = kbcore::signup::paper_phrase();
             let words: Vec<&str> = phrase.split(' ').take(2).collect();
-            st.added.push((format!("Paper key ({}...)", words.join(" ")), "backup".into()));
-            Ok(phrase)
+            let id = format!("Paper key ({}...)", words.join(" "));
+            st.added.push((id.clone(), "backup".into()));
+            st.unconfirmed_paper_keys.insert(id.clone());
+            Ok(CreatedPaperKey { id, phrase })
         })
     }
 
@@ -1372,6 +1381,7 @@ impl Backend for MockBackend {
                         name: name.into(),
                         typ: typ.into(),
                         active: !revoked,
+                        unconfirmed: st.unconfirmed_paper_keys.contains(id),
                         added: now() - age,
                         revoked: revoked.then(now),
                         last_used: (!revoked).then(|| now() - (i as i64) * day / 3),
@@ -2188,4 +2198,20 @@ mod full_name_tests {
         assert!(first.set_full_name("Must not save".into()).await.is_err());
         assert_eq!(first.st.lock().unwrap().full_name.as_deref(), Some("New Public Name"));
     }
+}
+
+#[tokio::test]
+async fn losing_the_result_of_a_published_paper_key_cannot_enable_signout() {
+    let backend = MockBackend::new_account();
+    {
+        let mut st = backend.st.lock().unwrap();
+        st.device = Some("only desktop".into());
+        st.lks = true;
+        st.revoked = ["phone".into(), "laptop".into(), "paper".into()].into();
+    }
+    assert_eq!(backend.logout_safety().await.unwrap(), LogoutSafety::Blocked);
+    // Simulate cancellation after the backup became active and before its display.
+    drop(backend.create_paper_key().await.unwrap());
+    assert_eq!(backend.logout_safety().await.unwrap(), LogoutSafety::Blocked);
+    assert!(backend.logout_checked(true).await.is_err());
 }

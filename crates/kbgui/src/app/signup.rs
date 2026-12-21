@@ -59,7 +59,7 @@ pub struct SignupPage {
     pub error: Option<String>,
     /// Set once the account exists (the session is running).
     pub account: Option<Account>,
-    pub phrase: Option<Secret>,
+    pub paper_key: Option<CreatedPaperKey>,
     /// "Yes, I wrote this down."
     pub wrote: bool,
 }
@@ -77,7 +77,7 @@ impl SignupPage {
             busy: false,
             error: None,
             account: None,
-            phrase: None,
+            paper_key: None,
             wrote: false,
         }
     }
@@ -119,7 +119,7 @@ pub enum SignupMsg {
     /// After a failed sign-up: whether the vault now holds a pending account.
     AfterFailure(String, Res<DeviceInfo>),
     MakePaperKey,
-    PaperKey(Res<Secret>),
+    PaperKey(Res<CreatedPaperKey>),
     AskSkip(bool),
     Wrote(bool),
     /// Into the app (after the paper key, or skipping it).
@@ -341,8 +341,8 @@ impl App {
                 let Some(p) = self.signup_page() else { return Task::none() };
                 p.busy = false;
                 match r {
-                    Ok(phrase) => {
-                        p.phrase = Some(phrase);
+                    Ok(key) => {
+                        p.paper_key = Some(key);
                         p.wrote = false;
                         p.step = SignupStep::PaperShown;
                     }
@@ -363,24 +363,25 @@ impl App {
             SignupMsg::Wrote(on) => {
                 if let Some(p) = self.signup_page()
                     && p.step == SignupStep::PaperShown
+                    && !p.busy
                 {
                     p.wrote = on;
                 }
             }
             SignupMsg::Done => {
                 let Some(p) = self.signup_page() else { return Task::none() };
-                let ok = match p.step {
-                    SignupStep::PaperShown => p.wrote,
-                    SignupStep::PaperSkip => true,
-                    _ => false,
+                let saved = match (&p.step, &p.paper_key) {
+                    (SignupStep::PaperShown, Some(key)) if p.wrote => Some(key.id.clone()),
+                    (SignupStep::PaperSkip, _) => None,
+                    _ => return Task::none(),
                 };
-                if !ok || p.busy || p.account.is_none() {
+                if p.busy || p.account.is_none() {
                     return Task::none();
                 }
                 // Recorded in the vault first, so a restart before this does not skip the step.
                 p.busy = true;
                 p.error = None;
-                return self.credential(b.paper_key_prompt_done(), |r| Msg::Signup(SignupMsg::PromptDone(r)));
+                return self.credential(b.paper_key_prompt_done(saved), |r| Msg::Signup(SignupMsg::PromptDone(r)));
             }
             SignupMsg::PromptDone(r) => {
                 let Some(p) = self.signup_page() else { return Task::none() };
@@ -501,7 +502,7 @@ mod tests {
         // Done does nothing before the phrase was written down or skipping was confirmed.
         let _ = a.signup_update(SignupMsg::Done);
         assert!(matches!(a.screen, Screen::Signup(_)));
-        let _ = a.signup_update(SignupMsg::PaperKey(Ok(Zeroizing::new("a b c".into()))));
+        let _ = a.signup_update(SignupMsg::PaperKey(Ok(CreatedPaperKey { id: "p".into(), phrase: Secret::new("a b c".into()) })));
         let _ = a.signup_update(SignupMsg::Done);
         assert!(matches!(a.screen, Screen::Signup(_)), "not confirmed yet");
         let _ = a.signup_update(SignupMsg::Wrote(true));
@@ -518,7 +519,7 @@ mod tests {
         assert!(matches!(a.screen, Screen::Finishing { busy: false, error: Some(_) }), "not into the app");
         a.screen = Screen::Finishing { busy: true, error: None };
         let _ = a.signup_update(SignupMsg::Prompt(newbie(), Ok(true)));
-        assert!(matches!(&a.screen, Screen::Signup(p) if p.step == SignupStep::PaperIntro && p.phrase.is_none()));
+        assert!(matches!(&a.screen, Screen::Signup(p) if p.step == SignupStep::PaperIntro && p.paper_key.is_none()));
         a.screen = Screen::Finishing { busy: true, error: None };
         let _ = a.signup_update(SignupMsg::Prompt(newbie(), Ok(false)));
         assert!(matches!(a.screen, Screen::Main));
