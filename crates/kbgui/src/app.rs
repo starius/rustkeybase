@@ -1759,6 +1759,12 @@ impl App {
         Task::perform(self.notifier.fence(), |_| Msg::Ignore)
     }
 
+    fn has_working_edit(&self, conv: &ConvId) -> bool {
+        let Some(Compose::Edit(target)) = self.compose.get(conv) else { return false; };
+        let Some(Body::Text(original)) = self.msg(conv, *target).map(|m| &m.body) else { return true; };
+        self.drafts.get(conv).is_none_or(|draft| draft.text().trim_end_matches('\n') != original.trim_end_matches('\n'))
+    }
+
     /// Edit `target` with `text` in the composer, putting the composer's own text aside.
     fn enter_edit(&mut self, id: &ConvId, target: MsgId, text: &str) {
         if let Some(d) = self.edit_deadline(id, target) {
@@ -2170,6 +2176,10 @@ impl App {
             Msg::StartEdit(target) => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 let Some(Body::Text(text)) = self.msg(&id, target).map(|m| m.body.clone()) else { return Task::none() };
+                if self.has_working_edit(&id) {
+                    self.banner = Some("Finish or cancel the current edit before choosing another message action.".into());
+                    return operation::focus(COMPOSER_ID);
+                }
                 // Typing into the composer stops: what follows is an edit, not a message.
                 let stop = self.typing_update(&id, false);
                 self.enter_edit(&id, target, &text);
@@ -2192,6 +2202,10 @@ impl App {
             Msg::StartReply(target) => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 if self.target_gone(&id, target) { return Task::none(); }
+                if self.has_working_edit(&id) {
+                    self.banner = Some("Finish or cancel the current edit before choosing another message action.".into());
+                    return operation::focus(COMPOSER_ID);
+                }
                 if matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
                     // Set the restored draft's reply target before end_edit can promote
                     // a failed edit. That recovery must remain labeled as an edit.
@@ -2217,11 +2231,11 @@ impl App {
                 if let Some(close) = self.escape_close_message() { return self.update_inner(close); }
                 // Credential pages and blocked dialogs never pass Escape to chat controls.
                 if !matches!(self.screen, Screen::Main) || self.people.tab != Tab::Chat { return Task::none(); }
-                // Esc in (or after) the inbox search: back to the inbox, unless composing.
-                let composing = self.selected.as_ref().is_some_and(|id| self.compose.contains_key(id));
-                if self.filter_active && !composing && (!self.filter.is_empty() || !self.all_from.is_empty() || self.all.is_some() || self.all_options_open) {
+                // Focused search controls consume Escape before an underlying edit.
+                if self.filter_active {
                     return self.all_update(AllMsg::Close);
                 }
+                if self.search.is_some() { return self.search_update(SearchMsg::Close); }
                 let Some(id) = self.selected.clone() else { return Task::none() };
                 if self.mention_token(&id).is_some() || !self.suggestions(&id).is_empty() {
                     return self.on_suggest(SuggestMsg::Close);
@@ -3775,14 +3789,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn search_escape_and_repeated_message_actions_preserve_a_working_edit() {
+        let (mut app, conv, _) = opened();
+        app.set_draft(&conv, "ordinary draft kept underneath");
+        drop(app.update(Msg::StartEdit(3)));
+        let unsaved = "first rewritten paragraph\nsecond rewritten paragraph";
+        app.set_draft(&conv, unsaved);
+        drop(app.search_update(SearchMsg::Toggle));
+        drop(app.search_update(SearchMsg::Input("needle".into())));
+        drop(app.update(Msg::CancelCompose));
+        assert!(app.search.is_none(), "Escape must dismiss search before editing");
+        assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)));
+        assert_eq!(app.drafts[&conv].text().trim_end(), unsaved);
+        for action in [Msg::StartEdit(3), Msg::StartEdit(4), Msg::StartReply(4)] {
+            drop(app.update(action));
+            assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)));
+            assert_eq!(app.drafts[&conv].text().trim_end(), unsaved);
+        }
+        // A cleared global field still has focus and must consume Escape first.
+        for query in ["needle", ""] {
+            drop(app.update(Msg::Filter(query.into())));
+            drop(app.update(Msg::CancelCompose));
+            assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)));
+            assert_eq!(app.drafts[&conv].text().trim_end(), unsaved);
+        }
+        // Escape without a search is still an explicit cancellation of the edit.
+        drop(app.update(Msg::CancelCompose));
+        assert_eq!(app.drafts[&conv].text().trim_end(), "ordinary draft kept underneath");
+        assert!(!app.compose.contains_key(&conv));
+    }
+
+    #[test]
     fn starting_a_reply_restores_the_original_draft_with_the_new_target() {
         for (original, replying) in [("", false), ("unfinished draft", false), ("unfinished reply", true)] {
             let (mut app, conv, _) = opened();
             app.set_draft(&conv, original);
             if replying { app.compose.insert(conv.clone(), Compose::Reply(2)); }
             drop(app.update_inner(Msg::StartEdit(3)));
-            app.set_draft(&conv, "abandoned edit");
-
+            // An unchanged edit may be replaced by an explicit Reply action.
             drop(app.update_inner(Msg::StartReply(4)));
 
             assert_eq!(app.compose.get(&conv), Some(&Compose::Reply(4)));
@@ -3809,6 +3853,13 @@ pub(crate) mod tests {
                     Err(BackendError("edit request failed".into())))));
                 assert_eq!(app.failed_edit[&conv].len(), 1);
 
+                drop(app.update_inner(Msg::StartReply(4)));
+                assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(6)), "a dirty edit cannot be replaced by Reply");
+                assert_eq!(app.drafts[&conv].text().trim_end(), "unfinished edit B");
+                assert_eq!(app.failed_edit[&conv].len(), 1, "the failed edit still awaits recovery");
+                // Once B is unchanged, Reply can replace it and promote the failed
+                // edit while keeping the reply target with the underlying draft.
+                app.set_draft(&conv, "m6");
                 drop(app.update_inner(Msg::StartReply(4)));
 
                 assert_eq!(app.compose.get(&conv), Some(&Compose::Edit(3)), "recovery text must still be an edit");
