@@ -1687,7 +1687,14 @@ impl App {
         self.bot_cmds_req.clear();
         self.mention_members.clear();
         self.reset_mention_names(true);
-        let mut tasks = vec![self.load_inbox(), self.load_following(false)];
+        // A startup retry may already be waiting for connectivity. Keep its
+        // request current instead of starting another full inbox synchronization.
+        let inbox = if !self.startup_retry.initialized && self.inbox.loading() {
+            Task::none()
+        } else {
+            self.load_inbox()
+        };
+        let mut tasks = vec![inbox, self.load_following(false)];
         if let Some(id) = selected {
             // A lagged subscriber can miss the stale-thread event itself.
             // Do not append or mark past that gap if the reload fails.

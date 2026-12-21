@@ -130,6 +130,62 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_reuses_the_pending_startup_retry_and_refreshes_the_selected_thread() {
+        for succeeds in [false, true] {
+            let mut app = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0;
+            drop(app.enter_main(Account { username: "synthetic".into() }));
+            let initial = app.inbox.in_flight.unwrap();
+            drop(app.set_connection(Connection::Connected));
+            let conversation = ConvId("selected".into());
+            app.selected = Some(conversation.clone());
+            drop(app.load_thread(conversation.clone()));
+            let old_thread = app.threads[&conversation].msgs.in_flight;
+            drop(app.set_connection(Connection::Offline));
+            drop(app.on_data(Data::Inbox(initial, Err(BackendError("offline".into())))));
+            let timer = app.startup_retry.request.unwrap();
+            drop(app.on_data(Data::StartupRetry(timer)));
+            let retry = app.inbox.in_flight.unwrap();
+
+            drop(app.on_event(Event::Connection(Connection::Connected)));
+
+            assert_eq!(app.inbox.in_flight, Some(retry), "reuse the full inbox request waiting for connectivity");
+            assert_ne!(app.threads[&conversation].msgs.in_flight, old_thread, "reconnect still refreshes the selected thread");
+            assert!(app.threads[&conversation].previewed);
+            if succeeds {
+                drop(app.on_data(Data::Inbox(retry, Ok(vec![]))));
+                assert!(app.startup_retry.initialized, "accept the retained request's success");
+                assert!(!app.inbox.loading());
+                assert!(app.startup_retry.request.is_none());
+            } else {
+                drop(app.on_data(Data::Inbox(retry, Err(BackendError("still offline".into())))));
+                let timer = app.startup_retry.request.expect("accept failure and continue startup recovery");
+                drop(app.on_data(Data::StartupRetry(timer)));
+                assert!(app.inbox.loading());
+                assert_ne!(app.inbox.in_flight, Some(retry));
+            }
+        }
+    }
+
+    #[test]
+    fn reconnect_starts_the_startup_retry_when_it_is_only_scheduled() {
+        let mut app = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0;
+        drop(app.enter_main(Account { username: "synthetic".into() }));
+        let initial = app.inbox.in_flight.unwrap();
+        drop(app.set_connection(Connection::Connected));
+        drop(app.set_connection(Connection::Offline));
+        drop(app.on_data(Data::Inbox(initial, Err(BackendError("offline".into())))));
+        let timer = app.startup_retry.request.unwrap();
+
+        drop(app.on_event(Event::Connection(Connection::Connected)));
+
+        let resumed = app.inbox.in_flight.expect("reconnect starts the scheduled inbox retry immediately");
+        assert_ne!(resumed, initial);
+        assert!(app.startup_retry.request.is_none());
+        drop(app.on_data(Data::StartupRetry(timer)));
+        assert_eq!(app.inbox.in_flight, Some(resumed), "the superseded timer cannot duplicate the inbox request");
+    }
+
+    #[test]
     fn definitive_account_failures_stop_automatic_startup_requests() {
         let mut app = App::new(Handle(std::sync::Arc::new(crate::mock::MockBackend::new()))).0;
         drop(app.enter_main(Account { username: "synthetic".into() }));
