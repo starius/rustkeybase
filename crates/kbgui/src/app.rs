@@ -1315,7 +1315,7 @@ impl App {
             || self.people.tab != Tab::Chat || self.has_modal()
             || !self.drafts.contains_key(id)
             || !self.threads.get(id).is_some_and(|thread| thread.msgs.data.is_some())
-            || self.conv(id).is_some_and(|conv| conv.error.is_some() || !conv.reset.is_empty() || conv.finalized_by.is_some()) {
+            || !self.can_compose_in(id) {
             return Task::none();
         }
         self.text_selection = None;
@@ -1372,7 +1372,7 @@ impl App {
     /// conversation's retention policy forces, which applies when none is chosen (the official
     /// `explodingModeSeconds`).
     pub fn composer_lifetime(&self, conv: &ConvId) -> Option<u64> {
-        let forced = self.conv(conv).and_then(ConvSummary::forced_lifetime);
+        let forced = self.conversation_summary(conv).and_then(ConvSummary::forced_lifetime);
         kbcore::chat::retention::send_lifetime(kbcore::chat::MT_TEXT, self.explode.get(conv).copied(), forced)
     }
 
@@ -1542,6 +1542,17 @@ impl App {
 
     pub fn conv(&self, id: &ConvId) -> Option<&ConvSummary> {
         self.inbox.data.as_ref()?.iter().find(|c| &c.id == id)
+    }
+
+    /// Verified metadata can arrive before the initial inbox snapshot. Prefer the
+    /// displayed copy when present: its read state may include newer local intent.
+    pub(crate) fn conversation_summary(&self, id: &ConvId) -> Option<&ConvSummary> {
+        self.conv(id).or_else(|| self.inbox.pending.iter().find(|summary| summary.id == *id))
+    }
+
+    pub(crate) fn can_compose_in(&self, id: &ConvId) -> bool {
+        self.conversation_summary(id).is_some_and(|chat| !chat.left && chat.error.is_none()
+            && chat.reset.is_empty() && chat.finalized_by.is_none())
     }
 
     fn conv_mut(&mut self, id: &ConvId) -> Option<&mut ConvSummary> {
@@ -1867,7 +1878,7 @@ impl App {
             return Task::none();
         }
         let Some(text) = notification_text(m) else { return Task::none() };
-        let Some(c) = self.notification_summary(conv) else {
+        let Some(c) = self.conversation_summary(conv) else {
             self.defer_notification(conv, m);
             return Task::none();
         };
@@ -2161,6 +2172,7 @@ impl App {
             }
             Msg::Send => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
+                if !self.can_compose_in(&id) { return Task::none(); }
                 let Some(draft) = self.drafts.get(&id) else { return Task::none() };
                 let text = draft.text().trim().to_string();
                 let compose = self.compose.get(&id).copied();

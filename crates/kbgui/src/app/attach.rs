@@ -685,7 +685,17 @@ impl App {
     }
 
     fn upload_sources_current(&mut self, all: bool) -> bool {
+        let Some(conv) = self.files.dialog.as_ref().map(|dialog| dialog.conv.clone()) else { return false; };
+        let error = if !self.can_compose_in(&conv) {
+            Some("Conversation details must be available and allow sending before files can be sent.")
+        } else if self.conversation_summary(&conv).and_then(ConvSummary::forced_lifetime).is_some() {
+            Some("Messages here must explode, and sending exploding attachments is not supported yet.")
+        } else { None };
         let Some(dialog) = &mut self.files.dialog else { return false; };
+        if let Some(error) = error {
+            dialog.error = Some(error.into());
+            return false;
+        }
         let count = if all { dialog.files.len() } else { 1 };
         for (path, _) in dialog.files.iter().skip(dialog.index).take(count) {
             let current = std::fs::metadata(path).ok().filter(|metadata| metadata.is_file())
@@ -1135,6 +1145,7 @@ mod tests {
         let (mut a, _) = App::new(Handle(backend.clone()));
         let _ = a.enter_main(Account { username: account.into() });
         a.selected = Some(ConvId(conv.into()));
+        a.inbox.data = Some(vec![crate::app::tests::summary(&ConvId(conv.into()))]);
         (a, backend)
     }
 
@@ -1505,6 +1516,39 @@ mod tests {
         drop(a.set_foreground(true, false));
         assert!(a.files.dialog.is_none());
         drop(preview); // Neither the old decoder nor any upload was polled.
+    }
+
+    #[test]
+    fn pending_metadata_preserves_attachments_when_sending_is_not_allowed() {
+        for state in ["missing", "error", "reset", "finalized", "forced", "allowed"] {
+            for all in [false, true] {
+                let mut a = app("me", "chat");
+                let conv = ConvId("chat".into());
+                let mut summary = a.inbox.data.take().unwrap().pop().unwrap();
+                match state {
+                    "error" => summary.error = Some("synthetic verification failure".into()),
+                    "reset" => summary.reset = vec!["alice".into()],
+                    "finalized" => summary.finalized_by = Some("alice".into()),
+                    "forced" => summary.retention.conv = Some(kbcore::chat::retention::Policy::Ephemeral(30)),
+                    _ => {},
+                }
+                if state != "missing" { a.apply_summary(summary); }
+                assert!(a.inbox.loading() && a.inbox.data.is_none());
+                let file = TempFile::new();
+                drop(a.add_files(conv.clone(), vec![file.0.clone()]));
+                drop(a.on_attach(AttachMsg::Caption("keep this attachment caption".into())));
+                let submit = a.files.dialog.as_ref().unwrap().message(if all { AttachMsg::SendAll } else { AttachMsg::Next });
+                drop(a.update(submit));
+                if state == "allowed" {
+                    assert_eq!(a.files.uploads[&conv][0].title, "keep this attachment caption");
+                } else {
+                    assert!(a.files.uploads.is_empty(), "{state}");
+                    let dialog = a.files.dialog.as_ref().expect("blocked sends must keep the selection");
+                    assert_eq!(dialog.files, vec![(file.0.clone(), "keep this attachment caption".into())]);
+                    assert!(dialog.error.is_some(), "{state}");
+                }
+            }
+        }
     }
 
     #[test]

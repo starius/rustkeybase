@@ -751,3 +751,114 @@ async fn escape_in_global_search_without_typing_preserves_the_working_message_ed
     assert_eq!(app.drafts[&conv].text().trim_end(), "unfinished edit");
     assert_eq!(app.stash[&conv].0.trim_end(), "ordinary unsent draft");
 }
+
+
+#[tokio::test]
+async fn popup_opened_pending_chats_keep_recipient_privacy_and_retention_on_send() {
+    use iced::advanced::graphics::text::Text;
+    use iced::keyboard::{key, Location, Modifiers};
+
+    #[derive(Default)]
+    struct Labels(Vec<String>);
+    impl Operation for Labels {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+        fn text(&mut self, _: Option<&Id>, _: Rectangle, value: &str) { self.0.push(value.into()); }
+    }
+
+    for dark in [false, true] {
+        for (public, lifetime) in [(true, None), (false, Some(30))] {
+            let (mut app, conv, mut renderer) = fixture();
+            let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+            app.backend = Handle(backend.clone());
+            app.dark = dark;
+            app.new_chat = None;
+            app.focused = false;
+            app.notify = Some(NotifyLevel::Full);
+            let mut summary = app.inbox.data.take().unwrap().pop().unwrap();
+            summary.participants = vec!["me".into(), "alice".into()];
+            summary.public = public;
+            summary.retention.conv = lifetime.map(kbcore::chat::retention::Policy::Ephemeral);
+            let generation = app.generation;
+            let event = |event| Msg::Data(generation, Box::new(Data::Event(event)));
+            drop(app.update(event(Event::NewMessage(conv.clone(), ChatMessage {
+                id: 1, sender: "alice".into(), sender_device: String::new(), outbox_id: None, ts: 1,
+                body: Body::Text("new message while the inbox loads".into()), edited: false,
+                verification: Verification::Verified, reactions: vec![], reply_to: None, explode: None,
+                sender_is_bot: false, bot: None,
+            }))));
+            drop(app.update(event(Event::ConvUpdated(summary))));
+            assert_eq!(app.popups.len(), 1);
+            let popup = app.popups[0].window;
+            drop(app.update(Msg::Popup(PopupMsg::Open(popup))));
+            drop(deliver_first_page(&mut app, &conv));
+            assert!(app.inbox.loading() && app.inbox.data.is_none(), "the full inbox must still be pending");
+            assert_eq!(app.selected.as_ref(), Some(&conv));
+
+            let mut ui = build(&app, Cache::new(), &mut renderer);
+            let mut labels = Labels::default();
+            ui.operate(&renderer, &mut labels);
+            assert!(labels.0.iter().any(|label| label == "alice"), "the recipient header must be present");
+            assert_eq!(labels.0.iter().any(|label| label == "public"), public);
+            ui.draw(&mut renderer, &Theme::Light, &Default::default(), mouse::Cursor::Unavailable);
+            let hint = renderer.layers().iter().flat_map(|layer| &layer.text)
+                .flat_map(|item| item.as_slice()).find_map(|text| match text {
+                    Text::Cached { content, .. } if content.contains("Message @alice")
+                        || content.contains("Write an exploding message") => Some(content.clone()),
+                    _ => None,
+                }).expect("the actual editor must render its destination or exploding-message hint");
+            assert_eq!(hint.contains("public: anyone can read it"), public);
+            let cache = ui.into_cache();
+
+            app.set_draft(&conv, "reply to the intended conversation");
+            let mut ui = build(&app, cache, &mut renderer);
+            run(&mut ui, &renderer, operation::focus(COMPOSER_ID)).await;
+            assert_eq!(probe(&mut ui, &renderer).focused, [Some(Id::new(COMPOSER_ID))]);
+            let enter = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified), location: Location::Standard,
+                modifiers: Modifiers::empty(), text: None, repeat: false,
+            });
+            let mut messages = Vec::new();
+            let _ = ui.update(&[enter], mouse::Cursor::Unavailable, &mut renderer,
+                &mut iced::advanced::clipboard::Null, &mut messages);
+            drop(ui);
+            for message in messages { drop(app.update(message)); }
+            let sent = backend.send_requests();
+            assert_eq!(sent.len(), 1, "the rendered editor's Enter must submit exactly once");
+            assert_eq!(sent[0].conv, conv);
+            assert_eq!(sent[0].text, "reply to the intended conversation");
+            assert_eq!(sent[0].lifetime, lifetime, "the pending policy must constrain the actual send");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_pending_metadata_cannot_render_or_submit_a_composer() {
+    for state in ["missing", "error", "reset", "finalized"] {
+        let (mut app, conv, mut renderer) = fixture();
+        let backend = std::sync::Arc::new(crate::mock::MockBackend::new());
+        app.backend = Handle(backend.clone());
+        let mut summary = app.inbox.data.take().unwrap().pop().unwrap();
+        match state {
+            "missing" => {},
+            "error" => summary.error = Some("synthetic verification failure".into()),
+            "reset" => summary.reset = vec!["alice".into()],
+            "finalized" => summary.finalized_by = Some("alice".into()),
+            _ => unreachable!(),
+        }
+        // Selection may already have loaded a thread before its metadata is known.
+        drop(app.update(Msg::Select(conv.clone())));
+        drop(deliver_first_page(&mut app, &conv));
+        app.set_draft(&conv, "keep this unsent draft");
+        let rendered = app.composer_context(&conv).wrap(Msg::Send);
+        if state != "missing" { app.apply_summary(summary); }
+        assert!(app.inbox.data.is_none());
+        let mut ui = build(&app, Cache::new(), &mut renderer);
+        run(&mut ui, &renderer, operation::focus(COMPOSER_ID)).await;
+        assert!(probe(&mut ui, &renderer).focused.is_empty(), "{state}: no enabled editor may be shown");
+        drop(ui);
+        drop(app.update(rendered));
+        assert_eq!(app.drafts[&conv].text(), "keep this unsent draft", "{state}");
+        assert!(app.outboxes.is_empty() && backend.send_requests().is_empty(), "{state}");
+    }
+}

@@ -113,11 +113,6 @@ impl Drop for DeferredMessage {
 }
 
 impl App {
-    /// A verified push can precede completion of the initial inbox snapshot.
-    pub(super) fn notification_summary(&self, conv: &ConvId) -> Option<&ConvSummary> {
-        self.conv(conv).or_else(|| self.inbox.pending.iter().find(|summary| summary.id == *conv))
-    }
-
     pub(super) fn has_deferred_notifications(&self) -> bool {
         !self.deferred_notifications.messages.is_empty()
     }
@@ -177,7 +172,7 @@ impl App {
                 || message.sender.eq_ignore_ascii_case(&self.me) || self.viewing_chat(&pending.conv) {
                 continue;
             }
-            if self.notification_summary(&pending.conv).is_some() {
+            if self.conversation_summary(&pending.conv).is_some() {
                 // notify rechecks the current privacy, read marker and chat policy.
                 tasks.push(self.notify(&pending.conv, message));
             } else {
@@ -210,7 +205,7 @@ impl App {
             || matches!(self.notify, None | Some(NotifyLevel::Off)) || self.viewing_chat(origin.conv()) {
             return Task::none();
         }
-        let Some(chat) = self.notification_summary(origin.conv()) else { return Task::none(); };
+        let Some(chat) = self.conversation_summary(origin.conv()) else { return Task::none(); };
         if chat.muted || chat.left || chat.error.is_some() { return Task::none(); }
         match &origin {
             NotificationOrigin::Message { conv, id, mentions, expires } => {
@@ -244,7 +239,7 @@ impl App {
     /// Another-device updates and our readback both invalidate jobs queued under the old
     /// policy. Popups of this conversation are wiped and closed by the normal update tail.
     pub(crate) fn chat_notification_policy_changed(&mut self, summary: &ConvSummary) {
-        let changed = self.notification_summary(&summary.id).is_some_and(|old| {
+        let changed = self.conversation_summary(&summary.id).is_some_and(|old| {
             old.notifications != summary.notifications || old.muted != summary.muted || old.left != summary.left
         });
         if !changed { return; }

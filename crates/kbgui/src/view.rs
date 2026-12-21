@@ -1127,7 +1127,7 @@ impl App {
             .center(Fill);
             return column![].push(banners).push(empty).into();
         };
-        let conv = self.conv(id);
+        let conv = self.conversation_summary(id);
         let title = conv.map(display_name).unwrap_or_default();
         // Team channels show their description, as the official header does.
         let subtitle = match conv {
@@ -1222,12 +1222,13 @@ impl App {
                         .padding([4, 16]),
                     );
                 }
-                let bottom = match (conv.and_then(|c| c.reset.first()), conv.and_then(|c| c.finalized_by.as_ref())) {
+                let bottom = match (conv, conv.and_then(|c| c.reset.first()), conv.and_then(|c| c.finalized_by.as_ref())) {
                     // As the official client: no composer while someone waits to be let back in,
                     // or in a conversation closed by a reset.
-                    (Some(who), _) => reset_banner(p, who),
-                    (None, Some(who)) => finalized_notice(p, who, conv.and_then(|c| c.superseded_by.clone())),
-                    (None, None) => self.composer(id, conv),
+                    (_, Some(who), _) => reset_banner(p, who),
+                    (_, None, Some(who)) => finalized_notice(p, who, conv.and_then(|c| c.superseded_by.clone())),
+                    (Some(chat), None, None) if !chat.left => self.composer(id, conv),
+                    _ => container(t("Loading conversation details…", 13.0, style::REGULAR, p.black_50)).padding([8, 16]).into(),
                 };
                 col.push(self.thread_view(id, outbox)).push(bottom).into()
             }

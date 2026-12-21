@@ -309,7 +309,7 @@ impl App {
         let mut col = column![t("Send attachment", 18.0, style::BOLD, p.black)]
             .spacing(12)
             .width(460);
-        if self.conv(&d.conv).and_then(ConvSummary::forced_lifetime).is_some() {
+        if self.conversation_summary(&d.conv).and_then(ConvSummary::forced_lifetime).is_some() {
             col = col.push(t(
                 "Messages in this conversation must explode (its retention policy), and sending exploding attachments is not supported yet: files cannot be sent here.",
                 13.0,
