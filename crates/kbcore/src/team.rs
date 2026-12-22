@@ -1548,6 +1548,10 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
             (si.payload.clone(), Some(si))
         }
         (None, None) => (b64_decode(jstr(l, "s2")?)?, None),
+        // Older replies stub a link by leaving out only its payload: as Go
+        // (`unpackChainLink`), read the outer link from the signature. Like an `s2` stub, it
+        // is bound by the next link's prev.
+        (None, Some(s)) => (NaclSigInfo::from_armored(s)?.payload, None),
         _ => return Err(team_err("link with only one of sig and payload")),
     };
     let o = parse_outer_v2(&outer_raw)?;
@@ -3212,6 +3216,47 @@ mod tests {
         sub.ratchet_links.insert(2, 2);
         let p = check_hidden_signer(&sub, A, 2, Some(&own_loc)).unwrap().unwrap();
         assert_eq!((p.seqno, p.link, p.root), (2, [2; 32], root));
+    }
+
+    /// Go's team chain from 2017 (`teamChain1` in go/teams/chain_test.go): five-element outer
+    /// links, and at seqno 2 a stubbed `team.new_subteam` that keeps its `sig`.
+    #[test]
+    fn stubbed_link_with_its_signature_from_go() {
+        let raw = fixture("team/go_stubbed_2017.json");
+        assert!(raw["chain"][1]["sig"].is_string() && raw["chain"][1]["payload_json"].is_null());
+        let user = |uid: &str, kid: &str| {
+            let kid = Kid::from_hex(kid).unwrap();
+            let mut u = User {
+                uid: uid.into(),
+                username: "t".into(),
+                eldest: Some(kid.clone()),
+                subchain_start: 1,
+                ..Default::default()
+            };
+            let info = crate::user::KeyInfo {
+                kid: kid.clone(),
+                sibkey: true,
+                status: KeyStatus::Active,
+                parent: None,
+                delegated_ctime: 0,
+                revoked_at: None,
+            };
+            u.keys.insert(kid, info);
+            (uid.to_string(), u)
+        };
+        let users = HashMap::from([
+            user("5bf82de4331b50b32cbbcfeadc2f3119", "01207b03d4805697bc08c75810b80674f349d313de2cd8cbcf555fee2b8e1d8d94c90a"),
+            user("4bf92804c02fb7d2cd36a6d420d6f619", "01204ea7e1b469a6386862c4cc3d62c1c8ae6ae4d2dc6764133803f86a4b58166f350a"),
+        ]);
+        let t = verify_team(&raw, "64d27654bef64bdb3d78d84f186c4224", false, &users).unwrap();
+        assert_eq!((t.links.len(), t.latest_generation()), (3, 2));
+        assert!(t.has_subteams);
+        // The stub's outer link is still bound by the next link's prev.
+        let mut bad = raw.clone();
+        let sig = bad["chain"][1]["sig"].as_str().unwrap().to_string();
+        bad["chain"][1]["sig"] = Json::from(raw["chain"][2]["sig"].as_str().unwrap());
+        assert!(verify_team(&bad, "64d27654bef64bdb3d78d84f186c4224", false, &users).is_err());
+        assert_ne!(sig, bad["chain"][1]["sig"].as_str().unwrap());
     }
 
     #[test]
