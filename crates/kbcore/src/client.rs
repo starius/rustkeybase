@@ -1724,12 +1724,12 @@ impl Online {
         if advanced {
             if let Some(loaded) = self.loaded.lock().unwrap().get_mut(&conv.id) {
                 for (_, item) in loaded.items.range_mut(..upto) {
-                    msgcache::purge_item(item);
+                    if !cached::purge_exempt(conv, item) { msgcache::purge_item(item); }
                 }
             }
             self.emit(Event::HistoryDeleted(conv.id_hex(), upto));
         }
-        for item in items.iter_mut().filter(|item| item.id < upto) {
+        for item in items.iter_mut().filter(|item| item.id < upto && !cached::purge_exempt(conv, item)) {
             msgcache::purge_item(item);
         }
         if advanced && let Some(op) = purge_op {

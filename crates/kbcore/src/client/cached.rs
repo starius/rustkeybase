@@ -480,9 +480,21 @@ pub(super) fn retention_allows(conv: &Conversation, id: u64, ctime: i64, now: i6
     id >= conv.expunge_upto && retention_before(conv, now).is_none_or(|before| ctime >= before)
 }
 
+/// Whether `item` is the conversation's newest METADATA or HEADLINE message, which carries
+/// its channel name or headline. Go never expunges those two (`applyExpunge`,
+/// go/chat/storage/storage.go): no history delete, retention mark or age purges them.
+pub(super) fn purge_exempt(conv: &Conversation, item: &Item) -> bool {
+    item.msg.as_ref().is_ok_and(|m| {
+        matches!(m.typ, chat::MT_METADATA | chat::MT_HEADLINE)
+            && conv.summaries.iter().filter(|s| s.typ == m.typ).map(|s| s.msg_id).max() == Some(item.id)
+    })
+}
+
 /// A durable purge is best effort, but rendering its old plaintext is never a fallback.
 fn apply_retention(conv: &Conversation, items: &mut [Item], now: i64) {
-    for item in items.iter_mut().filter(|item| !retention_allows(conv, item.id, item.ctime, now)) {
+    for item in items.iter_mut()
+        .filter(|item| !retention_allows(conv, item.id, item.ctime, now) && !purge_exempt(conv, item))
+    {
         msgcache::purge_item(item);
         if let Err(error) = &mut item.msg {
             use zeroize::Zeroize;
@@ -502,13 +514,13 @@ pub(super) fn retention_change(conv: &Conversation) -> Option<Change> {
 }
 
 /// Purge `items` below the known purge mark, and those a known delete removes.
-fn apply_known_deletes(known: &msgcache::Known, items: &mut [Item]) {
+fn apply_known_deletes(conv: &Conversation, known: &msgcache::Known, items: &mut [Item]) {
     for it in items.iter_mut() {
         let deleted = known
             .deleted
             .get(&it.id)
             .is_some_and(|t| it.msg.as_ref().is_ok_and(|m| t.removes(&m.sender_uid)));
-        if it.id < known.purge_below || deleted {
+        if (it.id < known.purge_below && !purge_exempt(conv, it)) || deleted {
             msgcache::purge_item(it);
         }
     }
@@ -629,7 +641,7 @@ impl Online {
         let Ok(known) = self.store.fenced(move || c.with(|e| Ok(e.known_deletes(&id, &ids)))).await else {
             return;
         };
-        apply_known_deletes(&known, items);
+        apply_known_deletes(conv, &known, items);
     }
 
     /// Messages fetched from the server get what the cache knows about them: those below its
@@ -644,7 +656,7 @@ impl Online {
         let Ok(known) = self.store.fenced(move || c.with(|e| Ok(e.known_below(&id, &want)))).await else {
             return Vec::new();
         };
-        apply_known_deletes(&known, items);
+        apply_known_deletes(conv, &known, items);
         let mut known = known;
         let supers = std::mem::take(&mut known.supers).into_iter().filter(|r| !ids.contains(&r.id));
         let mut supers = msgcache::into_items(supers);
@@ -1285,6 +1297,34 @@ mod tests {
         assert!(e.read_ids(&conv.id, &BTreeSet::from([2])).iter().any(|r|
             matches!(&r.kind, Kind::Msg(m) if matches!(m.body, Body::Text { .. }))), "the backing cache was intentionally unpurged");
         msgcache::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn purges_keep_the_newest_channel_name_and_headline() {
+        // As Go's applyExpunge: channels keep their names and headlines in teams whose
+        // retention or history deletes have passed the messages that set them.
+        let mut conv = chat::tests::fixture().conv;
+        conv.retention.conv = Some(chat::retention::Policy::Expire(10));
+        conv.expunge_upto = 50;
+        let summary = |msg_id, typ| chat::Summary { msg_id, typ, tlf_name: String::new(), ctime: 0 };
+        conv.summaries = vec![summary(7, chat::MT_METADATA), summary(9, chat::MT_HEADLINE)];
+        let typed = |id, typ, body| {
+            let mut it = item(id, body);
+            it.msg.as_mut().unwrap().typ = typ;
+            it
+        };
+        let mut items = vec![
+            typed(3, chat::MT_METADATA, Body::Metadata { title: "old-name".into() }),
+            typed(7, chat::MT_METADATA, Body::Metadata { title: "general".into() }),
+            text(8, "expired text"),
+            typed(9, chat::MT_HEADLINE, Body::Headline { headline: "team headline".into() }),
+        ];
+        apply_retention(&conv, &mut items, 1_800_000_000_000);
+        let body = |id| items.iter().find(|i| i.id == id).unwrap().msg.as_ref().unwrap().body.clone();
+        assert_eq!(body(7), Body::Metadata { title: "general".into() });
+        assert_eq!(body(9), Body::Headline { headline: "team headline".into() });
+        assert_eq!(body(3), Body::Deleted, "an older channel name is purged");
+        assert_eq!(body(8), Body::Deleted);
     }
 
     #[test]
