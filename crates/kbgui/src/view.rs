@@ -926,14 +926,15 @@ impl App {
     }
 
     /// The inbox as shown: 1:1 and group chats newest first, then each big team (by name)
-    /// with its channels (by name). The official inbox lists private chats. Keep public
-    /// metadata for explicit destinations and drafts, but omit it from these rows.
-    /// Hidden private conversations are only found by the name filter.
+    /// with its channels (by name). The official inbox lists private chats. Public and
+    /// hidden conversations are only found by the name filter, so one with activity or
+    /// unsent work stays reachable; an open public chat is marked public in its header
+    /// and composer.
     pub(crate) fn inbox_groups<'a>(&self, convs: &'a [ConvSummary]) -> (Vec<&'a ConvSummary>, Vec<(&'a str, Vec<&'a ConvSummary>)>) {
         let needle = self.filter.to_lowercase();
         let mut visible: Vec<&ConvSummary> = convs
             .iter()
-            .filter(|c| !c.public && (!c.hidden || !needle.is_empty())
+            .filter(|c| (!(c.public || c.hidden) || !needle.is_empty())
                 && display_name(c).to_lowercase().contains(&needle))
             .collect();
         visible.sort_by_key(|c| std::cmp::Reverse(c.last_ts));
