@@ -1352,6 +1352,47 @@ mod tests {
         t
     }
 
+    /// Some early team links leave the outer seq_type unset: Go accepts them
+    /// (`AssertInnerOuterMatch`). A set outer type must still be the chain's own.
+    #[test]
+    fn early_links_without_an_outer_seq_type() {
+        let a = fixture("alice", 10);
+        let (id, payload) = build_root_team(&signer(&a), &root(), "acme", 1_800_000_100).unwrap();
+        let inner = payload["sigs"][0]["sig_inner"].as_str().unwrap();
+        let load = |outer_seqtype: i64, inner: &str| {
+            let outer = msgpack::encode(&Value::Array(vec![
+                2.into(),
+                1.into(),
+                Value::Nil,
+                msgpack::bin(sha256(inner.as_bytes()).to_vec()),
+                LINK_TYPE_TEAM_ROOT.into(),
+                outer_seqtype.into(),
+                false.into(),
+            ]));
+            let mut served = Served { chain: vec![], posts: vec![payload.clone()] };
+            served.chain.push(json!({
+                "seqno": 1,
+                "version": 2,
+                "sig": a.sig.sign_info_v0(&outer).to_armored(),
+                "payload_json": inner,
+                "uid": a.user.uid,
+            }));
+            verify_team(&served.raw(&id, &a), &id, false, &users(&[&a]))
+        };
+        assert!(inner.contains("\"seq_type\":3"));
+        assert!(load(SEQTYPE_SEMIPRIVATE, inner).is_ok());
+        let t = load(0, inner).unwrap();
+        assert_eq!(t.role(&uv(&a)), Role::Owner);
+        // A set outer type of another chain, or a mismatched inner one, is refused.
+        let err = |r: Result<Team>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err(load(1, inner)).contains("outer seqtype 1"));
+        let public = inner.replace("\"seq_type\":3", "\"seq_type\":1");
+        assert!(err(load(SEQTYPE_SEMIPRIVATE, &public)).contains("disagree"));
+        // Unset outside, the inner one is not compared but must still be a number (Go decodes it).
+        let word = inner.replace("\"seq_type\":3", "\"seq_type\":\"3\"");
+        assert!(err(load(0, &word)).contains("disagree"));
+    }
+
     #[test]
     fn team_names() {
         assert_eq!(check_team_name("RkbT_1").unwrap(), "rkbt_1");

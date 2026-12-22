@@ -1562,9 +1562,15 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
     } else {
         SEQTYPE_SEMIPRIVATE
     };
-    if o.seqtype != expected_seqtype {
+    // Some early links leave the outer seq_type unset (0). Go accepts that and then does not
+    // compare it with the inner one (`AssertInnerOuterMatch`); a set one must be the chain's.
+    if o.seqtype != 0 && o.seqtype != expected_seqtype {
         return Err(team_err(format!("outer seqtype {}", o.seqtype)));
     }
+    let inner_seqtype = |v: &Json| match o.seqtype {
+        0 => v.is_null() || v.as_i64().is_some(),
+        set => v.as_i64() == Some(set),
+    };
     let link_id = sha256(&outer_raw);
     if o.typ == 34 {
         t.has_subteams = true;
@@ -1595,7 +1601,7 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
         || ju64(&j["seqno"]) != Some(seqno)
         || inner_prev.as_deref() != o.prev.as_ref().map(|p| &p[..])
         || body["version"].as_i64() != Some(2)
-        || j["seq_type"].as_i64() != Some(o.seqtype)
+        || !inner_seqtype(&j["seq_type"])
         || j["ignore_if_unsupported"].as_bool().unwrap_or(false) != o.ignore
     {
         return Err(team_err("inner and outer link disagree"));
@@ -1636,7 +1642,7 @@ fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<(
     if is_public != t.public || (seqno > 1 && is_implicit != t.implicit) {
         return Err(team_err("is_public/is_implicit changed"));
     }
-    let admin_at = parse_admin(t, &team["admin"], o.seqtype)?;
+    let admin_at = parse_admin(t, &team["admin"], expected_seqtype)?;
     let Some((_, min_role)) = known else {
         // Unknown but ignorable: chained, not applied; still only from a current member.
         if seqno == 1 || t.role(&signer) == Role::None {
