@@ -582,8 +582,10 @@ pub struct App {
     /// The notification setting; `None` (nothing is notified) until loaded from the vault.
     pub notify: Option<NotifyLevel>,
     deferred_notifications: notify::Deferred,
-    /// After a reconnect, the chats whose notification policy is known to be current: a
+    /// After an outage, the chats whose notification policy is known to be current: a
     /// policy changed elsewhere while offline must not decide an alert. `None`: all are.
+    /// A chat becomes current by a policy pushed after the reconnect, all of them by an
+    /// inbox fetched after it (summaries may have been fetched before it).
     pub(crate) policies_stale: Option<std::collections::HashSet<ConvId>>,
     notified_messages: notify::Delivered,
     /// A privacy change is being saved (including its reload after a failure).
@@ -1905,8 +1907,7 @@ impl App {
             return Task::none();
         }
         let Some(text) = notification_text(m) else { return Task::none() };
-        let stale = self.policies_stale.as_ref().is_some_and(|fresh| !fresh.contains(conv));
-        let Some(c) = self.conversation_summary(conv).filter(|_| !stale) else {
+        let Some(c) = self.alert_policy(conv) else {
             self.defer_notification(conv, m);
             return Task::none();
         };
@@ -3226,6 +3227,7 @@ impl App {
         if c == Connection::Offline && !self.startup_retry.initialized && self.inbox.loading() {
             self.startup_retry.refresh_after_inbox = true;
         }
+        if c == Connection::Offline { self.policies_stale.get_or_insert_default(); }
         let reconnected = c == Connection::Connected && self.connection != c && self.was_connected;
         self.was_connected |= c == Connection::Connected;
         self.connection = c;
@@ -3385,6 +3387,7 @@ impl App {
                 return Task::batch([task, self.bound(&id), self.mark_read(), notified]);
             }
             Event::ConvUpdated(s) => self.apply_summary(s),
+            Event::Policy { conv, muted, notifications } => self.apply_chat_policy(&conv, muted, notifications),
             Event::ConvMetadataUpdated(s) => self.apply_metadata_summary(s),
             // Events were lost: refetch.
             Event::Resync => return self.resync(),

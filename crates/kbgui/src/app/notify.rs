@@ -11,7 +11,7 @@ use iced::Task;
 use zeroize::Zeroizing;
 
 use super::{App, Data, Msg};
-use crate::backend::{Body, ChatMessage, ConvId, ConvSummary, MsgId, NotificationMode, NotifyLevel, Verification};
+use crate::backend::{Body, ChatMessage, ChatNotifications, ConvId, ConvSummary, MsgId, NotificationMode, NotifyLevel, Verification};
 
 /// Authenticated eligibility metadata, without retaining another message body while
 /// the desktop worker attempts delivery.
@@ -113,6 +113,32 @@ impl Drop for DeferredMessage {
 }
 
 impl App {
+    /// The chat's summary when it may decide an alert: its policy is known to be current
+    /// (see `policies_stale`) and it was loaded without error. Otherwise alerts wait.
+    pub(super) fn alert_policy(&self, conv: &ConvId) -> Option<&ConvSummary> {
+        if self.policies_stale.as_ref().is_some_and(|fresh| !fresh.contains(conv)) { return None; }
+        self.conversation_summary(conv).filter(|c| c.error.is_none())
+    }
+
+    /// A policy fetched with pushed activity, before its messages. A chat not shown yet
+    /// gets its policy with the summary that follows those messages.
+    pub(super) fn apply_chat_policy(&mut self, conv: &ConvId, muted: bool, notifications: ChatNotifications) {
+        let Some(current) = self.conversation_summary(conv) else { return };
+        if current.muted != muted || current.notifications != notifications {
+            let mut updated = current.clone();
+            updated.muted = muted;
+            updated.notifications = notifications;
+            self.chat_notification_policy_changed(&updated);
+            let shown = self.inbox.data.iter_mut().flatten();
+            for c in shown.chain(self.inbox.pending.iter_mut()).filter(|c| c.id == *conv) {
+                c.muted = muted;
+                c.notifications = notifications;
+            }
+            self.inbox.touch();
+        }
+        if let Some(fresh) = &mut self.policies_stale { fresh.insert(conv.clone()); }
+    }
+
     pub(super) fn has_deferred_notifications(&self) -> bool {
         !self.deferred_notifications.messages.is_empty()
     }
@@ -172,7 +198,8 @@ impl App {
                 || message.sender.eq_ignore_ascii_case(&self.me) || self.viewing_chat(&pending.conv) {
                 continue;
             }
-            if self.conversation_summary(&pending.conv).is_some() {
+            // Kept with its first enqueue time, so the TTL still ends a long wait.
+            if self.alert_policy(&pending.conv).is_some() {
                 // notify rechecks the current privacy, read marker and chat policy.
                 tasks.push(self.notify(&pending.conv, message));
             } else {
@@ -244,7 +271,14 @@ impl App {
         });
         if !changed { return; }
         self.attention_policy_changed(summary);
-        self.dismiss_chat_notifications(|id| id == &summary.id);
+        if summary.left {
+            self.dismiss_chat_notifications(|id| id == &summary.id);
+            return;
+        }
+        // Queued alerts are rechecked against the new policy when flushed: an unmute must
+        // not lose the first alert it allows. Shown and in-flight ones end.
+        drop(self.notifier.fence());
+        self.dismiss_popups(|chat, _| chat == &summary.id);
     }
 
     pub(super) fn retire_deferred_notifications(&mut self, gone: impl Fn(&ConvId) -> bool) {
@@ -473,7 +507,7 @@ impl Notifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Account, Attachment, ConvId, NotificationMode, ReplyRef};
+    use crate::backend::{Account, Attachment, Connection, ConvId, Event, NotificationMode, ReplyRef};
     use iced::futures::StreamExt;
     use zbus::fdo;
 
@@ -580,23 +614,27 @@ mod tests {
     }
 
     #[test]
-    fn after_a_reconnect_alerts_wait_for_the_chats_refreshed_policy() {
-        // Muted (or allowed) on another device while offline: the message is delivered
-        // at once, but only the refreshed policy may decide its alert.
-        for muted in [false, true] {
+    fn after_an_outage_alerts_wait_for_a_policy_pushed_after_the_reconnect() {
+        // Muted on another device while offline, or unmuted: the message is delivered at
+        // once, but only a policy known to be current may decide its alert.
+        for (was_muted, muted) in [(false, false), (false, true), (true, false)] {
             let (mut app, conv) = native_app();
             app.notifier.unavailable.store(true, SeqCst);
-            let mut summary = app.inbox.data.as_ref().unwrap()[0].clone();
-            drop(app.resync());
+            app.conv_mut(&conv).unwrap().muted = was_muted;
+            let summary = app.inbox.data.as_ref().unwrap()[0].clone();
+            drop(app.on_event(Event::Connection(Connection::Offline)));
             drop(app.notify(&conv, &message(Body::Text("arrived while reconnecting".into()))));
-            drop(app.flush_deferred_notifications());
+            // A summary fetched before the reconnect does not count.
+            app.apply_summary(summary);
+            for _ in 0..2 { drop(app.flush_deferred_notifications()); }
             assert!(app.popups.is_empty(), "the pre-reconnect policy must not decide");
             assert!(app.has_deferred_notifications());
-            summary.muted = muted;
-            app.apply_summary(summary);
+            let notifications = app.conv(&conv).unwrap().notifications;
+            drop(app.on_event(Event::Policy { conv: conv.clone(), muted, notifications }));
+            assert_eq!(app.conv(&conv).unwrap().muted, muted);
             drop(app.flush_deferred_notifications());
             assert!(!app.has_deferred_notifications());
-            assert_eq!(app.popups.len(), usize::from(!muted));
+            assert_eq!(app.popups.len(), usize::from(!muted), "muted {was_muted} -> {muted}");
         }
         // A completed post-reconnect inbox refreshes every chat's policy at once.
         let (mut app, conv) = native_app();
@@ -612,6 +650,31 @@ mod tests {
         assert!(app.policies_stale.is_none());
         drop(app.flush_deferred_notifications());
         assert_eq!(app.popups.len(), 1);
+    }
+
+    #[test]
+    fn waiting_alerts_keep_their_deadline_and_outlast_a_failed_summary() {
+        let (mut app, conv) = native_app();
+        app.notifier.unavailable.store(true, SeqCst);
+        // The previous message's snippet failed; this verified message still alerts once
+        // a summary loads without error.
+        app.conv_mut(&conv).unwrap().error = Some("timed out".into());
+        drop(app.notify(&conv, &message(Body::Text("after a failed snippet".into()))));
+        drop(app.flush_deferred_notifications());
+        assert!(app.popups.is_empty() && app.has_deferred_notifications());
+        let queued = app.deferred_notifications.messages[0].queued;
+        app.conv_mut(&conv).unwrap().error = None;
+        drop(app.flush_deferred_notifications());
+        assert_eq!(app.popups.len(), 1);
+        // While waiting, a flush must not restart the TTL.
+        drop(app.on_event(Event::Connection(Connection::Offline)));
+        let mut later = message(Body::Text("still waiting".into()));
+        later.id = 6;
+        drop(app.notify(&conv, &later));
+        let first = app.deferred_notifications.messages[0].queued;
+        assert!(first >= queued);
+        drop(app.flush_deferred_notifications());
+        assert_eq!(app.deferred_notifications.messages[0].queued, first);
     }
 
     #[test]

@@ -423,6 +423,14 @@ pub enum Event {
     /// A push could not be recovered. Reload this thread before appending later messages.
     ThreadStale(String),
     ConvUpdated(ConvSummary),
+    /// The conversation's notification policy, fetched with pushed activity and sent before
+    /// that activity's messages (its full summary, with the slower snippet, follows them).
+    /// Never sent when the connection changed between the fetch and the send.
+    Policy {
+        conv: String,
+        muted: bool,
+        notifications: chat::notifications::ChatNotifications,
+    },
     /// A local preference/description readback or cached snippet refresh. This is not
     /// evidence of new membership and must not restore a conversation already removed.
     ConvMetadataUpdated(ConvSummary),
@@ -1347,6 +1355,9 @@ struct Online {
     /// Server badge counts per conversation.
     unread: Mutex<HashMap<Vec<u8>, u32>>,
     unread_total: Mutex<unread::Totals>,
+    /// Bumped by every connection state change, under this lock while its event is sent:
+    /// a policy fetched before a disconnect is never sent after the reconnect event.
+    connection_epoch: Mutex<u64>,
     /// Per team: sends hold it shared while boxing and posting, membership changes exclusively
     /// while recording and posting their link (so no send straddles a key rotation).
     team_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
@@ -2930,6 +2941,7 @@ impl Online {
             if delay != 0 {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
             }
+            let epoch = *self.connection_epoch.lock().unwrap();
             let r = tokio::time::timeout(
                 CONV_TIMEOUT,
                 self.guard(self.on_activity(conv_id, batch, &mut parents)),
@@ -2937,6 +2949,18 @@ impl Online {
             self.outcome(module_path!(), "chat push", &r);
             if self.is_closed() { return; }
             if let Ok(Ok((conv, events))) = r {
+                // A mute or policy change from another device can reach us with the
+                // message it should silence: the client decides alerts by this policy.
+                {
+                    let current = self.connection_epoch.lock().unwrap();
+                    if *current == epoch {
+                        self.emit(Event::Policy {
+                            conv: conv.id_hex(),
+                            muted: conv.status == chat::CONV_STATUS_MUTED,
+                            notifications: conv.notifications,
+                        });
+                    }
+                }
                 for event in events { self.emit(event); }
                 // The summary has its own timeout. A slow snippet cannot cause a second
                 // delivery of a message that already reached the client.
@@ -3167,7 +3191,11 @@ fn start_dispatcher(
                     if s == ConnState::Connected {
                         o.queue_rotation(rotate::Job::Sync);
                     }
-                    o.emit(Event::Connection(s));
+                    {
+                        let mut epoch = o.connection_epoch.lock().unwrap();
+                        *epoch += 1;
+                        o.emit(Event::Connection(s));
+                    }
                     continue;
                 }
                 ConnEvent::Activity(Activity::RotateRequest(item)) => {
@@ -3783,6 +3811,7 @@ async fn open_session(
         prefetch: Default::default(),
         unread: Default::default(),
         unread_total: Default::default(),
+        connection_epoch: Default::default(),
         events,
         closed: watch::channel(false).0,
         paper_only: store.read(|d| d.device.is_none()),
@@ -4731,7 +4760,7 @@ mod tests {
             users: Cache::new(), teams: Cache::new(), convs: Default::default(), send_lifetimes: Default::default(),
             pending_sends: Default::default(), subteam_ids: Default::default(), auditor: Default::default(),
             rotations: Default::default(), tlf_teams: Default::default(), index: Default::default(), loaded: Default::default(),
-            prefetch: Default::default(), unread: Default::default(), unread_total: Default::default(),
+            prefetch: Default::default(), unread: Default::default(), unread_total: Default::default(), connection_epoch: Default::default(),
             team_locks: Default::default(), bot_commands: Default::default(), teambot_keys: Default::default(),
             events, closed: watch::channel(false).0, paper_only: false, ephemeral: Default::default(),
             ident: Default::default(), reloads: Default::default(),

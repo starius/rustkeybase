@@ -592,6 +592,8 @@ pub enum Event {
     Typing(ConvId, String, bool),
     /// Inbox metadata changed (new conversation, snippet, unread state).
     ConvUpdated(ConvSummary),
+    /// A chat's current notification policy, sent before the pushed messages it decides.
+    Policy { conv: ConvId, muted: bool, notifications: ChatNotifications },
     /// Preference/description or snippet updates cannot establish new membership.
     ConvMetadataUpdated(ConvSummary),
     Connection(Connection),

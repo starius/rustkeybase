@@ -64,16 +64,34 @@ impl Session {
         let md = map([
             ("conversationID", bin(c.id.clone())), ("idTriple", triple),
             ("membersType", chat::MEMBERS_TEAM.into()), ("visibility", c.visibility.into()),
+            ("status", c.status.into()),
         ]);
+        use crate::chat::notifications::NotificationMode;
+        let notifications = map([("settings", Value::Map(vec![(0.into(), Value::Map(vec![
+            (0.into(), (c.notifications.desktop == NotificationMode::AnyActivity).into()),
+            (1.into(), (c.notifications.desktop == NotificationMode::Mentions).into()),
+        ]))]))]);
         let conversations = Value::Array(vec![map([
             ("metadata", md), ("readerInfo", map([("maxMsgid", max.into())])),
+            ("notifications", notifications),
         ])]);
         let full = map([("conversations", conversations)]);
         let reply = if success { map([("inbox", map([("full", full)]))]) } else { Value::Nil };
         action_response(&mut self.server, request, reply).await;
     }
 
+    /// The next event other than the policy that precedes each delivered batch (checked
+    /// by its own test).
     async fn event(&mut self) -> Event {
+        loop {
+            match self.any_event().await {
+                Event::Policy { .. } => continue,
+                event => return event,
+            }
+        }
+    }
+
+    async fn any_event(&mut self) -> Event {
         tokio::time::timeout(Duration::from_secs(10), self.events.recv())
             .await.expect("expected a chat event").unwrap()
     }
@@ -240,6 +258,40 @@ async fn failed_refresh_cannot_lose_message_or_let_the_next_push_pass_it() {
         assert_eq!(message.body, MsgBody::Text(format!("message {id}")));
         assert!(matches!(s.event().await, Event::ConvUpdated(_)));
     }
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn pushed_messages_follow_their_refreshed_policy_unless_the_connection_changed() {
+    use crate::chat::notifications::NotificationMode;
+    let mut s = Session::new();
+    let policy = |e: Event| match e {
+        Event::Policy { muted, notifications, .. } => (muted, notifications.desktop),
+        e => panic!("a pushed message must follow its refreshed policy, not {e:?}"),
+    };
+    // Muted (or set to Never) on another device: the policy arrives first, the slower
+    // summary after the message.
+    for muted in [true, false] {
+        s.chat.conv.status = if muted { chat::CONV_STATUS_MUTED } else { 0 };
+        s.chat.conv.notifications.desktop = if muted { NotificationMode::AnyActivity } else { NotificationMode::Never };
+        let id = 100 + u64::from(muted);
+        s.push(s.message(id));
+        s.inbox(true).await;
+        assert_eq!(policy(s.any_event().await), (muted, s.chat.conv.notifications.desktop));
+        assert!(matches!(s.any_event().await, Event::NewMessage(_, m) if m.id == id));
+        assert!(matches!(s.any_event().await, Event::ConvUpdated(_)));
+    }
+    // Fetched before a disconnect and delivered after the reconnect: the message is not
+    // held back, but its policy may be older than the reconnect and is not sent.
+    s.push(s.message(102));
+    let request = s.request("chat.1.remote.getInboxRemote").await;
+    for state in [ConnState::Offline, ConnState::Connected] {
+        s.pushes.send(ConnEvent::State(state)).unwrap();
+        assert_eq!(s.any_event().await, Event::Connection(state));
+    }
+    s.reply_inbox(&request, true).await;
+    assert!(matches!(s.any_event().await, Event::NewMessage(_, m) if m.id == 102));
+    assert!(matches!(s.any_event().await, Event::ConvUpdated(_)));
     s.finish().await;
 }
 
