@@ -504,6 +504,17 @@ mod tests {
         conversation.name = "the_team".into();
         conversation.participants = vec!["alice".into(), "bob".into()];
         assert_eq!(a.row_avatar(&conversation), (true, "the_team", None));
+        // A summary that failed has no participants: the chat name lists the writers.
+        conversation.is_team = false;
+        conversation.participants.clear();
+        for (name, want) in [
+            ("me,alice", ("alice", None)),
+            ("alice,ME,bob#reader", ("alice", Some("bob"))),
+            ("alice,me (conflicted copy 2019-01-01 #1)", ("alice", None)),
+        ] {
+            conversation.name = name.into();
+            assert_eq!(a.row_avatar(&conversation), (false, want.0, want.1), "{name}");
+        }
     }
 
     #[test]

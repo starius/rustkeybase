@@ -959,7 +959,12 @@ impl App {
         if c.is_team {
             (true, &c.name, None)
         } else {
-            let mut members = c.participants.iter().map(String::as_str)
+            // Without a loaded summary (it failed or timed out), the chat's name lists its
+            // writers: "me,alice", or "alice,bob#reader".
+            let named = c.participants.is_empty().then(|| {
+                c.name.split(['#', ' ']).next().unwrap_or_default().split(',')
+            });
+            let mut members = c.participants.iter().map(String::as_str).chain(named.into_iter().flatten())
                 .filter(|user| !user.is_empty() && !user.eq_ignore_ascii_case(&self.me));
             let first = members.next().unwrap_or(&c.name);
             let second = members.find(|user| !user.eq_ignore_ascii_case(first));
