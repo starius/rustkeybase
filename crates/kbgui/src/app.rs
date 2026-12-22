@@ -3406,9 +3406,14 @@ impl App {
 
 /// Message `m` explodes here: its plaintext is wiped.
 fn explode(m: &mut ChatMessage) {
-    // One this device had no key for is the plain ash line now, as the core shows it.
-    if matches!(&m.body, Body::Placeholder(s) if s.starts_with(kbcore::ephemeral::UNAVAILABLE)) {
-        m.verification = Verification::Verified;
+    // One this device had no key for no longer says so (as the core shows it); any other
+    // warning stays.
+    if let (Body::Placeholder(s), Verification::Warning(w)) = (&m.body, &m.verification)
+        && kbcore::chat::no_key_here(s)
+        && let Some(rest) = w.strip_prefix(kbcore::client::NOT_OPENED_HERE)
+    {
+        let rest = rest.strip_prefix("; ").unwrap_or(rest);
+        m.verification = if rest.is_empty() { Verification::Verified } else { Verification::Warning(rest.into()) };
     }
     window::wipe(m);
     m.body = Body::Exploded { by: None };

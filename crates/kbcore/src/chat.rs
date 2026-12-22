@@ -1223,14 +1223,27 @@ impl EkKeys<'_> {
 
     fn unavailable(&self, ctime: i64) -> Error {
         let why = if self.device_dh.is_none() {
-            "on this device"
+            NO_DEVICE_KEY
         } else if ctime < self.device_ctime {
             crate::ephemeral::DEVICE_AFTER
         } else {
-            "to this device"
+            NOT_FOR_THIS_DEVICE
         };
         Error::Ephemeral(format!("{} {why}", crate::ephemeral::UNAVAILABLE))
     }
+}
+
+/// Why this device has no key for an exploding message (after `UNAVAILABLE`).
+const NO_DEVICE_KEY: &str = "on this device";
+const NOT_FOR_THIS_DEVICE: &str = "to this device";
+
+/// Whether an unboxing error only says that this device has no key for an exploding message
+/// (none boxed or MAC'd for it, or no device keys at all), not that anything failed to verify.
+pub fn no_key_here(e: &str) -> bool {
+    let Some(why) = e.strip_prefix(crate::ephemeral::UNAVAILABLE) else { return false };
+    why.strip_prefix(' ')
+        .is_some_and(|why| [NO_DEVICE_KEY, crate::ephemeral::DEVICE_AFTER, NOT_FOR_THIS_DEVICE].contains(&why))
+        || why.strip_prefix(": ") == Some(crate::client::EXPLODING_PAPER_ONLY)
 }
 
 /// The explosion time of a boxed message, if it is exploding (`em` in its client header).
@@ -3620,7 +3633,7 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
             // an exploded message is not opened anyway (the official ash line).
             let warnings = match &it.msg {
                 Ok(_) => warnings.remove(&it.id).unwrap_or_default(),
-                Err(e) if e.starts_with(crate::ephemeral::UNAVAILABLE) => Vec::new(),
+                Err(e) if no_key_here(e) => Vec::new(),
                 Err(e) => vec![e.clone()],
             };
             index.insert(it.id, out.len());
@@ -5204,9 +5217,27 @@ pub(crate) mod tests {
             explode: Some(Explode { lifetime: 300, generation: 2, etime: now_ms() - 1 }),
             ..missing
         };
-        let shown = render(&[missing], None, &users);
+        assert!(no_key_here(missing.msg.as_ref().unwrap_err()));
+        let shown = render(&[missing.clone()], None, &users);
         assert!(shown[0].explode.as_ref().unwrap().exploded);
         assert_eq!(shown[0].warnings, Vec::<String>::new());
+        // Not when its team EK failed to load or verify.
+        let bad_ek = Item {
+            msg: Err(format!("{} (ephemeral key: bad statement signature)", crate::ephemeral::UNAVAILABLE)),
+            ..missing
+        };
+        let shown = render(&[bad_ek], None, &users);
+        assert!(shown[0].explode.as_ref().unwrap().exploded);
+        assert!(shown[0].warnings[0].contains("bad statement signature"));
+        let unavailable = |dh, device_ctime| EkKeys { device_dh: dh, device_ctime, ..EkKeys::none() }.unavailable(5).to_string();
+        let paper = format!("{}: {}", crate::ephemeral::UNAVAILABLE, crate::client::EXPLODING_PAPER_ONLY);
+        for e in [unavailable(None, 0), unavailable(Some(other), 0), unavailable(Some(other), 9), paper.clone()] {
+            assert!(no_key_here(&e), "{e}");
+        }
+        assert!(unavailable(Some(other), 9).ends_with(crate::ephemeral::DEVICE_AFTER));
+        for e in [format!("{paper}!"), format!("{} to this device; x", crate::ephemeral::UNAVAILABLE), "invalid pairwise MAC".into()] {
+            assert!(!no_key_here(&e), "{e}");
+        }
         // Exploded by time; ash lines disappear a week later.
         let now = now_ms();
         assert!(

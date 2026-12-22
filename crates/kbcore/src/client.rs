@@ -1303,6 +1303,8 @@ mod revoked;
 mod rotate;
 pub use audits::TeamAudits;
 pub use ephemeral::PAPER_ONLY as EXPLODING_PAPER_ONLY;
+/// The first warning of an exploding message this device could not open.
+pub const NOT_OPENED_HERE: &str = "not verified: it could not be opened on this device";
 pub use ephemeral::{FORCED_ATTACHMENT, PAPER_ONLY_FORCED as EXPLODING_PAPER_ONLY_FORCED};
 
 /// Our own verified user and per-user key secrets (refreshed when a team needs newer ones).
@@ -3426,10 +3428,7 @@ fn to_chat_message(s: chat::Shown) -> ChatMessage {
         // An exploding message we have no key for: the reason is the message (and, as it was
         // not authenticated, a warning).
         (Err(e), Some(_)) if e.starts_with(crate::ephemeral::UNAVAILABLE) => {
-            warnings.insert(
-                0,
-                "not verified: it could not be opened on this device".into(),
-            );
+            warnings.insert(0, NOT_OPENED_HERE.into());
             MsgBody::Placeholder(e)
         }
         (Ok(_), _) if s.attachment.is_some() => MsgBody::Attachment(s.attachment.expect("checked")),
