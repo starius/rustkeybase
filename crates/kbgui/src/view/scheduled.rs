@@ -272,6 +272,9 @@ impl App {
             .unwrap_or_else(|| "Conversation".into());
         let body = text_editor(&editor.body)
             .id(SCHEDULE_EDITOR)
+            .key_binding(move |press| {
+                crate::app::word_deletion(&press, &editor.body).or_else(|| text_editor::Binding::from_key_press(press))
+            })
             .size(14)
             .font(style::REGULAR)
             .height(160)

@@ -3516,6 +3516,23 @@ pub(crate) fn window_shortcut(event: &iced::Event) -> Option<Msg> {
     }
 }
 
+/// Ctrl+Backspace and Ctrl+Delete in a multi-line editor delete the word before or after the
+/// cursor (only the selection, if there is one), as they do in single-line inputs.
+pub(crate) fn word_deletion<M>(kp: &text_editor::KeyPress, content: &text_editor::Content) -> Option<text_editor::Binding<M>> {
+    use text_editor::{Binding, Motion};
+    if !matches!(kp.status, text_editor::Status::Focused { .. }) || !kp.modifiers.jump() {
+        return None;
+    }
+    let (motion, delete) = match kp.key {
+        Key::Named(Named::Backspace) => (Motion::WordLeft, Binding::Backspace),
+        Key::Named(Named::Delete) => (Motion::WordRight, Binding::Delete),
+        _ => return None,
+    };
+    let cursor = content.cursor();
+    let selected = cursor.selection.is_some_and(|s| s != cursor.position);
+    Some(if selected { delete } else { Binding::Sequence(vec![Binding::Select(motion), delete]) })
+}
+
 /// Composer keys: Enter sends, Shift+Enter inserts a newline; Up in an empty
 /// composer edits our last message; Escape preserves unsaved edits.
 pub fn composer_keys(empty: bool, composing: bool, suggesting: bool, mentioning: bool) -> impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Msg>> {
@@ -3891,6 +3908,59 @@ pub(crate) mod tests {
         let (around, _) = app.threads[&conv].around.unwrap();
         drop(app.on_data(Data::Around(conv.clone(), around, Ok((vec![text(4, "alice")], None, None)))));
         assert!(!app.threads[&conv].previewed);
+    }
+
+    #[test]
+    fn ctrl_backspace_and_ctrl_delete_delete_a_word_in_multiline_editors() {
+        use iced::keyboard::{Modifiers, key};
+        use text_editor::{Action, Binding, Content, Edit, Motion};
+        let press = |named, modifiers, focused: bool| text_editor::KeyPress {
+            key: Key::Named(named), modified_key: Key::Named(named),
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified), modifiers, text: None,
+            status: if focused { text_editor::Status::Focused { is_hovered: false } } else { text_editor::Status::Active },
+        };
+        // What the editor publishes for each binding.
+        fn apply(content: &mut Content, binding: Binding<Msg>) {
+            match binding {
+                Binding::Select(motion) => content.perform(Action::Select(motion)),
+                Binding::Backspace => content.perform(Action::Edit(Edit::Backspace)),
+                Binding::Delete => content.perform(Action::Edit(Edit::Delete)),
+                Binding::Sequence(all) => all.into_iter().for_each(|b| apply(content, b)),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let key = |content: &mut Content, named| {
+            let binding = word_deletion::<Msg>(&press(named, Modifiers::CTRL, true), content).expect("bound");
+            apply(content, binding);
+        };
+        let mut c = Content::with_text("hello big world");
+        c.perform(Action::Move(Motion::DocumentEnd));
+        key(&mut c, Named::Backspace);
+        assert_eq!(c.text(), "hello big ");
+        key(&mut c, Named::Backspace);
+        assert_eq!(c.text(), "hello ");
+        c.perform(Action::Move(Motion::DocumentStart));
+        key(&mut c, Named::Delete);
+        assert_eq!(c.text().trim(), "");
+        // On a second line, and only the selection when there is one.
+        let mut c = Content::with_text("one two\nthree four");
+        c.perform(Action::Move(Motion::DocumentEnd));
+        key(&mut c, Named::Backspace);
+        assert_eq!(c.text(), "one two\nthree ");
+        c.perform(Action::Select(Motion::Left));
+        c.perform(Action::Select(Motion::Left));
+        key(&mut c, Named::Backspace);
+        assert_eq!(c.text(), "one two\nthre");
+        c.perform(Action::Move(Motion::DocumentStart));
+        c.perform(Action::Select(Motion::Right));
+        key(&mut c, Named::Delete);
+        assert_eq!(c.text(), "ne two\nthre");
+        // Plain keys, other modifiers and an unfocused editor keep their usual meaning.
+        let c = Content::with_text("x");
+        assert!(word_deletion::<Msg>(&press(Named::Backspace, Modifiers::empty(), true), &c).is_none());
+        assert!(word_deletion::<Msg>(&press(Named::Delete, Modifiers::SHIFT, true), &c).is_none());
+        assert!(word_deletion::<Msg>(&press(Named::Backspace, Modifiers::CTRL, false), &c).is_none());
+        assert!(word_deletion::<Msg>(&press(Named::ArrowLeft, Modifiers::CTRL, true), &c).is_none());
     }
 
     #[test]
