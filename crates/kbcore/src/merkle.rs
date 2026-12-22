@@ -540,17 +540,20 @@ pub fn verify_reset_chain(tail: &Json, chain: &Json) -> Result<Vec<Reset>> {
         if l["reset_seqno"].as_u64() != Some(i as u64 + 1) {
             return Err(merkle_err(format!("wrong reset seqno at {}", i + 1)));
         }
-        let typ = l["type"].as_i64().unwrap_or(0);
-        if !matches!(typ, 1 | 2) {
-            return Err(merkle_err(format!("unknown reset type {typ}")));
-        }
+        // Like Go, only DELETE is special: every other type is a reset, including NONE
+        // (0) or no type at all, which old accounts' early reset links have. The link
+        // itself is authenticated by the hash chain above.
+        let delete = match &l["type"] {
+            Json::Null => false,
+            t => t.as_i64().ok_or_else(|| merkle_err(format!("bad reset type at {}", i + 1)))? == 2,
+        };
         want = l["prev"]["reset"]
             .as_str()
             .map(hex_fixed::<64>)
             .transpose()?;
         out.push(Reset {
             reset_seqno: i as u64 + 1,
-            delete: typ == 2,
+            delete,
             public_seqno: l["prev"]["public_seqno"].as_u64().unwrap_or(0),
             ctime: l["ctime"].as_i64().unwrap_or(0),
             merkle_seqno: l["merkle_root"]["seqno"].as_u64().unwrap_or(0),
@@ -1010,6 +1013,47 @@ pub fn check_advance(root: &Root, skips: &[String], anchor: &RootPin) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reset chain as the server serves it: JSON links, each naming its predecessor's
+    /// SHA-512, and the leaf's `[count, tail hash]`.
+    fn reset_chain(types: &[Option<Json>]) -> (Json, Json) {
+        let mut prev: Option<String> = None;
+        let mut links = Vec::new();
+        for (i, typ) in types.iter().enumerate() {
+            let mut link = serde_json::json!({
+                "ctime": 1_500_000_000 + i, "merkle_root": {"seqno": 100 + i},
+                "prev": {"public_seqno": 10 + i, "reset": prev}, "reset_seqno": i + 1, "uid": "u",
+            });
+            if let Some(t) = typ { link["type"] = t.clone(); }
+            let s = link.to_string();
+            prev = Some(hex::encode(sha512(s.as_bytes())));
+            links.push(Json::String(s));
+        }
+        (serde_json::json!([types.len(), prev]), Json::Array(links))
+    }
+
+    #[test]
+    fn early_reset_links_without_a_known_type_are_resets_as_in_go() {
+        let n = |v: i64| Some(Json::from(v));
+        for types in [vec![None, n(1)], vec![n(0), n(1)], vec![Some(Json::Null)], vec![n(1), n(3)]] {
+            let (tail, chain) = reset_chain(&types);
+            let resets = verify_reset_chain(&tail, &chain).unwrap();
+            assert_eq!(resets.len(), types.len());
+            assert!(resets.iter().all(|r| !r.delete), "{types:?}");
+            assert_eq!(resets.last().unwrap().merkle_seqno, 100 + types.len() as u64 - 1);
+        }
+        // A delete still tombstones only as the last link.
+        let (tail, chain) = reset_chain(&[n(0), n(2)]);
+        assert!(verify_reset_chain(&tail, &chain).unwrap()[1].delete);
+        let (tail, chain) = reset_chain(&[n(2), n(0)]);
+        assert!(verify_reset_chain(&tail, &chain).is_err());
+        // A type that Go could not decode, or a link that is not the one hashed, fails.
+        let (tail, chain) = reset_chain(&[Some(Json::from("reset"))]);
+        assert!(verify_reset_chain(&tail, &chain).is_err());
+        let (tail, mut chain) = reset_chain(&[n(1)]);
+        chain[0] = Json::String(chain[0].as_str().unwrap().replace("\"type\":1", "\"type\":2"));
+        assert!(verify_reset_chain(&tail, &chain).is_err());
+    }
 
     /// A two-level tree: a root keyed by one hex digit, and leaf nodes below.
     fn node(typ: i64, tab: Json) -> String {
