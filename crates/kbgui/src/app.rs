@@ -451,6 +451,13 @@ impl Thread {
         !self.newer && !self.previewed
     }
 
+    /// The newest messages may not be shown, and nothing already fetching them will show
+    /// them: "Jump to recent messages" is offered. A cached preview whose fresh page is on
+    /// its way is not offered it (that page replaces it), unless that load fails.
+    pub(crate) fn offers_recent(&self) -> bool {
+        self.newer || (self.previewed && !self.msgs.loading())
+    }
+
     /// A window request (around a message, or a newer page) is in flight.
     fn fetching_window(&self) -> bool {
         self.around.is_some() || self.newer_loading
@@ -3884,6 +3891,26 @@ pub(crate) mod tests {
         let (around, _) = app.threads[&conv].around.unwrap();
         drop(app.on_data(Data::Around(conv.clone(), around, Ok((vec![text(4, "alice")], None, None)))));
         assert!(!app.threads[&conv].previewed);
+    }
+
+    #[test]
+    fn a_cached_preview_offers_recent_messages_only_once_its_fresh_page_failed() {
+        let (mut app, conv, _) = opened();
+        app.threads.remove(&conv);
+        drop(app.load_thread(conv.clone()));
+        let request = app.threads[&conv].msgs.in_flight.unwrap();
+        drop(app.on_data(Data::ThreadCached(conv.clone(), request, Ok(Some((vec![text(4, "alice")], None))))));
+        assert!(app.threads[&conv].previewed && !app.threads[&conv].offers_recent());
+        drop(app.on_data(Data::Thread(conv.clone(), request, Err(BackendError("offline".into())))));
+        assert!(app.threads[&conv].offers_recent(), "the way to retry");
+        drop(app.load_thread(conv.clone()));
+        assert!(!app.threads[&conv].offers_recent());
+        let request = app.threads[&conv].msgs.in_flight.unwrap();
+        drop(app.on_data(Data::Thread(conv.clone(), request, Ok((vec![text(5, "alice")], None)))));
+        assert!(!app.threads[&conv].offers_recent());
+        // A window detached from the newest messages always offers them.
+        app.threads.get_mut(&conv).unwrap().newer = true;
+        assert!(app.threads[&conv].offers_recent());
     }
 
     /// An app with conversations `c` (open, messages 2..=5, all read) and `d`.

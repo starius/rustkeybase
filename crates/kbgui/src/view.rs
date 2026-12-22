@@ -1480,7 +1480,7 @@ impl App {
         // Far from the newest messages (or not holding them): a way back.
         // Always a stack (an empty one when not needed): the list's state (its offset) would
         // be lost if its place in the widget tree changed.
-        let away = self.threads.get(id).is_some_and(|th| !th.has_live_tail() || th.from_bottom > 3.0 * th.viewport_h());
+        let away = self.threads.get(id).is_some_and(|th| th.offers_recent() || th.from_bottom > 3.0 * th.viewport_h());
         if !away {
             return stack![list, space()].into();
         }
