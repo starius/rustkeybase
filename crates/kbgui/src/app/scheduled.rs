@@ -52,6 +52,8 @@ pub enum ScheduledMsg {
     Compose,
     Edit(ScheduledId, u64),
     Body(u64, text_editor::Action),
+    /// Ctrl+Backspace (`true`) or Ctrl+Delete in the body.
+    DeleteWord(u64, bool),
     RemoveReply(u64),
     CopyText(ScheduledId, u64),
     CopyEditor(u64),
@@ -350,6 +352,19 @@ impl App {
                     .filter(|e| e.token == token && !self.schedules.saving)
                 {
                     editor.body.perform(action);
+                    editor.error = None;
+                }
+            }
+            ScheduledMsg::DeleteWord(token, backward) => {
+                if let Some(editor) = self
+                    .schedules
+                    .editor
+                    .as_mut()
+                    .filter(|e| e.token == token && !self.schedules.saving)
+                {
+                    for action in crate::app::word_deletion(&editor.body, backward) {
+                        editor.body.perform(action);
+                    }
                     editor.error = None;
                 }
             }
@@ -1534,6 +1549,27 @@ mod regression_tests {
         let token = a.schedules.editor.as_ref().unwrap().token;
         assert!(a.scheduled_update(ScheduledMsg::Save(token)).units() > 0);
         assert!(a.schedules.saving);
+    }
+
+    #[tokio::test]
+    async fn ctrl_backspace_deletes_a_word_of_the_open_schedule_body() {
+        let mut a = app();
+        let conv = ConvId("chat".into());
+        a.selected = Some(conv.clone());
+        a.set_draft(&conv, "see you tomorrow");
+        a.schedules.messages = vec![message(1, "chat")];
+        drop(a.scheduled_update(ScheduledMsg::Compose));
+        let editor = a.schedules.editor.as_mut().unwrap();
+        let token = editor.token;
+        editor.body = text_editor::Content::with_text("see you tomorrow");
+        editor.body.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        drop(a.scheduled_update(ScheduledMsg::DeleteWord(token, true)));
+        assert_eq!(a.schedules.editor.as_ref().unwrap().body.text(), "see you ");
+        // Not for an editor opened since, nor while saving.
+        drop(a.scheduled_update(ScheduledMsg::DeleteWord(token + 1, true)));
+        a.schedules.saving = true;
+        drop(a.scheduled_update(ScheduledMsg::DeleteWord(token, true)));
+        assert_eq!(a.schedules.editor.as_ref().unwrap().body.text(), "see you ");
     }
 
     #[tokio::test]

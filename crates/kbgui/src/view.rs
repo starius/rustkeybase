@@ -1936,7 +1936,7 @@ impl App {
         let editor = text_editor(content)
             .id(COMPOSER_ID)
             .placeholder(hint)
-            .key_binding(move |press| crate::app::word_deletion(&press, content).or_else(|| keys(press)).map(|binding| match binding {
+            .key_binding(move |press| crate::app::word_deletion_key(&press).map(|back| text_editor::Binding::Custom(Msg::DeleteWord(back))).or_else(|| keys(press)).map(|binding| match binding {
                 text_editor::Binding::Custom(message @ (Msg::Send | Msg::Suggest(SuggestMsg::Enter(_)))) =>
                     text_editor::Binding::Custom(key_origin.wrap(message)),
                 other => other,

@@ -848,6 +848,8 @@ pub enum Msg {
     JumpRecent(ConvId),
     ChatScroll(ChatScrollMsg),
     Edit(text_editor::Action),
+    /// Ctrl+Backspace (`true`) or Ctrl+Delete in the composer.
+    DeleteWord(bool),
     Format(Format),
     Send,
     Hover(MsgId),
@@ -2179,6 +2181,14 @@ impl App {
             Msg::JumpRecent(id) => return self.go_recent(id),
             Msg::ChatScroll(message) => return self.chat_scroll_update(message),
             Msg::Format(format) => return self.format_selection(format),
+            Msg::DeleteWord(backward) => {
+                if !matches!(self.screen, Screen::Main) || self.people.tab != Tab::Chat || self.has_modal() || self.session.is_none() {
+                    return Task::none();
+                }
+                let Some(content) = self.selected.as_ref().and_then(|id| self.drafts.get(id)) else { return Task::none() };
+                let actions = word_deletion(content, backward);
+                return Task::batch(actions.into_iter().map(|action| self.update_inner(Msg::Edit(action))).collect::<Vec<_>>());
+            }
             Msg::Edit(action) => {
                 self.filter_active = false;
                 let Some(id) = self.selected.clone() else { return Task::none() };
@@ -3516,20 +3526,27 @@ pub(crate) fn window_shortcut(event: &iced::Event) -> Option<Msg> {
     }
 }
 
-/// Ctrl+Backspace and Ctrl+Delete in a multi-line editor delete the word before or after the
-/// cursor (only the selection, if there is one), as they do in single-line inputs.
-pub(crate) fn word_deletion<M>(kp: &text_editor::KeyPress, content: &text_editor::Content) -> Option<text_editor::Binding<M>> {
-    use text_editor::{Binding, Motion};
-    use zeroize::Zeroize;
+/// Ctrl+Backspace (`true`: backward) or Ctrl+Delete in a focused multi-line editor. What it
+/// deletes is decided when it is applied ([`word_deletion`]): earlier keys of the same batch
+/// may still change the editor first.
+pub(crate) fn word_deletion_key(kp: &text_editor::KeyPress) -> Option<bool> {
     if !matches!(kp.status, text_editor::Status::Focused { .. }) || !kp.modifiers.jump() {
         return None;
     }
-    let backward = match kp.key {
-        Key::Named(Named::Backspace) => true,
-        Key::Named(Named::Delete) => false,
-        _ => return None,
-    };
-    let delete = if backward { Binding::Backspace } else { Binding::Delete };
+    match kp.key {
+        Key::Named(Named::Backspace) => Some(true),
+        Key::Named(Named::Delete) => Some(false),
+        _ => None,
+    }
+}
+
+/// The actions that delete the word before (`backward`) or after the cursor of `content` as
+/// it is now, or only its selection if that holds any text, as Ctrl+Backspace and Ctrl+Delete
+/// do in single-line inputs.
+pub(crate) fn word_deletion(content: &text_editor::Content, backward: bool) -> Vec<text_editor::Action> {
+    use text_editor::{Action, Edit, Motion};
+    use zeroize::Zeroize;
+    let delete = Action::Edit(if backward { Edit::Backspace } else { Edit::Delete });
     // The selected text itself: a double-clicked word has its anchor at the cursor.
     let selected = content.selection().is_some_and(|mut s| {
         let any = !s.is_empty();
@@ -3537,17 +3554,21 @@ pub(crate) fn word_deletion<M>(kp: &text_editor::KeyPress, content: &text_editor
         any
     });
     if selected {
-        return Some(delete);
+        return vec![delete];
     }
+    let cursor = content.cursor();
     // Word motions are visual, reversed on a right-to-left line (cosmic-text's `shape.rtl`).
-    let rtl = content.line(content.cursor().position.line).is_some_and(|line| {
+    let rtl = content.line(cursor.position.line).is_some_and(|line| {
         let mut text = line.text.into_owned();
         let rtl = unicode_bidi::BidiInfo::new(&text, None).paragraphs.first().is_some_and(|p| p.level.is_rtl());
         text.zeroize();
         rtl
     });
     let motion = if backward != rtl { Motion::WordLeft } else { Motion::WordRight };
-    Some(Binding::Sequence(vec![Binding::Select(motion), delete]))
+    // An empty word or line selection (a blank line clicked three times) keeps its mode while
+    // extended, and would grow by whole words or lines: collapse it first.
+    let collapse = cursor.selection.is_some().then_some(Action::Move(motion));
+    collapse.into_iter().chain([Action::Select(motion), delete]).collect()
 }
 
 /// Composer keys: Enter sends, Shift+Enter inserts a newline; Up in an empty
@@ -3930,70 +3951,78 @@ pub(crate) mod tests {
     #[test]
     fn ctrl_backspace_and_ctrl_delete_delete_a_word_in_multiline_editors() {
         use iced::keyboard::{Modifiers, key};
-        use text_editor::{Action, Binding, Content, Edit, Motion};
+        use text_editor::{Action, Content, Motion};
         let press = |named, modifiers, focused: bool| text_editor::KeyPress {
             key: Key::Named(named), modified_key: Key::Named(named),
             physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified), modifiers, text: None,
             status: if focused { text_editor::Status::Focused { is_hovered: false } } else { text_editor::Status::Active },
         };
-        // What the editor publishes for each binding.
-        fn apply(content: &mut Content, binding: Binding<Msg>) {
-            match binding {
-                Binding::Select(motion) => content.perform(Action::Select(motion)),
-                Binding::Backspace => content.perform(Action::Edit(Edit::Backspace)),
-                Binding::Delete => content.perform(Action::Edit(Edit::Delete)),
-                Binding::Sequence(all) => all.into_iter().for_each(|b| apply(content, b)),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-        let key = |content: &mut Content, named| {
-            let binding = word_deletion::<Msg>(&press(named, Modifiers::CTRL, true), content).expect("bound");
-            apply(content, binding);
+        assert_eq!(word_deletion_key(&press(Named::Backspace, Modifiers::CTRL, true)), Some(true));
+        assert_eq!(word_deletion_key(&press(Named::Delete, Modifiers::CTRL, true)), Some(false));
+        // Plain keys, other modifiers and an unfocused editor keep their usual meaning.
+        assert_eq!(word_deletion_key(&press(Named::Backspace, Modifiers::empty(), true)), None);
+        assert_eq!(word_deletion_key(&press(Named::Delete, Modifiers::SHIFT, true)), None);
+        assert_eq!(word_deletion_key(&press(Named::Backspace, Modifiers::CTRL, false)), None);
+        assert_eq!(word_deletion_key(&press(Named::ArrowLeft, Modifiers::CTRL, true)), None);
+        let key = |content: &mut Content, backward| {
+            for action in word_deletion(content, backward) { content.perform(action); }
         };
         let mut c = Content::with_text("hello big world");
         c.perform(Action::Move(Motion::DocumentEnd));
-        key(&mut c, Named::Backspace);
+        key(&mut c, true);
         assert_eq!(c.text(), "hello big ");
-        key(&mut c, Named::Backspace);
+        key(&mut c, true);
         assert_eq!(c.text(), "hello ");
         c.perform(Action::Move(Motion::DocumentStart));
-        key(&mut c, Named::Delete);
+        key(&mut c, false);
         assert_eq!(c.text().trim(), "");
         // On a second line, and only the selection when there is one.
         let mut c = Content::with_text("one two\nthree four");
         c.perform(Action::Move(Motion::DocumentEnd));
-        key(&mut c, Named::Backspace);
+        key(&mut c, true);
         assert_eq!(c.text(), "one two\nthree ");
         c.perform(Action::Select(Motion::Left));
         c.perform(Action::Select(Motion::Left));
-        key(&mut c, Named::Backspace);
+        key(&mut c, true);
         assert_eq!(c.text(), "one two\nthre");
         c.perform(Action::Move(Motion::DocumentStart));
         c.perform(Action::Select(Motion::Right));
-        key(&mut c, Named::Delete);
+        key(&mut c, false);
         assert_eq!(c.text(), "ne two\nthre");
         // A double-clicked word (its anchor at the cursor) is only that word.
         let mut c = Content::with_text("hello big world");
-        c.perform(Action::Move(Motion::DocumentStart));
         for _ in 0.."hello b".len() { c.perform(Action::Move(Motion::Right)); }
         c.perform(Action::SelectWord);
         assert_eq!(c.selection().as_deref(), Some("big"));
-        key(&mut c, Named::Backspace);
+        key(&mut c, true);
         assert_eq!(c.text(), "hello  world");
+        // A triple-clicked blank line: only the line break goes, not a paragraph next to it.
+        for backward in [true, false] {
+            let mut c = Content::with_text("keep this paragraph\n\nnext paragraph");
+            c.perform(Action::Move(Motion::Down));
+            c.perform(Action::SelectLine);
+            assert!(c.cursor().selection.is_some() && c.selection().unwrap_or_default().is_empty());
+            key(&mut c, backward);
+            assert_eq!(c.text(), "keep this paragraph\nnext paragraph", "backward: {backward}");
+        }
         // Right to left: Backspace still deletes the word before the cursor (in reading order).
         let mut c = Content::with_text("שלום עולם טוב");
         c.perform(Action::Move(Motion::DocumentEnd));
-        key(&mut c, Named::Backspace);
+        key(&mut c, true);
         assert_eq!(c.text(), "שלום עולם ");
         c.perform(Action::Move(Motion::DocumentStart));
-        key(&mut c, Named::Delete);
+        key(&mut c, false);
         assert_eq!(c.text().trim(), "עולם");
-        // Plain keys, other modifiers and an unfocused editor keep their usual meaning.
-        let c = Content::with_text("x");
-        assert!(word_deletion::<Msg>(&press(Named::Backspace, Modifiers::empty(), true), &c).is_none());
-        assert!(word_deletion::<Msg>(&press(Named::Delete, Modifiers::SHIFT, true), &c).is_none());
-        assert!(word_deletion::<Msg>(&press(Named::Backspace, Modifiers::CTRL, false), &c).is_none());
-        assert!(word_deletion::<Msg>(&press(Named::ArrowLeft, Modifiers::CTRL, true), &c).is_none());
+        // In the composer it applies to the draft as it is then: a selection made by an
+        // earlier key of the same batch is what goes.
+        let (mut app, conv, _) = opened();
+        app.set_draft(&conv, "one two three");
+        drop(app.update(Msg::Edit(Action::Move(Motion::DocumentEnd))));
+        drop(app.update(Msg::Edit(Action::Select(Motion::WordLeft))));
+        drop(app.update(Msg::DeleteWord(true)));
+        assert_eq!(app.drafts[&conv].text(), "one two ");
+        drop(app.update(Msg::DeleteWord(true)));
+        assert_eq!(app.drafts[&conv].text(), "one ");
     }
 
     #[test]
