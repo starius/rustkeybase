@@ -536,7 +536,13 @@ pub fn verify_reset_chain(tail: &Json, chain: &Json) -> Result<Vec<Reset>> {
                 i + 1
             )));
         }
+        // Go decodes these fields from raw tokens and folds field-name case. The server's
+        // links are plain (no escapes, lowercase names, no free text): refuse anything
+        // else, so no link is read differently from Go.
         let l: Json = serde_json::from_str(s)?;
+        if s.contains('\\') || !plain_keys(&l) || !l.is_object() {
+            return Err(merkle_err(format!("unexpected reset link encoding at {}", i + 1)));
+        }
         if l["reset_seqno"].as_u64() != Some(i as u64 + 1) {
             return Err(merkle_err(format!("wrong reset seqno at {}", i + 1)));
         }
@@ -552,11 +558,12 @@ pub fn verify_reset_chain(tail: &Json, chain: &Json) -> Result<Vec<Reset>> {
             Some(t) => return Err(merkle_err(format!("bad reset type {t} at {}", i + 1))),
         };
         // `SHA512FromString` reads the string "null" as no predecessor.
-        want = l["prev"]["reset"]
-            .as_str()
-            .filter(|h| *h != "null")
-            .map(hex_fixed::<64>)
-            .transpose()?;
+        want = match (&l["prev"], &l["prev"]["reset"]) {
+            (Json::Null | Json::Object(_), Json::Null) => None,
+            (_, Json::String(h)) if h == "null" => None,
+            (_, Json::String(h)) => Some(hex_fixed::<64>(h)?),
+            _ => return Err(merkle_err(format!("bad reset prev at {}", i + 1))),
+        };
         out.push(Reset {
             reset_seqno: i as u64 + 1,
             delete,
@@ -575,6 +582,17 @@ pub fn verify_reset_chain(tail: &Json, chain: &Json) -> Result<Vec<Reset>> {
         ));
     }
     Ok(out)
+}
+
+/// Whether every field name in `v` (nested ones too) is plain lowercase ASCII.
+fn plain_keys(v: &Json) -> bool {
+    match v {
+        Json::Object(m) => m.iter().all(|(k, v)| {
+            k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && plain_keys(v)
+        }),
+        Json::Array(a) => a.iter().all(plain_keys),
+        _ => true,
+    }
 }
 
 /// Bind `username` to `uid` (`verifyUsername`): modern uids are derived from the name; legacy
@@ -1065,6 +1083,21 @@ mod tests {
         chain[0] = Json::String(chain[0].as_str().unwrap().replace("\"reset\",\"uid", "\"delete\",\"uid"));
         assert!(chain[0].as_str().unwrap().contains("\"delete\""));
         assert!(verify_reset_chain(&tail, &chain).is_err());
+        // Encodings Go would read differently are refused: escapes, other field-name case,
+        // a predecessor that is not a hash.
+        let relink = |from: &str, to: &str| {
+            let (_, chain) = reset_chain(&[s("reset")]);
+            let link = chain[0].as_str().unwrap().replace(from, to);
+            assert_ne!(link, chain[0].as_str().unwrap());
+            let tail = serde_json::json!([1, hex::encode(sha512(link.as_bytes()))]);
+            verify_reset_chain(&tail, &Json::Array(vec![Json::String(link)]))
+        };
+        assert!(relink("\"type\":\"reset\"", "\"type\":\"\\u0072eset\"").is_err());
+        assert!(relink("\"type\":\"reset\"", "\"Type\":\"delete\"").is_err());
+        assert!(relink("\"reset\":null", "\"reset\":false").is_err());
+        assert!(relink("\"reset\":null", "\"Reset\":null").is_err());
+        assert!(relink("\"reset\":null", "\"reset\":\"n\\u0075ll\"").is_err());
+        assert!(relink("\"reset\":null", "\"reset\":null,\"x\":1").is_ok());
         // The first link's predecessor may be the string "null", as Go reads it.
         let (_, chain) = reset_chain(&[s("reset")]);
         let first = chain[0].as_str().unwrap().replace("\"reset\":null", "\"reset\":\"null\"");
