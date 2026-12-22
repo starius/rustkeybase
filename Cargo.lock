@@ -2443,6 +2443,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tokio",
+ "unicode-bidi",
  "zbus",
  "zeroize",
 ]

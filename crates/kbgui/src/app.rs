@@ -3520,17 +3520,34 @@ pub(crate) fn window_shortcut(event: &iced::Event) -> Option<Msg> {
 /// cursor (only the selection, if there is one), as they do in single-line inputs.
 pub(crate) fn word_deletion<M>(kp: &text_editor::KeyPress, content: &text_editor::Content) -> Option<text_editor::Binding<M>> {
     use text_editor::{Binding, Motion};
+    use zeroize::Zeroize;
     if !matches!(kp.status, text_editor::Status::Focused { .. }) || !kp.modifiers.jump() {
         return None;
     }
-    let (motion, delete) = match kp.key {
-        Key::Named(Named::Backspace) => (Motion::WordLeft, Binding::Backspace),
-        Key::Named(Named::Delete) => (Motion::WordRight, Binding::Delete),
+    let backward = match kp.key {
+        Key::Named(Named::Backspace) => true,
+        Key::Named(Named::Delete) => false,
         _ => return None,
     };
-    let cursor = content.cursor();
-    let selected = cursor.selection.is_some_and(|s| s != cursor.position);
-    Some(if selected { delete } else { Binding::Sequence(vec![Binding::Select(motion), delete]) })
+    let delete = if backward { Binding::Backspace } else { Binding::Delete };
+    // The selected text itself: a double-clicked word has its anchor at the cursor.
+    let selected = content.selection().is_some_and(|mut s| {
+        let any = !s.is_empty();
+        s.zeroize();
+        any
+    });
+    if selected {
+        return Some(delete);
+    }
+    // Word motions are visual, reversed on a right-to-left line (cosmic-text's `shape.rtl`).
+    let rtl = content.line(content.cursor().position.line).is_some_and(|line| {
+        let mut text = line.text.into_owned();
+        let rtl = unicode_bidi::BidiInfo::new(&text, None).paragraphs.first().is_some_and(|p| p.level.is_rtl());
+        text.zeroize();
+        rtl
+    });
+    let motion = if backward != rtl { Motion::WordLeft } else { Motion::WordRight };
+    Some(Binding::Sequence(vec![Binding::Select(motion), delete]))
 }
 
 /// Composer keys: Enter sends, Shift+Enter inserts a newline; Up in an empty
@@ -3955,6 +3972,22 @@ pub(crate) mod tests {
         c.perform(Action::Select(Motion::Right));
         key(&mut c, Named::Delete);
         assert_eq!(c.text(), "ne two\nthre");
+        // A double-clicked word (its anchor at the cursor) is only that word.
+        let mut c = Content::with_text("hello big world");
+        c.perform(Action::Move(Motion::DocumentStart));
+        for _ in 0.."hello b".len() { c.perform(Action::Move(Motion::Right)); }
+        c.perform(Action::SelectWord);
+        assert_eq!(c.selection().as_deref(), Some("big"));
+        key(&mut c, Named::Backspace);
+        assert_eq!(c.text(), "hello  world");
+        // Right to left: Backspace still deletes the word before the cursor (in reading order).
+        let mut c = Content::with_text("שלום עולם טוב");
+        c.perform(Action::Move(Motion::DocumentEnd));
+        key(&mut c, Named::Backspace);
+        assert_eq!(c.text(), "שלום עולם ");
+        c.perform(Action::Move(Motion::DocumentStart));
+        key(&mut c, Named::Delete);
+        assert_eq!(c.text().trim(), "עולם");
         // Plain keys, other modifiers and an unfocused editor keep their usual meaning.
         let c = Content::with_text("x");
         assert!(word_deletion::<Msg>(&press(Named::Backspace, Modifiers::empty(), true), &c).is_none());

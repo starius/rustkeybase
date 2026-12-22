@@ -27,6 +27,9 @@ libloading = "0.8.9"
 # checks for the desktop portal.
 zbus = { version = "~5.19", default-features = false, features = ["tokio"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+# Already in the tree through cosmic-text: word deletion follows the line's direction as
+# its word motions do (src/app.rs).
+unicode-bidi = "0.3.18"
 # Already locked through iced. The host scopes runtime effects, including focus and clipboard
 # operations, to the account that created them.
 iced_runtime = "=0.14.0"
