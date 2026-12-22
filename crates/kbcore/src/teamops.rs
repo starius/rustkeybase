@@ -1388,9 +1388,15 @@ mod tests {
         assert!(err(load(1, inner)).contains("outer seqtype 1"));
         let public = inner.replace("\"seq_type\":3", "\"seq_type\":1");
         assert!(err(load(SEQTYPE_SEMIPRIVATE, &public)).contains("disagree"));
-        // Unset outside, the inner one is not compared but must still be a number (Go decodes it).
-        let word = inner.replace("\"seq_type\":3", "\"seq_type\":\"3\"");
-        assert!(err(load(0, &word)).contains("disagree"));
+        // Unset outside, the inner one must still be the chain's (Go compares it with where
+        // signers got their roles).
+        for other in ["\"seq_type\":\"3\"", "\"seq_type\":1", "\"seq_type\":0", "\"seq_type\":null"] {
+            let changed = inner.replace("\"seq_type\":3", other);
+            assert!(err(load(0, &changed)).contains("disagree"), "{other}");
+        }
+        let missing = inner.replace("\"seq_type\":3,", "");
+        assert!(!missing.contains("seq_type"));
+        assert!(err(load(0, &missing)).contains("disagree"));
     }
 
     #[test]
