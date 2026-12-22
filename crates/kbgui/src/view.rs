@@ -1057,6 +1057,10 @@ impl App {
         if self.people.broken_in(c, &self.me).next().is_some() {
             top = top.push(icon(Icon::Exclamation, 12.0, if selected { Color::WHITE } else { p.red }));
         }
+        if c.public {
+            // Only a name search lists one, possibly beside the private chat of that name.
+            top = top.push(t("public", 11.0, style::SEMIBOLD, if selected { Color::WHITE } else { p.black_50 }));
+        }
         if !c.reset.is_empty() {
             // The official red "reset" meta.
             top = top.push(container(t("reset", 10.0, style::BOLD, Color::WHITE)).padding([0, 4]).style(style::rounded(p.red, 3.0, None)));

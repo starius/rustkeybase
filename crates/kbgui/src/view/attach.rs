@@ -309,6 +309,9 @@ impl App {
         let mut col = column![t("Send attachment", 18.0, style::BOLD, p.black)]
             .spacing(12)
             .width(460);
+        if self.conversation_summary(&d.conv).is_some_and(|c| c.public) {
+            col = col.push(t("This conversation is public: anyone can read what is sent here.", 13.0, style::SEMIBOLD, p.red));
+        }
         if self.conversation_summary(&d.conv).and_then(ConvSummary::forced_lifetime).is_some() {
             col = col.push(t(
                 "Messages in this conversation must explode (its retention policy), and sending exploding attachments is not supported yet: files cannot be sent here.",
