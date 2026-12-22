@@ -540,9 +540,23 @@ pub fn verify_reset_chain(tail: &Json, chain: &Json) -> Result<Vec<Reset>> {
         // links are plain (no escapes, lowercase names, no free text): refuse anything
         // else, so no link is read differently from Go.
         let l: Json = serde_json::from_str(s)?;
-        if s.contains('\\') || !plain_keys(&l) || !l.is_object() {
+        if s.contains('\\') || !plain_keys(&l) || !l.is_object() || repeated_field(s) {
             return Err(merkle_err(format!("unexpected reset link encoding at {}", i + 1)));
         }
+        // Go's typed fields: an object (or nothing), and integers (null or missing is 0).
+        let bad = || merkle_err(format!("bad reset link at {}", i + 1));
+        if !matches!(l["prev"], Json::Null | Json::Object(_)) || !matches!(l["merkle_root"], Json::Null | Json::Object(_)) {
+            return Err(bad());
+        }
+        let int = |v: &Json| match v {
+            Json::Null => Ok(0),
+            v => v.as_i64().ok_or_else(bad),
+        };
+        let (public_seqno, ctime, merkle_seqno) = (
+            int(&l["prev"]["public_seqno"])?,
+            int(&l["ctime"])?,
+            int(&l["merkle_root"]["seqno"])?,
+        );
         if l["reset_seqno"].as_u64() != Some(i as u64 + 1) {
             return Err(merkle_err(format!("wrong reset seqno at {}", i + 1)));
         }
@@ -567,9 +581,9 @@ pub fn verify_reset_chain(tail: &Json, chain: &Json) -> Result<Vec<Reset>> {
         out.push(Reset {
             reset_seqno: i as u64 + 1,
             delete,
-            public_seqno: l["prev"]["public_seqno"].as_u64().unwrap_or(0),
-            ctime: l["ctime"].as_i64().unwrap_or(0),
-            merkle_seqno: l["merkle_root"]["seqno"].as_u64().unwrap_or(0),
+            public_seqno: u64::try_from(public_seqno).map_err(|_| bad())?,
+            ctime,
+            merkle_seqno: u64::try_from(merkle_seqno).map_err(|_| bad())?,
         });
     }
     if want.is_some() {
@@ -582,6 +596,45 @@ pub fn verify_reset_chain(tail: &Json, chain: &Json) -> Result<Vec<Reset>> {
         ));
     }
     Ok(out)
+}
+
+/// Whether some object in the JSON text `s` names a field twice. Decoded, only one of the
+/// values is kept, while Go merges repeated objects: a repeat could hide what Go reads.
+fn repeated_field(s: &str) -> bool {
+    use serde::de::{Deserializer, Error, MapAccess, SeqAccess, Visitor};
+    struct Walk;
+    impl<'de> serde::Deserialize<'de> for Walk {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            d.deserialize_any(Walk)
+        }
+    }
+    impl<'de> Visitor<'de> for Walk {
+        type Value = Walk;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> std::result::Result<Walk, A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(k) = m.next_key::<String>()? {
+                if !seen.insert(k) {
+                    return Err(A::Error::custom("repeated field"));
+                }
+                m.next_value::<Walk>()?;
+            }
+            Ok(Walk)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> std::result::Result<Walk, A::Error> {
+            while a.next_element::<Walk>()?.is_some() {}
+            Ok(Walk)
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Walk, E> { Ok(Walk) }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Walk, E> { Ok(Walk) }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Walk, E> { Ok(Walk) }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Walk, E> { Ok(Walk) }
+        fn visit_str<E>(self, _: &str) -> std::result::Result<Walk, E> { Ok(Walk) }
+        fn visit_unit<E>(self) -> std::result::Result<Walk, E> { Ok(Walk) }
+    }
+    serde_json::from_str::<Walk>(s).is_err()
 }
 
 /// Whether every field name in `v` (nested ones too) is plain lowercase ASCII.
@@ -1098,6 +1151,14 @@ mod tests {
         assert!(relink("\"reset\":null", "\"Reset\":null").is_err());
         assert!(relink("\"reset\":null", "\"reset\":\"n\\u0075ll\"").is_err());
         assert!(relink("\"reset\":null", "\"reset\":null,\"x\":1").is_ok());
+        // A repeated field could hide a predecessor or a type; numbers must be integers.
+        let hidden = format!("\"reset\":\"{}\"}},\"prev\":{{\"reset\":null", "ab".repeat(64));
+        assert!(relink("\"reset\":null", &hidden).is_err());
+        assert!(relink("\"type\":\"reset\"", "\"type\":\"delete\",\"type\":\"reset\"").is_err());
+        assert!(relink("\"public_seqno\":10", "\"public_seqno\":\"42\"").is_err());
+        assert!(relink("\"public_seqno\":10", "\"public_seqno\":-1").is_err());
+        assert!(relink("\"ctime\":1500000000", "\"ctime\":1.5").is_err());
+        assert!(relink("\"public_seqno\":10", "\"public_seqno\":null").is_ok());
         // The first link's predecessor may be the string "null", as Go reads it.
         let (_, chain) = reset_chain(&[s("reset")]);
         let first = chain[0].as_str().unwrap().replace("\"reset\":null", "\"reset\":\"null\"");
