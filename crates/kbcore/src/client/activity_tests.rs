@@ -291,7 +291,31 @@ async fn pushed_messages_follow_their_refreshed_policy_unless_the_connection_cha
     }
     s.reply_inbox(&request, true).await;
     assert!(matches!(s.any_event().await, Event::NewMessage(_, m) if m.id == 102));
-    assert!(matches!(s.any_event().await, Event::ConvUpdated(_)));
+    // Nor is its summary: the client refetches the inbox after the reconnect.
+    let late = tokio::time::timeout(Duration::from_millis(300), s.events.recv()).await;
+    assert!(late.is_err(), "unexpected {late:?}");
+    s.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mute_made_while_a_batch_is_verified_decides_its_alert() {
+    let mut s = Session::new();
+    let delete = s.delete(1201, vec![105]);
+    s.push(delete.clone());
+    s.inbox(true).await;
+    s.thread(vec![delete]).await;
+    // The batch waits for an old reaction; meanwhile this device mutes the chat and
+    // stores the readback, as set_status does.
+    let request = s.request("chat.1.remote.getMessagesRemote").await;
+    let mut muted = s.chat.conv.clone();
+    muted.status = chat::CONV_STATUS_MUTED;
+    s.online.convs.lock().unwrap().insert(muted.id.clone(), muted);
+    let reaction = s.reaction(105, 100);
+    action_response(&mut s.server, &request, map([("msgs", Value::Array(vec![reaction]))])).await;
+    s.targeted(100, s.message(100)).await;
+    assert!(matches!(s.any_event().await, Event::Policy { muted: true, .. }));
+    assert!(matches!(s.any_event().await, Event::Changed(_, m) if m.id == 100));
+    assert!(matches!(s.any_event().await, Event::ConvUpdated(c) if c.muted));
     s.finish().await;
 }
 

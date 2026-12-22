@@ -425,7 +425,7 @@ pub enum Event {
     ConvUpdated(ConvSummary),
     /// The conversation's notification policy, fetched with pushed activity and sent before
     /// that activity's messages (its full summary, with the slower snippet, follows them).
-    /// Never sent when the connection changed between the fetch and the send.
+    /// Never sent when a reconnect came between the fetch and the send.
     Policy {
         conv: String,
         muted: bool,
@@ -1355,8 +1355,9 @@ struct Online {
     /// Server badge counts per conversation.
     unread: Mutex<HashMap<Vec<u8>, u32>>,
     unread_total: Mutex<unread::Totals>,
-    /// Bumped by every connection state change, under this lock while its event is sent:
-    /// a policy fetched before a disconnect is never sent after the reconnect event.
+    /// Bumped by every (re)connection, under this lock while its event is sent: a policy
+    /// or summary fetched before a reconnect is never sent after its event (the client
+    /// refetches the inbox then).
     connection_epoch: Mutex<u64>,
     /// Per team: sends hold it shared while boxing and posting, membership changes exclusively
     /// while recording and posting their link (so no send straddles a key rotation).
@@ -2949,6 +2950,10 @@ impl Online {
             self.outcome(module_path!(), "chat push", &r);
             if self.is_closed() { return; }
             if let Ok(Ok((conv, events))) = r {
+                // The newest stored copy: a mute made here while this batch was verified
+                // is newer than the batch's own fetch.
+                let latest = |conv: Conversation| self.convs.lock().unwrap().get(&conv.id).cloned().unwrap_or(conv);
+                let conv = latest(conv);
                 // A mute or policy change from another device can reach us with the
                 // message it should silence: the client decides alerts by this policy.
                 {
@@ -2964,7 +2969,11 @@ impl Online {
                 for event in events { self.emit(event); }
                 // The summary has its own timeout. A slow snippet cannot cause a second
                 // delivery of a message that already reached the client.
-                self.emit(Event::ConvUpdated(self.summary(&conv).await));
+                let summary = self.summary(&latest(conv)).await;
+                // Fetched before a reconnect, it could restore an older policy over the
+                // inbox the client refetches after it.
+                let current = self.connection_epoch.lock().unwrap();
+                if *current == epoch { self.emit(Event::ConvUpdated(summary)); }
                 return;
             }
         }
@@ -3193,7 +3202,7 @@ fn start_dispatcher(
                     }
                     {
                         let mut epoch = o.connection_epoch.lock().unwrap();
-                        *epoch += 1;
+                        if s == ConnState::Connected { *epoch += 1; }
                         o.emit(Event::Connection(s));
                     }
                     continue;

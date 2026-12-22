@@ -121,8 +121,9 @@ impl App {
     }
 
     /// A policy fetched with pushed activity, before its messages. A chat not shown yet
-    /// gets its policy with the summary that follows those messages.
+    /// gets the same policy with the summary that follows those messages.
     pub(super) fn apply_chat_policy(&mut self, conv: &ConvId, muted: bool, notifications: ChatNotifications) {
+        if let Some(fresh) = &mut self.policies_stale { fresh.insert(conv.clone()); }
         let Some(current) = self.conversation_summary(conv) else { return };
         if current.muted != muted || current.notifications != notifications {
             let mut updated = current.clone();
@@ -136,7 +137,6 @@ impl App {
             }
             self.inbox.touch();
         }
-        if let Some(fresh) = &mut self.policies_stale { fresh.insert(conv.clone()); }
     }
 
     pub(super) fn has_deferred_notifications(&self) -> bool {
@@ -636,6 +636,17 @@ mod tests {
             assert!(!app.has_deferred_notifications());
             assert_eq!(app.popups.len(), usize::from(!muted), "muted {was_muted} -> {muted}");
         }
+        // A new chat after an outage: its policy precedes its first message and summary.
+        let (mut app, _) = native_app();
+        app.notifier.unavailable.store(true, SeqCst);
+        let mut chat = app.inbox.data.as_ref().unwrap()[0].clone();
+        chat.id = ConvId("new-chat".into());
+        drop(app.on_event(Event::Connection(Connection::Offline)));
+        drop(app.on_event(Event::Policy { conv: chat.id.clone(), muted: false, notifications: chat.notifications }));
+        drop(app.notify(&chat.id, &message(Body::Text("first message".into()))));
+        app.apply_summary(chat);
+        drop(app.flush_deferred_notifications());
+        assert_eq!(app.popups.len(), 1);
         // A completed post-reconnect inbox refreshes every chat's policy at once.
         let (mut app, conv) = native_app();
         app.notifier.unavailable.store(true, SeqCst);
