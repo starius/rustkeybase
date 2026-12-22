@@ -31,18 +31,35 @@ const PREFIX: &str = "/keybase_processed_uploads/";
 
 #[derive(serde::Deserialize)]
 struct Lookup {
-    pictures: Vec<HashMap<String, Option<String>>>,
+    /// Go decodes a `null` entry as an empty map.
+    pictures: Vec<Option<HashMap<String, Option<String>>>>,
+}
+
+/// Whether `name` can be asked for: a username, or a (sub)team name if `teams`. The request
+/// joins names with commas, so a chat name such as `alice,bob` would ask for more pictures
+/// than names and fail the whole batch.
+fn askable(teams: bool, name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || (teams && b == b'.'))
 }
 
 /// The picture URLs of `names` (users, or teams if `teams`), in order; `None` for those without
-/// a picture (or with a URL outside Keybase's image store).
+/// a picture (or with a URL outside Keybase's image store), and for what is not a user or
+/// team name (not asked for).
 pub async fn lookup(api: &Api, teams: bool, names: &[String]) -> Result<Vec<Option<String>>> {
     let (endpoint, param) = if teams {
         ("image/team_avatar_lookups", "team_names")
     } else {
         ("image/username_pic_lookups", "usernames")
     };
-    let joined = names.join(",");
+    let asked: Vec<&str> = names.iter().map(String::as_str).filter(|n| askable(teams, n)).collect();
+    if asked.is_empty() {
+        return Ok(vec![None; names.len()]);
+    }
+    let joined = asked.join(",");
     let res: Lookup = api
         .get(
             endpoint,
@@ -50,13 +67,16 @@ pub async fn lookup(api: &Api, teams: bool, names: &[String]) -> Result<Vec<Opti
             Auth::Optional,
         )
         .await?;
-    if res.pictures.len() != names.len() {
+    if res.pictures.len() != asked.len() {
         return Err(decode_err(format!("{endpoint}: wrong number of pictures")));
     }
-    Ok(res
+    let mut urls = res
         .pictures
         .into_iter()
-        .map(|mut m| m.remove(FORMAT).flatten().filter(|u| allowed(u)))
+        .map(|m| m.and_then(|mut m| m.remove(FORMAT).flatten()).filter(|u| allowed(u)));
+    Ok(names
+        .iter()
+        .map(|n| if askable(teams, n) { urls.next().flatten() } else { None })
         .collect())
 }
 
@@ -159,6 +179,30 @@ pub async fn load(url: &str) -> Result<(u32, u32, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn chat_names_are_not_asked_for_and_cannot_fail_the_batch() {
+        let url = format!("https://{HOST}{PREFIX}abc_square_192.jpg");
+        // The server answers one entry per name it was sent; Go accepts a null entry.
+        let (api, server) = crate::test_http::serve(vec![serde_json::json!({
+            "status": {"code": 0, "name": "OK"},
+            "pictures": [{FORMAT: url}, null, {FORMAT: null}],
+        })])
+        .await;
+        let names: Vec<String> = ["alice", "me,bob", "carol", "bob@twitter", "dave", ""]
+            .map(String::from)
+            .into();
+        let urls = lookup(&api, false, &names).await.unwrap();
+        assert_eq!(urls, [Some(url), None, None, None, None, None]);
+        let request = server.await.unwrap().remove(0);
+        assert!(request.target.contains("usernames=alice%2Ccarol%2Cdave&"), "{}", request.target);
+        // Nothing to ask for: no request.
+        let (api, server) = crate::test_http::serve(vec![]).await;
+        let names = ["a,b".to_string(), "team.sub".to_string()];
+        assert_eq!(lookup(&api, false, &names).await.unwrap(), [None, None]);
+        assert!(server.await.unwrap().is_empty());
+        assert!(askable(true, "team.sub") && !askable(false, "team.sub"));
+    }
 
     #[test]
     fn only_keybase_image_store() {
