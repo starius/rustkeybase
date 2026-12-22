@@ -5218,7 +5218,7 @@ pub(crate) mod tests {
             ..missing
         };
         assert!(no_key_here(missing.msg.as_ref().unwrap_err()));
-        let shown = render(&[missing.clone()], None, &users);
+        let shown = render(std::slice::from_ref(&missing), None, &users);
         assert!(shown[0].explode.as_ref().unwrap().exploded);
         assert_eq!(shown[0].warnings, Vec::<String>::new());
         // Not when its team EK failed to load or verify.
