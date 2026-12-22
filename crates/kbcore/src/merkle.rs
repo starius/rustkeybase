@@ -540,15 +540,21 @@ pub fn verify_reset_chain(tail: &Json, chain: &Json) -> Result<Vec<Reset>> {
         if l["reset_seqno"].as_u64() != Some(i as u64 + 1) {
             return Err(merkle_err(format!("wrong reset seqno at {}", i + 1)));
         }
-        // Like Go, only DELETE is special: every other type is a reset, including NONE
-        // (0) or no type at all, which old accounts' early reset links have. The link
-        // itself is authenticated by the hash chain above.
-        let delete = match &l["type"] {
-            Json::Null => false,
-            t => t.as_i64().ok_or_else(|| merkle_err(format!("bad reset type at {}", i + 1)))? == 2,
+        // As Go's `ResetType.UnmarshalJSON`: the server writes "reset" or "delete"; 1 and 2
+        // are accepted too, anything else is an error. A missing field is never decoded,
+        // so it keeps the zero type (not a delete).
+        let delete = match l.get("type") {
+            None => false,
+            Some(Json::String(t)) if t == "reset" => false,
+            Some(Json::String(t)) if t == "delete" => true,
+            Some(t) if t.as_u64() == Some(1) => false,
+            Some(t) if t.as_u64() == Some(2) => true,
+            Some(t) => return Err(merkle_err(format!("bad reset type {t} at {}", i + 1))),
         };
+        // `SHA512FromString` reads the string "null" as no predecessor.
         want = l["prev"]["reset"]
             .as_str()
+            .filter(|h| *h != "null")
             .map(hex_fixed::<64>)
             .transpose()?;
         out.push(Reset {
@@ -1033,26 +1039,37 @@ mod tests {
     }
 
     #[test]
-    fn early_reset_links_without_a_known_type_are_resets_as_in_go() {
+    fn reset_link_types_decode_as_in_go() {
+        let s = |v: &str| Some(Json::from(v));
         let n = |v: i64| Some(Json::from(v));
-        for types in [vec![None, n(1)], vec![n(0), n(1)], vec![Some(Json::Null)], vec![n(1), n(3)]] {
+        // The server's strings, Go's numeric aliases, and a missing field (a reset).
+        for types in [vec![s("reset")], vec![s("reset"), n(1), None], vec![s("reset"), s("delete")], vec![n(1), n(2)]] {
             let (tail, chain) = reset_chain(&types);
             let resets = verify_reset_chain(&tail, &chain).unwrap();
             assert_eq!(resets.len(), types.len());
-            assert!(resets.iter().all(|r| !r.delete), "{types:?}");
-            assert_eq!(resets.last().unwrap().merkle_seqno, 100 + types.len() as u64 - 1);
+            let last = types.len() - 1;
+            let deletes: Vec<bool> = types.iter().map(|t| *t == s("delete") || *t == n(2)).collect();
+            assert_eq!(resets.iter().map(|r| r.delete).collect::<Vec<_>>(), deletes, "{types:?}");
+            assert_eq!(resets[last].merkle_seqno, 100 + last as u64);
+        }
+        // Go's decoder refuses every other value.
+        for bad in [n(0), n(3), n(-1), Some(Json::Null), s("Reset"), s("1"), Some(Json::from(1.5))] {
+            let (tail, chain) = reset_chain(std::slice::from_ref(&bad));
+            assert!(verify_reset_chain(&tail, &chain).is_err(), "{bad:?}");
         }
         // A delete still tombstones only as the last link.
-        let (tail, chain) = reset_chain(&[n(0), n(2)]);
-        assert!(verify_reset_chain(&tail, &chain).unwrap()[1].delete);
-        let (tail, chain) = reset_chain(&[n(2), n(0)]);
+        let (tail, chain) = reset_chain(&[s("delete"), s("reset")]);
         assert!(verify_reset_chain(&tail, &chain).is_err());
-        // A type that Go could not decode, or a link that is not the one hashed, fails.
-        let (tail, chain) = reset_chain(&[Some(Json::from("reset"))]);
+        // A link that is not the one hashed fails.
+        let (tail, mut chain) = reset_chain(&[s("reset")]);
+        chain[0] = Json::String(chain[0].as_str().unwrap().replace("\"reset\",\"uid", "\"delete\",\"uid"));
+        assert!(chain[0].as_str().unwrap().contains("\"delete\""));
         assert!(verify_reset_chain(&tail, &chain).is_err());
-        let (tail, mut chain) = reset_chain(&[n(1)]);
-        chain[0] = Json::String(chain[0].as_str().unwrap().replace("\"type\":1", "\"type\":2"));
-        assert!(verify_reset_chain(&tail, &chain).is_err());
+        // The first link's predecessor may be the string "null", as Go reads it.
+        let (_, chain) = reset_chain(&[s("reset")]);
+        let first = chain[0].as_str().unwrap().replace("\"reset\":null", "\"reset\":\"null\"");
+        let tail = serde_json::json!([1, hex::encode(sha512(first.as_bytes()))]);
+        assert_eq!(verify_reset_chain(&tail, &Json::Array(vec![Json::String(first)])).unwrap().len(), 1);
     }
 
     /// A two-level tree: a root keyed by one hex digit, and leaf nodes below.
