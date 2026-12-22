@@ -204,11 +204,7 @@ impl Client {
             let convs: Vec<Conversation> = match fresh {
                 Ok(convs) => {
                     let mut known = o.convs.lock().unwrap();
-                    for c in &convs {
-                        o.recovery_retention_policy(c);
-                        known.insert(c.id.clone(), c.clone());
-                    }
-                    convs
+                    convs.into_iter().map(|c| o.install_conversation(&mut known, c)).collect()
                 }
                 Err(e) => {
                     crate::log::failed(module_path!(), "refreshing the inbox for a search", &e);

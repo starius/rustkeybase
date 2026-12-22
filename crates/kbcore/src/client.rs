@@ -1559,21 +1559,28 @@ impl Online {
         }
     }
 
+    /// Store a fetched conversation unless a newer version of it is stored (the server
+    /// raises it with every change), as Go's inbox writes do: a response that finishes
+    /// late cannot undo a mute or a stricter retention policy. Returns the stored copy.
+    /// Policy admission is synchronous and never re-enters this map; it is ordered with
+    /// installation, so a delayed relaxed snapshot cannot reopen plaintext admission.
+    fn install_conversation(&self, known: &mut HashMap<Vec<u8>, Conversation>, c: Conversation) -> Conversation {
+        if let Some(stored) = known.get(&c.id).filter(|stored| stored.version > c.version) {
+            return stored.clone();
+        }
+        self.recovery_retention_policy(&c);
+        known.insert(c.id.clone(), c.clone());
+        c
+    }
+
     async fn refresh_conversation(&self, id: &[u8]) -> Result<Conversation> {
         let c = chat::get_inbox(&self.rpc().await?, &[id.to_vec()])
             .await?
             .into_iter()
             .find(|c| c.id == id)
             .ok_or_else(|| client_err("no such conversation"))?;
-        {
-            // Policy admission is synchronous and never re-enters this map.
-            // Order it with installation so a delayed relaxed snapshot cannot
-            // reopen plaintext admission after a newer forced policy is stored.
-            let mut known = self.convs.lock().unwrap();
-            self.recovery_retention_policy(&c);
-            known.insert(id.to_vec(), c.clone());
-        }
-        Ok(c)
+        let mut known = self.convs.lock().unwrap();
+        Ok(self.install_conversation(&mut known, c))
     }
 
     /// The conversation's team; reloaded once if it lacks the key generation `need`. A public
@@ -2479,12 +2486,8 @@ impl Online {
         let team = Arc::new(o.team);
         self.invalidate_team(&id);
         self.teams.get(&id, || async { Ok(team) }).await?;
-        {
-            let mut known = self.convs.lock().unwrap();
-            self.recovery_retention_policy(&o.conv);
-            known.insert(o.conv.id.clone(), o.conv.clone());
-        }
-        let s = self.summary(&o.conv).await;
+        let conv = self.install_conversation(&mut self.convs.lock().unwrap(), o.conv);
+        let s = self.summary(&conv).await;
         self.emit(Event::ConvUpdated(s.clone()));
         Ok(s)
     }
@@ -4352,11 +4355,15 @@ impl Client {
                 .into_iter()
                 .filter(|c| matches!(c.member_status, 0 | 3 | 4))
                 .collect();
-            {
+            // A full replacement (left chats leave the map), but a newer stored copy stays.
+            let convs: Vec<Conversation> = {
                 let mut known = o.convs.lock().unwrap();
-                for conv in &convs { o.recovery_retention_policy(conv); }
-                *known = convs.iter().map(|c| (c.id.clone(), c.clone())).collect();
-            }
+                let mut stored = std::mem::take(&mut *known);
+                convs.into_iter().map(|c| {
+                    if let Some(newer) = stored.remove(&c.id) { known.insert(newer.id.clone(), newer); }
+                    o.install_conversation(&mut known, c)
+                }).collect()
+            };
             // Conversations we left or may no longer cache leave the message cache.
             let keep: BTreeSet<Vec<u8>> = convs
                 .iter()
@@ -4657,12 +4664,8 @@ impl Client {
             let Some(found) = crate::impteam::lookup_existing(&s, o.as_ref(), usernames).await?
                 else { return Ok(None) };
             o.store.update(|d| pin_team(d, &found.team)).await?;
-            {
-                let mut known = o.convs.lock().unwrap();
-                o.recovery_retention_policy(&found.conv);
-                known.insert(found.conv.id.clone(), found.conv.clone());
-            }
-            Ok(Some(o.summary(&found.conv).await))
+            let conv = o.install_conversation(&mut o.convs.lock().unwrap(), found.conv);
+            Ok(Some(o.summary(&conv).await))
         })).await
     }
 

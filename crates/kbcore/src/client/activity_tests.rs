@@ -299,9 +299,15 @@ async fn pushed_messages_follow_their_refreshed_policy_unless_the_connection_cha
 
 #[tokio::test(start_paused = true)]
 async fn the_newest_policy_by_server_version_decides_a_slow_batchs_alert() {
-    // While the batch waits for an old reaction, another read stores the chat: this
-    // device's mute readback (newer), or a bulk refresh started earlier (older).
-    for (fetched_muted, stored_muted, stored_version) in [(false, true, 6), (true, false, 4)] {
+    // While the batch (fetched at version 5) waits for an old reaction, other reads
+    // store the chat: this device's mute readback (newer), a bulk refresh started
+    // earlier (older), or both, the older finishing last.
+    let cases: [(bool, &[(bool, u64)]); 3] = [
+        (false, &[(true, 6)]),
+        (true, &[(false, 4)]),
+        (false, &[(true, 6), (false, 4)]),
+    ];
+    for (fetched_muted, writes) in cases {
         let mut s = Session::new();
         s.chat.conv.version = 5;
         s.chat.conv.status = if fetched_muted { chat::CONV_STATUS_MUTED } else { 0 };
@@ -310,14 +316,16 @@ async fn the_newest_policy_by_server_version_decides_a_slow_batchs_alert() {
         s.inbox(true).await;
         s.thread(vec![delete]).await;
         let request = s.request("chat.1.remote.getMessagesRemote").await;
-        let mut stored = s.chat.conv.clone();
-        stored.status = if stored_muted { chat::CONV_STATUS_MUTED } else { 0 };
-        stored.version = stored_version;
-        s.online.convs.lock().unwrap().insert(stored.id.clone(), stored);
+        for &(muted, version) in writes {
+            let mut stored = s.chat.conv.clone();
+            stored.status = if muted { chat::CONV_STATUS_MUTED } else { 0 };
+            stored.version = version;
+            s.online.install_conversation(&mut s.online.convs.lock().unwrap(), stored);
+        }
         let reaction = s.reaction(105, 100);
         action_response(&mut s.server, &request, map([("msgs", Value::Array(vec![reaction]))])).await;
         s.targeted(100, s.message(100)).await;
-        assert!(matches!(s.any_event().await, Event::Policy { muted: true, .. }));
+        assert!(matches!(s.any_event().await, Event::Policy { muted: true, .. }), "{writes:?}");
         assert!(matches!(s.any_event().await, Event::Changed(_, m) if m.id == 100));
         assert!(matches!(s.any_event().await, Event::ConvUpdated(c) if c.muted));
         s.finish().await;
