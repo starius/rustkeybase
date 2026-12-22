@@ -1584,5 +1584,31 @@ mod app_tests {
         let d = a.threads[&conv].msgs.data.as_ref().unwrap();
         assert_eq!(d.iter().find(|m| m.id == 51).unwrap().body, Body::Exploded { by: None });
     }
+
+    #[test]
+    fn an_exploding_message_without_a_key_here_explodes_into_a_plain_ash_line() {
+        let (mut a, conv) = app();
+        let unreadable = |id| ChatMessage {
+            body: Body::Placeholder(format!("{} to this device", kbcore::ephemeral::UNAVAILABLE)),
+            verification: Verification::Warning("not verified: it could not be opened on this device".into()),
+            explode: Some(1),
+            ..msg(id, "")
+        };
+        let mut forged = msg(1002, "");
+        (forged.body, forged.verification, forged.explode) =
+            (Body::Placeholder("[unable to decrypt or verify this message]".into()), Verification::Warning("invalid pairwise MAC".into()), Some(1));
+        for m in [unreadable(1001), forged] {
+            let _ = a.on_event(Event::NewMessage(conv.clone(), m));
+        }
+        let _ = a.update(Msg::Tick);
+        let get = |a: &App, id| a.threads[&conv].msgs.data.as_ref().unwrap().iter().find(|m| m.id == id).unwrap().clone();
+        assert_eq!((get(&a, 1001).body, get(&a, 1001).verification), (Body::Exploded { by: None }, Verification::Verified));
+        // A failed check is still shown once it exploded.
+        assert_eq!(get(&a, 1002).body, Body::Exploded { by: None });
+        assert!(matches!(get(&a, 1002).verification, Verification::Warning(_)));
+        // A page fetched before the explosion is settled the same way.
+        let late = crate::app::settle(&a.exploded, &a.deleted, &conv, unreadable(1001));
+        assert_eq!((late.body, late.verification), (Body::Exploded { by: None }, Verification::Verified));
+    }
 }
 

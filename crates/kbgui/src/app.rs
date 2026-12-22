@@ -3406,6 +3406,10 @@ impl App {
 
 /// Message `m` explodes here: its plaintext is wiped.
 fn explode(m: &mut ChatMessage) {
+    // One this device had no key for is the plain ash line now, as the core shows it.
+    if matches!(&m.body, Body::Placeholder(s) if s.starts_with(kbcore::ephemeral::UNAVAILABLE)) {
+        m.verification = Verification::Verified;
+    }
     window::wipe(m);
     m.body = Body::Exploded { by: None };
     m.reactions.clear();
@@ -3421,9 +3425,7 @@ pub(crate) fn settle(
 ) -> ChatMessage {
     let key = (conv.clone(), m.id);
     if exploded.contains(&key) && !matches!(m.body, Body::Exploded { .. }) {
-        window::wipe(&mut m);
-        m.body = Body::Exploded { by: None };
-        m.reactions.clear();
+        explode(&mut m);
     } else if deleted.contains(&key) && !matches!(m.body, Body::Deleted) {
         window::wipe(&mut m);
         m.body = Body::Deleted;

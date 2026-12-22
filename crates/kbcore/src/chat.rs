@@ -3614,9 +3614,11 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
             let m = it.msg.as_ref().ok();
             // Only a message that unboxed (header signature or pairwise MAC checked) has an
             // authenticated explosion; otherwise its metadata is the server's word, and why it
-            // could not be opened stays attached.
+            // could not be opened stays attached. That this device has no key for it does not:
+            // an exploded message is not opened anyway (the official ash line).
             let warnings = match &it.msg {
                 Ok(_) => warnings.remove(&it.id).unwrap_or_default(),
+                Err(e) if e.starts_with(crate::ephemeral::UNAVAILABLE) => Vec::new(),
                 Err(e) => vec![e.clone()],
             };
             index.insert(it.id, out.len());
@@ -5191,6 +5193,16 @@ pub(crate) mod tests {
         let shown = render(&[bad], None, &users);
         assert!(shown[0].explode.as_ref().unwrap().exploded);
         assert!(shown[0].warnings[0].contains("pairwise MAC"));
+        // One this device only has no key for (no MAC for it) is the plain ash line.
+        let missing = unbox_with(&b4, &f.conv, &Keys::Public, &users, &keys(Some(other), true, 0));
+        assert!(missing.msg.as_ref().unwrap_err().starts_with(crate::ephemeral::UNAVAILABLE));
+        let missing = Item {
+            explode: Some(Explode { lifetime: 300, generation: 2, etime: now_ms() - 1 }),
+            ..missing
+        };
+        let shown = render(&[missing], None, &users);
+        assert!(shown[0].explode.as_ref().unwrap().exploded);
+        assert_eq!(shown[0].warnings, Vec::<String>::new());
         // Exploded by time; ash lines disappear a week later.
         let now = now_ms();
         assert!(
