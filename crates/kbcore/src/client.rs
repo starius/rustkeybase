@@ -1387,7 +1387,8 @@ impl UserSource for Online {
             .get(uid, || async {
                 let pin = self.store.read(|d| d.user_pins.get(uid).cloned());
                 let pin = pin.map(|k| Kid::from_hex(&k)).transpose()?;
-                let u = user::load_user(&self.api, &self.merkle, UserRef::Uid(uid), pin.as_ref())
+                // Former teammates may have deleted their accounts since they signed.
+                let u = user::load_user(&self.api, &self.merkle, UserRef::UidOrDeleted(uid), pin.as_ref())
                     .await?;
                 self.pin_verified_user(&u).await?;
                 if !self.user_loaded(&u, false) {

@@ -155,14 +155,21 @@ pub struct Lookup {
 pub enum UserRef<'a> {
     Name(&'a str),
     Uid(&'a str),
+    /// A uid, also of a deleted account (Go's `load_deleted`), to verify what a former
+    /// teammate signed. Without it the server answers a deleted account with no user at all.
+    /// A deleted account has no current keys, so it never receives a key box.
+    UidOrDeleted(&'a str),
 }
 
 pub async fn lookup(api: &Api, who: UserRef<'_>) -> Result<Lookup> {
     let (k, v) = match who {
         UserRef::Name(n) => ("username", n),
-        UserRef::Uid(u) => ("uid", u),
+        UserRef::Uid(u) | UserRef::UidOrDeleted(u) => ("uid", u),
     };
-    let args = [(k, v), ("fields", "basics,public_keys")];
+    let mut args = vec![(k, v), ("fields", "basics,public_keys")];
+    if let UserRef::UidOrDeleted(_) = who {
+        args.push(("load_deleted", "1"));
+    }
     let r = api
         .get_json(
             "user/lookup",
@@ -181,7 +188,7 @@ pub async fn lookup(api: &Api, who: UserRef<'_>) -> Result<Lookup> {
     let username = them["basics"]["username"]
         .as_str()
         .ok_or_else(|| decode_err("user/lookup: no username"))?;
-    if let UserRef::Uid(u) = who
+    if let UserRef::Uid(u) | UserRef::UidOrDeleted(u) = who
         && u != uid
     {
         return Err(chain_err(format!(
@@ -1403,6 +1410,26 @@ mod tests {
         for reply in [serde_json::json!({}), serde_json::json!({"status": {"code": 500, "desc": "deleted"}})] {
             assert!(matches!(lookup_status(&reply), Err(Error::Decode(_))));
         }
+    }
+
+    /// Only the lookup for verifying former teammates asks for deleted accounts.
+    #[tokio::test]
+    async fn only_uid_or_deleted_lookups_load_deleted_accounts() {
+        let uid = uid_from_username("gone");
+        let uid = uid.as_str();
+        let reply = serde_json::json!({
+            "status": {"code": 0, "name": "OK"},
+            "them": {"id": uid, "basics": {"username": "gone"}, "public_keys": {"all_bundles": []}},
+        });
+        let (api, server) = crate::test_http::serve(vec![reply.clone(), reply]).await;
+        assert_eq!(lookup(&api, UserRef::UidOrDeleted(uid)).await.unwrap().uid, uid);
+        assert!(lookup(&api, UserRef::UidOrDeleted("4dc0d4ad7ef9a0b4e5d0d4b4b3ee3f19")).await.is_err());
+        let requests = server.await.unwrap();
+        assert!(requests.iter().all(|r| r.target.contains("load_deleted=1")), "{:?}", requests.iter().map(|r| &r.target).collect::<Vec<_>>());
+
+        let (api, server) = crate::test_http::serve(vec![serde_json::json!({"status": {"code": 0, "name": "OK"}})]).await;
+        assert!(matches!(lookup(&api, UserRef::Uid(uid)).await, Err(Error::Decode(_))));
+        assert!(!server.await.unwrap()[0].target.contains("load_deleted"));
     }
 
     #[test]
