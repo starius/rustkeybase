@@ -1539,8 +1539,13 @@ fn signer_uv(users: &HashMap<String, User>, uid: &str, kid: &Kid, ctime: i64) ->
 
 fn apply_link(t: &mut Team, l: &Json, users: &HashMap<String, User>) -> Result<()> {
     let seqno = t.links.len() as u64 + 1;
-    let payload = l["payload_json"].as_str().filter(|p| !p.is_empty());
-    let sig = l["sig"].as_str().filter(|s| !s.is_empty());
+    // Absent, null or empty is no value; anything but a string fails Go's typed decoding.
+    let text = |key: &str| match &l[key] {
+        Json::Null => Ok(None),
+        Json::String(v) => Ok(Some(v.as_str()).filter(|v| !v.is_empty())),
+        _ => Err(team_err(format!("bad {key}"))),
+    };
+    let (payload, sig) = (text("payload_json")?, text("sig")?);
     let (outer_raw, si) = match (payload, sig) {
         (Some(_), Some(s)) => {
             let si = NaclSigInfo::from_armored(s)?;
@@ -3257,6 +3262,13 @@ mod tests {
         bad["chain"][1]["sig"] = Json::from(raw["chain"][2]["sig"].as_str().unwrap());
         assert!(verify_team(&bad, "64d27654bef64bdb3d78d84f186c4224", false, &users).is_err());
         assert_ne!(sig, bad["chain"][1]["sig"].as_str().unwrap());
+        // A payload or signature that is not a string is not a stub.
+        for (key, value) in [("payload_json", serde_json::json!({})), ("payload_json", serde_json::json!(false)), ("sig", serde_json::json!(5))] {
+            let mut bad = raw.clone();
+            bad["chain"][1][key] = value;
+            let e = verify_team(&bad, "64d27654bef64bdb3d78d84f186c4224", false, &users).unwrap_err();
+            assert!(e.to_string().contains(&format!("bad {key}")), "{e}");
+        }
     }
 
     #[test]
