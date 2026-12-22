@@ -1805,7 +1805,7 @@ impl Online {
             });
             if self.sync_tail(&conv, &cache).await?
                 && let Some((u, page)) = self
-                    .cached_page(&conv, &cache, cached::Want::Newest, THREAD_PAGE as usize)
+                    .cached_page_or_server(&conv, &cache, cached::Want::Newest, THREAD_PAGE as usize)
                     .await?
             {
                 self.remember(conv_id, &u, true);
@@ -1851,7 +1851,7 @@ impl Online {
         let conv = self.conversation(conv_id).await?;
         if let Some(cache) = self.cache_for(&conv).await
             && let Some((u, page)) = self
-                .cached_page(&conv, &cache, cached::Want::Below(before), PAGE as usize)
+                .cached_page_or_server(&conv, &cache, cached::Want::Below(before), PAGE as usize)
                 .await?
         {
             let ids = page.ids.clone();
@@ -1881,7 +1881,7 @@ impl Online {
         let conv = self.conversation(conv_id).await?;
         if let Some(cache) = self.cache_for(&conv).await
             && let Some((u, page)) = self
-                .cached_page(&conv, &cache, cached::Want::Above(after), PAGE as usize)
+                .cached_page_or_server(&conv, &cache, cached::Want::Above(after), PAGE as usize)
                 .await?
         {
             let next = self.cached_newer(&conv, page.top, page.hi).await?;
@@ -1947,7 +1947,7 @@ impl Online {
                 .unwrap()
                 .insert(conv_id.to_vec(), Loaded::default());
             let want = cached::Want::Below(end.min(hi) + 1);
-            if let Some((u, page)) = self.cached_page(&conv, &cache, want, PAGE as usize).await? {
+            if let Some((u, page)) = self.cached_page_or_server(&conv, &cache, want, PAGE as usize).await? {
                 let newer = self.cached_newer(&conv, page.top, page.hi).await?;
                 let (ids, older) = (page.ids.clone(), page.older);
                 let shown = self.show_ids(&conv, u, &[], ids).await?;

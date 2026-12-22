@@ -485,6 +485,33 @@ async fn cached_tail_refetch_failure_or_omission_cannot_skip_a_required_message(
 }
 
 #[tokio::test]
+async fn an_incomplete_cached_page_yields_to_the_server_page_instead_of_failing() {
+    // The server may stop returning a message a cache stub needs (an exploding
+    // message is required for days after its explosion). History must then be
+    // loaded from the server, not fail on every attempt.
+    let mut s = Session::new();
+    let client = s.client_with_cached_parent().await;
+    let conv = s.chat.conv.clone();
+    s.online.cache_commit(vec![crate::msgcache::Change::Drop(conv.id.clone())]).await;
+    let boxes = [s.message(79), s.message(80)];
+    let mut u = s.online.unbox(&conv, &boxes).await.unwrap();
+    u.items.iter_mut().find(|i| i.id == 79).unwrap().explode = Some(chat::Explode {
+        lifetime: 60, generation: 1, etime: chat::now_ms() - 60_000,
+    });
+    s.online.cache_items(&conv, &u.team, &u.items, &boxes, Some((79, 80, false))).await;
+    let cache = s.online.store.cache().await.unwrap();
+    let online = s.online.clone();
+    let load = online.cached_page_or_server(&conv, &cache, cached::Want::Newest, 100);
+    let (result, ()) = tokio::join!(load, async {
+        let request = s.request("chat.1.remote.getMessagesRemote").await;
+        action_response(&mut s.server, &request, map([("msgs", Value::Array(vec![]))])).await;
+    });
+    assert!(matches!(result, Ok(None)), "the caller must load this page from the server");
+    client.lock().await;
+    s.finish().await;
+}
+
+#[tokio::test]
 async fn full_inbox_metadata_purges_unopened_cached_chats_even_if_badges_cannot_load() {
     let mut s = Session::new();
     let client = s.client_with_cached_parent().await;

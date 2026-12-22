@@ -735,6 +735,26 @@ impl Online {
         Ok(now.is_some_and(|(_, h, _)| h >= top))
     }
 
+    /// [`Self::cached_page`] for showing history: a cached page that cannot be completed (a
+    /// refetch failed, or the server no longer returns a message it needs) is `None`, so the
+    /// caller loads the page from the server instead. It is never shown with a gap, and a
+    /// chat whose cache needs a message the server omits stays readable.
+    pub(super) async fn cached_page_or_server(
+        &self,
+        conv: &Conversation,
+        cache: &Arc<msgcache::Cache>,
+        want: Want,
+        n: usize,
+    ) -> Result<Option<(Unboxed, CachedPage)>> {
+        match self.cached_page(conv, cache, want, n).await {
+            Err(e) if !self.store.closed() => {
+                crate::log::failed(module_path!(), "completing a cached page (loading it from the server)", &e);
+                Ok(None)
+            }
+            r => r,
+        }
+    }
+
     /// A page from the cache, ready to render: its stubs fetched and unboxed again, the
     /// senders' current state applied, checked against the thread index. `None` if the cache
     /// does not hold it.
