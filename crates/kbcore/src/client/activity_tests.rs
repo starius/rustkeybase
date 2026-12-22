@@ -64,7 +64,7 @@ impl Session {
         let md = map([
             ("conversationID", bin(c.id.clone())), ("idTriple", triple),
             ("membersType", chat::MEMBERS_TEAM.into()), ("visibility", c.visibility.into()),
-            ("status", c.status.into()),
+            ("status", c.status.into()), ("version", c.version.into()),
         ]);
         use crate::chat::notifications::NotificationMode;
         let notifications = map([("settings", Value::Map(vec![(0.into(), Value::Map(vec![
@@ -298,25 +298,30 @@ async fn pushed_messages_follow_their_refreshed_policy_unless_the_connection_cha
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_mute_made_while_a_batch_is_verified_decides_its_alert() {
-    let mut s = Session::new();
-    let delete = s.delete(1201, vec![105]);
-    s.push(delete.clone());
-    s.inbox(true).await;
-    s.thread(vec![delete]).await;
-    // The batch waits for an old reaction; meanwhile this device mutes the chat and
-    // stores the readback, as set_status does.
-    let request = s.request("chat.1.remote.getMessagesRemote").await;
-    let mut muted = s.chat.conv.clone();
-    muted.status = chat::CONV_STATUS_MUTED;
-    s.online.convs.lock().unwrap().insert(muted.id.clone(), muted);
-    let reaction = s.reaction(105, 100);
-    action_response(&mut s.server, &request, map([("msgs", Value::Array(vec![reaction]))])).await;
-    s.targeted(100, s.message(100)).await;
-    assert!(matches!(s.any_event().await, Event::Policy { muted: true, .. }));
-    assert!(matches!(s.any_event().await, Event::Changed(_, m) if m.id == 100));
-    assert!(matches!(s.any_event().await, Event::ConvUpdated(c) if c.muted));
-    s.finish().await;
+async fn the_newest_policy_by_server_version_decides_a_slow_batchs_alert() {
+    // While the batch waits for an old reaction, another read stores the chat: this
+    // device's mute readback (newer), or a bulk refresh started earlier (older).
+    for (fetched_muted, stored_muted, stored_version) in [(false, true, 6), (true, false, 4)] {
+        let mut s = Session::new();
+        s.chat.conv.version = 5;
+        s.chat.conv.status = if fetched_muted { chat::CONV_STATUS_MUTED } else { 0 };
+        let delete = s.delete(1201, vec![105]);
+        s.push(delete.clone());
+        s.inbox(true).await;
+        s.thread(vec![delete]).await;
+        let request = s.request("chat.1.remote.getMessagesRemote").await;
+        let mut stored = s.chat.conv.clone();
+        stored.status = if stored_muted { chat::CONV_STATUS_MUTED } else { 0 };
+        stored.version = stored_version;
+        s.online.convs.lock().unwrap().insert(stored.id.clone(), stored);
+        let reaction = s.reaction(105, 100);
+        action_response(&mut s.server, &request, map([("msgs", Value::Array(vec![reaction]))])).await;
+        s.targeted(100, s.message(100)).await;
+        assert!(matches!(s.any_event().await, Event::Policy { muted: true, .. }));
+        assert!(matches!(s.any_event().await, Event::Changed(_, m) if m.id == 100));
+        assert!(matches!(s.any_event().await, Event::ConvUpdated(c) if c.muted));
+        s.finish().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

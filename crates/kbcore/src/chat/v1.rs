@@ -354,7 +354,7 @@ mod tests {
             member_status: 0,
             read_msgid: 0,
             max_msgid: 0,
-            mtime: 0,
+            mtime: 0, version: 0,
             summaries: vec![],
             reset_uids: vec![],
             finalized_by: None,

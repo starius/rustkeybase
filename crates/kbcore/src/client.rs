@@ -2950,9 +2950,12 @@ impl Online {
             self.outcome(module_path!(), "chat push", &r);
             if self.is_closed() { return; }
             if let Ok(Ok((conv, events))) = r {
-                // The newest stored copy: a mute made here while this batch was verified
-                // is newer than the batch's own fetch.
-                let latest = |conv: Conversation| self.convs.lock().unwrap().get(&conv.id).cloned().unwrap_or(conv);
+                // By the server's version: a mute made here while this batch was verified
+                // is newer than the batch's fetch, a bulk refresh started before it older.
+                let latest = |conv: Conversation| match self.convs.lock().unwrap().get(&conv.id) {
+                    Some(stored) if stored.version > conv.version => stored.clone(),
+                    _ => conv,
+                };
                 let conv = latest(conv);
                 // A mute or policy change from another device can reach us with the
                 // message it should silence: the client decides alerts by this policy.
@@ -2969,7 +2972,13 @@ impl Online {
                 for event in events { self.emit(event); }
                 // The summary has its own timeout. A slow snippet cannot cause a second
                 // delivery of a message that already reached the client.
-                let summary = self.summary(&latest(conv)).await;
+                let conv = latest(conv);
+                let mut summary = self.summary(&conv).await;
+                // The policy may have changed while the snippet loaded.
+                let now = latest(conv);
+                summary.muted = now.status == chat::CONV_STATUS_MUTED;
+                summary.hidden = now.status == crate::channels::STATUS_IGNORED;
+                summary.notifications = now.notifications;
                 // Fetched before a reconnect, it could restore an older policy over the
                 // inbox the client refetches after it.
                 let current = self.connection_epoch.lock().unwrap();

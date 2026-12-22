@@ -1166,7 +1166,7 @@ mod tests {
             let conv = Conversation {
                 id: hex::decode(CONV).unwrap(), tlfid: vec![], topic_type: chat::TOPIC_CHAT, topic_id: vec![],
                 members_type: 0, visibility: 0, status: 0, notifications: Default::default(), member_status: 0,
-                read_msgid: 0, max_msgid: 0, mtime: 0, summaries: vec![], reset_uids: vec![], finalized_by: None,
+                read_msgid: 0, max_msgid: 0, mtime: 0, version: 0, summaries: vec![], reset_uids: vec![], finalized_by: None,
                 supersedes: vec![], superseded_by: vec![], retention: Default::default(), expunge_upto: 0,
             };
             let unboxed = Unboxed { items: vec![], team: Arc::new(Team::default()), users: HashMap::new() };

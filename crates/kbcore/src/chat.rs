@@ -262,6 +262,9 @@ pub struct Conversation {
     pub read_msgid: u64,
     pub max_msgid: u64,
     pub mtime: i64,
+    /// The server's version of this conversation (`metadata.version`), raised by every
+    /// change to it, its status (mute) and its notification settings included.
+    pub version: u64,
     pub summaries: Vec<Summary>,
     /// Members who reset their accounts and wait to be let back in (`metadata.resetList`, hex
     /// uids; server data, unverified).
@@ -302,6 +305,7 @@ impl Conversation {
             read_msgid: uint(&ri, "readMsgid"),
             max_msgid: uint(&ri, "maxMsgid"),
             mtime: int(&ri, "mtime"),
+            version: uint(md, "version"),
             summaries: list(c, "maxMsgSummaries")
                 .iter()
                 .map(|s| Summary {
@@ -2902,7 +2906,7 @@ pub async fn new_conversation(
             member_status: 0,
             read_msgid: 0,
             max_msgid: 0,
-            mtime: 0,
+            mtime: 0, version: 0,
             summaries: Vec::new(),
             reset_uids: Vec::new(),
             finalized_by: None,
@@ -4047,7 +4051,7 @@ pub(crate) mod tests {
             member_status: 0,
             read_msgid: 0,
             max_msgid: 0,
-            mtime: 0,
+            mtime: 0, version: 0,
             summaries: vec![],
             reset_uids: vec![],
             finalized_by: None,

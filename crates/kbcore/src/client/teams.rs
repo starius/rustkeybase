@@ -1656,7 +1656,7 @@ mod channel_creation_tests {
                 topic_id: vec![], members_type: chat::MEMBERS_TEAM,
                 visibility: chat::VISIBILITY_PRIVATE, status: 0,
                 notifications: Default::default(), member_status: channels::MEMBER_ACTIVE,
-                read_msgid: 0, max_msgid: 1, mtime: 0, summaries: vec![],
+                read_msgid: 0, max_msgid: 1, mtime: 0, version: 0, summaries: vec![],
                 reset_uids: vec![], finalized_by: None, supersedes: vec![],
                 superseded_by: vec![], retention: Default::default(), expunge_upto: 0,
             },
