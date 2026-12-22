@@ -580,6 +580,41 @@ mod tests {
     }
 
     #[test]
+    fn after_a_reconnect_alerts_wait_for_the_chats_refreshed_policy() {
+        // Muted (or allowed) on another device while offline: the message is delivered
+        // at once, but only the refreshed policy may decide its alert.
+        for muted in [false, true] {
+            let (mut app, conv) = native_app();
+            app.notifier.unavailable.store(true, SeqCst);
+            let mut summary = app.inbox.data.as_ref().unwrap()[0].clone();
+            drop(app.resync());
+            drop(app.notify(&conv, &message(Body::Text("arrived while reconnecting".into()))));
+            drop(app.flush_deferred_notifications());
+            assert!(app.popups.is_empty(), "the pre-reconnect policy must not decide");
+            assert!(app.has_deferred_notifications());
+            summary.muted = muted;
+            app.apply_summary(summary);
+            drop(app.flush_deferred_notifications());
+            assert!(!app.has_deferred_notifications());
+            assert_eq!(app.popups.len(), usize::from(!muted));
+        }
+        // A completed post-reconnect inbox refreshes every chat's policy at once.
+        let (mut app, conv) = native_app();
+        app.notifier.unavailable.store(true, SeqCst);
+        let summaries = app.inbox.data.clone().unwrap();
+        // Startup finished: the reconnect starts its own refresh (a reused startup
+        // request predates the reconnect and keeps the policies stale).
+        app.startup_retry.initialized = true;
+        drop(app.resync());
+        drop(app.notify(&conv, &message(Body::Text("arrived while reconnecting".into()))));
+        let req = app.inbox.in_flight.expect("the reconnect refreshes the inbox");
+        drop(app.on_data(Data::Inbox(req, Ok(summaries))));
+        assert!(app.policies_stale.is_none());
+        drop(app.flush_deferred_notifications());
+        assert_eq!(app.popups.len(), 1);
+    }
+
+    #[test]
     fn a_pending_only_policy_update_closes_alerts_before_initial_inbox_completion() {
         let (mut app, conv) = native_app();
         app.notifier.unavailable.store(true, SeqCst);

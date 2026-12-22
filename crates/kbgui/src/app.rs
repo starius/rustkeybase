@@ -582,6 +582,9 @@ pub struct App {
     /// The notification setting; `None` (nothing is notified) until loaded from the vault.
     pub notify: Option<NotifyLevel>,
     deferred_notifications: notify::Deferred,
+    /// After a reconnect, the chats whose notification policy is known to be current: a
+    /// policy changed elsewhere while offline must not decide an alert. `None`: all are.
+    pub(crate) policies_stale: Option<std::collections::HashSet<ConvId>>,
     notified_messages: notify::Delivered,
     /// A privacy change is being saved (including its reload after a failure).
     pub notify_busy: bool,
@@ -1128,6 +1131,7 @@ impl App {
             logout_error: None,
             notify: None,
             deferred_notifications: Default::default(),
+            policies_stale: None,
             notified_messages: Default::default(),
             notify_busy: false,
             main_window,
@@ -1709,6 +1713,7 @@ impl App {
     /// other threads are dropped and reloaded when opened. Outboxes survive.
     fn resync(&mut self) -> Task<Msg> {
         self.deferred_notifications = Default::default();
+        self.policies_stale = Some(Default::default());
         // Other conversations may have lost history while disconnected. Drop
         // retained hits and their stream; keep the query/options for a fresh scan.
         self.all = None;
@@ -1900,7 +1905,8 @@ impl App {
             return Task::none();
         }
         let Some(text) = notification_text(m) else { return Task::none() };
-        let Some(c) = self.conversation_summary(conv) else {
+        let stale = self.policies_stale.as_ref().is_some_and(|fresh| !fresh.contains(conv));
+        let Some(c) = self.conversation_summary(conv).filter(|_| !stale) else {
             self.defer_notification(conv, m);
             return Task::none();
         };
@@ -2829,6 +2835,8 @@ impl App {
                 if accepted && self.inbox.error.is_none() {
                     let refresh = self.startup_retry.refresh_after_inbox;
                     self.startup_retry = Default::default();
+                    // A snapshot fetched after the reconnect carries every chat's policy.
+                    if !refresh { self.policies_stale = None; }
                     // A reused pre-reconnect snapshot is useful for display, but
                     // does not complete startup. set_connection starts its one
                     // serial replacement through the normal guarded path.
@@ -3126,6 +3134,7 @@ impl App {
         self.unsent = recovery::State::default();
         self.retire_auth();
         self.deferred_notifications = Default::default();
+        self.policies_stale = None;
         self.notified_messages = Default::default();
         self.stale_inbox = Default::default();
         self.session = None;

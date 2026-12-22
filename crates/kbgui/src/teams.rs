@@ -689,6 +689,7 @@ impl App {
     /// A membership-bearing conversation summary: channels we left leave the inbox.
     pub fn apply_summary(&mut self, s: ConvSummary) {
         self.record_inbox_summary(&s.id);
+        if let Some(fresh) = &mut self.policies_stale { fresh.insert(s.id.clone()); }
         if s.left {
             self.remove_inbox_chat(&s.id);
         } else {

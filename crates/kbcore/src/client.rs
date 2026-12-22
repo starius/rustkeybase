@@ -2937,12 +2937,10 @@ impl Online {
             self.outcome(module_path!(), "chat push", &r);
             if self.is_closed() { return; }
             if let Ok(Ok((conv, events))) = r {
-                // A reconnect can leave the GUI with old mute/desktop preferences.
-                // Publish this freshly fetched policy before any message can notify.
-                // Summary work stays outside the retry loop's timeout, so a slow
-                // snippet cannot cause duplicate delivery of this accepted batch.
-                self.emit(Event::ConvUpdated(self.summary(&conv).await));
                 for event in events { self.emit(event); }
+                // The summary has its own timeout. A slow snippet cannot cause a second
+                // delivery of a message that already reached the client.
+                self.emit(Event::ConvUpdated(self.summary(&conv).await));
                 return;
             }
         }
