@@ -53,6 +53,8 @@ pub const MT_LEAVE: i64 = 10;
 pub const MT_SYSTEM: i64 = 11;
 pub const MT_DELETEHISTORY: i64 = 12;
 pub const MT_REACTION: i64 = 13;
+/// A link preview of an earlier message (Go's `MessageType_UNFURL`).
+pub const MT_UNFURL: i64 = 16;
 
 fn chat_err(m: impl std::fmt::Display) -> Error {
     decode_err(format!("chat: {m}"))
@@ -3655,6 +3657,8 @@ pub fn render(all: &[Item], team: Option<&Team>, users: &HashMap<String, User>) 
                     Body::Join => Ok("[joined]".into()),
                     Body::Leave => Ok("[left]".into()),
                     Body::System { text } => Ok(format!("[{text}]")),
+                    // Only decorates a message whose text already has the link.
+                    Body::Unsupported { typ: MT_UNFURL } => continue,
                     Body::Unsupported { typ } => Ok(format!("[unsupported message type {typ}]")),
                     _ => continue, // bookkeeping and deleted bodies
                 },
@@ -5213,6 +5217,23 @@ pub(crate) mod tests {
                 .exploded
         );
         assert!(render(&[fresh(now - SHOW_EXPLOSION_MS - 1000)], None, &users).is_empty());
+    }
+
+    #[test]
+    fn link_previews_are_not_shown_but_other_unknown_types_are() {
+        let f = fixture();
+        let text = Draft::text("see https://example.com", None).unwrap();
+        let other = |typ: i64, case: &str| {
+            msgpack::map([("messageType", Value::from(typ)), (case, msgpack::map([("messageID", Value::from(1))]))])
+        };
+        let items: Vec<Item> = [(1, text.body, text.typ), (2, other(MT_UNFURL, "unfurl"), MT_UNFURL), (3, other(18, "pin"), 18)]
+            .into_iter()
+            .map(|(id, body, typ)| unbox(&boxed(&f, id, body, typ), &f.conv, &Keys::Public, &f.users))
+            .collect();
+        assert!(matches!(items[1].msg.as_ref().unwrap().body, Body::Unsupported { typ: MT_UNFURL }));
+        let shown = render(&items, None, &f.users);
+        assert_eq!(shown.iter().map(|s| s.id).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(shown[1].text.as_deref(), Ok("[unsupported message type 18]"));
     }
 
     #[test]
