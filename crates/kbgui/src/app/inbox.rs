@@ -233,6 +233,20 @@ mod tests {
     }
 
     #[test]
+    fn a_message_from_an_unknown_chat_schedules_its_inbox_retry() {
+        // Its summary was dropped (fetched before a reconnect) and the refetch failed.
+        let mut app = app();
+        let unknown = ConvId("first-dm".into());
+        let known = ConvId("known".into());
+        app.inbox.data = Some(vec![crate::app::tests::summary(&known)]);
+        for id in [&unknown, &known] {
+            let message = crate::app::tests::text(1, "alice");
+            drop(app.on_event(crate::backend::Event::NewMessage(id.clone(), message)));
+        }
+        assert_eq!(app.stale_inbox.unknown.iter().collect::<Vec<_>>(), vec![&unknown]);
+    }
+
+    #[test]
     fn stale_reconciliation_waits_for_inflight_inbox_and_stops_after_three_attempts() {
         let mut app = app();
         let unknown = ConvId("new-dm".into());

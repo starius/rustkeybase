@@ -3355,6 +3355,9 @@ impl App {
                 return Task::none();
             }
             Event::NewMessage(id, m) => {
+                // A first message's summary can be lost (a reconnect while it loads and a
+                // failed inbox refresh): fetch the chat again in a bounded retry.
+                self.note_stale_conversation(&id);
                 self.note_attention(&id, &m);
                 let notified = self.notify(&id, &m);
                 // A message ends its sender's typing.
@@ -3811,7 +3814,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn text(id: MsgId, sender: &str) -> ChatMessage {
+    pub(crate) fn text(id: MsgId, sender: &str) -> ChatMessage {
         ChatMessage {
             id,
             sender: sender.into(),
