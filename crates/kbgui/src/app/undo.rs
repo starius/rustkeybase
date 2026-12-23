@@ -143,6 +143,8 @@ impl History {
         let before = Snapshot::of(content);
         edit(content);
         if *Zeroizing::new(content.text()) == *before.text {
+            // The cursor may have moved.
+            self.last = None;
             return;
         }
         let new_step = match (self.last, kind) {

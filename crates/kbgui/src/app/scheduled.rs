@@ -380,10 +380,14 @@ impl App {
                     .filter(|e| e.token == token && !self.schedules.saving)
                 {
                     match key {
+                        // One step, undone to before the word was selected for deletion.
                         super::EditorKey::DeleteWord(backward) => {
-                            for action in crate::app::word_deletion(&editor.body, backward) {
-                                editor.apply(action);
-                            }
+                            let actions = crate::app::word_deletion(&editor.body, backward);
+                            editor.undo.edit(&mut editor.body, super::undo::Kind::Other, |body| {
+                                for action in actions {
+                                    body.perform(action);
+                                }
+                            });
                         }
                         super::EditorKey::Undo => drop(editor.undo.undo(&mut editor.body)),
                         super::EditorKey::Redo => drop(editor.undo.redo(&mut editor.body)),
@@ -1591,6 +1595,7 @@ mod regression_tests {
         // Undone and redone with Ctrl+Z and Ctrl+Y; a new edit is a step of its own.
         drop(a.scheduled_update(ScheduledMsg::EditorKey(token, crate::app::EditorKey::Undo)));
         assert_eq!(a.schedules.editor.as_ref().unwrap().body.text(), "see you tomorrow");
+        assert!(a.schedules.editor.as_ref().unwrap().body.selection().is_none_or(|s| s.is_empty()));
         drop(a.scheduled_update(ScheduledMsg::EditorKey(token, crate::app::EditorKey::Redo)));
         assert_eq!(a.schedules.editor.as_ref().unwrap().body.text(), "see you ");
         drop(a.scheduled_update(ScheduledMsg::Body(token, text_editor::Action::Edit(text_editor::Edit::Insert('x')))));

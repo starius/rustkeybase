@@ -2223,21 +2223,21 @@ impl App {
                     return Task::none();
                 }
                 let Some(id) = self.selected.clone() else { return Task::none() };
-                let Some(content) = self.drafts.get_mut(&id) else { return Task::none() };
-                let redo = match key {
-                    EditorKey::DeleteWord(backward) => {
-                        let actions = word_deletion(content, backward);
-                        return Task::batch(actions.into_iter().map(|action| self.update_inner(Msg::Edit(action))).collect::<Vec<_>>());
-                    }
-                    EditorKey::Undo => false,
-                    EditorKey::Redo => true,
-                };
                 self.filter_active = false;
                 self.pending_page_up = None;
                 let before = self.draft_mention_token(&id);
                 let Some(content) = self.drafts.get_mut(&id) else { return Task::none() };
                 let history = self.undo.entry(id.clone()).or_default();
-                let changed = if redo { history.redo(content) } else { history.undo(content) };
+                let changed = match key {
+                    // One step, undone to before the word was selected for deletion.
+                    EditorKey::DeleteWord(backward) => {
+                        let actions = word_deletion(content, backward);
+                        history.edit(content, undo::Kind::Other, |content| for action in actions { content.perform(action) });
+                        true
+                    }
+                    EditorKey::Undo => history.undo(content),
+                    EditorKey::Redo => history.redo(content),
+                };
                 return if changed { self.draft_changed(&id, before, true) } else { Task::none() };
             }
             Msg::Edit(action) => {
@@ -4104,6 +4104,16 @@ pub(crate) mod tests {
         app.set_draft(&conv, "");
         typed(&mut app, "hello world");
         // A word deleted with Ctrl+W, and bold formatting: one step each.
+        drop(app.update(Msg::EditorKey(EditorKey::DeleteWord(true))));
+        assert_eq!(app.drafts[&conv].text(), "hello ");
+        // Undone, the word comes back as it was typed: not selected.
+        drop(app.update(Msg::EditorKey(EditorKey::Undo)));
+        typed(&mut app, "!");
+        assert_eq!(app.drafts[&conv].text(), "hello world!");
+        drop(app.update(Msg::EditorKey(EditorKey::Undo)));
+        drop(app.update(Msg::EditorKey(EditorKey::Redo)));
+        assert_eq!(app.drafts[&conv].text(), "hello world!");
+        drop(app.update(Msg::EditorKey(EditorKey::Undo)));
         drop(app.update(Msg::EditorKey(EditorKey::DeleteWord(true))));
         assert_eq!(app.drafts[&conv].text(), "hello ");
         drop(app.update(Msg::Edit(text_editor::Action::SelectAll)));
