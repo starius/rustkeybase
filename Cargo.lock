@@ -2444,6 +2444,7 @@ dependencies = [
  "subtle",
  "tokio",
  "unicode-bidi",
+ "unicode-segmentation",
  "zbus",
  "zeroize",
 ]

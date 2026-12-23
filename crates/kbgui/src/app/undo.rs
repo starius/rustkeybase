@@ -5,6 +5,7 @@
 //! dropped.
 
 use iced::widget::text_editor::{Action, Content, Cursor, Edit, LineEnding, Position};
+use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
 
 /// Steps kept per editor (the oldest go first).
@@ -115,9 +116,9 @@ fn position_at(content: &Content, offset: usize) -> Position {
 }
 
 /// The cursor, with its selection as a plain range. iced reports a word or line selection
-/// (double or triple click) with its anchor where it was clicked, not at its bounds. Those
-/// bounds span the lines from the anchor to the caret, widened only within the first and last,
-/// and the selected text (lines joined by line feeds) tells where.
+/// (double or triple click) with its anchor where it was clicked, not at its bounds. Those are
+/// computed here as cosmic-text does for each kind of selection, and the kind is the one whose
+/// bounds hold the selected text (lines joined by line feeds).
 fn cursor_of(content: &Content) -> Cursor {
     let cursor = content.cursor();
     let plain = Cursor { position: cursor.position, selection: None };
@@ -133,24 +134,28 @@ fn cursor_of(content: &Content) -> Cursor {
     if parts.len() != hi.line - lo.line + 1 {
         return plain;
     }
-    let bounds = if lo.line == hi.line {
-        let text = line_text(content, lo.line);
-        // The occurrence of the selected text that covers the anchor and the caret.
-        let from = hi.column.saturating_sub(first.len());
-        let to = lo.column.min(text.len().saturating_sub(first.len()));
-        (from..=to)
-            .find(|&i| text.is_char_boundary(i) && text[i..].starts_with(first))
-            .map(|i| (i, i + first.len()))
-    } else {
-        let (top, bottom) = (line_text(content, lo.line), line_text(content, hi.line));
-        let start = top
-            .len()
-            .checked_sub(first.len())
-            .filter(|&i| i <= lo.column && top.is_char_boundary(i) && top[i..] == *first);
-        let end = Some(last.len()).filter(|&i| i >= hi.column && bottom.starts_with(last));
-        start.zip(end)
+    let (top, bottom) = (line_text(content, lo.line), line_text(content, hi.line));
+    // A word selection widens to the word starting before its start and the one ending after
+    // its end (cosmic-text's `selection_bounds`); a line selection to whole lines.
+    let word_start = top.unicode_word_indices().rev().map(|(i, _)| i).find(|&i| i < lo.column).unwrap_or(0);
+    let word_end = bottom
+        .unicode_word_indices()
+        .map(|(i, word)| i + word.len())
+        .find(|&i| i > hi.column)
+        .unwrap_or(bottom.len());
+    let holds_selection = |&(start, end): &(usize, usize)| {
+        if lo.line == hi.line {
+            top.get(start..end) == Some(first)
+        } else {
+            top.get(start..) == Some(first) && bottom.get(..end) == Some(last)
+        }
     };
-    let Some((start, end)) = bounds else { return plain };
+    let Some((start, end)) = [(lo.column, hi.column), (word_start, word_end), (0, bottom.len())]
+        .into_iter()
+        .find(holds_selection)
+    else {
+        return plain;
+    };
     let (start, end) = (Position { line: lo.line, column: start }, Position { line: hi.line, column: end });
     if forward {
         Cursor { position: end, selection: Some(start) }
@@ -348,6 +353,20 @@ mod tests {
         assert_eq!(c.selection().as_deref(), Some("b"));
         typed(&mut h, &mut c, "y");
         assert_eq!(c.text(), "a\r\ny\nc");
+    }
+
+    #[test]
+    fn a_word_selection_comes_back_where_it_was_among_repeated_words() {
+        let (mut h, mut c) = (History::default(), Content::with_text("go go go"));
+        // A double click at the end of the middle word selects it and the next one.
+        c.move_to(Cursor { position: at(0, 5), selection: None });
+        c.perform(Action::SelectWord);
+        h.pause();
+        typed(&mut h, &mut c, "x");
+        assert_eq!(c.text(), "go x");
+        assert!(h.undo(&mut c));
+        typed(&mut h, &mut c, "y");
+        assert_eq!(c.text(), "go y");
     }
 
     #[test]
