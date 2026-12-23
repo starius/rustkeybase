@@ -47,7 +47,7 @@ struct Snapshot {
 
 impl Snapshot {
     fn of(content: &Content) -> Snapshot {
-        Snapshot { text: Zeroizing::new(content.text()), cursor: content.cursor() }
+        Snapshot { text: Zeroizing::new(content.text()), cursor: cursor_of(content) }
     }
 
     /// The text comes back exactly, but its lines can split differently (a lone carriage
@@ -75,6 +75,51 @@ fn within(content: &Content, p: Position) -> Position {
         column -= 1;
     }
     Position { line, column }
+}
+
+/// The cursor, with its selection as a plain range. iced reports a word or line selection
+/// (double or triple click) with its anchor where it was clicked, not at its bounds. Those
+/// bounds span the lines from the anchor to the caret, widened only within the first and last,
+/// and the selected text (lines joined by line feeds) tells where.
+fn cursor_of(content: &Content) -> Cursor {
+    let cursor = content.cursor();
+    let plain = Cursor { position: cursor.position, selection: None };
+    let Some(selected) = content.selection().map(Zeroizing::new) else { return plain };
+    if selected.is_empty() {
+        return plain;
+    }
+    let anchor = cursor.selection.unwrap_or(cursor.position);
+    let forward = (anchor.line, anchor.column) <= (cursor.position.line, cursor.position.column);
+    let (lo, hi) = if forward { (anchor, cursor.position) } else { (cursor.position, anchor) };
+    let parts: Vec<&str> = selected.split('\n').collect();
+    let (Some(first), Some(last)) = (parts.first().copied(), parts.last().copied()) else { return plain };
+    if parts.len() != hi.line - lo.line + 1 {
+        return plain;
+    }
+    let bounds = if lo.line == hi.line {
+        let text = line_text(content, lo.line);
+        // The occurrence of the selected text that covers the anchor and the caret.
+        let from = hi.column.saturating_sub(first.len());
+        let to = lo.column.min(text.len().saturating_sub(first.len()));
+        (from..=to)
+            .find(|&i| text.is_char_boundary(i) && text[i..].starts_with(first))
+            .map(|i| (i, i + first.len()))
+    } else {
+        let (top, bottom) = (line_text(content, lo.line), line_text(content, hi.line));
+        let start = top
+            .len()
+            .checked_sub(first.len())
+            .filter(|&i| i <= lo.column && top.is_char_boundary(i) && top[i..] == *first);
+        let end = Some(last.len()).filter(|&i| i >= hi.column && bottom.starts_with(last));
+        start.zip(end)
+    };
+    let Some((start, end)) = bounds else { return plain };
+    let (start, end) = (Position { line: lo.line, column: start }, Position { line: hi.line, column: end });
+    if forward {
+        Cursor { position: end, selection: Some(start) }
+    } else {
+        Cursor { position: start, selection: Some(end) }
+    }
 }
 
 #[derive(Default)]
@@ -197,6 +242,36 @@ mod tests {
 
     fn at(line: usize, column: usize) -> Position {
         Position { line, column }
+    }
+
+    #[test]
+    fn a_double_or_triple_click_selection_comes_back_selected() {
+        let (mut h, mut c) = (History::default(), Content::with_text("hello big world\nsecond line"));
+        // A double click inside "big": iced reports the anchor at the caret.
+        c.move_to(Cursor { position: at(0, 7), selection: None });
+        c.perform(Action::SelectWord);
+        h.pause(); // as the app does for a click or selection
+        typed(&mut h, &mut c, "x");
+        assert_eq!(c.text(), "hello x world\nsecond line");
+        assert!(h.undo(&mut c));
+        assert_eq!(c.selection().as_deref(), Some("big"));
+        typed(&mut h, &mut c, "small");
+        assert_eq!(c.text(), "hello small world\nsecond line");
+        // A triple-clicked line.
+        c.move_to(Cursor { position: at(1, 3), selection: None });
+        c.perform(Action::SelectLine);
+        h.pause();
+        typed(&mut h, &mut c, "y");
+        assert!(h.undo(&mut c));
+        assert_eq!(c.selection().as_deref(), Some("second line"));
+        // A selection over lines, made backwards, keeps its caret at its start.
+        c.move_to(Cursor { position: at(0, 2), selection: Some(at(1, 6)) });
+        h.pause();
+        typed(&mut h, &mut c, "z");
+        assert_eq!(c.text(), "hez line");
+        assert!(h.undo(&mut c));
+        assert_eq!(c.selection().as_deref(), Some("llo small world\nsecond"));
+        assert_eq!(c.cursor().position, at(0, 2));
     }
 
     #[test]
