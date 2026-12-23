@@ -272,8 +272,8 @@ impl App {
             .unwrap_or_else(|| "Conversation".into());
         let body = text_editor(&editor.body)
             .id(SCHEDULE_EDITOR)
-            .key_binding(move |press| match crate::app::word_deletion_key(&press) {
-                Some(back) => Some(text_editor::Binding::Custom(self.schedule_message(ScheduledMsg::DeleteWord(token, back)))),
+            .key_binding(move |press| match crate::app::editor_key(&press) {
+                Some(key) => Some(text_editor::Binding::Custom(self.schedule_message(ScheduledMsg::EditorKey(token, key)))),
                 None => text_editor::Binding::from_key_press(press),
             })
             .size(14)

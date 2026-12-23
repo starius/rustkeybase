@@ -41,6 +41,8 @@ mod following;
 mod picker;
 mod popup;
 mod reacji;
+mod undo;
+pub(crate) use undo::EditorKey;
 mod revoked;
 mod read;
 pub mod scheduled;
@@ -565,6 +567,8 @@ pub struct App {
     unsent: recovery::State,
     outbox_state: outbox::OutboxState,
     pub drafts: HashMap<ConvId, text_editor::Content>,
+    /// Undo history of each draft (memory only).
+    undo: HashMap<ConvId, undo::History>,
     composer_versions: HashMap<ConvId, u64>,
     pub connection: Connection,
     /// Whether this session has been connected before (reconnects resync).
@@ -850,8 +854,8 @@ pub enum Msg {
     JumpRecent(ConvId),
     ChatScroll(ChatScrollMsg),
     Edit(text_editor::Action),
-    /// Ctrl+Backspace (`true`) or Ctrl+Delete in the composer.
-    DeleteWord(bool),
+    /// Undo, redo or a word deletion in the composer.
+    EditorKey(EditorKey),
     Format(Format),
     Send,
     Hover(MsgId),
@@ -1128,6 +1132,7 @@ impl App {
             unsent: Default::default(),
             outbox_state: outbox::OutboxState::default(),
             drafts: HashMap::new(),
+            undo: HashMap::new(),
             composer_versions: HashMap::new(),
             connection: Connection::Connecting,
             was_connected: false,
@@ -1897,8 +1902,37 @@ impl App {
         self.notifier.no_service()
     }
 
+    /// The draft of `id` changed (an edit, or `is_edit` false: the cursor or selection), its
+    /// mention token having been `before`: suggestions, typing notices and mention lookups follow.
+    fn draft_changed(&mut self, id: &ConvId, before: Option<MentionToken>, is_edit: bool) -> Task<Msg> {
+        let id = id.clone();
+        let Some(c) = self.drafts.get(&id) else { return Task::none() };
+        let empty = c.text().trim().is_empty();
+        let after = self.draft_mention_token(&id);
+        if is_edit || before != after {
+            self.suggest_sel = 0;
+            self.suggest_closed = None;
+            self.reset_mention_names(false);
+        }
+        // Edits of an existing message are not "typing" (as the official client).
+        let typing = if is_edit && !matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
+            self.typing_update(&id, !empty)
+        } else { Task::none() };
+        let members = self.load_mention_members(&id);
+        let names = self.load_mention_names();
+        let pictures = if self.mention_token(&id).is_some() { self.want_avatars() } else { Task::none() };
+        let list_top = if (is_edit || before != after)
+            && (self.mention_token(&id).is_some() || !self.suggestions(&id).is_empty()) {
+            operation::snap_to(mention_list_id(&id), scrollable::RelativeOffset::START)
+        } else { Task::none() };
+        Task::batch([typing, members, names, pictures, list_top])
+    }
+
     fn set_draft(&mut self, id: &ConvId, text: &str) {
         self.replace_composer_intent(id);
+        // A replaced draft (sent, an edit started or ended, work restored) cannot be undone
+        // back into the composer.
+        self.undo.remove(id);
         self.drafts.insert(id.clone(), text_editor::Content::with_text(text));
         if let Some(d) = self.drafts.get_mut(id) {
             d.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
@@ -2184,13 +2218,27 @@ impl App {
             Msg::JumpRecent(id) => return self.go_recent(id),
             Msg::ChatScroll(message) => return self.chat_scroll_update(message),
             Msg::Format(format) => return self.format_selection(format),
-            Msg::DeleteWord(backward) => {
+            Msg::EditorKey(key) => {
                 if !matches!(self.screen, Screen::Main) || self.people.tab != Tab::Chat || self.has_modal() || self.session.is_none() {
                     return Task::none();
                 }
-                let Some(content) = self.selected.as_ref().and_then(|id| self.drafts.get(id)) else { return Task::none() };
-                let actions = word_deletion(content, backward);
-                return Task::batch(actions.into_iter().map(|action| self.update_inner(Msg::Edit(action))).collect::<Vec<_>>());
+                let Some(id) = self.selected.clone() else { return Task::none() };
+                let Some(content) = self.drafts.get_mut(&id) else { return Task::none() };
+                let redo = match key {
+                    EditorKey::DeleteWord(backward) => {
+                        let actions = word_deletion(content, backward);
+                        return Task::batch(actions.into_iter().map(|action| self.update_inner(Msg::Edit(action))).collect::<Vec<_>>());
+                    }
+                    EditorKey::Undo => false,
+                    EditorKey::Redo => true,
+                };
+                self.filter_active = false;
+                self.pending_page_up = None;
+                let before = self.draft_mention_token(&id);
+                let Some(content) = self.drafts.get_mut(&id) else { return Task::none() };
+                let history = self.undo.entry(id.clone()).or_default();
+                let changed = if redo { history.redo(content) } else { history.undo(content) };
+                return if changed { self.draft_changed(&id, before, true) } else { Task::none() };
             }
             Msg::Edit(action) => {
                 self.filter_active = false;
@@ -2199,26 +2247,14 @@ impl App {
                 let before = self.draft_mention_token(&id);
                 let Some(c) = self.drafts.get_mut(&id) else { return Task::none() };
                 self.pending_page_up = None;
-                c.perform(action);
-                let empty = c.text().trim().is_empty();
-                let after = self.draft_mention_token(&id);
-                if is_edit || before != after {
-                    self.suggest_sel = 0;
-                    self.suggest_closed = None;
-                    self.reset_mention_names(false);
+                if is_edit {
+                    let kind = undo::Kind::of(&action);
+                    self.undo.entry(id.clone()).or_default().edit(c, kind, |c| c.perform(action));
+                } else {
+                    if let Some(history) = self.undo.get_mut(&id) { history.pause(); }
+                    c.perform(action);
                 }
-                // Edits of an existing message are not "typing" (as the official client).
-                let typing = if is_edit && !matches!(self.compose.get(&id), Some(Compose::Edit(_))) {
-                    self.typing_update(&id, !empty)
-                } else { Task::none() };
-                let members = self.load_mention_members(&id);
-                let names = self.load_mention_names();
-                let pictures = if self.mention_token(&id).is_some() { self.want_avatars() } else { Task::none() };
-                let list_top = if (is_edit || before != after)
-                    && (self.mention_token(&id).is_some() || !self.suggestions(&id).is_empty()) {
-                    operation::snap_to(mention_list_id(&id), scrollable::RelativeOffset::START)
-                } else { Task::none() };
-                return Task::batch([typing, members, names, pictures, list_top]);
+                return self.draft_changed(&id, before, is_edit);
             }
             Msg::Send => {
                 let Some(id) = self.selected.clone() else { return Task::none() };
@@ -3219,6 +3255,7 @@ impl App {
         self.outbox_state = outbox::OutboxState::default();
         self.clear_files();
         self.drafts.clear();
+        self.undo.clear();
         self.composer_versions.clear();
         self.search = None;
         self.all = None;
@@ -3533,16 +3570,29 @@ pub(crate) fn window_shortcut(event: &iced::Event) -> Option<Msg> {
     }
 }
 
-/// Ctrl+Backspace (`true`: backward) or Ctrl+Delete in a focused multi-line editor. What it
-/// deletes is decided when it is applied ([`word_deletion`]): earlier keys of the same batch
-/// may still change the editor first.
-pub(crate) fn word_deletion_key(kp: &text_editor::KeyPress) -> Option<bool> {
-    if !matches!(kp.status, text_editor::Status::Focused { .. }) || !kp.modifiers.jump() {
+/// The undo, redo and word deletion keys of a focused multi-line editor ([`EditorKey`]). What
+/// they change is decided when they are applied: earlier keys of the same batch may still
+/// change the editor first.
+pub(crate) fn editor_key(kp: &text_editor::KeyPress) -> Option<EditorKey> {
+    if !matches!(kp.status, text_editor::Status::Focused { .. }) {
         return None;
     }
-    match kp.key {
-        Key::Named(Named::Backspace) => Some(true),
-        Key::Named(Named::Delete) => Some(false),
+    if kp.modifiers.jump() {
+        match kp.key {
+            Key::Named(Named::Backspace) => return Some(EditorKey::DeleteWord(true)),
+            Key::Named(Named::Delete) => return Some(EditorKey::DeleteWord(false)),
+            _ => {}
+        }
+    }
+    if !kp.modifiers.command() || kp.modifiers.alt() {
+        return None;
+    }
+    match kp.key.to_latin(kp.physical_key) {
+        Some('z' | 'Z') if kp.modifiers.shift() => Some(EditorKey::Redo),
+        Some('z' | 'Z') => Some(EditorKey::Undo),
+        Some('y' | 'Y') if !kp.modifiers.shift() => Some(EditorKey::Redo),
+        // As in terminals: the word before the cursor.
+        Some('w' | 'W') if !kp.modifiers.shift() => Some(EditorKey::DeleteWord(true)),
         _ => None,
     }
 }
@@ -3964,13 +4014,26 @@ pub(crate) mod tests {
             physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified), modifiers, text: None,
             status: if focused { text_editor::Status::Focused { is_hovered: false } } else { text_editor::Status::Active },
         };
-        assert_eq!(word_deletion_key(&press(Named::Backspace, Modifiers::CTRL, true)), Some(true));
-        assert_eq!(word_deletion_key(&press(Named::Delete, Modifiers::CTRL, true)), Some(false));
+        assert_eq!(editor_key(&press(Named::Backspace, Modifiers::CTRL, true)), Some(EditorKey::DeleteWord(true)));
+        assert_eq!(editor_key(&press(Named::Delete, Modifiers::CTRL, true)), Some(EditorKey::DeleteWord(false)));
+        let letter = |c: &str, modifiers| text_editor::KeyPress {
+            key: Key::Character(c.into()), modified_key: Key::Character(c.into()),
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified), modifiers, text: None,
+            status: text_editor::Status::Focused { is_hovered: false },
+        };
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(editor_key(&letter("w", Modifiers::CTRL)), Some(EditorKey::DeleteWord(true)));
+        assert_eq!(editor_key(&letter("z", Modifiers::CTRL)), Some(EditorKey::Undo));
+        assert_eq!(editor_key(&letter("y", Modifiers::CTRL)), Some(EditorKey::Redo));
+        assert_eq!(editor_key(&letter("Z", ctrl_shift)), Some(EditorKey::Redo));
+        for (c, modifiers) in [("w", Modifiers::empty()), ("z", Modifiers::CTRL | Modifiers::ALT), ("b", Modifiers::CTRL), ("w", ctrl_shift)] {
+            assert_eq!(editor_key(&letter(c, modifiers)), None, "{c} {modifiers:?}");
+        }
         // Plain keys, other modifiers and an unfocused editor keep their usual meaning.
-        assert_eq!(word_deletion_key(&press(Named::Backspace, Modifiers::empty(), true)), None);
-        assert_eq!(word_deletion_key(&press(Named::Delete, Modifiers::SHIFT, true)), None);
-        assert_eq!(word_deletion_key(&press(Named::Backspace, Modifiers::CTRL, false)), None);
-        assert_eq!(word_deletion_key(&press(Named::ArrowLeft, Modifiers::CTRL, true)), None);
+        assert_eq!(editor_key(&press(Named::Backspace, Modifiers::empty(), true)), None);
+        assert_eq!(editor_key(&press(Named::Delete, Modifiers::SHIFT, true)), None);
+        assert_eq!(editor_key(&press(Named::Backspace, Modifiers::CTRL, false)), None);
+        assert_eq!(editor_key(&press(Named::ArrowLeft, Modifiers::CTRL, true)), None);
         let key = |content: &mut Content, backward| {
             for action in word_deletion(content, backward) { content.perform(action); }
         };
@@ -4026,10 +4089,50 @@ pub(crate) mod tests {
         app.set_draft(&conv, "one two three");
         drop(app.update(Msg::Edit(Action::Move(Motion::DocumentEnd))));
         drop(app.update(Msg::Edit(Action::Select(Motion::WordLeft))));
-        drop(app.update(Msg::DeleteWord(true)));
+        drop(app.update(Msg::EditorKey(EditorKey::DeleteWord(true))));
         assert_eq!(app.drafts[&conv].text(), "one two ");
-        drop(app.update(Msg::DeleteWord(true)));
+        drop(app.update(Msg::EditorKey(EditorKey::DeleteWord(true))));
         assert_eq!(app.drafts[&conv].text(), "one ");
+    }
+
+    #[test]
+    fn undo_and_redo_in_the_composer_end_where_the_draft_is_replaced() {
+        let (mut app, conv, _) = opened();
+        let typed = |app: &mut App, text: &str| for c in text.chars() {
+            drop(app.update(Msg::Edit(text_editor::Action::Edit(text_editor::Edit::Insert(c)))));
+        };
+        app.set_draft(&conv, "");
+        typed(&mut app, "hello world");
+        // A word deleted with Ctrl+W, and bold formatting: one step each.
+        drop(app.update(Msg::EditorKey(EditorKey::DeleteWord(true))));
+        assert_eq!(app.drafts[&conv].text(), "hello ");
+        drop(app.update(Msg::Edit(text_editor::Action::SelectAll)));
+        drop(app.update(Msg::Format(Format::Bold)));
+        assert_eq!(app.drafts[&conv].text(), "*hello* ");
+        let undo = |app: &mut App| drop(app.update(Msg::EditorKey(EditorKey::Undo)));
+        undo(&mut app);
+        assert_eq!(app.drafts[&conv].text(), "hello ");
+        undo(&mut app);
+        assert_eq!(app.drafts[&conv].text(), "hello world");
+        drop(app.update(Msg::EditorKey(EditorKey::Redo)));
+        assert_eq!(app.drafts[&conv].text(), "hello ");
+        // Each conversation has its own history.
+        let other = ConvId("d".into());
+        drop(app.update(Msg::Select(other.clone())));
+        undo(&mut app);
+        assert_eq!(app.drafts.get(&other).map(|d| d.text()).unwrap_or_default().trim(), "");
+        drop(app.update(Msg::Select(conv.clone())));
+        undo(&mut app);
+        assert_eq!(app.drafts[&conv].text(), "hello world");
+        // A replaced draft (here: sent and cleared) cannot be undone back.
+        app.set_draft(&conv, "");
+        undo(&mut app);
+        assert_eq!(app.drafts[&conv].text(), "");
+        assert!(!app.undo.contains_key(&conv) || app.drafts[&conv].text().is_empty());
+        // Nor anything after the session ends.
+        typed(&mut app, "x");
+        app.end_session();
+        assert!(app.undo.is_empty());
     }
 
     #[test]

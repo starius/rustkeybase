@@ -269,6 +269,7 @@ impl App {
         if !self.is_signed_in() || !self.recovery_dialog_open() || !self.recovery_unlisted(conv)
             || !self.can_discard_unavailable_work(conv) { return; }
         self.drafts.remove(conv);
+        self.undo.remove(conv);
         self.compose.remove(conv);
         self.stash.remove(conv);
         self.failed_edit.remove(conv);

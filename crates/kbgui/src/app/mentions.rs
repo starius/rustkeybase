@@ -161,13 +161,16 @@ impl App {
         if expected.range.end == text.len() { replacement.push(' '); }
         let mut next = text.clone();
         next.replace_range(expected.range.clone(), &replacement);
-        content.move_to(text_editor::Cursor {
-            position: position(&text, expected.range.end),
-            selection: Some(position(&text, expected.range.start)),
-        });
-        content.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(replacement.clone()))));
-        content.move_to(text_editor::Cursor {
-            position: position(&next, expected.range.start + replacement.len()), selection: None,
+        // One undo step.
+        self.undo.entry(conv.clone()).or_default().edit(content, super::undo::Kind::Other, |content| {
+            content.move_to(text_editor::Cursor {
+                position: position(&text, expected.range.end),
+                selection: Some(position(&text, expected.range.start)),
+            });
+            content.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(replacement.clone()))));
+            content.move_to(text_editor::Cursor {
+                position: position(&next, expected.range.start + replacement.len()), selection: None,
+            });
         });
         self.suggest_sel = 0;
         self.suggest_closed = Some(conv.clone());

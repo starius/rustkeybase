@@ -43,6 +43,21 @@ pub struct ScheduleEditor {
     pub(super) plaintext_until_ms: Option<i64>,
     may_explode: bool,
     original: Option<(kbcore::vault::SecretString, Option<Compose>)>,
+    /// The body's undo history (memory only).
+    undo: super::undo::History,
+}
+
+impl ScheduleEditor {
+    /// Apply an action of the body's editor; edits are recorded for undo.
+    fn apply(&mut self, action: text_editor::Action) {
+        if action.is_edit() {
+            let kind = super::undo::Kind::of(&action);
+            self.undo.edit(&mut self.body, kind, |body| body.perform(action));
+        } else {
+            self.undo.pause();
+            self.body.perform(action);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -52,8 +67,8 @@ pub enum ScheduledMsg {
     Compose,
     Edit(ScheduledId, u64),
     Body(u64, text_editor::Action),
-    /// Ctrl+Backspace (`true`) or Ctrl+Delete in the body.
-    DeleteWord(u64, bool),
+    /// Undo, redo or a word deletion in the body.
+    EditorKey(u64, super::EditorKey),
     RemoveReply(u64),
     CopyText(ScheduledId, u64),
     CopyEditor(u64),
@@ -286,6 +301,7 @@ impl App {
                     plaintext_until_ms: None,
                     may_explode: false,
                     original: Some((kbcore::vault::SecretString::new(body), compose)),
+                    undo: Default::default(),
                 });
                 return operation::focus(SCHEDULE_EDITOR);
             }
@@ -321,6 +337,7 @@ impl App {
                     may_explode: message.draft.lifetime.is_some() || self.conv(&ConvId(message.conv.clone()))
                         .is_some_and(|conv| conv.forced_lifetime().is_some()),
                     original: None,
+                    undo: Default::default(),
                 });
                 return operation::focus(SCHEDULE_EDITOR);
             }
@@ -351,19 +368,25 @@ impl App {
                     .as_mut()
                     .filter(|e| e.token == token && !self.schedules.saving)
                 {
-                    editor.body.perform(action);
+                    editor.apply(action);
                     editor.error = None;
                 }
             }
-            ScheduledMsg::DeleteWord(token, backward) => {
+            ScheduledMsg::EditorKey(token, key) => {
                 if let Some(editor) = self
                     .schedules
                     .editor
                     .as_mut()
                     .filter(|e| e.token == token && !self.schedules.saving)
                 {
-                    for action in crate::app::word_deletion(&editor.body, backward) {
-                        editor.body.perform(action);
+                    match key {
+                        super::EditorKey::DeleteWord(backward) => {
+                            for action in crate::app::word_deletion(&editor.body, backward) {
+                                editor.apply(action);
+                            }
+                        }
+                        super::EditorKey::Undo => drop(editor.undo.undo(&mut editor.body)),
+                        super::EditorKey::Redo => drop(editor.undo.redo(&mut editor.body)),
                     }
                     editor.error = None;
                 }
@@ -1552,7 +1575,7 @@ mod regression_tests {
     }
 
     #[tokio::test]
-    async fn ctrl_backspace_deletes_a_word_of_the_open_schedule_body() {
+    async fn word_deletion_undo_and_redo_edit_the_open_schedule_body() {
         let mut a = app();
         let conv = ConvId("chat".into());
         a.selected = Some(conv.clone());
@@ -1563,12 +1586,20 @@ mod regression_tests {
         let token = editor.token;
         editor.body = text_editor::Content::with_text("see you tomorrow");
         editor.body.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-        drop(a.scheduled_update(ScheduledMsg::DeleteWord(token, true)));
+        drop(a.scheduled_update(ScheduledMsg::EditorKey(token, crate::app::EditorKey::DeleteWord(true))));
+        assert_eq!(a.schedules.editor.as_ref().unwrap().body.text(), "see you ");
+        // Undone and redone with Ctrl+Z and Ctrl+Y; a new edit is a step of its own.
+        drop(a.scheduled_update(ScheduledMsg::EditorKey(token, crate::app::EditorKey::Undo)));
+        assert_eq!(a.schedules.editor.as_ref().unwrap().body.text(), "see you tomorrow");
+        drop(a.scheduled_update(ScheduledMsg::EditorKey(token, crate::app::EditorKey::Redo)));
+        assert_eq!(a.schedules.editor.as_ref().unwrap().body.text(), "see you ");
+        drop(a.scheduled_update(ScheduledMsg::Body(token, text_editor::Action::Edit(text_editor::Edit::Insert('x')))));
+        drop(a.scheduled_update(ScheduledMsg::EditorKey(token, crate::app::EditorKey::Undo)));
         assert_eq!(a.schedules.editor.as_ref().unwrap().body.text(), "see you ");
         // Not for an editor opened since, nor while saving.
-        drop(a.scheduled_update(ScheduledMsg::DeleteWord(token + 1, true)));
+        drop(a.scheduled_update(ScheduledMsg::EditorKey(token + 1, crate::app::EditorKey::DeleteWord(true))));
         a.schedules.saving = true;
-        drop(a.scheduled_update(ScheduledMsg::DeleteWord(token, true)));
+        drop(a.scheduled_update(ScheduledMsg::EditorKey(token, crate::app::EditorKey::DeleteWord(true))));
         assert_eq!(a.schedules.editor.as_ref().unwrap().body.text(), "see you ");
     }
 

@@ -264,10 +264,6 @@ impl App {
             self.banner = Some("Formatting would change who is mentioned. Leave @mentions outside formatting.".into());
             return Task::none();
         }
-        content.move_to(text_editor::Cursor {
-            position: position(&text, change.replace.end),
-            selection: Some(position(&text, change.replace.start)),
-        });
         // Calculate line/column positions from the intended text before the editor may
         // normalize pasted line endings. Positions remain valid for CRLF and LF alike.
         let (head, anchor) = if head < anchor {
@@ -279,10 +275,17 @@ impl App {
             position: position(&next, head),
             selection: Some(position(&next, anchor)),
         };
-        content.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-            Arc::new(change.replacement),
-        )));
-        content.move_to(cursor);
+        // One undo step.
+        self.undo.entry(id.clone()).or_default().edit(content, super::undo::Kind::Other, |content| {
+            content.move_to(text_editor::Cursor {
+                position: position(&text, change.replace.end),
+                selection: Some(position(&text, change.replace.start)),
+            });
+            content.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                Arc::new(change.replacement),
+            )));
+            content.move_to(cursor);
+        });
         self.filter_active = false;
         self.suggest_sel = 0;
         self.suggest_closed = None;
