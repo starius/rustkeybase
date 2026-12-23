@@ -4,7 +4,7 @@
 //! formatting, a completed mention) are one step each. Kept in memory only, and wiped when
 //! dropped.
 
-use iced::widget::text_editor::{Action, Content, Cursor, Edit};
+use iced::widget::text_editor::{Action, Content, Cursor, Edit, Position};
 use zeroize::Zeroizing;
 
 /// Steps kept per editor (the oldest go first).
@@ -50,10 +50,31 @@ impl Snapshot {
         Snapshot { text: Zeroizing::new(content.text()), cursor: content.cursor() }
     }
 
+    /// The text comes back exactly, but its lines can split differently (a lone carriage
+    /// return before a line feed reads back as one line ending): the cursor is kept in them.
     fn restore(&self, content: &mut Content) {
         *content = Content::with_text(&self.text);
-        content.move_to(self.cursor);
+        let cursor = Cursor {
+            position: within(content, self.cursor.position),
+            selection: self.cursor.selection.map(|anchor| within(content, anchor)),
+        };
+        content.move_to(cursor);
     }
+}
+
+fn line_text(content: &Content, line: usize) -> Zeroizing<String> {
+    Zeroizing::new(content.line(line).map(|line| line.text.into_owned()).unwrap_or_default())
+}
+
+/// `p`, at most on the last line and at most at the end of its line, on a character boundary.
+fn within(content: &Content, p: Position) -> Position {
+    let line = p.line.min(content.line_count().saturating_sub(1));
+    let text = line_text(content, line);
+    let mut column = p.column.min(text.len());
+    while !text.is_char_boundary(column) {
+        column -= 1;
+    }
+    Position { line, column }
 }
 
 #[derive(Default)]
@@ -172,6 +193,29 @@ mod tests {
         h.edit(&mut c, Kind::of(&backspace), |c| c.perform(backspace));
         assert!(h.undo(&mut c));
         assert_eq!(c.text(), "hello ");
+    }
+
+    fn at(line: usize, column: usize) -> Position {
+        Position { line, column }
+    }
+
+    #[test]
+    fn undo_keeps_the_cursor_within_lines_that_split_differently() {
+        let (mut h, mut c) = (History::default(), Content::new());
+        // A lone carriage return, then a new line typed after it: the text reads back as
+        // "a\r\nb", which splits into two lines, not three.
+        let paste = Action::Edit(Edit::Paste(std::sync::Arc::new("a\rb".to_owned())));
+        h.edit(&mut c, Kind::of(&paste), |c| c.perform(paste));
+        c.move_to(Cursor { position: at(1, 0), selection: None });
+        h.pause();
+        typed(&mut h, &mut c, "\nx");
+        assert_eq!(c.line_count(), 3);
+        assert!(h.undo(&mut c));
+        let cursor = c.cursor().position;
+        assert!(cursor.line < c.line_count(), "{cursor:?} in {} lines", c.line_count());
+        // Editing there works.
+        typed(&mut h, &mut c, "y");
+        assert!(c.text().contains('y'));
     }
 
     #[test]
