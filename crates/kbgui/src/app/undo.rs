@@ -4,7 +4,7 @@
 //! formatting, a completed mention) are one step each. Kept in memory only, and wiped when
 //! dropped.
 
-use iced::widget::text_editor::{Action, Content, Cursor, Edit, Position};
+use iced::widget::text_editor::{Action, Content, Cursor, Edit, LineEnding, Position};
 use zeroize::Zeroizing;
 
 /// Steps kept per editor (the oldest go first).
@@ -42,21 +42,30 @@ pub enum EditorKey {
 
 struct Snapshot {
     text: Zeroizing<String>,
-    cursor: Cursor,
+    /// The caret and the selection's anchor, as byte offsets in `text`: its lines can split
+    /// differently when restored (a lone carriage return before a line feed reads back as one
+    /// line ending), but the offsets stay on the same text.
+    caret: usize,
+    anchor: Option<usize>,
 }
 
 impl Snapshot {
     fn of(content: &Content) -> Snapshot {
-        Snapshot { text: Zeroizing::new(content.text()), cursor: cursor_of(content) }
+        let cursor = cursor_of(content);
+        let lines = line_lengths(content);
+        let at = |p: Position| offset_of(&lines, p);
+        Snapshot {
+            text: Zeroizing::new(content.text()),
+            caret: at(cursor.position),
+            anchor: cursor.selection.map(at),
+        }
     }
 
-    /// The text comes back exactly, but its lines can split differently (a lone carriage
-    /// return before a line feed reads back as one line ending): the cursor is kept in them.
     fn restore(&self, content: &mut Content) {
         *content = Content::with_text(&self.text);
         let cursor = Cursor {
-            position: within(content, self.cursor.position),
-            selection: self.cursor.selection.map(|anchor| within(content, anchor)),
+            position: position_at(content, self.caret),
+            selection: self.anchor.map(|anchor| position_at(content, anchor)),
         };
         content.move_to(cursor);
     }
@@ -66,15 +75,43 @@ fn line_text(content: &Content, line: usize) -> Zeroizing<String> {
     Zeroizing::new(content.line(line).map(|line| line.text.into_owned()).unwrap_or_default())
 }
 
-/// `p`, at most on the last line and at most at the end of its line, on a character boundary.
-fn within(content: &Content, p: Position) -> Position {
-    let line = p.line.min(content.line_count().saturating_sub(1));
-    let text = line_text(content, line);
-    let mut column = p.column.min(text.len());
-    while !text.is_char_boundary(column) {
-        column -= 1;
+/// The length of each line and of the line ending after it in the content's text, which joins
+/// the lines with their endings (a line feed for a line without one).
+fn line_lengths(content: &Content) -> Vec<(usize, usize)> {
+    let mut lines: Vec<(usize, usize)> = content
+        .lines()
+        .map(|line| {
+            let ending = if line.ending == LineEnding::None { LineEnding::default() } else { line.ending };
+            (Zeroizing::new(line.text.into_owned()).len(), ending.as_str().len())
+        })
+        .collect();
+    if let Some(last) = lines.last_mut() {
+        last.1 = 0;
     }
-    Position { line, column }
+    lines
+}
+
+fn offset_of(lines: &[(usize, usize)], p: Position) -> usize {
+    lines.iter().take(p.line).map(|(text, ending)| text + ending).sum::<usize>() + p.column
+}
+
+/// Where byte `offset` of the content's text is: one within a line ending is at the end of
+/// its line, one past the end at the end of the text.
+fn position_at(content: &Content, offset: usize) -> Position {
+    let lines = line_lengths(content);
+    let mut start = 0;
+    for (line, &(len, ending)) in lines.iter().enumerate() {
+        if offset < start + len + ending || line + 1 == lines.len() {
+            let text = line_text(content, line);
+            let mut column = offset.saturating_sub(start).min(text.len());
+            while !text.is_char_boundary(column) {
+                column -= 1;
+            }
+            return Position { line, column };
+        }
+        start += len + ending;
+    }
+    Position { line: 0, column: 0 }
 }
 
 /// The cursor, with its selection as a plain range. iced reports a word or line selection
@@ -293,6 +330,24 @@ mod tests {
         // Editing there works.
         typed(&mut h, &mut c, "y");
         assert!(c.text().contains('y'));
+    }
+
+    #[test]
+    fn a_selection_comes_back_on_its_text_when_line_endings_merge() {
+        let (mut h, mut c) = (History::default(), Content::new());
+        let paste = Action::Edit(Edit::Paste(std::sync::Arc::new("a\rb\nc".to_owned())));
+        h.edit(&mut c, Kind::of(&paste), |c| c.perform(paste));
+        c.move_to(Cursor { position: at(1, 0), selection: None });
+        h.pause();
+        typed(&mut h, &mut c, "\n");
+        // "b", now on the third of four lines, selected and typed over.
+        c.move_to(Cursor { position: at(2, 1), selection: Some(at(2, 0)) });
+        h.pause();
+        typed(&mut h, &mut c, "x");
+        assert!(h.undo(&mut c));
+        assert_eq!(c.selection().as_deref(), Some("b"));
+        typed(&mut h, &mut c, "y");
+        assert_eq!(c.text(), "a\r\ny\nc");
     }
 
     #[test]
