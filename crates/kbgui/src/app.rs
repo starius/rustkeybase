@@ -787,6 +787,8 @@ pub enum Data {
     Avatars(u64, bool, Vec<String>, Res<Vec<(String, Option<Image>)>>),
     /// The "Show profile pictures" setting, loaded.
     AvatarsShown(Res<bool>),
+    /// The account's recently picked reaction emoji, loaded.
+    RecentEmoji(Res<Vec<String>>),
     /// The setting change numbered so, to this value, was saved (or not).
     AvatarsSaved(u64, bool, Res<()>),
     /// A page of the running thread search (of scan generation `scan`), or its end.
@@ -1678,6 +1680,7 @@ impl App {
         let notify = Task::batch([
             notify,
             self.spawn(self.backend.avatars_shown(), Data::AvatarsShown),
+            self.spawn(self.backend.recent_emoji(), Data::RecentEmoji),
         ]);
         let device = self.spawn(self.backend.device(), Data::Device);
         // For the full bar.
@@ -3127,6 +3130,10 @@ impl App {
             Data::ReadRetry(id, request) => return self.read_retry(id, request),
             Data::Avatars(g, team, names, r) => self.avatars_loaded(g, team, names, r),
             Data::AvatarsShown(r) => return self.avatars_setting(r),
+            Data::RecentEmoji(r) => match r {
+                Ok(saved) => self.reacji.restore(&saved),
+                Err(e) => kbcore::log_warn!("recent emoji not loaded: {e}"),
+            },
             Data::AvatarsSaved(n, on, r) => return self.avatars_saved(n, on, r),
         }
         Task::none()

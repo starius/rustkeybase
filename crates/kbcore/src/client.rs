@@ -1303,6 +1303,8 @@ mod revoked;
 mod rotate;
 pub use audits::TeamAudits;
 pub use ephemeral::PAPER_ONLY as EXPLODING_PAPER_ONLY;
+/// How many recently picked emoji the vault keeps.
+pub const MAX_RECENT_EMOJI: usize = 20;
 /// The first warning of an exploding message this device could not open.
 pub const NOT_OPENED_HERE: &str = "not verified: it could not be opened on this device";
 pub use ephemeral::{FORCED_ATTACHMENT, PAPER_ONLY_FORCED as EXPLODING_PAPER_ONLY_FORCED};
@@ -3404,6 +3406,18 @@ fn summary_superseders_valid(items: &[Item], content: &BTreeMap<u64, u64>) -> bo
     })
 }
 
+/// Put emoji `name` first in `recent`, keeping at most [`MAX_RECENT_EMOJI`]; whether that
+/// changed it.
+fn emoji_first(recent: &mut Vec<String>, name: &str) -> bool {
+    if recent.first().is_some_and(|n| n == name) {
+        return false;
+    }
+    recent.retain(|n| n != name);
+    recent.insert(0, name.to_string());
+    recent.truncate(MAX_RECENT_EMOJI);
+    true
+}
+
 /// The verification warning of a snippet's message, if any (as the thread words it).
 fn snippet_warning(m: &chat::Message) -> Option<String> {
     let mut w = Vec::new();
@@ -4565,6 +4579,25 @@ impl Client {
         .await
     }
 
+    /// The emoji most recently picked as reactions (short names, newest first; requires an
+    /// unlocked vault).
+    pub async fn recent_emoji(&self) -> Result<Vec<String>> {
+        let (store, _, _) = self.current().await?;
+        Ok(store.read(|d| d.recent_emoji.clone()))
+    }
+
+    /// Emoji `name` (a short name) was just picked: it goes first, and at most
+    /// [`MAX_RECENT_EMOJI`] are kept.
+    pub async fn emoji_used(&self, name: &str) -> Result<()> {
+        let valid = (1..=64).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'));
+        if !valid {
+            return Err(client_err("not an emoji short name"));
+        }
+        let (store, _, _) = self.current().await?;
+        store.update(|d| Ok(emoji_first(&mut d.recent_emoji, name))).await
+    }
+
     /// The notification privacy setting (requires an unlocked vault).
     pub async fn notify_level(&self) -> Result<NotifyLevel> {
         let (store, _, _) = self.current().await?;
@@ -5219,6 +5252,27 @@ mod tests {
         assert_eq!(store.avatars_changing.load(std::sync::atomic::Ordering::SeqCst), 0);
         store.set_avatars(true).await.unwrap();
         assert!(store.avatars_allowed().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recent_emoji_are_kept_in_the_vault_newest_first_up_to_twenty() {
+        let (store, dir) = cache_store("emoji");
+        for name in ["joy", "tada", "joy"] {
+            store.update(|d| Ok(emoji_first(&mut d.recent_emoji, name))).await.unwrap();
+        }
+        let mut recent = store.read(|d| d.recent_emoji.clone());
+        assert_eq!(recent, ["joy", "tada"]);
+        assert!(!emoji_first(&mut recent, "joy"), "already first: no vault write");
+        for i in 0..30 {
+            assert!(emoji_first(&mut recent, &format!("e{i}")));
+        }
+        assert_eq!(recent.len(), MAX_RECENT_EMOJI);
+        assert_eq!((recent[0].as_str(), recent[19].as_str()), ("e29", "e10"));
+        // A restart: the list comes back from the vault file.
+        store.close().await;
+        let (_, state) = Vault::open(&dir.join("v.bin"), "password1").unwrap();
+        assert_eq!(state.recent_emoji, ["joy", "tada"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -632,6 +632,14 @@ impl Backend for RealBackend {
         self.with(move |c| async move { c.set_avatars_shown(on).await })
     }
 
+    fn recent_emoji(&self) -> BoxFuture<Vec<String>> {
+        self.with(|c| async move { c.recent_emoji().await })
+    }
+
+    fn emoji_used(&self, name: String) -> BoxFuture<()> {
+        self.with(move |c| async move { c.emoji_used(&name).await })
+    }
+
     fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()> {
         let l = match level {
             NotifyLevel::Full => kv::NotifyLevel::Full,

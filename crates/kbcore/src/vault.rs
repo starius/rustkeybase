@@ -132,6 +132,8 @@ pub struct VaultState {
     pub notify: NotifyLevel,
     /// Settings → "Show profile pictures" turned off: no picture is looked up or fetched.
     pub hide_avatars: bool,
+    /// The emoji most recently picked as reactions (short names), newest first.
+    pub recent_emoji: Vec<String>,
     /// The newest verified Merkle root: later roots must link back to it (rollback protection).
     pub merkle: Option<crate::merkle::RootPin>,
     /// Ephemeral keys for exploding messages: our device EK secrets and the user/team EKs boxed

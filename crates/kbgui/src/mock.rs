@@ -123,6 +123,8 @@ struct State {
     /// Settings → "Show profile pictures" turned off, and how many picture requests were made.
     hide_avatars: bool,
     avatar_requests: u64,
+    /// Recently picked reaction emoji (short names, newest first).
+    recent_emoji: Vec<String>,
     account: Option<Account>,
     full_name: Option<String>,
     /// `None`: paper-key-only mode.
@@ -1107,6 +1109,19 @@ impl Backend for MockBackend {
     fn set_avatars_shown(&self, on: bool) -> BoxFuture<()> {
         self.call(move |st| {
             st.hide_avatars = !on;
+            Ok(())
+        })
+    }
+
+    fn recent_emoji(&self) -> BoxFuture<Vec<String>> {
+        self.call(|st| Ok(st.recent_emoji.clone()))
+    }
+
+    fn emoji_used(&self, name: String) -> BoxFuture<()> {
+        self.call(move |st| {
+            st.recent_emoji.retain(|n| *n != name);
+            st.recent_emoji.insert(0, name);
+            st.recent_emoji.truncate(kbcore::client::MAX_RECENT_EMOJI);
             Ok(())
         })
     }

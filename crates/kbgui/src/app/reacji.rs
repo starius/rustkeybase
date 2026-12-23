@@ -13,8 +13,8 @@ pub const COLS: usize = 9;
 pub const ROW_H: f32 = 36.0;
 /// The official client's default top reacji (go/chat/storage/reacjis.go).
 const DEFAULT_RECENT: [&str; 5] = ["+1", "-1", "joy", "sunglasses", "tada"];
-/// Recently used: two rows.
-const MAX_RECENT: usize = 2 * COLS;
+/// Recently used: as many as the account's vault keeps.
+const MAX_RECENT: usize = kbcore::client::MAX_RECENT_EMOJI;
 
 #[derive(Debug)]
 pub struct Reacji {
@@ -26,8 +26,12 @@ pub struct Reacji {
     pub hover: Option<Idx>,
     /// Skin tone, 1..=5, or 0 for none.
     pub tone: u8,
-    /// Recently used (this session), most recent first.
+    /// Recently used, most recent first (saved in the account's vault), then the defaults.
     pub recent: Vec<Idx>,
+    /// Picked in this session before the saved list arrived: they stay first.
+    early: Vec<Idx>,
+    /// The saved list arrived.
+    restored: bool,
     /// Search results for the picker's query.
     pub results: Vec<Idx>,
 }
@@ -35,7 +39,7 @@ pub struct Reacji {
 impl Default for Reacji {
     fn default() -> Self {
         let recent = DEFAULT_RECENT.iter().filter_map(|n| emoji::by_name(n)).collect();
-        Reacji { epoch: 0, scroll: 0.0, hover: None, tone: 0, recent, results: Vec::new() }
+        Reacji { epoch: 0, scroll: 0.0, hover: None, tone: 0, recent, early: Vec::new(), restored: false, results: Vec::new() }
     }
 }
 
@@ -120,9 +124,26 @@ impl Reacji {
     }
 
     fn used(&mut self, i: Idx) {
-        self.recent.retain(|&r| r != i);
-        self.recent.insert(0, i);
-        self.recent.truncate(MAX_RECENT);
+        fn first(list: &mut Vec<Idx>, i: Idx) {
+            list.retain(|&r| r != i);
+            list.insert(0, i);
+            list.truncate(MAX_RECENT);
+        }
+        first(&mut self.recent, i);
+        if !self.restored { first(&mut self.early, i); }
+    }
+
+    /// The account's saved list (short names, newest first) arrived: after what was picked
+    /// meanwhile, and before the defaults. Names this version does not know are skipped.
+    pub(super) fn restore(&mut self, saved: &[String]) {
+        let saved = saved.iter().filter_map(|n| emoji::by_name(n));
+        let defaults = DEFAULT_RECENT.iter().filter_map(|n| emoji::by_name(n));
+        let mut recent = Vec::with_capacity(MAX_RECENT);
+        for i in self.early.drain(..).chain(saved).chain(defaults) {
+            if !recent.contains(&i) && recent.len() < MAX_RECENT { recent.push(i); }
+        }
+        self.recent = recent;
+        self.restored = true;
     }
 }
 
@@ -171,7 +192,13 @@ impl App {
     fn pick_reacji(&mut self, context: ReacjiContext, i: Idx) -> Task<Msg> {
         let Some(e) = EMOJI.get(i as usize) else { return Task::none() };
         self.reacji.used(i);
-        self.update(Msg::React(context.conv, context.target, e.code(self.reacji.tone)))
+        // Remembered for this account (best effort: the reaction does not wait for it).
+        let save = match e.n.first() {
+            Some(name) => self.spawn(self.backend.emoji_used(name.to_string()), |_| Data::Done),
+            None => Task::none(),
+        };
+        let react = self.update(Msg::React(context.conv, context.target, e.code(self.reacji.tone)));
+        Task::batch([save, react])
     }
 }
 
@@ -240,6 +267,56 @@ mod tests {
     fn open(a: &mut App, conv: &ConvId, target: MsgId) -> ReacjiContext {
         let _ = a.update_inner(Msg::OpenPicker(conv.clone(), target));
         a.picker.clone().unwrap()
+    }
+
+    #[test]
+    fn saved_recent_emoji_follow_this_sessions_picks_and_precede_the_defaults() {
+        let name = |i: Idx| EMOJI[i as usize].n[0];
+        let mut r = Reacji::default();
+        let eyes = emoji::by_name("eyes").unwrap();
+        // Picked before the saved list arrived: it stays first.
+        r.used(eyes);
+        let mut saved: Vec<String> = ["wave", "no-such-emoji", "eyes", "joy"].map(String::from).to_vec();
+        saved.extend(["fire", "heart", "rocket", "100", "clap", "pray", "smile", "wink", "ok_hand", "thinking_face",
+            "muscle", "star", "sparkles", "rainbow", "sun_with_face", "zap", "snowflake", "coffee"].map(String::from));
+        r.restore(&saved);
+        assert_eq!(r.recent.len(), MAX_RECENT);
+        let names: Vec<&str> = r.recent.iter().map(|&i| name(i)).collect();
+        assert_eq!(&names[..4], ["eyes", "wave", "joy", "fire"]);
+        assert!(!names.contains(&"no-such-emoji"));
+        // A short saved list is followed by the defaults; later picks go first.
+        let mut r = Reacji::default();
+        r.restore(&["wave".to_string()]);
+        let names: Vec<&str> = r.recent.iter().map(|&i| name(i)).collect();
+        assert_eq!(names, ["wave", "+1", "-1", "joy", "sunglasses", "tada"]);
+        r.used(eyes);
+        assert_eq!(name(r.recent[0]), "eyes");
+        assert!(r.early.is_empty(), "only picks before the saved list arrived are kept apart");
+    }
+
+    #[tokio::test]
+    async fn picked_emoji_are_saved_for_the_account_and_come_back_after_a_restart() {
+        use iced::futures::StreamExt;
+        async fn run(task: Task<Msg>) -> Vec<Msg> {
+            match iced_runtime::task::into_stream(task) {
+                Some(stream) => stream.filter_map(|a| async move { match a { iced_runtime::Action::Output(m) => Some(m), _ => None } }).collect().await,
+                None => Vec::new(),
+            }
+        }
+        let (mut a, backend, conv) = app();
+        drop(a.enter_main(Account { username: "me".into() }));
+        a.selected = Some(conv.clone());
+        let context = open(&mut a, &conv, 7);
+        let wave = emoji::by_name("wave").unwrap();
+        drop(run(a.on_reacji(context, ReacjiMsg::Pick(wave))).await);
+        assert_eq!(backend.recent_emoji().await.unwrap(), ["wave"]);
+        // Next session (a restart, or a lock): the defaults until the saved list arrives.
+        a.end_session();
+        assert_eq!(a.reacji.recent, Reacji::default().recent);
+        for m in run(a.enter_main(Account { username: "me".into() })).await {
+            if matches!(&m, Msg::Data(_, data) if matches!(**data, Data::RecentEmoji(_))) { drop(a.update(m)); }
+        }
+        assert_eq!(a.reacji.recent[0], wave);
     }
 
     #[test]

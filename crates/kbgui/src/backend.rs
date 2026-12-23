@@ -818,6 +818,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Settings → "Show profile pictures" (kept in the vault; on by default).
     fn avatars_shown(&self) -> BoxFuture<bool>;
     fn set_avatars_shown(&self, on: bool) -> BoxFuture<()>;
+    /// The emoji most recently picked as reactions (short names, newest first; kept in the
+    /// account's vault).
+    fn recent_emoji(&self) -> BoxFuture<Vec<String>>;
+    /// Emoji `name` (a short name) was just picked as a reaction.
+    fn emoji_used(&self, name: String) -> BoxFuture<()>;
     fn set_notify_level(&self, level: NotifyLevel) -> BoxFuture<()>;
     fn mark_read(&self, conv: ConvId, upto: MsgId) -> BoxFuture<()>;
     /// "Mark as unread": message `from` becomes the first unread one.
